@@ -139,6 +139,155 @@ fn wait_for_exit(cx: &mut TestAppContext, child: &OwnedChild) {
     }
 }
 
+fn with_interactive_powershell(
+    test: impl Fn(&mut TestAppContext, WindowHandle<MuxelApp>, Uuid, &Entity<TerminalView>, &OwnedChild),
+) {
+    let system_root = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+    let desktop = system_root.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let program_files = PathBuf::from(std::env::var_os("ProgramFiles").expect("ProgramFiles"));
+    let modern = program_files.join("PowerShell/7/pwsh.exe");
+    for program in std::iter::once(desktop).chain(modern.is_file().then_some(modern)) {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (iid, view, process) = window
+                .update(cx, |app, window, cx| {
+                    let root = &app.workspace.project(pid).unwrap().root_path;
+                    let mut instance = Instance::shell(pid);
+                    let program = program.to_str().expect("PowerShell executable path");
+                    instance.program = Some(program.into());
+                    instance.args = vec!["-NoLogo".into(), "-NoProfile".into()];
+                    let mut spec = CommandSpec::program(program, instance.args.clone());
+                    spec.env
+                        .push(("APPDATA".into(), root.to_string_lossy().into_owned()));
+                    let iid = instance.id;
+                    let launch = TerminalLaunch::spawn(spec, (120, 24)).unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+                    let process = OwnedChild::new(view.read(cx).session().clone());
+                    app.workspace.add_instance(instance);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    app.active_instance = Some(iid);
+                    app.terminals.insert(iid, view.clone());
+                    app._status_timer = gpui::Task::ready(());
+                    (iid, view, process)
+                })
+                .unwrap();
+            wait_for_view(cx, window, &view, |view| {
+                view.visible_text().trim_end().ends_with('>')
+            });
+            test(cx, window, iid, &view, &process);
+        });
+    }
+}
+
+#[test]
+fn interactive_powershell_idle_close_enters_undo() {
+    use muxel_core::recoverable_close::CloseEvidence;
+    with_interactive_powershell(|cx, window, iid, _, process| {
+        window
+            .update(cx, |app, window, cx| {
+                let evidence = app.close_facts(iid, cx).evidence;
+                app.request_close_instance(iid, cx);
+                assert!(
+                    app.is_closing(iid),
+                    "the idle PowerShell close should go straight to Undo with prompt evidence, got {evidence:?}"
+                );
+                assert_eq!(evidence, CloseEvidence::ShellPrompt);
+                assert!(app.confirm.is_none());
+                assert!(!app.closing[&iid].forced);
+                app.undo_latest_close(window, cx);
+                assert!(!app.is_closing(iid));
+                assert!(!process.exited());
+            })
+            .unwrap();
+    });
+}
+
+fn assert_powershell_close_asks(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    iid: Uuid,
+) {
+    window
+        .update(cx, |app, _, cx| {
+            app.request_close_instance(iid, cx);
+            assert!(matches!(
+                app.confirm.as_ref().map(|pending| &pending.action),
+                Some(ConfirmAction::CloseBatch(ids)) if ids == &[iid]
+            ));
+            assert!(!app.is_closing(iid));
+        })
+        .unwrap();
+}
+
+#[test]
+fn interactive_powershell_cmdlet_after_transient_prompt_still_asks() {
+    with_interactive_powershell(|cx, window, iid, view, process| {
+        process.session.write_input(
+            concat!(
+                "Import-Module PSReadLine -ErrorAction Stop; ",
+                "Set-PSReadLineOption -HistorySaveStyle SaveNothing; ",
+                "Set-PSReadLineKeyHandler -Key Enter -ScriptBlock { ",
+                "[Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt(); ",
+                "[Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine() } -ErrorAction Stop; ",
+                "'TRANSIENT' + 'READY'\r",
+            )
+            .as_bytes(),
+        );
+        wait_for_view(cx, window, view, |view| {
+            let text = view.visible_text();
+            text.contains("TRANSIENTREADY") && text.trim_end().ends_with('>')
+        });
+        let before = process.session.shell_close_reading().marks;
+        // Start-Sleep runs in this PowerShell; no child process exposes it.
+        process
+            .session
+            .write_input(b"'CMDLET' + 'RUNNING'; Start-Sleep -Seconds 60\r");
+        wait_for_view(cx, window, view, |view| {
+            view.visible_text().contains("CMDLETRUNNING")
+        });
+        let running = process.session.shell_close_reading();
+        assert_powershell_close_asks(cx, window, iid);
+        assert!(
+            running.marks >= before + 3,
+            "the transient prompt's A/B must be followed by a command-start mark"
+        );
+        assert!(
+            !running.idle,
+            "the preceding redraw is no longer an idle prompt"
+        );
+        assert!(!process.exited());
+    });
+}
+
+#[test]
+fn interactive_powershell_subscriber_keeps_a_drawn_prompt_busy() {
+    with_interactive_powershell(|cx, window, iid, view, process| {
+        let before = process.session.shell_close_reading().marks;
+        process.session.write_input(
+            concat!(
+                "Set-PSReadLineOption -HistorySaveStyle SaveNothing; ",
+                "$timer = New-Object Timers.Timer; ",
+                "$null = Register-ObjectEvent $timer Elapsed -SourceIdentifier muxel.fixture ",
+                "-ErrorAction Stop; 'EVENT' + 'REGISTERED'\r",
+            )
+            .as_bytes(),
+        );
+        wait_for_view(cx, window, view, |view| {
+            let text = view.visible_text();
+            text.contains("EVENTREGISTERED") && text.trim_end().ends_with('>')
+        });
+        let registered = process.session.shell_close_reading();
+        assert_powershell_close_asks(cx, window, iid);
+        assert!(registered.marks >= before + 2, "the new prompt is marked");
+        assert!(
+            !registered.idle,
+            "a standing subscriber is work inside PowerShell"
+        );
+        assert!(!process.exited());
+    });
+}
+
 /// A line editor may already hold a line when close hides the pane. The next
 /// prompt must invalidate that close even if the shell becomes idle again.
 #[test]

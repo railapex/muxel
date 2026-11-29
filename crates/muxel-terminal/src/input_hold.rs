@@ -1,5 +1,6 @@
 //! Launch-local input cancellation and bounded OSC 133 shell evidence.
 
+use muxel_core::prompt_marks::{BUSY_MARK, IDLE_MARK};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
@@ -40,32 +41,66 @@ pub struct ShellCloseReading {
 }
 
 #[derive(Default)]
-pub(super) struct ShellPrompt(Mutex<ShellCloseReading>);
+pub(super) struct ShellPrompt {
+    reading: Mutex<ShellCloseReading>,
+    wrapped_powershell: bool,
+}
 
 impl ShellPrompt {
-    pub fn at_prompt(&self) -> bool {
-        self.0.lock().idle
-    }
-
-    pub fn reading(&self) -> ShellCloseReading {
-        *self.0.lock()
-    }
-
-    pub fn submitted(&self, bytes: &[u8]) {
-        if bytes.iter().any(|&byte| matches!(byte, b'\r' | b'\n')) {
-            let mut reading = self.0.lock();
-            reading.idle = false;
-            #[cfg(windows)]
-            {
-                reading.observed = Some(Instant::now());
-            }
+    pub fn new(wrapped_powershell: bool) -> Self {
+        Self {
+            wrapped_powershell,
+            ..Self::default()
         }
     }
 
-    fn mark(&self, at_prompt: bool) {
-        let mut reading = self.0.lock();
-        reading.idle = at_prompt;
-        reading.marks = reading.marks.wrapping_add(1);
+    pub fn at_prompt(&self) -> bool {
+        self.reading().idle
+    }
+
+    pub fn reading(&self) -> ShellCloseReading {
+        *self.reading.lock()
+    }
+
+    /// Queue the input before publishing the submission, while excluding a
+    /// racing output mark. `send` must queue bytes without doing PTY I/O.
+    pub fn write(
+        &self,
+        bytes: &[u8],
+        send: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if !bytes.iter().any(|&byte| matches!(byte, b'\r' | b'\n')) {
+            return send();
+        }
+        let mut reading = self.reading.lock();
+        send()?;
+        Self::set_idle(&mut reading, false);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn submitted(&self, bytes: &[u8]) {
+        self.write(bytes, || Ok(())).unwrap();
+    }
+
+    fn observe(&self, mark: Option<PromptMark>, marks: u64, partial: bool) {
+        let partial = partial && self.wrapped_powershell;
+        if mark.is_none() && !partial {
+            return;
+        }
+        let mut reading = self.reading.lock();
+        let idle = !partial
+            && match mark {
+                Some(PromptMark::WrappedIdle) => true,
+                Some(PromptMark::Prompt) => !self.wrapped_powershell,
+                Some(PromptMark::WrappedBusy | PromptMark::Other) | None => false,
+            };
+        Self::set_idle(&mut reading, idle);
+        reading.marks = reading.marks.wrapping_add(marks);
+    }
+
+    fn set_idle(reading: &mut ShellCloseReading, idle: bool) {
+        reading.idle = idle;
         #[cfg(windows)]
         {
             reading.observed = Some(Instant::now());
@@ -73,13 +108,26 @@ impl ShellPrompt {
     }
 }
 
+enum PromptMark {
+    Prompt,
+    WrappedIdle,
+    WrappedBusy,
+    Other,
+}
+
+const MARK_PREFIX_LEN: usize = if BUSY_MARK.len() > IDLE_MARK.len() {
+    BUSY_MARK.len()
+} else {
+    IDLE_MARK.len()
+};
+
 #[derive(Default)]
 enum State {
     #[default]
     Ground,
     Escape,
     Osc {
-        prefix: [u8; 6],
+        prefix: [u8; MARK_PREFIX_LEN],
         len: usize,
         escaped: bool,
     },
@@ -88,7 +136,7 @@ enum State {
     },
 }
 
-/// Retains at most six bytes, regardless of the size of an OSC payload.
+/// Keeps only the bytes needed to recognize the wrapper's final prompt marks.
 #[derive(Default)]
 pub(super) struct ShellMarks {
     state: State,
@@ -96,6 +144,8 @@ pub(super) struct ShellMarks {
 
 impl ShellMarks {
     pub fn advance(&mut self, bytes: &[u8], prompt: &ShellPrompt) {
+        let mut marks = 0u64;
+        let mut last = None;
         for &byte in bytes {
             let state = std::mem::take(&mut self.state);
             self.state = match state {
@@ -126,7 +176,21 @@ impl ShellMarks {
                     } else if (!escaped && byte == 0x07) || (escaped && byte == b'\\') {
                         if len >= 5 && &prefix[..4] == b"133;" {
                             let valid = len == 5 || prefix[5] == b';';
-                            prompt.mark(valid && matches!(prefix[4], b'A' | b'B'));
+                            let mark = if len == IDLE_MARK.len()
+                                && prefix.starts_with(IDLE_MARK.as_bytes())
+                            {
+                                PromptMark::WrappedIdle
+                            } else if len == BUSY_MARK.len()
+                                && prefix.starts_with(BUSY_MARK.as_bytes())
+                            {
+                                PromptMark::WrappedBusy
+                            } else if valid && matches!(prefix[4], b'A' | b'B') {
+                                PromptMark::Prompt
+                            } else {
+                                PromptMark::Other
+                            };
+                            last = Some(mark);
+                            marks = marks.wrapping_add(1);
                         }
                         State::Ground
                     } else if escaped {
@@ -140,8 +204,8 @@ impl ShellMarks {
                     } else {
                         if len < prefix.len() {
                             prefix[len] = byte;
-                            len += 1;
                         }
+                        len = len.saturating_add(1);
                         State::Osc {
                             prefix,
                             len,
@@ -151,12 +215,20 @@ impl ShellMarks {
                 }
             };
         }
+        // A split read can end in the command-start mark while PowerShell
+        // has already begun the command. Withdraw idle without counting a
+        // completed mark until its terminator arrives.
+        let partial = matches!(
+            &self.state,
+            State::Osc { prefix, len, .. } if *len >= 4 && &prefix[..4] == b"133;"
+        );
+        prompt.observe(last, marks, partial);
     }
 
     fn escape(byte: u8) -> State {
         match byte {
             b']' => State::Osc {
-                prefix: [0; 6],
+                prefix: [0; MARK_PREFIX_LEN],
                 len: 0,
                 escaped: false,
             },
@@ -215,6 +287,35 @@ mod tests {
                 assert!(!prompt.at_prompt());
             }
         }
+    }
+
+    #[test]
+    fn wrapped_powershell_waits_for_its_final_mark_and_revokes_partial_command_start() {
+        let prompt = ShellPrompt::new(true);
+        let mut marks = ShellMarks::default();
+        marks.advance(b"\x1b]133;A\x1b\\PS> \x1b]133;B;aid=profile\x07", &prompt);
+        assert!(
+            !prompt.reading().idle,
+            "a theme's end mark precedes the wrapper's checks"
+        );
+        marks.advance(b"\x1b]133;B;muxel=busy\x1b\\", &prompt);
+        assert!(
+            !prompt.reading().idle,
+            "the wrapper found work in the shell"
+        );
+
+        marks.advance(b"\x1b]133;A\x07\x1b]133;B;muxel=idle\x1b", &prompt);
+        assert!(!prompt.reading().idle, "the wrapper's mark is incomplete");
+        marks.advance(b"\\", &prompt);
+        let ready = prompt.reading();
+        assert!(ready.idle, "the wrapper finished its idle checks");
+
+        marks.advance(b"\x1b]133;C", &prompt);
+        assert!(!prompt.reading().idle, "a command can start across reads");
+        assert_eq!(prompt.reading().marks, ready.marks);
+        marks.advance(b"\x07", &prompt);
+        assert!(!prompt.reading().idle);
+        assert_eq!(prompt.reading().marks, ready.marks + 1);
     }
 
     #[test]

@@ -1830,6 +1830,19 @@ impl TerminalSession {
         } else {
             false
         };
+        // Append the helper only to an interactive Windows PowerShell.
+        // Exact argv and scripted launches retain their original arguments.
+        #[cfg(windows)]
+        let wrapped_powershell = if let Some(added) =
+            muxel_core::prompt_marks::for_launch(&program, &spec.args, spec.literal_argv)
+        {
+            spec.args.extend(added);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let wrapped_powershell = false;
         let mut builder = command_builder_for_spawn(&program, &spec.args);
         // Remembered for resolving relative file paths on ctrl+click.
         let cwd = spec.cwd.as_ref().map(std::path::PathBuf::from);
@@ -1947,7 +1960,7 @@ impl TerminalSession {
         let input_closed = Arc::new(AtomicBool::new(false));
         let input_gate = Arc::new(InputGate::default());
         let worker_gate = input_gate.clone();
-        let shell_prompt = Arc::new(ShellPrompt::default());
+        let shell_prompt = Arc::new(ShellPrompt::new(wrapped_powershell));
         let worker_closed = input_closed.clone();
         let writer_handle = std::thread::Builder::new()
             .name("muxel-pty-writer".to_string())
@@ -2577,9 +2590,11 @@ impl TerminalSession {
     pub fn try_write_input(&self, data: &[u8]) -> std::io::Result<()> {
         self.check_input_gate()?;
         self.admit_input(!data.is_empty());
-        self.try_write_raw(data)?;
-        self.shell_prompt.submitted(data);
-        Ok(())
+        let mut writer = self.writer.lock();
+        self.shell_prompt.write(data, || {
+            writer.write_all(data)?;
+            writer.flush()
+        })
     }
 
     /// Refuse input while the terminal is held for closing.
@@ -2631,9 +2646,10 @@ impl TerminalSession {
         // until writer admission succeeds.
         let submitted_at = SystemTime::now();
         self.submission_pending.store(false, Ordering::Release);
-        writer.write_all(data)?;
-        writer.flush()?;
-        self.shell_prompt.submitted(data);
+        self.shell_prompt.write(data, || {
+            writer.write_all(data)?;
+            writer.flush()
+        })?;
         if !data.is_empty() {
             self.commit_submission(submitted_at, prompt);
         }
@@ -2767,8 +2783,8 @@ impl TerminalSession {
         self.input_gate.accepts(epoch)
     }
 
-    /// Only launch-local OSC 133 A/B establish a shell prompt. No output means
-    /// unknown, including Windows shells without shell integration.
+    /// Launch-local OSC 133 evidence says the shell is at an idle prompt.
+    /// Wrapped PowerShell waits for its own end mark, after its busy checks.
     pub fn shell_at_prompt(&self) -> bool {
         self.shell_prompt.at_prompt()
     }
