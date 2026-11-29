@@ -1055,9 +1055,9 @@ fn apply_scrollbar_drag(session: &TerminalSession, track_h: f32, cursor_y: f32, 
 
 /// The clickable link under a pixel position (relative to the terminal origin):
 /// an OSC 8 hyperlink on the cell (highest priority), an `http(s)` URL in the
-/// line text, or a file path that resolves to an existing local file (relative
+/// line text, a file path that resolves to an existing local file (relative
 /// paths resolve against the session's spawn cwd — remote panes have none, so
-/// their paths never match).
+/// their paths never match), or an issue number in the repository of that cwd.
 pub(crate) fn link_at(
     session: &TerminalSession,
     local: Point<Pixels>,
@@ -1065,6 +1065,7 @@ pub(crate) fn link_at(
     line_height: Pixels,
     cols: u16,
     rows: u16,
+    executor: &gpui::BackgroundExecutor,
 ) -> Option<crate::session::HoveredLink> {
     use crate::session::HoveredLink;
     session.with_term(|term| {
@@ -1312,6 +1313,14 @@ pub(crate) fn link_at(
                     return Some(prefer_candidate(hovered(start, end, url)));
                 }
             }
+        }
+        // The parser requests sources only for a reference under the pointer.
+        // Discovery runs once in the background; hit tests only read its result.
+        if let Some((start, end, url)) = crate::links::issue_link_at(&chars, logical_column, || {
+            session.load_issue_repo(executor);
+            session.issue_sources()
+        }) {
+            return Some(prefer_candidate(hovered(start, end, url)));
         }
         None
     })
@@ -1764,6 +1773,7 @@ impl TerminalElement {
                     line_height,
                     cols,
                     rows,
+                    cx.background_executor(),
                 ) {
                     let open = crate::view::OpenLink {
                         url: link.url,
@@ -1793,6 +1803,7 @@ impl TerminalElement {
                     line_height,
                     cols,
                     rows,
+                    cx.background_executor(),
                 ) {
                     let open = crate::view::OpenLinkBackground {
                         url: link.url,
@@ -1833,7 +1844,15 @@ impl TerminalElement {
                     && e.pressed_button.is_none()
                     && hitbox.is_hovered(window)
                 {
-                    link_at(&session, local, cell_width, line_height, cols, rows)
+                    link_at(
+                        &session,
+                        local,
+                        cell_width,
+                        line_height,
+                        cols,
+                        rows,
+                        cx.background_executor(),
+                    )
                 } else {
                     None
                 };
@@ -1863,6 +1882,7 @@ impl TerminalElement {
                     px(hit.line_height),
                     hit.cols,
                     hit.rows,
+                    cx.background_executor(),
                 );
                 if session.set_hovered_link(link) {
                     cx.notify(view_id);
@@ -1915,7 +1935,16 @@ impl TerminalElement {
                 // Copy/Paste menu (the muxel crate's context-menu wrapper owns it),
                 // so don't *also* forward it to the app — that double-fires.
                 let right_click_on_link = button == 2
-                    && link_at(&session, local, cell_width, line_height, cols, rows).is_some();
+                    && link_at(
+                        &session,
+                        local,
+                        cell_width,
+                        line_height,
+                        cols,
+                        rows,
+                        cx.background_executor(),
+                    )
+                    .is_some();
                 let right_click_owned_by_menu = button == 2
                     && (mouse_mode == TerminalMouseMode::RightClickMenu || right_click_on_link);
                 if session.mouse_reporting() && !e.modifiers.shift && !right_click_owned_by_menu {
@@ -2156,6 +2185,7 @@ impl TerminalElement {
                     line_height,
                     cols,
                     rows,
+                    cx.background_executor(),
                 )
                 .is_some()
                 {

@@ -1666,6 +1666,13 @@ feature is added or changed, update the matching entry here in the same change**
   clickable, and a trailing `:line:col` is understood. `Ctrl`/`Cmd`+hover
   underlines the link and shows a pointing-hand cursor (Ctrl/Cmd down re-hit-tests
   without requiring a mouse move).
+- **Issue numbers are links** — when the pane's folder is a git checkout with a
+  GitHub remote, `#12` and `acme/widgets#12` in its output open that issue (or
+  pull request) on github.com, whether or not the program printed a link. The
+  repository is the one `gh` would use in that folder: the remote
+  `gh repo set-default` chose, else `upstream`, `github` or `origin`. Hex colours
+  with a letter or a leading zero (`#fff`, `#000`) aren't numbers, and a folder
+  without a GitHub remote has no issue links.
 - **Links in new tabs** — middle-clicking a terminal link opens it without stealing
   focus in any window; browser target=_blank, window.open, Ctrl+click, and
   middle-click requests stay in the source project and open as Muxel tabs, a
@@ -1853,7 +1860,8 @@ feature is added or changed, update the matching entry here in the same change**
   On Windows, while the pane is open the folders above its folder can't be
   renamed.
 - **Command palette / global search** — quick navigation and search across the
-  workspace.
+  workspace. Typing an issue number (`#12`, `acme/widgets#12`) offers **Open
+  issue**, in the active session's GitHub repository, opened as a link from it.
 - **Find in project** — search within the active project.
 
 ## Sidebar & projects

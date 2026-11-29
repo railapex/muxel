@@ -1518,6 +1518,9 @@ pub struct TerminalSession {
     /// resolving relative file paths on ctrl+click. Remote panes run `ssh`
     /// locally with no cwd set, so their relative paths stay unresolvable.
     cwd: Option<std::path::PathBuf>,
+    /// The repository of `cwd` on a known code host, read on first use: what
+    /// `#12` links to.
+    issue_repo: std::sync::OnceLock<crate::git_remote::IssueRepoLookup>,
     /// The link span under a ctrl+hover, if any; the element paints an underline
     /// over it and shows a pointing-hand cursor (mirrors the `search` pattern).
     hovered_link: Mutex<Option<HoveredLink>>,
@@ -2183,6 +2186,7 @@ impl TerminalSession {
             paste_shell: spec.paste_shell,
             control_paste,
             cwd,
+            issue_repo: std::sync::OnceLock::new(),
             hovered_link: Mutex::new(None),
             pointer_hit: Mutex::new(None),
             last_output: Mutex::new(Instant::now()),
@@ -3219,6 +3223,31 @@ impl TerminalSession {
     /// The local working directory the child was spawned in, if any.
     pub fn cwd(&self) -> Option<&std::path::Path> {
         self.cwd.as_deref()
+    }
+
+    /// Start discovery once, on the background executor. Both successful and
+    /// absent results stay for the session's life; changed remotes take effect
+    /// in the next session.
+    pub fn load_issue_repo(
+        &self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> &crate::git_remote::IssueRepoLookup {
+        self.issue_repo
+            .get_or_init(|| crate::git_remote::IssueRepoLookup::new(self.cwd.clone(), executor))
+    }
+
+    /// The completed repository lookup, without doing any filesystem work.
+    /// Pending lookups and remote panes have no issue source yet.
+    pub fn issue_repo(&self) -> Option<&crate::git_remote::IssueRepo> {
+        self.issue_repo.get()?.repo()
+    }
+
+    /// Where issue links in this session's output come from.
+    pub fn issue_sources(&self) -> Vec<crate::links::IssueSource<'_>> {
+        self.issue_repo()
+            .map(crate::links::IssueSource::Repo)
+            .into_iter()
+            .collect()
     }
 
     /// The ctrl-hovered link span, if any (painted as an underline).
@@ -8396,6 +8425,91 @@ mod tests {
             "the direct child should be the foreground process group"
         );
         session.kill();
+    }
+}
+
+#[cfg(test)]
+mod issue_hover_tests {
+    use super::{CommandSpec, TerminalSession};
+    use gpui::{TestAppContext, point, px};
+
+    #[test]
+    fn ordinary_hover_never_starts_a_git_lookup() {
+        let cx = TestAppContext::single();
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        }
+        .with_cwd(std::env::temp_dir().to_string_lossy());
+        let (session, _output) = TerminalSession::spawn(spec, 40, 12).unwrap();
+        session.process_probe_output(b"\x1b[2J\x1b[Hordinary #12");
+        assert!(
+            crate::element::link_at(
+                &session,
+                point(px(2.), px(2.)),
+                px(8.),
+                px(16.),
+                40,
+                12,
+                &cx.background_executor
+            )
+            .is_none()
+        );
+        let started = session.issue_repo.get().is_some();
+        session.kill();
+        assert!(!started, "hovering an ordinary word reached Git discovery");
+    }
+
+    #[test]
+    fn issue_hover_uses_only_background_git_results() {
+        let cx = TestAppContext::single();
+        let root = std::env::temp_dir().join(format!("muxel-issue-hover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".git/config"),
+            "[remote \"origin\"]\n url = https://github.com/acme/widgets.git\n",
+        )
+        .unwrap();
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        }
+        .with_cwd(root.to_string_lossy());
+        let (session, _output) = TerminalSession::spawn(spec, 40, 12).unwrap();
+        session.process_probe_output(b"\x1b[2J\x1b[H#12");
+        let pending = crate::element::link_at(
+            &session,
+            point(px(2.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            &cx.background_executor,
+        );
+        let was_pending = pending.is_none();
+        cx.run_until_parked();
+        let ready = crate::element::link_at(
+            &session,
+            point(px(2.), px(2.)),
+            px(8.),
+            px(16.),
+            40,
+            12,
+            &cx.background_executor,
+        );
+        session.kill();
+        // The owned PTY may still have its working directory open on Windows.
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            was_pending,
+            "issue hover read Git configuration synchronously"
+        );
+        assert_eq!(
+            ready.map(|link| link.url),
+            Some("https://github.com/acme/widgets/issues/12".into())
+        );
     }
 }
 

@@ -4577,7 +4577,7 @@ impl TerminalView {
     }
 
     /// Link under the last pointer position, if the terminal grid can resolve one.
-    pub fn link_at_pointer(&self) -> Option<String> {
+    pub fn link_at_pointer(&self, cx: &App) -> Option<String> {
         let hit = self.session.pointer_hit()?;
         crate::element::link_at(
             &self.session,
@@ -4586,6 +4586,7 @@ impl TerminalView {
             px(hit.line_height),
             hit.cols,
             hit.rows,
+            cx.background_executor(),
         )
         .map(|link| link.url)
     }
