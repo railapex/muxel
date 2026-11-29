@@ -1,21 +1,21 @@
-//! Where links, files and new agents land in the running app: beside the pane
-//! a link was clicked in, in the window a toolbar click or shortcut came from,
-//! and never behind a maximized pane. Focus stays with the window that shows
-//! the pane holding it.
+//! Where links, files and new agents land in the running app, and which pane
+//! keeps the keyboard focus when a page comes forward.
 
 mod editor_owner_window_tests;
 
 use super::hotbar::MainView;
-use super::popout_lifecycle_tests::{with_app, with_app_drawing};
+use super::popout_lifecycle_tests::{
+    MainWindow, with_app, with_app_drawing, with_rooted_app_at_size,
+};
 use super::{
-    AgentPreset, Instance, MuxelApp, OpenFocus, PaneNode, PaneView, Project, ResourceOrigin,
-    SecondaryWindow, WorkspaceWindow,
+    AgentPreset, FindHit, GitSource, Instance, MuxelApp, OpenFocus, PaneNode, PaneView, Project,
+    ResourceOrigin, SearchItem, SecondaryWindow, WorkspaceWindow,
 };
 use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, TestAppContext, Window,
     WindowHandle,
 };
-use muxel_core::{SplitDirection, add_tab, split};
+use muxel_core::{SplitDirection, add_tab, move_tab_to, split, split_beside};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,8 +25,8 @@ use uuid::Uuid;
 const WAIT: [&str; 4] = ["/d", "/q", "/c", "more"];
 
 /// A project with an empty layout. The first one made is the main window's.
-fn project(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, name: &str) -> Uuid {
-    main.update(cx, |app, _, _| {
+fn project(cx: &mut TestAppContext, main: impl MainWindow, name: &str) -> Uuid {
+    main.update_app(cx, |app, _, _| {
         let root = muxel_store::data_dir()
             .unwrap()
             .join(Uuid::new_v4().to_string());
@@ -34,7 +34,7 @@ fn project(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, name: &str) ->
         let pid = app.workspace.add_project(Project::new(name, root));
         app.workspace.active_project.get_or_insert(pid);
         app.current_workspace.get_or_insert_with(Uuid::new_v4);
-        app.main_window = Some(main.into());
+        app.main_window = Some(main.handle());
         app.show_terms = false;
         app.show_workspace_selector = false;
         app.use_tmux = false;
@@ -47,7 +47,6 @@ fn project(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, name: &str) ->
         app.current_preset = 0;
         pid
     })
-    .unwrap()
 }
 
 /// A terminal pane in `pid` to the right of `beside` (or the layout's first),
@@ -120,52 +119,662 @@ fn text_file(app: &MuxelApp, pid: Uuid, name: &str) -> PathBuf {
 }
 
 #[test]
-fn a_link_opens_beside_the_pane_it_was_clicked_in_not_the_focused_one() {
+fn a_middle_clicked_page_comes_forward_without_taking_terminal_focus() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
         main.update(cx, |app, window, cx| {
             let x = pane(app, pid, None);
+            let opened = click_file_link(app, pid, x, "first.txt", window, cx);
             let y = pane(app, pid, Some(x));
-            let z = pane(app, pid, Some(y));
-            let first = muxel_terminal::file_uri(&text_file(app, pid, "first.txt"));
             let second = muxel_terminal::file_uri(&text_file(app, pid, "second.txt"));
-
-            // A Ctrl+click in Y raises the link before the click moves focus,
-            // so X, the pane focused until then, is still the active one.
-            app.active_instance = Some(x);
-            let link = muxel_terminal::OpenLink {
-                url: first,
-                pane: y,
-            };
-            app.on_open_link(&link, window, cx);
-            let opened = app.active_instance.unwrap();
-            assert_eq!(app.editors.len(), 1, "the link opened no editor");
-            assert_eq!(group(app, pid, opened), [z, opened], "beside Y, not X");
-            assert_eq!(group(app, pid, y), [y]);
-
-            // A middle-click lands in the same place and gives focus back to X.
             app.focus_instance(x, window, cx);
+            assert_eq!(group(app, pid, opened), [opened]);
+            assert_eq!(group(app, pid, y), [y]);
+            assert_eq!(app.active_instance, Some(x));
+
+            // A middle-click brings the new tab in the pages group forward.
             let background = muxel_terminal::OpenLinkBackground {
                 url: second,
                 pane: y,
             };
             app.on_open_link_background(&background, window, cx);
             assert_eq!(app.editors.len(), 2, "the link opened no editor");
-            assert_eq!(group(app, pid, z).len(), 3, "beside Y, not X");
-            assert_eq!(group(app, pid, z)[..2], [z, opened]);
+            let pages = group(app, pid, opened);
+            assert_eq!(pages.len(), 2);
+            assert!(pages.iter().all(|iid| app.editors.contains_key(iid)));
+            assert_eq!(front_tab(app, pid, opened), pages[1]);
             assert_eq!(app.active_instance, Some(x));
         })
         .unwrap();
     });
 }
 
+#[test]
+fn ctrl_clicked_pages_keep_terminal_focus_until_they_cover_the_focused_tab() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let (terminal, terminal_focus, reading, url) = main
+            .update(cx, |app, window, cx| {
+                let reading = text_file(app, pid, "reading.txt");
+                let reading = app
+                    .open_editor_at(
+                        pid,
+                        Some(reading),
+                        ResourceOrigin::Chrome { near: None },
+                        OpenFocus::Focus,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                // Seed a separate page group independently of the window width.
+                let (terminal, view) = live_terminal(app, pid, window, cx);
+                let tree = &mut app.workspace.project_mut(pid).unwrap().layout;
+                assert!(split_beside(
+                    tree,
+                    reading,
+                    SplitDirection::Horizontal,
+                    terminal,
+                    true
+                ));
+                app.focus_instance(terminal, window, cx);
+                let url = muxel_terminal::file_uri(&text_file(app, pid, "target.txt"));
+                (terminal, view.read(cx).focus_handle(cx), reading, url)
+            })
+            .unwrap();
+
+        let click = |app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>| {
+            let link = muxel_terminal::OpenLink {
+                url: url.clone(),
+                pane: terminal,
+            };
+            app.on_open_link(&link, window, cx);
+        };
+
+        main.update(cx, click).unwrap();
+        let opened = main
+            .read_with(cx, |app, _| {
+                let opened = app
+                    .editors
+                    .keys()
+                    .copied()
+                    .find(|&iid| iid != reading)
+                    .unwrap();
+                assert_eq!(group(app, pid, opened), [reading, opened]);
+                assert_eq!(front_tab(app, pid, reading), opened);
+                assert_eq!(app.active_instance, Some(terminal));
+                opened
+            })
+            .unwrap();
+        assert_eq!(focused(cx, main), Some(terminal_focus));
+
+        // The same link brings the hidden page forward and transfers the keys
+        // when the page covers the editor that held them.
+        main.update(cx, |app, window, cx| {
+            app.focus_instance(reading, window, cx);
+            click(app, window, cx);
+            assert_eq!(app.editors.len(), 2);
+            assert_eq!(front_tab(app, pid, reading), opened);
+            assert_eq!(app.active_instance, Some(opened));
+        })
+        .unwrap();
+        assert_eq!(focused(cx, main), Some(editor_focus(cx, main, opened)));
+    });
+}
+
+fn open_page_for_width_fixture(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    terminal: Uuid,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) -> Uuid {
+    let path = text_file(app, pid, "page.txt");
+    app.open_editor_at(
+        pid,
+        Some(path),
+        ResourceOrigin::Pane(terminal),
+        OpenFocus::Background,
+        window,
+        cx,
+    )
+    .unwrap()
+}
+
+/// A ten-pixel font has six-pixel cells in GPUI's test text system. The
+/// terminal loses twenty pixels to the frame and inset, plus a half-pixel
+/// guard. These sizes include that space.
+fn columns_window(width: f32) -> gpui::Size<gpui::Pixels> {
+    gpui::size(gpui::px(width), gpui::px(560.0))
+}
+
+fn configure_width_fixture(app: &mut MuxelApp) {
+    app.sidebar_collapsed = true;
+    app.settings.font_size = 10.0;
+    app.settings.zoom = 1.0;
+}
+
+fn click_file_link(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    opener: Uuid,
+    name: &str,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) -> Uuid {
+    let path = text_file(app, pid, name);
+    app.on_open_link(
+        &muxel_terminal::OpenLink {
+            url: muxel_terminal::file_uri(&path),
+            pane: opener,
+        },
+        window,
+        cx,
+    );
+    app.editors
+        .iter()
+        .find(|(_, editor)| {
+            editor
+                .read(cx)
+                .path()
+                .is_some_and(|opened| opened.file_name() == path.file_name())
+        })
+        .map(|(&iid, _)| iid)
+        .expect("the link opened an editor")
+}
+
+#[test]
+fn two_links_at_150_columns_keep_the_agent_and_share_one_pages_group() {
+    with_rooted_app_at_size(Some(columns_window(921.0)), |cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let (terminal, terminal_focus) = main.update_app(cx, |app, window, cx| {
+            configure_width_fixture(app);
+            let (terminal, view) = live_terminal(app, pid, window, cx);
+            view.update(cx, |view, _| {
+                view.set_config(app.settings.font_family.clone().into(), 10.0)
+            });
+            app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(terminal));
+            app.focus_instance(terminal, window, cx);
+            (terminal, view.read(cx).focus_handle(cx))
+        });
+        cx.run_until_parked();
+
+        let first = main.update_app(cx, |app, window, cx| {
+            assert_eq!(
+                app.pane_grids.borrow().grid(terminal).map(|grid| grid.0),
+                Some(150)
+            );
+            let first = click_file_link(app, pid, terminal, "first.txt", window, cx);
+            let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+            assert_eq!(
+                layout.shown_tabs(app.active_instance, None),
+                [terminal, first]
+            );
+            assert_eq!(app.active_instance, Some(terminal));
+            first
+        });
+        assert_eq!(focused(cx, main.handle()), Some(terminal_focus.clone()));
+        cx.run_until_parked();
+
+        main.update_app(cx, |app, window, cx| {
+            let second = click_file_link(app, pid, terminal, "second.txt", window, cx);
+            let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+            assert_eq!(
+                layout.shown_tabs(app.active_instance, None),
+                [terminal, second]
+            );
+            assert_eq!(group(app, pid, first), [first, second]);
+            assert_eq!(app.active_instance, Some(terminal));
+        });
+        assert_eq!(focused(cx, main.handle()), Some(terminal_focus));
+    });
+}
+
+#[test]
+fn two_links_at_230_columns_use_each_openers_neighbour() {
+    with_rooted_app_at_size(Some(columns_window(1401.0)), |cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let (left, right, right_focus) = main.update_app(cx, |app, window, cx| {
+            configure_width_fixture(app);
+            let left = pane(app, pid, None);
+            let (right, view) = live_terminal(app, pid, window, cx);
+            view.update(cx, |view, _| {
+                view.set_config(app.settings.font_family.clone().into(), 10.0)
+            });
+            assert!(split(
+                &mut app.workspace.project_mut(pid).unwrap().layout,
+                left,
+                SplitDirection::Horizontal,
+                right
+            ));
+            cx.notify();
+            (left, right, view.read(cx).focus_handle(cx))
+        });
+        cx.run_until_parked();
+
+        let first = main.update_app(cx, |app, window, cx| {
+            let page = click_file_link(app, pid, left, "first.txt", window, cx);
+            assert_eq!(group(app, pid, left), [left]);
+            assert_eq!(group(app, pid, right), [right, page]);
+            assert_eq!(front_tab(app, pid, right), page);
+            app.focus_instance(right, window, cx);
+            page
+        });
+        cx.run_until_parked();
+        assert_eq!(focused(cx, main.handle()), Some(right_focus.clone()));
+
+        main.update_app(cx, |app, window, cx| {
+            let second = click_file_link(app, pid, right, "second.txt", window, cx);
+            assert_eq!(group(app, pid, left), [left, second]);
+            assert_eq!(group(app, pid, right), [right, first]);
+            assert_eq!(front_tab(app, pid, right), right);
+            assert_eq!(app.active_instance, Some(right));
+        });
+        assert_eq!(focused(cx, main.handle()), Some(right_focus));
+    });
+}
+
+#[test]
+fn widening_to_250_columns_releases_the_next_link_from_the_mixed_group() {
+    with_rooted_app_at_size(Some(columns_window(921.0)), |cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let (terminal, first) = main.update_app(cx, |app, window, cx| {
+            configure_width_fixture(app);
+            let terminal = pane(app, pid, None);
+            let first = open_page_for_width_fixture(app, pid, terminal, window, cx);
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            *layout = Some(PaneNode::leaf(terminal));
+            assert!(add_tab(layout, terminal, first));
+            app.focus_instance(terminal, window, cx);
+            (terminal, first)
+        });
+        cx.run_until_parked();
+        cx.simulate_window_resize(main.handle(), columns_window(1521.0));
+        cx.run_until_parked();
+
+        main.update_app(cx, |app, window, cx| {
+            assert_eq!(
+                app.pane_grids.borrow().grid(terminal).map(|grid| grid.0),
+                Some(250)
+            );
+            let second = click_file_link(app, pid, terminal, "second.txt", window, cx);
+            assert_eq!(group(app, pid, terminal), [terminal, first]);
+            assert_eq!(group(app, pid, second), [second]);
+            assert_eq!(front_tab(app, pid, terminal), terminal);
+        });
+    });
+}
+
+#[test]
+fn a_drawn_window_one_column_short_uses_the_neighbour() {
+    assert_drawn_page_floor(1500.0, 79);
+}
+
+#[test]
+fn a_drawn_window_at_eighty_columns_per_pane_opens_a_new_column() {
+    assert_drawn_page_floor(1502.0, 80);
+}
+
+fn draw_equal_thirds(
+    cx: &mut TestAppContext,
+    main: &impl MainWindow,
+    pid: Uuid,
+    show_sidebar: bool,
+) -> (Option<PaneNode>, [Uuid; 3]) {
+    let result = main.update_app(cx, |app, _, cx| {
+        configure_width_fixture(app);
+        app.sidebar_collapsed = !show_sidebar;
+        let left = pane(app, pid, None);
+        let right = pane(app, pid, Some(left));
+        let pair = app.workspace.project(pid).unwrap().layout.clone();
+        // Draw the same equal thirds a new column would produce.
+        let third = pane(app, pid, Some(right));
+        let Some(PaneNode::Split { sizes, .. }) =
+            &mut app.workspace.project_mut(pid).unwrap().layout
+        else {
+            panic!("three columns");
+        };
+        *sizes = vec![1.0; 3];
+        cx.notify();
+        (pair, [left, right, third])
+    });
+    cx.run_until_parked();
+    result
+}
+
+fn drawn_columns(cx: &TestAppContext, main: &impl MainWindow, panes: [Uuid; 3]) -> [u16; 3] {
+    main.read_app(cx, |app, _| {
+        let grids = app.pane_grids.borrow();
+        panes.map(|iid| grids.grid(iid).expect("the pane was drawn").0)
+    })
+}
+
+fn assert_drawn_page_floor(width: f32, expected_cols: u16) {
+    with_rooted_app_at_size(Some(columns_window(width)), |cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let (pair, [left, right, third]) = draw_equal_thirds(cx, &main, pid, false);
+        assert_eq!(
+            drawn_columns(cx, &main, [left, right, third]),
+            [expected_cols; 3]
+        );
+        main.update_app(cx, |app, _, cx| {
+            app.workspace.remove_instance_meta(third);
+            app.workspace.project_mut(pid).unwrap().layout = pair;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let page = main.update_app(cx, |app, window, cx| {
+            let page = click_file_link(app, pid, right, "page.txt", window, cx);
+            if expected_cols == 80 {
+                assert_eq!(group(app, pid, left), [left]);
+                assert_eq!(group(app, pid, page), [page]);
+            } else {
+                assert_eq!(group(app, pid, left), [left, page]);
+            }
+            assert_eq!(group(app, pid, right), [right]);
+            page
+        });
+        if expected_cols == 80 {
+            cx.run_until_parked();
+            assert_eq!(
+                drawn_columns(cx, &main, [left, right, page]),
+                [expected_cols; 3]
+            );
+        }
+    });
+}
+
+#[test]
+fn opening_the_sidebar_discards_the_previous_fit() {
+    assert_geometry_change_discards_fit(1502.0, false, |app, window, cx| {
+        app.toggle_sidebar(window, cx);
+    });
+}
+
+#[test]
+fn widening_the_sidebar_discards_the_previous_fit() {
+    assert_geometry_change_discards_fit(1734.0, true, |app, _, cx| {
+        app.set_sidebar_width(360.0, cx);
+    });
+}
+
+#[test]
+fn opening_a_docked_panel_discards_the_previous_fit() {
+    assert_geometry_change_discards_fit(1502.0, false, |app, _, cx| {
+        app.toggle_git_diff(cx);
+    });
+}
+
+#[test]
+fn increasing_the_terminal_font_discards_the_previous_fit() {
+    assert_geometry_change_discards_fit(1502.0, false, |app, _, cx| {
+        app.adjust_terminal_font(2.0, cx);
+    });
+}
+
+#[test]
+fn increasing_zoom_discards_the_previous_fit() {
+    assert_geometry_change_discards_fit(1502.0, false, |app, _, cx| {
+        app.adjust_zoom(0.2, cx);
+    });
+}
+
+fn assert_geometry_change_discards_fit(
+    width: f32,
+    show_sidebar: bool,
+    change: impl FnOnce(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>),
+) {
+    with_rooted_app_at_size(Some(columns_window(width)), |cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let (pair, [left, right, third]) = draw_equal_thirds(cx, &main, pid, show_sidebar);
+        let before = drawn_columns(cx, &main, [left, right, third]);
+        assert_eq!(before, [80; 3]);
+        let three = main.update_app(cx, |app, _, cx| {
+            let previous =
+                std::mem::replace(&mut app.workspace.project_mut(pid).unwrap().layout, pair);
+            cx.notify();
+            previous
+        });
+        cx.run_until_parked();
+
+        let used_neighbour = main.update_app(cx, |app, window, cx| {
+            // Both actions run in one update, before a frame can replace the fit sample.
+            change(app, window, cx);
+            let page = open_page_for_width_fixture(app, pid, left, window, cx);
+            let used_neighbour = group(app, pid, right) == [right, page];
+            // Draw the proposed three-column layout at the new width and font.
+            // Neither candidate topology determines this measurement.
+            app.workspace.project_mut(pid).unwrap().layout = three;
+            cx.notify();
+            used_neighbour
+        });
+        cx.run_until_parked();
+
+        let after = drawn_columns(cx, &main, [left, right, third]);
+        assert!(
+            after.iter().any(|&cols| cols < 80),
+            "{before:?} -> {after:?}"
+        );
+        assert!(
+            used_neighbour,
+            "the old fit admitted a column: {before:?} -> {after:?}"
+        );
+    });
+}
+
+#[test]
+fn toggling_the_main_sidebar_preserves_the_secondary_fit() {
+    with_rooted_app_at_size(Some(columns_window(1502.0)), |cx, main| {
+        let shown = project(cx, main.clone(), "main");
+        let pid = project(cx, main.clone(), "secondary");
+        let secondary: AnyWindowHandle = secondary_window(cx, main.clone(), pid).into();
+        cx.simulate_window_resize(secondary, columns_window(1502.0));
+        let (left, right) = main.update_app(cx, |app, _, cx| {
+            configure_width_fixture(app);
+            pane(app, shown, None);
+            let left = pane(app, pid, None);
+            let right = pane(app, pid, Some(left));
+            cx.notify();
+            (left, right)
+        });
+        cx.run_until_parked();
+
+        let page = main.update_app(cx, |app, window, cx| {
+            assert!(
+                app.pane_grids
+                    .borrow()
+                    .layout(pid, secondary.window_id())
+                    .is_some()
+            );
+            app.toggle_sidebar(window, cx);
+            open_page_for_width_fixture(app, pid, left, window, cx)
+        });
+        cx.run_until_parked();
+
+        main.read_app(cx, |app, _| {
+            assert_eq!(group(app, pid, right), [right]);
+            assert_eq!(group(app, pid, page), [page]);
+            let grids = app.pane_grids.borrow();
+            assert_eq!(
+                [left, right, page].map(|iid| grids.grid(iid).expect("the pane was drawn").0),
+                [80; 3]
+            );
+        });
+    });
+}
+
+#[test]
+fn a_scrolled_pane_strip_does_not_supply_extra_width_for_the_first_page() {
+    // In this font even a minimum-clamped 340px pane has 88 columns, but the
+    // two existing panes already have to scroll inside this 600px viewport.
+    with_rooted_app_at_size(
+        Some(gpui::size(gpui::px(600.0), gpui::px(560.0))),
+        |cx, main| {
+            let pid = project(cx, main.clone(), "repo");
+            let (left, right) = main.update_app(cx, |app, _, cx| {
+                app.sidebar_collapsed = true;
+                app.settings.font_size = 6.0;
+                app.settings.zoom = 1.0;
+                let left = pane(app, pid, None);
+                let right = pane(app, pid, Some(left));
+                cx.notify();
+                (left, right)
+            });
+            cx.run_until_parked();
+            main.read_app(cx, |app, _| {
+                let grids = app.pane_grids.borrow();
+                assert_eq!(grids.grid(left).map(|grid| grid.0), Some(88));
+                assert_eq!(grids.grid(right).map(|grid| grid.0), Some(88));
+            });
+
+            main.update_app(cx, |app, window, cx| {
+                let page = open_page_for_width_fixture(app, pid, right, window, cx);
+                assert_eq!(group(app, pid, left), [left, page]);
+                assert_eq!(group(app, pid, right), [right]);
+            });
+        },
+    );
+}
+
+#[test]
+fn an_undrawn_terminal_launch_grid_leaves_placement_to_master() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        main.update(cx, |app, window, cx| {
+            let (terminal, view) = live_terminal(app, pid, window, cx);
+            assert_eq!(view.read(cx).session().size().0, 80);
+            assert!(app.pane_grids.borrow().grid(terminal).is_none());
+            app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(terminal));
+            let neighbour = pane(app, pid, Some(terminal));
+            app.focus_instance(terminal, window, cx);
+
+            let page = click_file_link(app, pid, terminal, "page.txt", window, cx);
+            assert_eq!(group(app, pid, terminal), [terminal]);
+            assert_eq!(group(app, pid, neighbour), [neighbour, page]);
+            assert_eq!(app.active_instance, Some(terminal));
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn a_hidden_project_cannot_use_its_last_drawn_width() {
+    assert_dashboard_placement(false);
+}
+
+#[test]
+fn a_dashboard_covered_project_can_use_its_last_drawn_width() {
+    assert_dashboard_placement(true);
+}
+
+fn assert_dashboard_placement(still_showing_project: bool) {
+    with_rooted_app_at_size(Some(columns_window(1602.0)), |cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let other = project(cx, main.clone(), "other");
+        let (left, right) = main.update_app(cx, |app, _, cx| {
+            configure_width_fixture(app);
+            let left = pane(app, pid, None);
+            let right = pane(app, pid, Some(left));
+            cx.notify();
+            (left, right)
+        });
+        cx.run_until_parked();
+
+        main.update_app(cx, |app, window, cx| {
+            assert!(
+                app.pane_grids
+                    .borrow()
+                    .grid(left)
+                    .expect("the pane was drawn")
+                    .0
+                    > 80
+            );
+            app.set_main_view(MainView::Dashboard, window, cx);
+            if !still_showing_project {
+                app.workspace.active_project = Some(other);
+            }
+        });
+        cx.run_until_parked();
+
+        main.update_app(cx, |app, window, cx| {
+            let page = open_page_for_width_fixture(app, pid, left, window, cx);
+            assert_eq!(group(app, pid, left), [left]);
+            if still_showing_project {
+                let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+                assert_eq!(layout.shown_tabs(None, None), [left, right, page]);
+                assert_eq!(group(app, pid, right), [right]);
+            } else {
+                assert_eq!(group(app, pid, right), [right, page]);
+            }
+        });
+    });
+}
+
+/// The main window's pane area is as wide whichever project it shows. Picking
+/// another project while the Files view covers the panes keeps the width the
+/// previous project's panes measured, so its file opens in a right column.
+#[test]
+fn a_file_opened_after_switching_projects_in_the_files_view_takes_a_right_column() {
+    with_rooted_app_at_size(Some(columns_window(1602.0)), |cx, main| {
+        let first = project(cx, main.clone(), "first");
+        let second = project(cx, main.clone(), "second");
+        let (top, bottom) = main.update_app(cx, |app, _, cx| {
+            configure_width_fixture(app);
+            let left = pane(app, first, None);
+            pane(app, first, Some(left));
+            // Two stacked terminals: beside either one is not a right column.
+            let top = pane(app, second, None);
+            let bottom = pane(app, second, Some(top));
+            let layout = &mut app.workspace.project_mut(second).unwrap().layout;
+            *layout = Some(PaneNode::leaf(top));
+            assert!(split(layout, top, SplitDirection::Vertical, bottom));
+            cx.notify();
+            (top, bottom)
+        });
+        cx.run_until_parked();
+
+        main.update_app(cx, |app, window, cx| {
+            let main_window = main.handle().window_id();
+            assert!(
+                app.pane_grids.borrow().layout(first, main_window).is_some(),
+                "the first project's panes must have drawn"
+            );
+            app.set_main_view(MainView::Files, window, cx);
+            // The sidebar's project pick. The Files view follows it.
+            app.select_project(second, window, cx);
+            assert_eq!(app.main_view, MainView::Files);
+        });
+        cx.run_until_parked();
+
+        main.update_app(cx, |app, window, cx| {
+            let path = text_file(app, second, "notes.txt");
+            app.open_browser_file(path, window, cx);
+            assert_eq!(app.main_view, MainView::Panes);
+            let page = app.active_instance.expect("the opened file");
+            assert!(app.editors.contains_key(&page));
+            let layout = app.workspace.project(second).unwrap().layout.as_ref();
+            let Some(PaneNode::Split {
+                direction: SplitDirection::Horizontal,
+                children,
+                ..
+            }) = layout
+            else {
+                panic!("the file should open in a full-height right column: {layout:?}");
+            };
+            assert_eq!(children.len(), 2);
+            assert_eq!(children[0].collect_instances(), [top, bottom]);
+            assert_eq!(children[1], PaneNode::leaf(page));
+        });
+    });
+}
+
 /// A second window showing `pid`, as a monitor's window does.
 fn secondary_window(
     cx: &mut TestAppContext,
-    main: WindowHandle<MuxelApp>,
+    main: impl MainWindow,
     pid: Uuid,
 ) -> WindowHandle<WorkspaceWindow> {
-    let app = main.entity(cx).unwrap();
+    let app = main.app(cx).unwrap();
     let weak = app.downgrade();
     let display_uuid = Uuid::new_v4();
     let secondary =
@@ -351,7 +960,7 @@ fn toolbar_and_shortcut_agents_open_in_the_window_they_came_from() {
 }
 
 #[test]
-fn a_file_opened_beside_a_maximized_pane_ends_the_maximize() {
+fn a_file_opened_in_another_group_ends_the_maximize() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
         main.update(cx, |app, window, cx| {
@@ -368,11 +977,11 @@ fn a_file_opened_beside_a_maximized_pane_ends_the_maximize() {
                     .unwrap()
             };
 
-            // The file joins the pane beside the opener, which the maximize hides.
+            // The neighbour group is hidden by the maximized terminal.
             app.active_instance = Some(opener);
             app.maximized = Some(opener);
             let file = open(app, window, cx, &notes, ResourceOrigin::Pane(opener));
-            assert_eq!(group(app, pid, file), [beside, file]);
+            assert_eq!(group(app, pid, beside), [beside, file]);
             assert_eq!(app.maximized, None);
 
             // Opening it again finds it in that same hidden group.
@@ -390,6 +999,134 @@ fn a_file_opened_beside_a_maximized_pane_ends_the_maximize() {
             let second = open(app, window, cx, &todo, near);
             assert_eq!(group(app, pid, second), [beside, file, second]);
             assert_eq!(app.maximized, Some(second));
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn a_file_browser_open_joins_the_pages_only_group_past_an_inactive_page() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        main.update(cx, |app, window, cx| {
+            let path = text_file(app, pid, "notes.txt");
+            let editor = app
+                .open_editor_at(
+                    pid,
+                    Some(path),
+                    ResourceOrigin::Chrome { near: None },
+                    OpenFocus::Focus,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            let terminal = pane(app, pid, Some(editor));
+            let browser = app
+                .open_browser_in_project(
+                    pid,
+                    "https://example.test/".into(),
+                    ResourceOrigin::Pane(terminal),
+                    Some(super::PlacementMode::Tab),
+                    OpenFocus::Focus,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            app.focus_instance(terminal, window, cx);
+            assert_eq!(front_tab(app, pid, browser), terminal);
+            app.focus_instance(editor, window, cx);
+
+            app.file_browser_pid = Some(pid);
+            let file = text_file(app, pid, "next.txt");
+            app.open_browser_file(file, window, cx);
+            let opened = app.active_instance.unwrap();
+            assert_eq!(group(app, pid, editor), [editor, opened]);
+            assert_eq!(group(app, pid, browser), [terminal, browser]);
+            assert_eq!(front_tab(app, pid, browser), terminal);
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn panel_file_opens_join_the_browser_column_when_editors_are_on_the_left() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let path = main
+            .read_with(cx, |app, _| text_file(app, pid, "notes.txt"))
+            .unwrap();
+        let editor = open_file(
+            cx,
+            main,
+            main,
+            pid,
+            &path,
+            ResourceOrigin::Chrome { near: None },
+        );
+        main.update(cx, |app, window, cx| {
+            let terminal = pane(app, pid, Some(editor));
+            let browser = app
+                .open_browser_in_project(
+                    pid,
+                    "https://example.test/".into(),
+                    ResourceOrigin::Pane(terminal),
+                    Some(super::PlacementMode::Split(SplitDirection::Horizontal)),
+                    OpenFocus::Focus,
+                    window,
+                    cx,
+                )
+                .unwrap();
+
+            app.focus_instance(editor, window, cx);
+            app.file_browser_pid = Some(pid);
+            let path = text_file(app, pid, "file-browser.txt");
+            app.open_browser_file(path, window, cx);
+            let from_file_browser = app.active_instance.unwrap();
+
+            app.focus_instance(editor, window, cx);
+            let path = text_file(app, pid, "palette.txt");
+            app.search_results = vec![SearchItem::OpenFile(path)];
+            app.confirm_search(window, cx);
+            let from_palette = app.active_instance.unwrap();
+
+            app.focus_instance(editor, window, cx);
+            let path = text_file(app, pid, "find.txt");
+            std::fs::write(&path, "first\nmatch\n").unwrap();
+            app.find_results = vec![FindHit {
+                path,
+                line: 1,
+                text: "match".into(),
+            }];
+            app.confirm_find(window, cx);
+            let from_find = app.active_instance.unwrap();
+            assert_eq!(app.editors[&from_find].read(cx).cursor(cx).line, 1);
+
+            app.focus_instance(editor, window, cx);
+            let path = text_file(app, pid, "changes.txt");
+            let root = app.workspace.project(pid).unwrap().root_path.clone();
+            app.git_diff_files_from = Some((pid, root.clone()));
+            app.git_diff_files_place = Some(crate::integrations::RepoPlace {
+                top: root.to_string_lossy().into_owned(),
+                prefix: String::new(),
+            });
+            app.open_changes_file(GitSource::Project(pid), "changes.txt", window, cx);
+            let from_changes = app.active_instance.unwrap();
+            let opened = app.editors[&from_changes].read(cx).path().unwrap();
+            assert_eq!(opened.file_name(), path.file_name());
+
+            assert_eq!(group(app, pid, editor), [editor]);
+            assert_eq!(group(app, pid, terminal), [terminal]);
+            assert_eq!(
+                group(app, pid, browser),
+                [
+                    browser,
+                    from_file_browser,
+                    from_palette,
+                    from_find,
+                    from_changes
+                ]
+            );
+            assert_eq!(front_tab(app, pid, browser), from_changes);
         })
         .unwrap();
     });
@@ -501,7 +1238,7 @@ fn a_background_open_leaves_each_windows_focus_its_own() {
         w.assert_focus_kept(cx, main, "a new file");
         main.read_with(cx, |app, _| {
             assert_eq!(app.editors.len(), 3, "the link opened no editor");
-            assert_eq!(group(app, w.other, w.c).len(), 2, "beside B, in C's group");
+            assert_eq!(group(app, w.other, w.c).len(), 2);
         })
         .unwrap();
 
@@ -757,25 +1494,16 @@ fn typing_in_a_project_windows_page_address_bar_survives_the_tick() {
 }
 
 #[test]
-fn a_link_in_a_popped_out_terminal_opens_in_its_projects_window() {
+fn a_link_in_a_popped_out_terminal_raises_its_projects_window() {
     with_app_drawing(true, |cx, main| {
         let shown = project(cx, main, "main window");
         let pid = project(cx, main, "popped out");
         let (term, view) = main
             .update(cx, |app, window, cx| {
-                let mut instance = Instance::shell(pid);
-                instance.program = Some("cmd.exe".into());
-                instance.args = WAIT.map(String::from).into();
-                let iid = instance.id;
-                let spec = CommandSpec::program("cmd.exe", instance.args.clone());
-                app.workspace.add_instance(instance);
-                let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn the terminal");
-                let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
-                app.terminals.insert(iid, view.clone());
-                app.pop_out_instance(iid, window, cx);
+                let popped_out = popped_out_terminal(app, pid, window, cx);
                 let display = cx.displays().into_iter().next().expect("a test display");
                 app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
-                (iid, view)
+                popped_out
             })
             .unwrap();
         cx.run_until_parked();
@@ -799,6 +1527,20 @@ fn a_link_in_a_popped_out_terminal_opens_in_its_projects_window() {
                 )
             })
             .unwrap();
+        // Another agent of the project has the keyboard in the project's window.
+        let app = main.entity(cx).unwrap();
+        let (agent, agent_focus) = cx
+            .update_window(secondary, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (agent, view) = live_terminal(app, pid, window, cx);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(agent));
+                    app.focus_instance(agent, window, cx);
+                    (agent, view.read(cx).focus_handle(cx))
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(focused(cx, secondary), Some(agent_focus));
         // A click in the terminal raises the link from its own focus node.
         let click = |cx: &mut TestAppContext, action: &dyn gpui::Action| {
             popout
@@ -809,38 +1551,210 @@ fn a_link_in_a_popped_out_terminal_opens_in_its_projects_window() {
             cx.run_until_parked();
         };
 
+        let cover_project = |cx: &mut TestAppContext| {
+            popout
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(cx.update(|cx| cx.active_window()), Some(popout.into()));
+        };
+        cover_project(cx);
         let link = muxel_terminal::OpenLink {
             url: muxel_terminal::file_uri(&first),
             pane: term,
         };
         click(cx, &link);
+        // The keyboard follows the active window, so the page must hold the
+        // raised window's focus: what is typed next must not reach the agent.
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(secondary));
         let opened = main
             .read_with(cx, |app, _| {
                 assert_eq!(app.editors.len(), 1, "the link opened nothing");
                 let opened = *app.editors.keys().next().unwrap();
                 assert_eq!(group(app, pid, opened), [opened]);
+                assert_eq!(group(app, pid, agent), [agent]);
                 assert!(app.workspace.project(shown).unwrap().layout.is_none());
                 opened
             })
             .unwrap();
-        let opened_focus = editor_focus(cx, main, opened);
-        assert_eq!(focused(cx, secondary), Some(opened_focus.clone()));
-        assert_eq!(focused(cx, popout), Some(term_focus.clone()));
+        assert_eq!(
+            focused(cx, secondary),
+            Some(editor_focus(cx, main, opened)),
+            "the raised window kept the other agent focused"
+        );
 
-        // A middle-click opens beside it and moves no focus.
+        // A middle-click adds a tab in the same project window.
+        let secondary_focus = focused(cx, secondary);
+        cover_project(cx);
         let link = muxel_terminal::OpenLinkBackground {
             url: muxel_terminal::file_uri(&second),
             pane: term,
         };
         click(cx, &link);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout.into()));
         main.read_with(cx, |app, _| {
             assert_eq!(app.editors.len(), 2, "the link opened nothing");
             assert_eq!(group(app, pid, opened).len(), 2);
         })
         .unwrap();
-        assert_eq!(focused(cx, secondary), Some(opened_focus));
+        assert_eq!(focused(cx, secondary), secondary_focus);
         assert_eq!(focused(cx, popout), Some(term_focus.clone()));
     });
+}
+
+/// A pop-out's link to a file that another project's window already shows
+/// raises that window, focused on the file, rather than the window of the
+/// terminal's own project. A link that opens no page raises nothing.
+#[test]
+fn a_link_in_a_popped_out_terminal_raises_the_window_showing_its_page() {
+    with_app_drawing(true, |cx, main| {
+        let shown = project(cx, main, "main window");
+        let other = project(cx, main, "other window");
+        let (term, view) = main
+            .update(cx, |app, window, cx| {
+                let popped_out = popped_out_terminal(app, shown, window, cx);
+                let display = cx.displays().into_iter().next().expect("a test display");
+                let uuid = display.uuid().unwrap();
+                app.open_project_on_monitor(other, display.id(), uuid, window, cx);
+                popped_out
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (popout, secondary) = main
+            .read_with(cx, |app, _| {
+                let own = app.secondary_windows.iter().find(|s| s.pid == other);
+                (
+                    app.popouts[&term].window,
+                    own.expect("the other project's window").handle,
+                )
+            })
+            .unwrap();
+        let (notes, todo) = main
+            .update(cx, |app, _, _| {
+                (
+                    text_file(app, other, "notes.txt"),
+                    text_file(app, other, "todo.txt"),
+                )
+            })
+            .unwrap();
+        let seed = ResourceOrigin::Chrome { near: None };
+        let notes_editor = open_file(cx, main, secondary, other, &notes, seed);
+        // The other window's keyboard moves on to a second file in front.
+        let near = ResourceOrigin::Chrome {
+            near: Some(notes_editor),
+        };
+        let todo_editor = open_file(cx, main, secondary, other, &todo, near);
+        cx.run_until_parked();
+        main.read_with(cx, |app, _| {
+            assert_eq!(group(app, other, notes_editor), [notes_editor, todo_editor]);
+            assert_eq!(app.workspace.active_project, Some(shown));
+        })
+        .unwrap();
+
+        let term_focus = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        let click = |cx: &mut TestAppContext, url: &Path| {
+            let link = muxel_terminal::OpenLink {
+                url: muxel_terminal::file_uri(url),
+                pane: term,
+            };
+            popout
+                .update(cx, |_, window, cx| {
+                    term_focus.dispatch_action(&link, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let active_window = |cx: &mut TestAppContext| cx.update(|cx| cx.active_window());
+        let cover = |cx: &mut TestAppContext| {
+            popout
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(active_window(cx), Some(popout.into()));
+        };
+
+        cover(cx);
+        click(cx, notes.as_path());
+        assert_eq!(
+            active_window(cx),
+            Some(secondary),
+            "the window showing the file did not come forward"
+        );
+        assert_eq!(
+            focused(cx, secondary),
+            Some(editor_focus(cx, main, notes_editor))
+        );
+        main.read_with(cx, |app, _| {
+            assert_eq!(app.editors.len(), 2, "the file opened twice");
+            assert_eq!(front_tab(app, other, todo_editor), notes_editor);
+            assert!(app.workspace.project(shown).unwrap().layout.is_none());
+        })
+        .unwrap();
+    });
+}
+
+/// A pop-out's link that opens no page, such as a path that is not a file,
+/// goes to the system handler and brings no window forward.
+#[test]
+fn a_link_in_a_popped_out_terminal_that_opens_no_page_raises_no_window() {
+    with_app_drawing(true, |cx, main| {
+        let pid = project(cx, main, "repo");
+        let (term, view, missing) = main
+            .update(cx, |app, window, cx| {
+                let (term, view) = popped_out_terminal(app, pid, window, cx);
+                let root = app.workspace.project(pid).unwrap().root_path.clone();
+                (term, view, root.join("missing.txt"))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let popout = main
+            .read_with(cx, |app, _| app.popouts[&term].window)
+            .unwrap();
+        popout
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout.into()));
+
+        let term_focus = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        let link = muxel_terminal::OpenLink {
+            url: muxel_terminal::file_uri(&missing),
+            pane: term,
+        };
+        popout
+            .update(cx, |_, window, cx| {
+                term_focus.dispatch_action(&link, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(popout.into()),
+            "a link that opened nothing raised a window"
+        );
+        main.read_with(cx, |app, _| assert!(app.editors.is_empty()))
+            .unwrap();
+    });
+}
+
+/// A terminal of `pid`, popped out, running the inert command.
+fn popped_out_terminal(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) -> (Uuid, Entity<TerminalView>) {
+    let mut instance = Instance::shell(pid);
+    instance.program = Some("cmd.exe".into());
+    instance.args = WAIT.map(String::from).into();
+    let iid = instance.id;
+    let spec = CommandSpec::program("cmd.exe", instance.args.clone());
+    app.workspace.add_instance(instance);
+    let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn the terminal");
+    let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
+    app.terminals.insert(iid, view.clone());
+    app.pop_out_instance(iid, window, cx);
+    (iid, view)
 }
 
 #[test]
@@ -889,10 +1803,12 @@ fn reopening_a_file_or_diff_shown_in_another_window_focuses_it_there() {
     with_app(|cx, main| {
         let first = project(cx, main, "first");
         let second = project(cx, main, "second");
-        let caller = main
+        let (caller, terminal_focus) = main
             .update(cx, |app, window, cx| {
                 app.select_project(second, window, cx);
-                pane(app, second, None)
+                let (caller, view) = live_terminal(app, second, window, cx);
+                app.workspace.project_mut(second).unwrap().layout = Some(PaneNode::leaf(caller));
+                (caller, view.read(cx).focus_handle(cx))
             })
             .unwrap();
         let secondary = secondary_window(cx, main, first);
@@ -917,9 +1833,21 @@ fn reopening_a_file_or_diff_shown_in_another_window_focuses_it_there() {
                 })
             })
             .unwrap();
+        main.read_with(cx, |app, _| {
+            assert_eq!(group(app, first, notes_editor), [notes_editor, diff]);
+        })
+        .unwrap();
         // The second window's focus moves off both before they're reopened.
         let todo_editor = open_file(cx, main, secondary, first, &todo, near);
+        main.update(cx, |app, window, cx| {
+            app.focus_instance(caller, window, cx);
+            window.activate_window();
+        })
+        .unwrap();
         let main_focus = focused(cx, main);
+        assert_eq!(main_focus, Some(terminal_focus));
+        let active_window = |cx: &mut TestAppContext| cx.update(|cx| cx.active_window());
+        assert_eq!(active_window(cx), Some(main.into()));
 
         main.update(cx, |app, window, cx| {
             let link = muxel_terminal::OpenLink {
@@ -929,6 +1857,12 @@ fn reopening_a_file_or_diff_shown_in_another_window_focuses_it_there() {
             app.on_open_link(&link, window, cx);
         })
         .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            active_window(cx),
+            Some(main.into()),
+            "showing the file activated the second window"
+        );
         assert_eq!(
             focused(cx, main),
             main_focus,
@@ -941,7 +1875,8 @@ fn reopening_a_file_or_diff_shown_in_another_window_focuses_it_there() {
         main.read_with(cx, |app, _| {
             assert_eq!(app.editors.len(), 3, "the file opened twice");
             assert_eq!(app.workspace.active_project, Some(second));
-            assert_eq!(app.active_instance, Some(notes_editor));
+            assert_eq!(app.active_instance, Some(caller));
+            assert_eq!(front_tab(app, first, todo_editor), notes_editor);
         })
         .unwrap();
 
@@ -980,6 +1915,19 @@ fn reopening_a_file_or_diff_shown_in_another_window_focuses_it_there() {
             focused(cx, secondary),
             Some(editor_focus(cx, main, todo_editor))
         );
+        main.read_with(cx, |app, _| {
+            // The app's active tab overrides the group's front when rendering.
+            // It must follow the newly shown file when the diff held that role.
+            let layout = app
+                .workspace
+                .project(first)
+                .unwrap()
+                .layout
+                .as_ref()
+                .unwrap();
+            assert_eq!(layout.shown_tabs(app.active_instance, None), [todo_editor]);
+        })
+        .unwrap();
     });
 }
 
@@ -1253,9 +2201,15 @@ fn popped_out_page(
 fn a_popped_out_pages_new_window_opens_in_its_projects_window() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
-        let caller = main.update(cx, |app, _, _| pane(app, pid, None)).unwrap();
+        let (caller, path) = main
+            .update(cx, |app, _, _| {
+                let caller = pane(app, pid, None);
+                (caller, text_file(app, pid, "notes.txt"))
+            })
+            .unwrap();
         let (page, page_window, view) =
             popped_out_page(cx, main, pid, caller, "https://example.test/first");
+        let file = open_file(cx, main, main, pid, &path, ResourceOrigin::Pane(caller));
         cx.update_window(page_window, |_, window, _| window.activate_window())
             .unwrap();
         assert_eq!(cx.update(|cx| cx.active_window()), Some(page_window));
@@ -1278,11 +2232,7 @@ fn a_popped_out_pages_new_window_opens_in_its_projects_window() {
                     .browser_url
                     .clone();
                 assert_eq!(url.as_deref(), Some("https://example.test/popup"));
-                let docked = app.workspace.project(pid).unwrap().instances();
-                assert!(
-                    docked.contains(&opened[0]),
-                    "the new page isn't in the project"
-                );
+                assert_eq!(group(app, pid, file), [file, opened[0]]);
                 assert!(app.popouts.contains_key(&page));
                 opened[0]
             })
@@ -1304,11 +2254,11 @@ fn a_popped_out_pages_new_window_opens_in_its_projects_window() {
 #[test]
 fn a_docked_pages_new_window_uses_its_secondary_project_window_as_native_host() {
     with_app(|cx, main| {
-        project(cx, main, "main window");
+        let main_pid = project(cx, main, "main window");
         let pid = project(cx, main, "second window");
         let secondary = secondary_window(cx, main, pid);
         let app = main.entity(cx).unwrap();
-        let view = secondary
+        let (page, view) = secondary
             .update(cx, |_, window, cx| {
                 app.update(cx, |app, cx| {
                     let page = app
@@ -1322,34 +2272,199 @@ fn a_docked_pages_new_window_uses_its_secondary_project_window_as_native_host() 
                             cx,
                         )
                         .unwrap();
-                    app.browsers[&page].clone()
+                    (page, app.browsers[&page].clone())
                 })
             })
             .unwrap();
-        let popup = "https://example.test/popup";
-        view.read_with(cx, |view, _| view.request_window_for_test(popup));
+        view.read_with(cx, |view, _| {
+            view.request_window_for_test("https://example.test/new")
+        });
+        two_ticks(cx, main);
 
-        main.update(cx, |app, window, cx| app.tick(window, cx))
+        let opened_focus = main
+            .read_with(cx, |app, cx| {
+                assert!(app.workspace.project(main_pid).unwrap().layout.is_none());
+                assert_eq!(app.browsers.len(), 2);
+                let opened = *app.browsers.keys().find(|&&iid| iid != page).unwrap();
+                let view = app.browsers[&opened].read(cx);
+                assert_eq!(view.host_window_for_test(), secondary.window_id());
+                assert_eq!(group(app, pid, page), [page, opened]);
+                assert_eq!(front_tab(app, pid, page), opened);
+                view.focus_handle(cx)
+            })
             .unwrap();
-        cx.run_until_parked();
+        assert_eq!(focused(cx, secondary), Some(opened_focus));
+    });
+}
 
-        main.read_with(cx, |app, cx| {
-            let opened = app
-                .workspace
-                .project(pid)
-                .unwrap()
-                .instances()
-                .into_iter()
-                .find(|&iid| {
-                    app.workspace.instance(iid).unwrap().browser_url.as_deref() == Some(popup)
-                })
-                .expect("the popup URL should open in the source page's project");
+fn with_html_preview_source(
+    width: f32,
+    run: impl FnOnce(&mut gpui::VisualTestContext, &Entity<MuxelApp>, Uuid, Uuid),
+) {
+    super::popout_lifecycle_tests::with_rooted_app(|cx, main, app| {
+        let mut visual = gpui::VisualTestContext::from_window(main, cx);
+        visual.simulate_resize(columns_window(width));
+        let (pid, editor) = visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let root = muxel_store::data_dir().unwrap().join("project");
+                std::fs::create_dir_all(&root).unwrap();
+                let pid = app.workspace.add_project(Project::new("Preview", root));
+                app.workspace.active_project = Some(pid);
+                app.current_workspace = Some(Uuid::new_v4());
+                app.main_window = Some(main);
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+                configure_width_fixture(app);
+                let path = text_file(app, pid, "index.html");
+                let editor = app
+                    .open_editor_at(
+                        pid,
+                        Some(path),
+                        ResourceOrigin::Chrome { near: None },
+                        OpenFocus::Focus,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                (pid, editor)
+            })
+        });
+        run(&mut visual, &app, pid, editor);
+    });
+}
+
+fn click_html_preview(visual: &mut gpui::VisualTestContext, editor: Uuid) {
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let selector = format!("preview-html-{}", editor.simple()).leak();
+    let button = visual
+        .debug_bounds(selector)
+        .expect("the editor shows Preview");
+    visual.simulate_click(button.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+}
+
+#[test]
+fn preview_two_files_and_reopen_one_without_adding_columns() {
+    with_html_preview_source(1002.0, |visual, app, pid, first_editor| {
+        click_html_preview(visual, first_editor);
+        let first_preview = app.read_with(visual, |app, _| {
+            assert_eq!(app.browsers.len(), 1, "Preview should open one browser");
+            let preview = *app.browsers.keys().next().unwrap();
+            let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
             assert_eq!(
-                app.browsers[&opened].read(cx).host_window_for_test(),
-                secondary.window_id()
+                layout.shown_tabs(app.active_instance, app.maximized),
+                [first_editor, preview]
             );
-        })
-        .unwrap();
+            preview
+        });
+
+        // A panel's next HTML file joins the rightmost pages column. Its
+        // Preview can use the other pages-only group to keep both visible.
+        let second_editor = visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let path = text_file(app, pid, "second.html");
+                app.open_editor_at(
+                    pid,
+                    Some(path),
+                    ResourceOrigin::Chrome {
+                        near: Some(first_preview),
+                    },
+                    OpenFocus::Focus,
+                    window,
+                    cx,
+                )
+                .unwrap()
+            })
+        });
+        click_html_preview(visual, second_editor);
+        let second_preview = app.read_with(visual, |app, _| {
+            assert_eq!(app.browsers.len(), 2);
+            let preview = app.active_instance.unwrap();
+            assert!(app.browsers.contains_key(&preview));
+            assert_ne!(preview, first_preview);
+            assert_eq!(group(app, pid, first_editor), [first_editor, preview]);
+            assert_eq!(
+                group(app, pid, second_editor),
+                [first_preview, second_editor]
+            );
+            let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+            assert_eq!(
+                layout.shown_tabs(app.active_instance, app.maximized),
+                [preview, second_editor]
+            );
+            preview
+        });
+
+        // Moving the preview onto its source is allowed. Preview finds the
+        // existing browser, returns it to the other group, and reloads it.
+        visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(move_tab_to(
+                    &mut app.workspace.project_mut(pid).unwrap().layout,
+                    second_preview,
+                    second_editor,
+                    2
+                ));
+                app.focus_instance(second_editor, window, cx);
+            });
+        });
+        click_html_preview(visual, second_editor);
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            let app = app.read(cx);
+            assert_eq!(app.browsers.len(), 2);
+            assert_eq!(
+                group(app, pid, first_editor),
+                [first_editor, second_preview]
+            );
+            assert_eq!(
+                group(app, pid, second_editor),
+                [first_preview, second_editor]
+            );
+            assert_eq!(app.browsers[&second_preview].read(cx).reloads_for_test(), 1);
+            let editor_focus = app.editors[&second_editor].read(cx).focus_handle(cx);
+            let browser_focus = app.browsers[&second_preview].read(cx).focus_handle(cx);
+            assert!(app.focus_handle.contains(&editor_focus, window));
+            assert!(app.focus_handle.contains(&browser_focus, window));
+        });
+    });
+}
+
+#[test]
+fn preview_without_a_pages_neighbour_uses_masters_placement_when_narrow() {
+    with_html_preview_source(1002.0, |visual, app, pid, editor| {
+        let terminal = visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut instance = Instance::shell(pid);
+                instance.program = Some("cmd.exe".into());
+                instance.args = WAIT.map(String::from).into();
+                let terminal = instance.id;
+                app.workspace.add_instance(instance);
+                assert!(split_beside(
+                    &mut app.workspace.project_mut(pid).unwrap().layout,
+                    editor,
+                    SplitDirection::Horizontal,
+                    terminal,
+                    true
+                ));
+                app.focus_instance(editor, window, cx);
+                terminal
+            })
+        });
+        click_html_preview(visual, editor);
+        app.read_with(visual, |app, _| {
+            let preview = app.active_instance.unwrap();
+            assert!(app.browsers.contains_key(&preview));
+            assert_eq!(group(app, pid, terminal), [terminal, preview]);
+            let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+            assert_eq!(
+                layout.shown_tabs(app.active_instance, app.maximized),
+                [preview, editor]
+            );
+        });
     });
 }
 
@@ -1574,26 +2689,64 @@ fn a_remote_file_or_diff_is_reused_only_on_its_own_host() {
 }
 
 #[test]
-fn reopening_a_file_behind_the_dashboard_shows_it() {
-    with_app(|cx, main| {
-        let first = project(cx, main, "main window");
-        let second = project(cx, main, "second window");
-        let notes = main
-            .update(cx, |app, _, _| text_file(app, first, "notes.txt"))
-            .unwrap();
-        let near = ResourceOrigin::Chrome { near: None };
-        let open = open_file(cx, main, main, first, &notes, near);
-        let caller = main
-            .update(cx, |app, _, _| {
-                app.main_view = MainView::Dashboard;
-                pane(app, second, None)
+fn a_shown_file_takes_typing_after_the_memory_hotbar_view_disappears() {
+    assert_main_typing_after_secondary_show(false);
+}
+
+#[test]
+fn a_shown_file_leaves_typing_in_the_visible_memory_panel() {
+    assert_main_typing_after_secondary_show(true);
+}
+
+fn assert_main_typing_after_secondary_show(docked: bool) {
+    with_rooted_app_at_size(None, |cx, main| {
+        let first = project(cx, main.clone(), "main window");
+        let second = project(cx, main.clone(), "second window");
+        let (notes, opened) = main.update_app(cx, |app, window, cx| {
+            let notes = text_file(app, first, "notes.txt");
+            let opened = app
+                .open_editor_at(
+                    first,
+                    Some(notes.clone()),
+                    ResourceOrigin::Chrome { near: None },
+                    OpenFocus::Focus,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            app.memory_pid = Some(first);
+            // When docked too, the same search input survives the view change.
+            app.show_memory = docked;
+            app.main_view = MainView::Memory;
+            let search = app.memory_search.read(cx).focus_handle(cx);
+            window.focus(&search, cx);
+            cx.notify();
+            (notes, opened)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main.handle(), "x");
+        assert_eq!(
+            main.read_app(cx, |app, cx| app.memory_search.read(cx).value().to_string()),
+            "x",
+            "typing must begin in the rendered Memory search"
+        );
+
+        let secondary = secondary_window(cx, main.clone(), second);
+        let app = main.app(cx).unwrap();
+        let (caller, terminal_focus) = cx
+            .update_window(secondary.into(), |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (caller, terminal) = live_terminal(app, second, window, cx);
+                    app.workspace.project_mut(second).unwrap().layout =
+                        Some(PaneNode::leaf(caller));
+                    app.focus_instance(caller, window, cx);
+                    window.activate_window();
+                    (caller, terminal.read(cx).focus_handle(cx))
+                })
             })
             .unwrap();
-        let secondary = secondary_window(cx, main, second);
-        let secondary_focus = focused(cx, secondary);
-
-        // A Ctrl+click on its path in the second window.
-        let app = main.entity(cx).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(secondary.into()));
         let link = muxel_terminal::OpenLink {
             url: muxel_terminal::file_uri(&notes),
             pane: caller,
@@ -1604,18 +2757,30 @@ fn reopening_a_file_behind_the_dashboard_shows_it() {
         .unwrap();
         cx.run_until_parked();
 
-        main.read_with(cx, |app, _| {
+        main.read_app(cx, |app, _| {
             assert_eq!(app.editors.len(), 1, "the file opened twice");
-            assert_eq!(
-                app.main_view,
-                MainView::Panes,
-                "the Dashboard hides the file"
-            );
+            assert_eq!(app.main_view, MainView::Panes);
             assert_eq!(app.workspace.active_project, Some(first));
-        })
-        .unwrap();
-        assert_eq!(focused(cx, main), Some(editor_focus(cx, main, open)));
-        assert_eq!(focused(cx, secondary), secondary_focus);
+        });
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(secondary.into()));
+        assert_eq!(focused(cx, secondary), Some(terminal_focus));
+
+        // Activate the main window without clicking or refocusing its contents.
+        cx.update_window(main.handle(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main.handle(), "z");
+        main.read_app(cx, |app, cx| {
+            let query = app.memory_search.read(cx).value();
+            let text = app.editors[&opened].read(cx).text(cx);
+            if docked {
+                assert_eq!(query, "xz", "the docked search keeps the keyboard");
+                assert_eq!(text, "notes\n");
+            } else {
+                assert_eq!(query, "x", "the hidden search receives no more typing");
+                assert_eq!(text, "znotes\n", "typing reaches the revealed editor");
+            }
+        });
     });
 }
 

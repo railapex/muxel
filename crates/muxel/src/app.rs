@@ -6914,6 +6914,8 @@ pub struct MuxelApp {
     /// What fills the pane area: the panes, or a full view from the hotbar
     /// (the dashboard among them).
     main_view: hotbar::MainView,
+    /// A page revealed by Show that can take the main window's keys after redraw.
+    focus_after_hotbar_show: Option<Uuid>,
     /// Whether the project sidebar is collapsed **in the main window**.
     sidebar_collapsed: bool,
     /// Popped-out project windows whose sidebar the user has pulled back out.
@@ -7906,6 +7908,12 @@ impl WorkspaceWindow {
         // so reopening the workspace restores every window exactly. Follows the
         // window if the user drags it to a different monitor.
         cx.observe_window_bounds(window, |this, window, cx| {
+            if let Some(app) = this.app.upgrade() {
+                app.read(cx)
+                    .pane_grids
+                    .borrow_mut()
+                    .forget_layout(window.window_handle().window_id());
+            }
             if this.bounds_save_task.is_some() {
                 return;
             }
@@ -8478,6 +8486,9 @@ impl Render for PopoutView {
                     v.read(cx).session().write_user_input(b"\x1b[Z");
                 }
             }))
+            // The keyboard follows the window that comes forward, so the page
+            // takes that window's focus. Left with the focus it had, it could
+            // send what is typed next to another agent.
             .on_action(cx.listener(|_, a: &muxel_terminal::OpenLink, _w, cx| {
                 MuxelApp::open_popout_link(&a.url, a.pane, OpenFocus::Focus, cx);
             }))
@@ -9037,6 +9048,12 @@ enum OpenFocus {
     /// showing the project in the main window when no window does. The main
     /// window shows its panes again if a hotbar view replaced them.
     Focus,
+    /// A docked terminal link's Ctrl+click or "Open link" (a popped-out
+    /// terminal's uses `Focus`): bring the page to the front of its group and
+    /// keep keyboard focus where it was. If the page covers
+    /// the focused tab, it takes that window's keys. If no window shows its
+    /// project, switch the main window to it and focus the page there.
+    Show,
     /// A middle-click or "Open in new tab": every window ends with the focus
     /// it had, put back after the open if anything moved it. The resource
     /// only comes to the front of its group, unless one of that group's tabs
@@ -9264,6 +9281,9 @@ impl MuxelApp {
 
         // Persist the window geometry (debounced) on resize/move.
         cx.observe_window_bounds(window, |this, window, cx| {
+            this.pane_grids
+                .borrow_mut()
+                .forget_layout(window.window_handle().window_id());
             if this.bounds_save_task.is_some() {
                 return;
             }
@@ -9667,6 +9687,7 @@ impl MuxelApp {
             use_worktree: settings.default_use_worktree,
             window_active: true,
             main_view: hotbar::MainView::Panes,
+            focus_after_hotbar_show: None,
             sidebar_collapsed: false,
             secondary_sidebar_shown: HashSet::new(),
             fullscreen_sidebar_revealed: false,
@@ -9945,6 +9966,7 @@ impl MuxelApp {
                         if this.restart_committed {
                             return;
                         }
+                        this.pane_grids.borrow_mut().forget_layout(window_id);
                         this.handle_secondary_closed(window_id, cx);
                         this.close_popout(window_id, cx);
                         // The generational ID cannot match a replacement window.
@@ -10038,6 +10060,7 @@ impl MuxelApp {
             .collect();
         let repaired =
             workspace.detach_unused_worktrees(|worktree| local.contains(&worktree.project_id));
+        self.pane_grids.borrow_mut().clear_layouts();
         self.workspace = workspace;
         if repaired || shell_args_repaired {
             self.persist();
@@ -13932,6 +13955,7 @@ impl MuxelApp {
         self.show_accomplishments = false;
         self.reminders.reset();
         self.maximized = None;
+        self.pane_grids.borrow_mut().clear_layouts();
         self.workspace = Workspace::default();
         self.active_instance = None;
 
@@ -14760,11 +14784,15 @@ impl MuxelApp {
     /// main window) — either collapsed, or forced away by fullscreen until the
     /// user pulls it back for that stint.
     fn sidebar_hidden_for(&self, pid: Option<Uuid>, window: &Window) -> bool {
+        self.sidebar_hidden_in_fullscreen(pid, window.is_fullscreen())
+    }
+
+    fn sidebar_hidden_in_fullscreen(&self, pid: Option<Uuid>, fullscreen: bool) -> bool {
         let collapsed = match pid {
             Some(pid) => !self.secondary_sidebar_shown.contains(&pid),
             None => self.sidebar_collapsed,
         };
-        collapsed || (window.is_fullscreen() && !self.fullscreen_sidebar_revealed)
+        collapsed || (fullscreen && !self.fullscreen_sidebar_revealed)
     }
 
     /// Show/hide the sidebar of whichever window this came from. Toggling on
@@ -14796,6 +14824,9 @@ impl MuxelApp {
         if !window.is_fullscreen() {
             self.fullscreen_sidebar_revealed = false;
         }
+        self.pane_grids
+            .borrow_mut()
+            .forget_layout(window.window_handle().window_id());
         window.toggle_fullscreen();
         cx.notify();
     }
@@ -14916,6 +14947,21 @@ impl MuxelApp {
                 .workspace
                 .project(*pid)
                 .is_some_and(|project| Self::changes_folder(project) == folder.as_path())
+    }
+
+    fn open_changes_file(
+        &mut self,
+        src: GitSource,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((pid, full)) = self.changes_file(src, path) {
+            let origin = ResourceOrigin::Chrome {
+                near: self.active_instance,
+            };
+            self.open_editor_at(pid, Some(full), origin, OpenFocus::Focus, window, cx);
+        }
     }
 
     /// The changed files the panel shows: the list read for the active
@@ -16490,8 +16536,7 @@ impl MuxelApp {
                 inst.browser_url = Some(url);
                 changed = true;
             }
-            // A link asking for a new window opens as one clicked in a
-            // popped-out terminal does: in its project's window, raised.
+            // A new browsing context opens in the project's window, raised.
             for url in view.update(cx, |v, _| v.take_new_window_requests()) {
                 if browser_popup_url_allowed(&url) {
                     cx.defer(move |cx| Self::open_popout_link(&url, iid, OpenFocus::Focus, cx));
@@ -18505,14 +18550,14 @@ impl MuxelApp {
         }
     }
 
-    /// A ctrl+clicked terminal link, routed from the terminal it was clicked in.
+    /// Show a Ctrl+clicked terminal link, or the terminal menu's "Open link".
     fn on_open_link(
         &mut self,
         a: &muxel_terminal::OpenLink,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_link_from(&a.url, Some(a.pane), OpenFocus::Focus, window, cx);
+        self.open_link_from(&a.url, Some(a.pane), OpenFocus::Show, window, cx);
     }
 
     /// A middle-clicked terminal link, or the right-click menu's "Open in new
@@ -18527,10 +18572,11 @@ impl MuxelApp {
         self.open_link_from(&a.url, Some(a.pane), OpenFocus::Background, window, cx);
     }
 
-    /// A link clicked in a popped-out terminal. It opens in the window showing
-    /// the terminal's project, else the main window, and never in the popout's
-    /// own: an editor or page belongs to the window it's made in. A foreground
-    /// open raises that window.
+    /// A link raised by a pop-out or by the tick for another window. Open it
+    /// in its project's window, or the main window if the project is hidden.
+    /// A foreground open raises the window that shows the page: its pop-out,
+    /// the window of the project it was already open in, or this project's.
+    /// A link that opened no page, such as one sent to the system, raises none.
     fn open_popout_link(url: &str, pane: Uuid, focus: OpenFocus, cx: &mut App) {
         let Some(app) = cx
             .try_global::<MuxelHandle>()
@@ -18545,12 +18591,19 @@ impl MuxelApp {
         let Ok(Some(target)) = target else {
             return;
         };
-        Self::update_in_window(&app, target, cx, |app, window, cx| {
-            app.open_link_from(url, Some(pane), focus, window, cx);
-            if focus == OpenFocus::Focus {
-                window.activate_window();
+        let shown_in = Self::update_in_window(&app, target, cx, |app, window, cx| {
+            let page = app.open_link_from(url, Some(pane), focus, window, cx)?;
+            if focus == OpenFocus::Background {
+                return None;
+            }
+            match app.popouts.get(&page) {
+                Some(popout) => Some(popout.window.into()),
+                None => app.page_window(page),
             }
         });
+        if let Some(shown_in) = shown_in.flatten() {
+            let _ = shown_in.update(cx, |_, window, _| window.activate_window());
+        }
     }
 
     /// Route a link relative to `source`, the pane it came from (a terminal, or
@@ -18560,11 +18613,10 @@ impl MuxelApp {
     /// macOS/Windows open an embedded browser pane and Linux spawns the separate
     /// muxel browser window.
     ///
-    /// Going to a link's line can move focus in the editor's window, so remember
-    /// every window's focus first. A background open restores each window's
-    /// focus. A foreground open restores the caller's focus if it holds a pane
-    /// that [`Self::project_window`] gives to another window. That window
-    /// focuses the pane itself.
+    /// Visiting a source position can focus the editor, so remember every
+    /// window's focus first. Restore it after a background or show open. A
+    /// shown page that covers a focused tab gets that window's focus instead.
+    /// Returns the page the link opened, if any.
     fn open_link_from(
         &mut self,
         url: &str,
@@ -18572,11 +18624,25 @@ impl MuxelApp {
         focus: OpenFocus,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
         let kept = window_focus(window, cx);
-        self.route_link(url, source, focus, window, cx);
+        let page = self.route_link(url, source, focus, window, cx);
         match focus {
-            OpenFocus::Background => self.give_back_focus(&kept, window, cx),
+            OpenFocus::Background => self.give_back_focus(&kept, None, window, cx),
+            OpenFocus::Show => {
+                self.give_back_focus(&kept, page, window, cx);
+                // Drawing prefers the app-wide active tab over its group's saved
+                // front tab. Follow the front within that group so a selection
+                // left over from another window cannot hide the page again.
+                if let Some(page) = page
+                    && self
+                        .active_instance
+                        .is_some_and(|active| self.page_covers_tab(page, active))
+                    && self.page_window(page).is_some()
+                {
+                    self.active_instance = Some(page);
+                }
+            }
             OpenFocus::Focus => {
                 let here = window.window_handle().window_id();
                 let elsewhere = window
@@ -18586,13 +18652,14 @@ impl MuxelApp {
                     .and_then(|instance| self.project_window(instance.project_id))
                     .is_some_and(|target| target.window_id() != here);
                 if elsewhere {
-                    self.give_back_focus(&kept[..1], window, cx);
+                    self.give_back_focus(&kept[..1], None, window, cx);
                 }
             }
         }
+        page
     }
 
-    /// [`Self::open_link_from`]'s routing, leaving focus as the open left it.
+    /// Route the link and return the pane it opened, if any.
     fn route_link(
         &mut self,
         url: &str,
@@ -18600,7 +18667,7 @@ impl MuxelApp {
         focus: OpenFocus,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
         let source_project = link_source_project(&self.workspace, source);
         let origin = source.map_or(ResourceOrigin::Chrome { near: None }, ResourceOrigin::Pane);
         if let Some(mut target) = muxel_terminal::file_target_from_uri(url) {
@@ -18627,20 +18694,18 @@ impl MuxelApp {
             #[cfg(not(target_os = "linux"))]
             if is_html
                 && self.settings.browser_enabled
-                && source_project.is_some_and(|pid| {
-                    self.open_browser_in_project(
-                        pid,
-                        canonical_url.clone(),
-                        origin,
-                        None,
-                        focus,
-                        window,
-                        cx,
-                    )
-                    .is_some()
-                })
+                && let Some(pid) = source_project
+                && let Some(iid) = self.open_browser_in_project(
+                    pid,
+                    canonical_url.clone(),
+                    origin,
+                    None,
+                    focus,
+                    window,
+                    cx,
+                )
             {
-                return;
+                return Some(iid);
             }
             if target.path.is_file()
                 && let Some(pid) = source_project
@@ -18658,37 +18723,36 @@ impl MuxelApp {
                         });
                     });
                 }
-                return;
+                return Some(iid);
             }
             // Fall through to the OS if no project / editor open failed.
             cx.open_url(&canonical_url);
-            return;
+            return None;
         }
         if !self.settings.browser_enabled || url.starts_with("file://") {
-            let _ = window;
             cx.open_url(url);
-            return;
+            return None;
         }
         #[cfg(target_os = "linux")]
         {
             self.dispatch_linux_browser(crate::browser::LinuxBrowserRequest::Link(url), cx);
+            None
         }
         #[cfg(not(target_os = "linux"))]
         {
-            if source_project.is_none_or(|pid| {
-                let url = url.to_string();
-                self.open_browser_in_project(pid, url, origin, None, focus, window, cx)
-                    .is_none()
-            }) {
+            let page = source_project.and_then(|pid| {
+                self.open_browser_in_project(pid, url.to_string(), origin, None, focus, window, cx)
+            });
+            if page.is_none() {
                 cx.open_url(url);
             }
+            page
         }
     }
 
-    /// Open the embedded browser pane on `url` in `pid`, placed as `placement`
-    /// asks or else by where `origin` is (or seeding an empty project), or
-    /// refresh the pane already showing it; either is then focused or brought
-    /// forward as `focus` says. Returns the instance id. (Linux routes links to
+    /// Open `url` in `pid` at the explicit `placement` or with the other pages,
+    /// or refresh the pane already showing it. Bring it forward as `focus`
+    /// specifies. Returns the instance id. (Linux routes links to
     /// the separate browser window instead; restored cross-platform browser
     /// panes go through spawn_project_terminals_now.)
     #[cfg(not(target_os = "linux"))]
@@ -18745,6 +18809,18 @@ impl MuxelApp {
                     }
                 });
             }
+            // A preview dragged into the editor's group needs the same
+            // destination as a fresh preview. Reuse its view and history.
+            if let ResourceOrigin::Preview(editor) = origin
+                && self
+                    .workspace
+                    .project(pid)
+                    .and_then(|project| project.layout.as_ref())
+                    .and_then(|layout| layout.tab_group(editor))
+                    .is_some_and(|tabs| tabs.contains(&iid))
+            {
+                self.place_page(pid, iid, InstanceKind::Browser, origin, focus, cx);
+            }
             self.focus_resource(iid, focus, window, cx);
             self.persist();
             cx.notify();
@@ -18752,7 +18828,7 @@ impl MuxelApp {
         }
         let instance = Instance::browser(pid, url.clone());
         let iid = instance.id;
-        if !self.place_resource_instance(pid, instance, origin, placement) {
+        if !self.place_resource_instance(pid, instance, origin, placement, focus, cx) {
             return None;
         }
         let view = cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
@@ -19011,8 +19087,7 @@ impl MuxelApp {
         });
     }
 
-    /// Open `path` (None = a new Untitled buffer) as an editor pane in `pid`,
-    /// placed by where `origin` is (or seeding if the project is empty), or
+    /// Open `path` (None = a new Untitled buffer) in `pid`'s pages group, or
     /// reuse the pane that already has the file open, in whichever project.
     /// Either is then focused or brought forward as `focus` says. Returns the
     /// instance id.
@@ -19051,7 +19126,7 @@ impl MuxelApp {
         }
         let instance = Instance::editor(pid, path.clone());
         let iid = instance.id;
-        if !self.place_resource_instance(pid, instance, origin, None) {
+        if !self.place_resource_instance(pid, instance, origin, None, focus, cx) {
             return None;
         }
         let config = self.editor_config();
@@ -19082,9 +19157,8 @@ impl MuxelApp {
         Some(iid)
     }
 
-    /// Open a read-only git-diff pane beside `source_iid`, diffing that agent's
-    /// worktree (if any) or the project root. Reuses + refreshes an existing
-    /// diff pane for the same directory.
+    /// Open a diff of `source_iid`'s worktree or project root in its project's
+    /// pages group. Reuse and refresh an open diff of the same directory.
     fn open_diff_for(&mut self, source_iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(src) = self.workspace.instance(source_iid) else {
             return;
@@ -19098,8 +19172,7 @@ impl MuxelApp {
         self.open_diff_for_dir(pid, dir, ResourceOrigin::Pane(source_iid), window, cx);
     }
 
-    /// Open a read-only git-diff pane for the worktree `wid`, anchored beside one
-    /// of its panes (or the active/first pane).
+    /// Open a read-only diff for worktree `wid` in its project's pages group.
     fn open_worktree_diff(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.workspace.worktree(wid) else {
             return;
@@ -19121,9 +19194,8 @@ impl MuxelApp {
         );
     }
 
-    /// Open a read-only git-diff pane for `pid`'s repo root, split beside one of
-    /// its panes (or seeding the layout if empty). Local projects only — the diff
-    /// pane runs `git diff` on a local path.
+    /// Open a read-only diff for `pid`'s repo root in its pages group.
+    /// The diff runs `git diff` on a local path.
     fn open_project_diff(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.workspace.project(pid).map(|p| p.root_path.clone()) else {
             return;
@@ -19142,8 +19214,7 @@ impl MuxelApp {
         );
     }
 
-    /// Open (or refresh + focus) a read-only git-diff pane for `dir`, placed by
-    /// where `origin` is (or seeding the layout if the project is empty).
+    /// Open or refresh a read-only diff for `dir` in `pid`'s pages group.
     fn open_diff_for_dir(
         &mut self,
         pid: Uuid,
@@ -19170,7 +19241,7 @@ impl MuxelApp {
 
         let instance = Instance::diff(pid, dir.clone());
         let iid = instance.id;
-        if !self.place_resource_instance(pid, instance, origin, None) {
+        if !self.place_resource_instance(pid, instance, origin, None, OpenFocus::Focus, cx) {
             return;
         }
         // The diff itself runs off the UI thread once the pane is on screen.
@@ -19183,15 +19254,10 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Focus a resource just opened, or found already open, or with
-    /// [`OpenFocus::Background`] only bring it forward. A maximized pane in its
-    /// project that doesn't hold it would hide it, so the maximize ends and the
-    /// resource shows beside the pane that opened it.
-    ///
-    /// Focus lands in [`Self::project_window`], raising it. That's the window
-    /// that shows the resource's project, which can be another window than this
-    /// one (a reopened file lives in its own project). When no window shows the
-    /// project, it's the main window, which switches to it.
+    /// Bring a new or reused page forward in its owning window. End a maximize
+    /// that hides its group. A foreground open focuses the page and raises a
+    /// different window if needed. Showing a page in a hidden project switches
+    /// the main window to that project after its previous focus is restored.
     fn focus_resource(
         &mut self,
         iid: Uuid,
@@ -19229,28 +19295,38 @@ impl MuxelApp {
         if hidden {
             self.maximized = None;
         }
-        if focus == OpenFocus::Background {
-            // The link's open then gives every window its focus back and keeps
-            // the tab holding it in front.
-            if let Some(project) = self.workspace.project_mut(pid) {
-                set_active_tab(&mut project.layout, iid);
-                cx.notify();
+        let shown_in = self.window_showing(pid);
+        match focus {
+            OpenFocus::Focus => {}
+            OpenFocus::Show if shown_in.is_none() => {
+                if let Some(target) = self.main_window {
+                    self.focus_resource_later(iid, target, cx);
+                    return;
+                }
             }
-            return;
+            OpenFocus::Show | OpenFocus::Background => {
+                if focus == OpenFocus::Show
+                    && (self.main_view_replaced() || self.focus_after_hotbar_show.is_some())
+                    && shown_in
+                        .zip(self.main_window)
+                        .is_some_and(|(shown, main)| shown.window_id() == main.window_id())
+                {
+                    self.main_view = hotbar::MainView::Panes;
+                    self.focus_after_hotbar_show = Some(iid);
+                }
+                if let Some(project) = self.workspace.project_mut(pid) {
+                    set_active_tab(&mut project.layout, iid);
+                    cx.notify();
+                }
+                return;
+            }
         }
-        match self.project_window(pid) {
+        match shown_in.or(self.main_window) {
             Some(target) if target.window_id() != window.window_handle().window_id() => {
-                // Focusing there needs the app, which this update holds.
-                let app = cx.weak_entity();
-                cx.defer(move |cx| {
-                    Self::update_in_window(&app, target, cx, |app, window, cx| {
-                        app.focus_resource(iid, OpenFocus::Focus, window, cx);
-                        window.activate_window();
-                    });
-                });
+                self.focus_resource_later(iid, target, cx);
             }
             _ => {
-                if self.window_showing(pid).is_none() {
+                if shown_in.is_none() {
                     self.select_project_with_attendance(pid, false, window, cx);
                 }
                 // A hotbar view filling the main window would hide it.
@@ -19262,27 +19338,67 @@ impl MuxelApp {
         }
     }
 
+    fn focus_resource_later(&self, iid: Uuid, target: AnyWindowHandle, cx: &mut Context<Self>) {
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            Self::update_in_window(&app, target, cx, |app, window, cx| {
+                app.focus_resource(iid, OpenFocus::Focus, window, cx);
+                window.activate_window();
+            });
+        });
+    }
+
+    /// The window currently showing the project's docked page.
+    fn page_window(&self, page: Uuid) -> Option<AnyWindowHandle> {
+        self.window_showing(self.workspace.instance(page)?.project_id)
+    }
+
+    /// Does `page` now sit in front of `holder` in the same tab group?
+    fn page_covers_tab(&self, page: Uuid, holder: Uuid) -> bool {
+        let leaf = self
+            .workspace
+            .instance(holder)
+            .and_then(|instance| self.workspace.project(instance.project_id))
+            .and_then(|project| project.layout.as_ref())
+            .and_then(|layout| layout.leaf_containing(holder));
+        matches!(leaf, Some(PaneNode::Leaf(leaf)) if holder != page && leaf.active_instance() == page)
+    }
+
     /// Put each window's focus back as `kept` noted it, and bring the tab that
     /// holds it to the front of its group, where an open may have covered it.
+    /// A page explicitly shown over a focused tab takes that window's focus.
     fn give_back_focus(
         &mut self,
         kept: &[(AnyWindowHandle, Option<FocusHandle>)],
+        shown: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let here = window.window_handle().window_id();
+        let owner = shown.and_then(|page| self.page_window(page));
+        let mut focus_transferred_to = None;
         let mut holders = Vec::new();
         for (handle, focus) in kept {
-            let restore = |window: &mut Window, cx: &mut App| {
+            let mut restore = |window: &mut Window, cx: &mut App| {
+                let holder = focus
+                    .as_ref()
+                    .and_then(|focus| self.pane_holding(focus, window, cx));
+                if let Some(page) = shown
+                    && owner.is_some_and(|owner| owner.window_id() == handle.window_id())
+                    && holder.is_some_and(|holder| self.page_covers_tab(page, holder))
+                    && let Some(keys) = self.page_focus(page, cx)
+                {
+                    window.focus(&keys, cx);
+                    focus_transferred_to = Some(page);
+                    return None;
+                }
                 if window.focused(cx) != *focus {
                     match focus {
                         Some(focus) => window.focus(focus, cx),
                         None => window.blur(),
                     }
                 }
-                focus
-                    .as_ref()
-                    .and_then(|focus| self.pane_holding(focus, window, cx))
+                holder
             };
             let holder = if handle.window_id() == here {
                 restore(window, cx)
@@ -19299,6 +19415,15 @@ impl MuxelApp {
                 && let Some(project) = self.workspace.project_mut(pid)
             {
                 set_active_tab(&mut project.layout, iid);
+            }
+        }
+        if let Some(page) = focus_transferred_to {
+            if owner.is_some_and(|owner| owner.window_id() == here) {
+                self.focus_instance(page, window, cx);
+            } else if let Some(pid) = self.workspace.instance(page).map(|i| i.project_id)
+                && let Some(project) = self.workspace.project_mut(pid)
+            {
+                project.last_focused_instance = Some(page);
             }
         }
         cx.notify();
@@ -19325,8 +19450,20 @@ impl MuxelApp {
             .find_map(|(iid, handle)| handle.contains(focus, window).then_some(iid))
     }
 
-    /// Place a non-agent resource. Explicit New Tab/New Pane commands keep their
-    /// requested placement; every other open follows
+    /// The focus handle of a docked page.
+    fn page_focus(&self, iid: Uuid, cx: &App) -> Option<FocusHandle> {
+        self.editors
+            .get(&iid)
+            .map(|view| view.read(cx).focus_handle(cx))
+            .or_else(|| {
+                self.browsers
+                    .get(&iid)
+                    .map(|view| view.read(cx).focus_handle(cx))
+            })
+    }
+
+    /// Place a page. Explicit New Tab/New Pane commands use their requested
+    /// placement. Every other open follows
     /// [`muxel_core::placement::place_resource`].
     fn place_resource_instance(
         &mut self,
@@ -19334,9 +19471,115 @@ impl MuxelApp {
         instance: Instance,
         origin: ResourceOrigin,
         placement: Option<PlacementMode>,
+        focus: OpenFocus,
+        cx: &App,
     ) -> bool {
         let iid = instance.id;
-        let kind = instance.kind;
+        let placed = match placement {
+            None => self.place_page(pid, iid, instance.kind, origin, focus, cx),
+            Some(mode) => self.workspace.project_mut(pid).is_some_and(|project| {
+                if project.is_empty() {
+                    project.layout = Some(PaneNode::leaf(iid));
+                    return true;
+                }
+                let Some(anchor) = origin.anchor().or_else(|| project.first_instance()) else {
+                    return false;
+                };
+                match mode {
+                    PlacementMode::Tab => add_tab(&mut project.layout, anchor, iid),
+                    PlacementMode::Split(direction) => {
+                        split(&mut project.layout, anchor, direction, iid)
+                    }
+                }
+            }),
+        };
+        if placed {
+            self.workspace.add_instance(instance);
+        }
+        placed
+    }
+
+    /// The parts of the pane-area drawing that can change between frames.
+    /// Secondary windows draw a sidebar of their own and no docked panels.
+    fn page_layout_inputs(
+        &self,
+        secondary: Option<Uuid>,
+        fullscreen: bool,
+    ) -> pane_grid::PageLayoutInputs {
+        use pane_grid::PageLayoutPanel::*;
+
+        let sidebar_visible = !self.sidebar_hidden_in_fullscreen(secondary, fullscreen);
+        let (left_panel, right_panel) = if secondary.is_none() {
+            let left = if self.show_file_browser {
+                Some(Files(self.workspace.file_browser_width))
+            } else if self.show_memory {
+                Some(Memory(self.workspace.memory_panel_width))
+            } else if self.show_accomplishments {
+                Some(Accomplishments(self.workspace.accomplishments_panel_width))
+            } else if self.reminders.show_panel {
+                Some(Reminders(self.workspace.reminders_panel_width))
+            } else {
+                None
+            };
+            let right = if self.show_tasks && self.tasks_available() {
+                Some(Tasks(self.workspace.tasks_panel_width))
+            } else if self.show_git_diff {
+                Some(Changes(self.workspace.gitdiff_panel_width))
+            } else {
+                None
+            };
+            (left, right)
+        } else {
+            (None, None)
+        };
+        pane_grid::PageLayoutInputs {
+            fullscreen,
+            sidebar_visible,
+            sidebar_width: self.workspace.sidebar_width.filter(|_| sidebar_visible),
+            left_panel,
+            right_panel,
+            font_family: self.settings.font_family.clone().into(),
+            font_size: self.settings.font_size,
+            zoom: self.settings.zoom,
+        }
+    }
+
+    /// Place a new page, or a reused preview that currently covers its source.
+    /// Measure the window that will draw it: the one showing its project, or
+    /// the main window when a foreground open switches it to a hidden project.
+    fn place_page(
+        &mut self,
+        pid: Uuid,
+        iid: Uuid,
+        kind: InstanceKind,
+        origin: ResourceOrigin,
+        focus: OpenFocus,
+        cx: &App,
+    ) -> bool {
+        let drawn_in = self
+            .window_showing(pid)
+            .or(self.main_window.filter(|_| focus != OpenFocus::Background));
+        let page_layout = drawn_in.and_then(|owner| {
+            let window_id = owner.window_id();
+            let main = self
+                .main_window
+                .is_some_and(|main| main.window_id() == window_id);
+            if cx.has_active_drag()
+                || (main && (self.show_workspace_selector || self.show_terms))
+                || (self.remote_connect_failed.contains_key(&pid)
+                    && !self.project_has_live_panes(pid))
+            {
+                return None;
+            }
+            let grids = self.pane_grids.borrow();
+            let (drawn, inputs) = if main {
+                grids.main_layout(window_id)?
+            } else {
+                grids.layout(pid, window_id)?
+            };
+            let current = self.page_layout_inputs((!main).then_some(pid), inputs.fullscreen);
+            (current == *inputs).then_some(drawn)
+        });
         let kinds: HashMap<Uuid, InstanceKind> = self
             .workspace
             .instances
@@ -19344,31 +19587,18 @@ impl MuxelApp {
             .filter(|existing| existing.project_id == pid)
             .map(|existing| (existing.id, existing.kind))
             .collect();
-        let placed = self.workspace.project_mut(pid).is_some_and(|project| {
-            if project.is_empty() {
-                project.layout = Some(PaneNode::leaf(iid));
-                return true;
-            }
-            let anchor = || origin.anchor().or_else(|| project.first_instance());
-            match placement {
-                Some(PlacementMode::Tab) => {
-                    anchor().is_some_and(|anchor| add_tab(&mut project.layout, anchor, iid))
-                }
-                Some(PlacementMode::Split(direction)) => anchor()
-                    .is_some_and(|anchor| split(&mut project.layout, anchor, direction, iid)),
-                None => muxel_core::placement::place_resource(
-                    &mut project.layout,
-                    iid,
-                    kind,
-                    origin,
-                    |existing| kinds.get(&existing).copied(),
-                ),
-            }
-        });
-        if placed {
-            self.workspace.add_instance(instance);
-        }
-        placed
+        self.workspace.project_mut(pid).is_some_and(|project| {
+            muxel_core::placement::place_resource(
+                &mut project.layout,
+                iid,
+                kind,
+                origin,
+                |layout| {
+                    page_layout.is_some_and(|drawn| drawn.fits(layout, f32::from(MIN_PANE_WIDTH)))
+                },
+                |existing| kinds.get(&existing).copied(),
+            )
+        })
     }
 
     /// Editor `iid`'s view, docked or popped out.
@@ -24247,8 +24477,7 @@ impl MuxelApp {
                     this.toggle_dev_console(cx);
                 }
             }))
-            // A ctrl+clicked terminal link opens beside the pane it was clicked
-            // in: URLs in the built-in browser when enabled, files in an editor.
+            // A Ctrl+clicked terminal link shows its page in the project's layout.
             .on_action(cx.listener(Self::on_open_link))
             .on_action(|_: &CopySelection, window, cx| copy_selection(window, cx))
             .on_action(cx.listener(Self::on_open_link_background))
@@ -24265,6 +24494,9 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.pane_grids
+            .borrow_mut()
+            .forget_layout(window.window_handle().window_id());
         let layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
         let maximized_here = self.maximized.and_then(|max| {
             self.workspace
@@ -24278,16 +24510,17 @@ impl MuxelApp {
             .get(&pid)
             .filter(|_| !self.project_has_live_panes(pid))
             .cloned();
+        let page_layout_inputs = self.page_layout_inputs(Some(pid), window.is_fullscreen());
         let main_content: AnyElement = if let Some(msg) = failed_remote {
             self.render_remote_connect_failed(pid, &msg, cx)
         } else if let Some(leaf) = maximized_here {
             ui_profile::region(ui_profile::Region::Panes, || {
-                self.render_pane(&leaf, shown, cx)
+                self.render_pane_root(pid, &leaf, true, shown, page_layout_inputs, cx)
             })
         } else {
             match layout {
                 Some(root) => ui_profile::region(ui_profile::Region::Panes, || {
-                    self.render_pane_root(pid, &root, shown, cx)
+                    self.render_pane_root(pid, &root, false, shown, page_layout_inputs, cx)
                 }),
                 None => div()
                     .size_full()
@@ -28216,12 +28449,21 @@ impl MuxelApp {
         &mut self,
         pid: Uuid,
         root: &PaneNode,
+        maximized: bool,
         shown: &DisplayEpoch,
+        page_layout_inputs: pane_grid::PageLayoutInputs,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let sample = pane_grid::LayoutGridSample::default();
+        let panes = self.render_pane(root, shown, &sample, cx);
+        let measure =
+            pane_grid::measure_layout(self.pane_grids.clone(), pid, sample, page_layout_inputs);
+        let area = div().relative().size_full();
+        if maximized {
+            return area.child(panes).child(measure).into_any_element();
+        }
         let scroll = self.panes_scroll.entry(pid).or_default().clone();
         let min_w = px(root.min_width(f32::from(MIN_PANE_WIDTH)));
-        let panes = self.render_pane(root, shown, cx);
         // X is the only scrolling axis here, and gpui redirects a *vertical* wheel
         // onto whichever single axis scrolls. Without this, rolling the wheel over
         // a terminal to walk its scrollback also dragged the whole pane strip
@@ -28234,33 +28476,31 @@ impl MuxelApp {
             .overflow_x_scroll()
             .track_scroll(&scroll);
         panes_scroller.style().restrict_scroll_to_axis = Some(true);
-        div()
-            .relative()
-            .size_full()
-            .child(
-                panes_scroller
-                    // Width and height are sized differently on purpose. Width is the
-                    // scroll axis, where a percentage collapses (the same reason the
-                    // settings pane sizes its content block absolutely): `flex_1` fills
-                    // a viewport the tree fits in, `min_w` overflows one it doesn't.
-                    // Height is not the scroll axis, so `h_full` resolves normally — and
-                    // it has to be said, because the flex line does *not* stretch the
-                    // child here: without it the tree takes its content height, every
-                    // pane collapses to the height of its own tab bar, and the terminals
-                    // are left with no body at all.
-                    .child(div().h_full().flex_1().min_w(min_w).child(panes)),
-            )
-            .child(ui_profile::region(
-                ui_profile::Region::PaneScrollbar,
-                || {
-                    div().absolute().inset_0().child(
-                        Scrollbar::new(&scroll)
-                            .id("panes-sb")
-                            .axis(ScrollbarAxis::Horizontal),
-                    )
-                },
-            ))
-            .into_any_element()
+        area.child(
+            panes_scroller
+                // Width and height are sized differently on purpose. Width is the
+                // scroll axis, where a percentage collapses (the same reason the
+                // settings pane sizes its content block absolutely): `flex_1` fills
+                // a viewport the tree fits in, `min_w` overflows one it doesn't.
+                // Height is not the scroll axis, so `h_full` resolves normally — and
+                // it has to be said, because the flex line does *not* stretch the
+                // child here: without it the tree takes its content height, every
+                // pane collapses to the height of its own tab bar, and the terminals
+                // are left with no body at all.
+                .child(div().h_full().flex_1().min_w(min_w).child(panes)),
+        )
+        .child(ui_profile::region(
+            ui_profile::Region::PaneScrollbar,
+            || {
+                div().absolute().inset_0().child(
+                    Scrollbar::new(&scroll)
+                        .id("panes-sb")
+                        .axis(ScrollbarAxis::Horizontal),
+                )
+            },
+        ))
+        .child(measure)
+        .into_any_element()
     }
 
     fn run_literal_again(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -28345,7 +28585,12 @@ impl MuxelApp {
 
     /// Measures a pane body for its tabs' launches (`pane_grid::measure_pane`),
     /// moving along any of its terminals that hasn't drawn anything yet.
-    fn measure_pane(&self, tabs: &[Uuid], cx: &App) -> AnyElement {
+    fn measure_pane(
+        &self,
+        tabs: &[Uuid],
+        sample: &pane_grid::LayoutGridSample,
+        cx: &App,
+    ) -> AnyElement {
         let starting = tabs
             .iter()
             .filter_map(|tab| self.terminals.get(tab))
@@ -28356,6 +28601,7 @@ impl MuxelApp {
             .collect();
         pane_grid::measure_pane(
             self.pane_grids.clone(),
+            sample.clone(),
             tabs.to_vec(),
             starting,
             self.settings.font_family.clone().into(),
@@ -28369,6 +28615,7 @@ impl MuxelApp {
         &self,
         node: &PaneNode,
         shown: &DisplayEpoch,
+        sample: &pane_grid::LayoutGridSample,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
@@ -28791,6 +29038,7 @@ impl MuxelApp {
                             .filter(|editor| editor.read(cx).is_html())
                             .map(|_| {
                                 Button::new(SharedString::from(format!("preview-html-{sid}")))
+                                    .debug_selector(|| format!("preview-html-{sid}"))
                                     .ghost()
                                     .xsmall()
                                     .label(t("Preview"))
@@ -28811,7 +29059,7 @@ impl MuxelApp {
                                             let _ = this.open_browser_in_project(
                                                 pid,
                                                 url,
-                                                ResourceOrigin::Pane(iid),
+                                                ResourceOrigin::Preview(iid),
                                                 None,
                                                 OpenFocus::Focus,
                                                 window,
@@ -29440,7 +29688,7 @@ impl MuxelApp {
                                 },
                             ))
                             .child(content)
-                            .child(self.measure_pane(&tabs, cx))
+                            .child(self.measure_pane(&tabs, sample, cx))
                             .children(drop_overlay_zone.map(|z| drop_zone_overlay(z, accent))),
                     );
                 if is_active {
@@ -29453,7 +29701,12 @@ impl MuxelApp {
                         inset: false,
                     }]);
                 }
-                let leaf = div().size_full().min_w_0().min_h_0().p(px(3.0)).child(card);
+                let leaf = div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(pane_grid::PANE_CARD_PADDING)
+                    .child(card);
                 drop(body_scope);
                 ui_profile::wrap_region(ui_profile::Region::Body(group), leaf)
             }
@@ -29487,7 +29740,7 @@ impl MuxelApp {
                 // ~12 columns, which makes wide TUIs like Claude overflow). The
                 // cross axis (height for a horizontal split) keeps the default.
                 for (i, child) in children.iter().enumerate() {
-                    let pane = self.render_pane(child, shown, cx);
+                    let pane = self.render_pane(child, shown, sample, cx);
                     let minimum = if horizontal {
                         child.min_width(f32::from(MIN_PANE_WIDTH))
                     } else {
@@ -30642,13 +30895,7 @@ impl MuxelApp {
                     PopupMenuItem::new(t("Open file"))
                         .icon(IconName::File)
                         .on_click(window.listener_for(&entity, move |this, _, window, cx| {
-                            if let Some((pid, full)) = this.changes_file(src, &open_p) {
-                                let origin = ResourceOrigin::Chrome {
-                                    near: this.active_instance,
-                                };
-                                let focus = OpenFocus::Focus;
-                                this.open_editor_at(pid, Some(full), origin, focus, window, cx);
-                            }
+                            this.open_changes_file(src, &open_p, window, cx);
                         })),
                 )
             })
@@ -36160,8 +36407,39 @@ impl Render for MuxelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         MAIN_TEST_RENDERS.with(|count| count.set(count.get() + 1));
+        if let Some(page) = self.focus_after_hotbar_show.take()
+            && let Some(keys) = self.page_focus(page, cx)
+        {
+            let previous = window.focused(cx);
+            let root = self.focus_handle.clone();
+            if previous
+                .as_ref()
+                .is_none_or(|focus| root.contains(focus, window))
+            {
+                // Check the painted focus tree after the hotbar view leaves.
+                // Some controls can still be mounted, for example in a docked panel.
+                window.defer(cx, move |window, cx| {
+                    if window.focused(cx) == previous
+                        && previous
+                            .as_ref()
+                            .is_none_or(|focus| !root.contains(focus, window))
+                        && root.contains(&keys, window)
+                    {
+                        window.focus(&keys, cx);
+                    }
+                });
+            }
+        }
         // Before any early return: a render that shows no panes hides them all.
         self.shown.advance();
+        // A hotbar view temporarily covers the pane area. Keep its last
+        // measurement for opens from that view, subject to the placement
+        // checks and the usual window and layout invalidations.
+        if !self.main_view_replaced() || self.show_terms || self.show_workspace_selector {
+            self.pane_grids
+                .borrow_mut()
+                .forget_layout(window.window_handle().window_id());
+        }
         let shown = self.shown.clone();
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Main);
         let prep = ui_profile::region_scope(ui_profile::Region::Prep);
@@ -36276,6 +36554,7 @@ impl Render for MuxelApp {
                 .filter(|_| !self.project_has_live_panes(pid))
                 .map(|m| (pid, m.clone()))
         });
+        let page_layout_inputs = self.page_layout_inputs(None, window.is_fullscreen());
         let main_content: AnyElement = if self.main_view == hotbar::MainView::Dashboard {
             self.render_dashboard(cx)
         } else if self.main_view == hotbar::MainView::Changes {
@@ -36294,14 +36573,14 @@ impl Render for MuxelApp {
             self.render_workflows_view(window, cx)
         } else if let Some((fpid, msg)) = failed_remote {
             self.render_remote_connect_failed(fpid, &msg, cx)
-        } else if let Some(leaf) = maximized_here {
+        } else if let (Some(leaf), Some(pid)) = (maximized_here, self.workspace.active_project) {
             ui_profile::region(ui_profile::Region::Panes, || {
-                self.render_pane(&leaf, &shown, cx)
+                self.render_pane_root(pid, &leaf, true, &shown, page_layout_inputs, cx)
             })
         } else {
             match (active_layout, self.workspace.active_project) {
                 (Some(root), Some(pid)) => ui_profile::region(ui_profile::Region::Panes, || {
-                    self.render_pane_root(pid, &root, &shown, cx)
+                    self.render_pane_root(pid, &root, false, &shown, page_layout_inputs, cx)
                 }),
                 // A workspace with zero projects gets the full get-started state;
                 // projects-with-no-panes keeps the small transient hint (the

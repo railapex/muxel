@@ -1,66 +1,97 @@
 //! Where a file, diff or web page opens when the request names no tab or split.
 
 use crate::InstanceKind;
-use crate::pane::{PaneNode, SplitDirection, add_tab, side_neighbor, split};
+use crate::pane::{
+    EDGE_EPSILON, LeafData, PaneNode, Rect, SplitDirection, add_tab, append_column, leaf_rects,
+    remove, set_active_tab, side_neighbor, side_neighbor_where, split,
+};
 use uuid::Uuid;
 
 /// Who asked for a resource (a file, diff or web page) to open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceOrigin {
-    /// A pane opened it: a link clicked in it, its diff button, its HTML
-    /// preview. The opener's id travels with the request to where the
-    /// resource's instance is created.
+    /// A pane opened it through a link or its diff button.
     Pane(Uuid),
+    /// An editor asked to open a preview alongside its source.
+    Preview(Uuid),
     /// muxel's own chrome opened it: the file browser, palette, find panel,
-    /// sidebar or git panel. `near`, usually the focused pane, decides which
-    /// group of the same kind is closest.
+    /// sidebar or git panel. `near` is usually the focused pane.
     Chrome { near: Option<Uuid> },
 }
 
 impl ResourceOrigin {
-    /// The pane that opened the resource, if a pane did.
-    pub fn opener(self) -> Option<Uuid> {
-        match self {
-            Self::Pane(opener) => Some(opener),
-            Self::Chrome { .. } => None,
-        }
-    }
-
-    /// The pane an explicit tab or split attaches to.
+    /// The pane for an explicit tab or split, or a narrow-window fallback.
     pub fn anchor(self) -> Option<Uuid> {
         match self {
-            Self::Pane(opener) => Some(opener),
+            Self::Pane(opener) | Self::Preview(opener) => Some(opener),
             Self::Chrome { near } => near,
         }
     }
 }
 
-/// Place resource `iid` of `kind`, which asked for no particular tab or split.
-/// An empty layout takes it as its only pane.
+/// A new page column must leave every pane at least this many terminal columns.
+pub const PAGE_SPLIT_FLOOR_COLUMNS: u16 = 80;
+
+/// Place a file, diff or web page that names no tab or split. Use the rightmost
+/// pages-only group (topmost when right edges tie), a new full-height column
+/// if it fits, or the previous caller-specific placement.
 ///
-/// A resource a pane opened goes beside that pane, so the opener stays in view
-/// and what it opened sits next to it: as a tab in the pane on its right, or on
-/// its left when the opener is at the right edge. An opener alone in its row
-/// splits once to its right; its later opens then join that new column.
+/// A docked preview prefers another pages-only group beside its source, then
+/// any other pages-only group, then a split beside the source if it fits.
+/// Otherwise it uses the previous placement, which keeps the source visible.
 ///
-/// Anything else (chrome opens, or an opener no longer in the layout) joins the
-/// group of the same kind nearest `origin`'s pane in reading order, or splits
-/// beside that pane when no such group exists. `kind_of` reports the kind of
-/// each instance in the layout. Returns false if nothing was placed.
+/// `layout_fits` accepts a candidate only when its measured width is enough.
+/// An empty layout takes the page as its only pane.
 pub fn place_resource(
     layout: &mut Option<PaneNode>,
     iid: Uuid,
     kind: InstanceKind,
     origin: ResourceOrigin,
+    layout_fits: impl FnOnce(&PaneNode) -> bool,
     kind_of: impl Fn(Uuid) -> Option<InstanceKind>,
 ) -> bool {
     let Some(root) = layout.as_ref() else {
         *layout = Some(PaneNode::leaf(iid));
         return true;
     };
-    if let Some(opener) = origin
-        .opener()
-        .filter(|opener| root.leaf_containing(*opener).is_some())
+    let pages_only = |leaf: &LeafData| {
+        !leaf.tabs.is_empty()
+            && leaf.tabs.iter().all(|&tab| {
+                matches!(
+                    kind_of(tab),
+                    Some(InstanceKind::Editor | InstanceKind::Diff | InstanceKind::Browser)
+                )
+            })
+    };
+    if let ResourceOrigin::Preview(source) = origin
+        && let Some(tabs) = root.tab_group(source)
+    {
+        if !tabs.contains(&iid) {
+            return place_preview(layout, iid, source, layout_fits, pages_only);
+        }
+        // Move a preview previously tabbed with its source as one change.
+        let mut moved = layout.clone();
+        if iid == source
+            || !remove(&mut moved, iid)
+            || !place_preview(&mut moved, iid, source, layout_fits, pages_only)
+        {
+            return false;
+        }
+        *layout = moved;
+        return true;
+    }
+
+    if let Some(target) = pages_group(root, pages_only) {
+        return add_tab(layout, target, iid);
+    }
+    let widened = append_column(root.clone(), iid);
+    if layout_fits(&widened) {
+        *layout = Some(widened);
+        return true;
+    }
+
+    if let ResourceOrigin::Pane(opener) | ResourceOrigin::Preview(opener) = origin
+        && root.leaf_containing(opener).is_some()
     {
         return match side_neighbor(root, opener) {
             Some(neighbor) => add_tab(layout, neighbor, iid),
@@ -80,6 +111,58 @@ pub fn place_resource(
         .filter(|near| root.leaf_containing(*near).is_some())
         .or_else(|| root.first_instance());
     anchor.is_some_and(|anchor| split(layout, anchor, SplitDirection::Horizontal, iid))
+}
+
+fn place_preview(
+    layout: &mut Option<PaneNode>,
+    iid: Uuid,
+    source: Uuid,
+    layout_fits: impl FnOnce(&PaneNode) -> bool,
+    pages_only: impl Fn(&LeafData) -> bool,
+) -> bool {
+    let Some(root) = layout.as_ref() else {
+        return false;
+    };
+    let target = side_neighbor_where(root, source, &pages_only).or_else(|| {
+        pages_group(root, |leaf| {
+            pages_only(leaf) && !leaf.tabs.contains(&source)
+        })
+    });
+    let placed = if let Some(target) = target {
+        add_tab(layout, target, iid)
+    } else if let Some(neighbor) = side_neighbor(root, source) {
+        let mut candidate = layout.clone();
+        if !split(&mut candidate, source, SplitDirection::Horizontal, iid) {
+            return false;
+        }
+        if candidate.as_ref().is_some_and(layout_fits) {
+            *layout = candidate;
+            true
+        } else {
+            add_tab(layout, neighbor, iid)
+        }
+    } else {
+        // A source alone in its row gets the same split at every width.
+        split(layout, source, SplitDirection::Horizontal, iid)
+    };
+    placed && set_active_tab(layout, source)
+}
+
+fn pages_group(root: &PaneNode, eligible: impl Fn(&LeafData) -> bool) -> Option<Uuid> {
+    let mut best: Option<(Rect, Uuid)> = None;
+    for (rect, leaf) in leaf_rects(root) {
+        if !eligible(leaf) {
+            continue;
+        }
+        if best.is_none_or(|(held, _)| {
+            let (right, held_right) = (rect.x + rect.w, held.x + held.w);
+            right > held_right + EDGE_EPSILON
+                || ((right - held_right).abs() <= EDGE_EPSILON && rect.y < held.y - EDGE_EPSILON)
+        }) {
+            best = Some((rect, leaf.active_instance()));
+        }
+    }
+    best.map(|(_, tab)| tab)
 }
 
 /// The instance of `kind` closest to `near` in reading order (the first one when
@@ -104,11 +187,14 @@ fn nearest_kind_instance(
 
 #[cfg(test)]
 mod tests {
-    use super::{InstanceKind, PaneNode, ResourceOrigin, SplitDirection, Uuid, place_resource};
-    use crate::pane::{add_tab, split};
+    use super::{
+        InstanceKind, PAGE_SPLIT_FLOOR_COLUMNS, PaneNode, ResourceOrigin, Uuid, leaf_rects,
+        place_resource,
+    };
+    use crate::pane::{SplitDirection, add_tab, set_active_tab, split};
     use std::collections::HashMap;
 
-    use InstanceKind::{Browser, Editor, Terminal};
+    use InstanceKind::{Browser, Diff, Editor, Terminal};
 
     /// A layout plus the kind of every instance in it.
     #[derive(Default)]
@@ -148,11 +234,29 @@ mod tests {
 
         /// Open a resource of `kind` with no explicit placement.
         fn open(&mut self, kind: InstanceKind, origin: ResourceOrigin) -> Uuid {
+            self.open_in(Some(1_000.0), kind, origin)
+        }
+
+        fn open_in(
+            &mut self,
+            width_cols: Option<f32>,
+            kind: InstanceKind,
+            origin: ResourceOrigin,
+        ) -> Uuid {
             let iid = Uuid::new_v4();
             let kinds = &self.kinds;
-            assert!(place_resource(&mut self.layout, iid, kind, origin, |id| {
-                kinds.get(&id).copied()
-            }));
+            assert!(place_resource(
+                &mut self.layout,
+                iid,
+                kind,
+                origin,
+                |widened| width_cols.is_some_and(|cols| {
+                    leaf_rects(widened)
+                        .iter()
+                        .all(|(rect, _)| rect.w * cols >= f32::from(PAGE_SPLIT_FLOOR_COLUMNS))
+                }),
+                |id| kinds.get(&id).copied(),
+            ));
             self.kinds.insert(iid, kind);
             iid
         }
@@ -178,87 +282,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_pane_opens_its_resource_in_the_column_to_its_right() {
-        // Claude | Codex | a browser group, in one row.
-        let (mut f, claude) = Fixture::with(Terminal);
-        let codex = f.split(claude, SplitDirection::Horizontal, Terminal);
-        let page = f.split(codex, SplitDirection::Horizontal, Browser);
-
-        // Claude's page lands next to Claude, not in the browser group two columns over.
-        let from_claude = f.open(Browser, ResourceOrigin::Pane(claude));
-        assert_eq!(f.group(from_claude), [codex, from_claude]);
-
-        // A file from Codex joins the browser column, its right-hand neighbour.
-        let from_codex = f.open(Editor, ResourceOrigin::Pane(codex));
-        assert_eq!(f.group(from_codex), [page, from_codex]);
-        assert_eq!(f.columns(), 3);
-    }
-
-    #[test]
-    fn the_rightmost_pane_opens_its_resource_in_the_column_to_its_left() {
-        let (mut f, left) = Fixture::with(Terminal);
-        let middle = f.split(left, SplitDirection::Horizontal, Terminal);
-        let right = f.split(middle, SplitDirection::Horizontal, Terminal);
-
-        let file = f.open(Editor, ResourceOrigin::Pane(right));
-        assert_eq!(f.group(file), [middle, file]);
-        assert_eq!(f.columns(), 3);
-    }
-
-    #[test]
-    fn a_pane_alone_in_its_row_splits_once_beside_itself() {
-        // The top row holds a terminal and an editor; the bottom row is one wide terminal.
-        let (mut f, top) = Fixture::with(Terminal);
-        let bottom = f.split(top, SplitDirection::Vertical, Terminal);
-        let notes = f.split(top, SplitDirection::Horizontal, Editor);
-
-        // The bottom pane's file stays in the bottom row rather than joining the
-        // editor above it.
-        let first = f.open(Editor, ResourceOrigin::Pane(bottom));
-        assert_eq!(f.group(first), [first]);
-        assert_eq!(f.group(notes), [notes]);
-        let PaneNode::Split { children, .. } = f.root() else {
-            panic!("two rows");
-        };
-        let bottom_row = &children[1];
-        assert_eq!(bottom_row.collect_instances(), [bottom, first]);
-
-        // The split happens once: the next file from the same pane joins the new column.
-        let second = f.open(Editor, ResourceOrigin::Pane(bottom));
-        assert_eq!(f.group(second), [first, second]);
-    }
-
-    #[test]
-    fn the_neighbour_is_the_pane_touching_the_opener_on_that_side() {
-        // [ (A | B) over C ] | D: B's right edge meets D, and A has B to its right.
-        let (mut f, a) = Fixture::with(Terminal);
-        let d = f.split(a, SplitDirection::Horizontal, Terminal);
-        let c = f.split(a, SplitDirection::Vertical, Terminal);
-        let b = f.split(a, SplitDirection::Horizontal, Terminal);
-
-        let from_b = f.open(Editor, ResourceOrigin::Pane(b));
-        assert_eq!(f.group(from_b), [d, from_b]);
-        let from_c = f.open(Browser, ResourceOrigin::Pane(c));
-        assert_eq!(f.group(from_c), [d, from_b, from_c]);
-        let from_a = f.open(Browser, ResourceOrigin::Pane(a));
-        assert_eq!(f.group(from_a), [b, from_a]);
-    }
-
-    #[test]
-    fn an_evenly_stacked_neighbour_column_takes_the_resource_in_its_top_pane() {
-        // A | (B over C), B and C the same height.
-        let (mut f, a) = Fixture::with(Terminal);
-        let b = f.split(a, SplitDirection::Horizontal, Terminal);
-        let c = f.split(b, SplitDirection::Vertical, Terminal);
-
-        let from_a = f.open(Editor, ResourceOrigin::Pane(a));
-        assert_eq!(f.group(from_a), [b, from_a]);
-        // C is at the right edge, so its neighbour is A on the left.
-        let from_c = f.open(Editor, ResourceOrigin::Pane(c));
-        assert_eq!(f.group(from_c), [a, from_c]);
-    }
-
     /// A split of `children` sized `sizes`.
     fn sized(direction: SplitDirection, sizes: [f32; 2], children: [PaneNode; 2]) -> PaneNode {
         PaneNode::Split {
@@ -269,93 +292,438 @@ mod tests {
     }
 
     #[test]
-    fn the_neighbour_sharing_the_longest_edge_wins() {
-        // A | (B over C), with C three times B's height.
-        let mut f = Fixture::default();
-        let [a, b, c] = [(); 3].map(|_| f.instance(Terminal));
-        f.layout = Some(sized(
-            SplitDirection::Horizontal,
-            [1.0, 1.0],
-            [
-                PaneNode::leaf(a),
-                sized(
-                    SplitDirection::Vertical,
-                    [1.0, 3.0],
-                    [PaneNode::leaf(b), PaneNode::leaf(c)],
-                ),
-            ],
-        ));
-
-        let from_a = f.open(Editor, ResourceOrigin::Pane(a));
-        assert_eq!(f.group(from_a), [c, from_a]);
+    fn a_browser_alone_opens_a_new_page_as_a_tab() {
+        let (mut f, browser) = Fixture::with(Browser);
+        let popup = f.open(Browser, ResourceOrigin::Pane(browser));
+        assert_eq!(f.group(popup), [browser, popup]);
+        assert_eq!(f.columns(), 1);
     }
 
     #[test]
-    fn edges_that_meet_on_screen_border_each_other_despite_rounding() {
-        // [ (A | B) over C ] | D at 2:3, with A | B at 1:2. B's right edge and
-        // D's left edge are both 0.4 but come out of different float sums
-        // (they differ by 3e-8 in f32), and still meet.
-        let mut f = Fixture::default();
-        let [a, b, c, d] = [(); 4].map(|_| f.instance(Terminal));
-        f.layout = Some(sized(
-            SplitDirection::Horizontal,
-            [2.0, 3.0],
-            [
-                sized(
-                    SplitDirection::Vertical,
-                    [1.0, 1.0],
-                    [
-                        sized(
-                            SplitDirection::Horizontal,
-                            [1.0, 2.0],
-                            [PaneNode::leaf(a), PaneNode::leaf(b)],
-                        ),
-                        PaneNode::leaf(c),
-                    ],
-                ),
-                PaneNode::leaf(d),
-            ],
-        ));
-
-        let from_b = f.open(Browser, ResourceOrigin::Pane(b));
-        assert_eq!(f.group(from_b), [d, from_b]);
-    }
-
-    #[test]
-    fn chrome_opens_join_the_same_kind_group_nearest_the_focused_pane() {
-        // browser | terminal | terminal | browser
-        let (mut f, left_browser) = Fixture::with(Browser);
-        let left = f.split(left_browser, SplitDirection::Horizontal, Terminal);
-        let right = f.split(left, SplitDirection::Horizontal, Terminal);
-        let right_browser = f.split(right, SplitDirection::Horizontal, Browser);
-
-        let near_right = f.open(Browser, ResourceOrigin::Chrome { near: Some(right) });
-        assert_eq!(f.group(near_right), [right_browser, near_right]);
-        let near_left = f.open(Browser, ResourceOrigin::Chrome { near: Some(left) });
-        assert_eq!(f.group(near_left), [left_browser, near_left]);
-
-        // The same page opened by the left terminal goes to its right-hand neighbour.
-        let from_left = f.open(Browser, ResourceOrigin::Pane(left));
-        assert_eq!(f.group(from_left), [right, from_left]);
-    }
-
-    #[test]
-    fn an_opener_gone_from_the_layout_falls_back_to_the_same_kind_group() {
-        // A browser popup arrives a tick after its pane has closed.
+    fn a_browser_in_the_pages_group_opens_a_new_page_in_that_group() {
         let (mut f, terminal) = Fixture::with(Terminal);
-        let page = f.split(terminal, SplitDirection::Horizontal, Browser);
-        f.tab(terminal, Terminal);
+        let browser = f.split(terminal, SplitDirection::Horizontal, Browser);
+        let popup = f.open(Browser, ResourceOrigin::Pane(browser));
+        assert_eq!(f.group(popup), [browser, popup]);
+    }
 
-        let popup = f.open(Browser, ResourceOrigin::Pane(Uuid::new_v4()));
-        assert_eq!(f.group(popup), [page, popup]);
-        // With no group of its kind, it splits beside the first pane.
-        let file = f.open(Editor, ResourceOrigin::Pane(Uuid::new_v4()));
+    #[test]
+    fn a_narrow_open_skips_a_rightmost_mixed_group_with_a_session_in_front() {
+        let (mut f, notes) = Fixture::with(Editor);
+        let opener = f.split(notes, SplitDirection::Horizontal, Terminal);
+        let middle = f.split(opener, SplitDirection::Horizontal, Terminal);
+        let right = f.split(middle, SplitDirection::Horizontal, Terminal);
+        let diff = f.tab(right, Diff);
+        assert!(set_active_tab(&mut f.layout, right));
+
+        let page = f.open_in(Some(230.0), Browser, ResourceOrigin::Pane(opener));
+        assert_eq!(f.group(page), [notes, page]);
+        assert_eq!(f.group(right), [right, diff]);
+    }
+
+    #[test]
+    fn the_top_pages_group_wins_when_pages_share_the_same_right_edge() {
+        let (mut f, top) = Fixture::with(Terminal);
+        let bottom = f.split(top, SplitDirection::Vertical, Terminal);
+        let top_page = f.split(top, SplitDirection::Horizontal, Browser);
+        let bottom_page = f.split(bottom, SplitDirection::Horizontal, Editor);
+
+        let page = f.open(Diff, ResourceOrigin::Pane(bottom));
+        assert_eq!(f.group(page), [top_page, page]);
+        assert_eq!(f.group(bottom_page), [bottom_page]);
+    }
+
+    #[test]
+    fn the_first_page_takes_one_column_of_the_widest_row_at_the_right_edge() {
+        let (mut f, top_left) = Fixture::with(Terminal);
+        let bottom = f.split(top_left, SplitDirection::Vertical, Terminal);
+        let top_right = f.split(top_left, SplitDirection::Horizontal, Terminal);
+
+        let first = f.open(Editor, ResourceOrigin::Pane(top_left));
+        let PaneNode::Split {
+            direction: SplitDirection::Horizontal,
+            children,
+            sizes,
+        } = f.root()
+        else {
+            panic!("a row of columns");
+        };
+        assert_eq!(children.len(), 2);
+        assert_eq!(
+            children[0].collect_instances(),
+            [top_left, top_right, bottom]
+        );
+        assert_eq!(children[1].collect_instances(), [first]);
+        // The top row has two terminals. All three columns, including the
+        // full-height page, should receive a third of the available width.
+        assert_eq!(sizes[0], 2.0 * sizes[1]);
+        let next = f.open(Browser, ResourceOrigin::Pane(bottom));
+        assert_eq!(f.group(next), [first, next]);
+    }
+
+    #[test]
+    fn a_new_column_takes_an_even_share_without_equalizing_the_old_columns() {
+        let mut f = Fixture::default();
+        let [left, right] = [(); 2].map(|_| f.instance(Terminal));
+        f.layout = Some(sized(
+            SplitDirection::Horizontal,
+            [3.0, 2.0],
+            [PaneNode::leaf(left), PaneNode::leaf(right)],
+        ));
+
+        let page = f.open(Editor, ResourceOrigin::Pane(left));
+        assert_eq!(f.root().collect_instances(), [left, right, page]);
+        assert_eq!(f.group(page), [page]);
+        let PaneNode::Split { sizes, .. } = f.root() else {
+            panic!("a row of columns");
+        };
+        let total: f32 = sizes.iter().sum();
+        assert!((sizes[0] / total - 0.4).abs() < 1e-4);
+        assert!((sizes[1] / total - 4.0 / 15.0).abs() < 1e-4);
+        assert!((sizes[2] / total - 1.0 / 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_new_column_fits_at_the_eighty_column_floor() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let right = f.split(left, SplitDirection::Horizontal, Terminal);
+        let page = f.open_in(Some(240.0), Editor, ResourceOrigin::Pane(left));
+        assert_eq!(f.root().collect_instances(), [left, right, page]);
+        assert_eq!(f.group(page), [page]);
         assert_eq!(f.columns(), 3);
-        assert_eq!(f.group(file), [file]);
+    }
 
-        // An empty layout takes it as its only pane.
-        let mut empty = Fixture::default();
-        let only = empty.open(Editor, ResourceOrigin::Pane(Uuid::new_v4()));
-        assert_eq!(empty.root().collect_instances(), [only]);
+    #[test]
+    fn chrome_opens_use_the_pages_group_regardless_of_kind_or_nearby_pane() {
+        let (mut f, left) = Fixture::with(Browser);
+        let terminal = f.split(left, SplitDirection::Horizontal, Terminal);
+        let right = f.split(terminal, SplitDirection::Horizontal, Diff);
+        let page = f.open(Browser, ResourceOrigin::Chrome { near: Some(left) });
+        assert_eq!(f.group(page), [right, page]);
+        assert_eq!(f.group(left), [left]);
+    }
+
+    #[test]
+    fn the_first_chrome_page_opens_at_the_right_edge() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let right = f.split(left, SplitDirection::Horizontal, Terminal);
+        let page = f.open(Editor, ResourceOrigin::Chrome { near: Some(left) });
+        assert_eq!(f.root().collect_instances(), [left, right, page]);
+    }
+
+    #[test]
+    fn a_page_whose_opener_closed_can_join_the_pages_group() {
+        let (mut f, terminal) = Fixture::with(Terminal);
+        let browser = f.split(terminal, SplitDirection::Horizontal, Browser);
+        let page = f.open(Editor, ResourceOrigin::Pane(Uuid::new_v4()));
+        assert_eq!(f.group(page), [browser, page]);
+    }
+
+    #[test]
+    fn a_first_page_whose_opener_closed_makes_a_column_at_the_right_edge() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let right = f.split(left, SplitDirection::Horizontal, Terminal);
+        let page = f.open(Editor, ResourceOrigin::Pane(Uuid::new_v4()));
+        assert_eq!(f.root().collect_instances(), [left, right, page]);
+    }
+
+    #[test]
+    fn an_empty_layout_takes_the_page_as_its_only_pane() {
+        let mut f = Fixture::default();
+        let page = f.open(Editor, ResourceOrigin::Pane(Uuid::new_v4()));
+        assert_eq!(f.root().collect_instances(), [page]);
+    }
+
+    #[test]
+    fn a_first_link_in_a_150_column_window_splits_beside_the_agent() {
+        let (mut f, agent) = Fixture::with(Terminal);
+        let page = f.open_in(Some(150.0), Browser, ResourceOrigin::Pane(agent));
+        assert_eq!(f.group(agent), [agent]);
+        assert_eq!(f.group(page), [page]);
+        assert_eq!(f.root().collect_instances(), [agent, page]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn a_second_link_in_a_narrow_window_reuses_the_first_links_pane() {
+        let (mut f, agent) = Fixture::with(Terminal);
+        let first = f.open_in(Some(150.0), Browser, ResourceOrigin::Pane(agent));
+        let second = f.open_in(Some(150.0), Browser, ResourceOrigin::Pane(agent));
+        assert_eq!(f.group(second), [first, second]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn a_first_link_in_a_230_column_two_agent_window_tabs_with_its_neighbor() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let right = f.split(left, SplitDirection::Horizontal, Terminal);
+        let page = f.open_in(Some(230.0), Browser, ResourceOrigin::Pane(left));
+        assert_eq!(f.group(page), [right, page]);
+        assert_eq!(f.group(left), [left]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn the_rightmost_opener_uses_the_left_neighbor_when_a_column_wont_fit() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let right = f.split(left, SplitDirection::Horizontal, Terminal);
+        let page = f.open_in(Some(230.0), Browser, ResourceOrigin::Pane(right));
+        assert_eq!(f.group(page), [left, page]);
+        assert_eq!(f.group(right), [right]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn narrow_fallback_uses_the_longest_shared_edge_then_reading_order() {
+        for (heights, prefer_bottom) in [([1.0, 3.0], true), ([1.0, 1.0], false)] {
+            let mut f = Fixture::default();
+            let [left, top, bottom] = [(); 3].map(|_| f.instance(Terminal));
+            f.layout = Some(sized(
+                SplitDirection::Horizontal,
+                [1.0, 1.0],
+                [
+                    PaneNode::leaf(left),
+                    sized(
+                        SplitDirection::Vertical,
+                        heights,
+                        [PaneNode::leaf(top), PaneNode::leaf(bottom)],
+                    ),
+                ],
+            ));
+            let page = f.open_in(Some(230.0), Editor, ResourceOrigin::Pane(left));
+            let neighbor = if prefer_bottom { bottom } else { top };
+            assert_eq!(f.group(page), [neighbor, page]);
+            assert_eq!(leaf_rects(f.root()).len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_narrow_panel_open_splits_beside_its_anchor_even_with_a_neighbor() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let right = f.split(left, SplitDirection::Horizontal, Terminal);
+        let page = f.open_in(
+            Some(230.0),
+            Editor,
+            ResourceOrigin::Chrome { near: Some(left) },
+        );
+        assert_eq!(f.root().collect_instances(), [left, page, right]);
+        assert_eq!(f.group(page), [page]);
+        assert_eq!(f.columns(), 3);
+    }
+
+    #[test]
+    fn first_narrow_opens_without_a_valid_anchor_split_beside_the_first_pane() {
+        let missing = Uuid::new_v4();
+        for origin in [
+            ResourceOrigin::Pane(missing),
+            ResourceOrigin::Chrome {
+                near: Some(missing),
+            },
+            ResourceOrigin::Chrome { near: None },
+        ] {
+            let (mut f, left) = Fixture::with(Terminal);
+            let right = f.split(left, SplitDirection::Horizontal, Terminal);
+            let page = f.open_in(Some(230.0), Editor, origin);
+            assert_eq!(f.root().collect_instances(), [left, page, right]);
+            assert_eq!(f.group(page), [page]);
+            assert_eq!(f.columns(), 3);
+        }
+    }
+
+    #[test]
+    fn widening_to_250_columns_gives_new_pages_a_column_beside_a_mixed_group() {
+        let (mut f, agent) = Fixture::with(Terminal);
+        let old_page = f.tab(agent, Browser);
+        assert!(set_active_tab(&mut f.layout, agent));
+        let page = f.open_in(Some(250.0), Editor, ResourceOrigin::Pane(agent));
+        assert_eq!(f.group(agent), [agent, old_page]);
+        assert_eq!(f.group(page), [page]);
+        assert_eq!(f.columns(), 2);
+
+        let next = f.open_in(Some(250.0), Diff, ResourceOrigin::Pane(agent));
+        assert_eq!(f.group(next), [page, next]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn unknown_width_uses_the_same_neighbor_as_a_known_narrow_window() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let right = f.split(left, SplitDirection::Horizontal, Terminal);
+        let page = f.open_in(None, Editor, ResourceOrigin::Pane(left));
+        assert_eq!(f.group(page), [right, page]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn a_pages_only_group_is_reused_without_measuring_the_width() {
+        let (mut f, agent) = Fixture::with(Terminal);
+        let first = f.split(agent, SplitDirection::Horizontal, Browser);
+        let page = f.instance(Editor);
+        let kinds = &f.kinds;
+        assert!(place_resource(
+            &mut f.layout,
+            page,
+            Editor,
+            ResourceOrigin::Pane(agent),
+            |_| panic!("a pages-only group needs no width check"),
+            |id| kinds.get(&id).copied(),
+        ));
+        assert_eq!(f.group(page), [first, page]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn the_opener_alone_in_its_row_splits_inside_that_row() {
+        let (mut f, top) = Fixture::with(Terminal);
+        let bottom = f.split(top, SplitDirection::Vertical, Terminal);
+        let top_right = f.split(top, SplitDirection::Horizontal, Terminal);
+
+        let first = f.open_in(Some(230.0), Browser, ResourceOrigin::Pane(bottom));
+        let next = f.open_in(Some(230.0), Editor, ResourceOrigin::Pane(bottom));
+        let PaneNode::Split { children, .. } = f.root() else {
+            panic!("expected two rows");
+        };
+        assert_eq!(children[0].collect_instances(), [top, top_right]);
+        assert_eq!(children[1].collect_instances(), [bottom, first, next]);
+        assert_eq!(f.group(next), [first, next]);
+        assert_eq!(leaf_rects(f.root()).len(), 4);
+    }
+
+    #[test]
+    fn a_narrow_link_never_tabs_over_its_opener_inside_a_mixed_group() {
+        let (mut f, left) = Fixture::with(Terminal);
+        let agent = f.split(left, SplitDirection::Horizontal, Terminal);
+        let old_page = f.tab(agent, Browser);
+        assert!(set_active_tab(&mut f.layout, agent));
+
+        let page = f.open_in(Some(230.0), Browser, ResourceOrigin::Pane(agent));
+        assert_eq!(f.group(agent), [agent, old_page]);
+        assert_eq!(f.group(page), [left, page]);
+        assert_eq!(f.columns(), 2);
+    }
+
+    #[test]
+    fn narrow_panel_and_missing_opener_use_masters_same_kind_match() {
+        let missing = Uuid::new_v4();
+        for is_panel in [true, false] {
+            let (mut f, left) = Fixture::with(Terminal);
+            let left_editor = f.tab(left, Editor);
+            let divider = f.split(left, SplitDirection::Horizontal, Terminal);
+            let right = f.split(divider, SplitDirection::Horizontal, Terminal);
+            let right_editor = f.tab(right, Editor);
+            let edge = f.split(right, SplitDirection::Horizontal, Terminal);
+            f.tab(edge, Browser);
+
+            let (origin, agent, editor) = if is_panel {
+                (
+                    ResourceOrigin::Chrome { near: Some(right) },
+                    right,
+                    right_editor,
+                )
+            } else {
+                (ResourceOrigin::Pane(missing), left, left_editor)
+            };
+            let file = f.open_in(Some(230.0), Editor, origin);
+            assert_eq!(f.group(file), [agent, editor, file]);
+            assert_eq!(f.columns(), 4);
+        }
+    }
+
+    #[test]
+    fn preview_prefers_a_pages_only_side_neighbor_even_with_a_mixed_right_neighbor() {
+        let (mut f, left) = Fixture::with(Browser);
+        let editor = f.split(left, SplitDirection::Horizontal, Editor);
+        let session = f.split(editor, SplitDirection::Horizontal, Terminal);
+        f.tab(session, Browser);
+        let distant_page = f.split(session, SplitDirection::Horizontal, Browser);
+
+        let first = f.open_in(Some(230.0), Browser, ResourceOrigin::Preview(editor));
+        let next_editor = f.tab(editor, Editor);
+        let next = f.open_in(Some(230.0), Browser, ResourceOrigin::Preview(next_editor));
+        assert_eq!(f.group(next), [left, first, next]);
+        assert_eq!(f.group(distant_page), [distant_page]);
+        assert_eq!(f.group(editor), [editor, next_editor]);
+        assert_eq!(f.columns(), 4);
+    }
+
+    #[test]
+    fn a_preview_without_a_pages_only_side_neighbor_uses_another_pages_group() {
+        let (mut f, page) = Fixture::with(Browser);
+        let session = f.split(page, SplitDirection::Horizontal, Terminal);
+        let editor = f.split(session, SplitDirection::Horizontal, Editor);
+        let preview = f.open_in(Some(230.0), Browser, ResourceOrigin::Preview(editor));
+        assert_eq!(f.group(preview), [page, preview]);
+        assert_eq!(f.group(editor), [editor]);
+        assert_eq!(f.columns(), 3);
+    }
+
+    #[test]
+    fn reopening_a_preview_moves_only_that_tab_out_of_its_source_group() {
+        for has_neighbor in [true, false] {
+            let (mut f, source) = Fixture::with(Editor);
+            let other = f.tab(source, Editor);
+            let preview = f.tab(source, Browser);
+            let neighbor =
+                has_neighbor.then(|| f.split(source, SplitDirection::Horizontal, Browser));
+
+            let kinds = &f.kinds;
+            assert!(place_resource(
+                &mut f.layout,
+                preview,
+                Browser,
+                ResourceOrigin::Preview(source),
+                |_| false,
+                |id| kinds.get(&id).copied(),
+            ));
+
+            assert_eq!(f.group(source), [source, other]);
+            let expected: Vec<_> = neighbor.into_iter().chain([preview]).collect();
+            assert_eq!(f.group(preview), expected);
+            assert_eq!(f.columns(), 2);
+            let leaves = leaf_rects(f.root());
+            assert_eq!(leaves[0].1.active_instance(), source);
+            assert_eq!(leaves[1].1.active_instance(), preview);
+        }
+    }
+
+    #[test]
+    fn repeated_previews_without_another_pages_group_use_masters_neighbor_below_the_floor() {
+        for cols in [Some(230.0), None] {
+            let (mut f, agent) = Fixture::with(Terminal);
+            let editor = f.split(agent, SplitDirection::Horizontal, Editor);
+            let first = f.open_in(cols, Browser, ResourceOrigin::Preview(editor));
+            assert_eq!(f.group(first), [agent, first]);
+
+            let next_editor = f.tab(editor, Editor);
+            let next = f.open_in(cols, Browser, ResourceOrigin::Preview(next_editor));
+            assert_eq!(f.group(next), [agent, first, next]);
+            assert_eq!(f.group(editor), [editor, next_editor]);
+            assert_eq!(f.columns(), 2);
+        }
+    }
+
+    #[test]
+    fn a_preview_with_room_splits_the_sources_pane_then_reuses_the_preview_group() {
+        let (mut f, agent) = Fixture::with(Terminal);
+        let editor = f.split(agent, SplitDirection::Horizontal, Editor);
+        let bottom = f.split(editor, SplitDirection::Vertical, Terminal);
+        let session = f.tab(editor, Terminal);
+        let first = f.open_in(Some(320.0), Browser, ResourceOrigin::Preview(editor));
+        let next_editor = f.tab(editor, Editor);
+        let next = f.open_in(Some(320.0), Browser, ResourceOrigin::Preview(next_editor));
+
+        assert_eq!(f.group(next), [first, next]);
+        assert_eq!(f.group(editor), [editor, session, next_editor]);
+        assert_eq!(
+            f.root().collect_instances(),
+            [agent, editor, session, next_editor, first, next, bottom]
+        );
+        assert_eq!(f.columns(), 2);
+        let leaves = leaf_rects(f.root());
+        assert!(
+            leaves
+                .iter()
+                .any(|(_, leaf)| leaf.active_instance() == next_editor)
+        );
     }
 }
