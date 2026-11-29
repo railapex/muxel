@@ -3068,6 +3068,139 @@ mod tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod changes_tests {
+    use super::{Instance, OpenFocus, PaneNode, Project, ResourceOrigin, RunWorktree, Workflow};
+    use crate::app::hotbar::MainView;
+    use crate::app::popout_lifecycle_tests::{MainWindow, with_rooted_app_at_size};
+    use gpui::{Focusable, px, size};
+    use muxel_core::{SplitDirection, Worktree, split};
+    use uuid::Uuid;
+
+    #[test]
+    fn workflow_view_changes_shows_and_focuses_the_diff_with_the_other_pages() {
+        assert_workflow_diff_placement(true);
+    }
+
+    #[test]
+    fn workflow_view_changes_opens_a_right_column_in_a_wide_window() {
+        assert_workflow_diff_placement(false);
+    }
+
+    fn assert_workflow_diff_placement(has_pages: bool) {
+        with_rooted_app_at_size(Some(size(px(1602.0), px(700.0))), |cx, main| {
+            let (pid, run, author, bottom, editor) = main.update_app(cx, |app, window, cx| {
+                let root = muxel_store::data_dir().unwrap();
+                let pid = app.workspace.add_project(Project::new("Workflow", &root));
+                app.workspace.active_project = Some(pid);
+                app.main_window = Some(main.handle());
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+                app.sidebar_collapsed = true;
+                app.settings.font_size = 10.0;
+                app.settings.zoom = 1.0;
+
+                let worktree = Worktree {
+                    id: Uuid::new_v4(),
+                    project_id: pid,
+                    name: "run".into(),
+                    path: root.join("run"),
+                    branch: "workflow/run".into(),
+                    color: 0,
+                    detached: false,
+                    base: None,
+                };
+                let run = RunWorktree {
+                    id: worktree.id,
+                    path: worktree.path.clone(),
+                    branch: worktree.branch.clone(),
+                };
+                app.workspace.add_worktree(worktree);
+
+                let mut author = Instance::shell(pid);
+                author.worktree_id = Some(run.id);
+                let author_id = author.id;
+                app.workspace.add_instance(author);
+                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(author_id));
+                let other = Instance::shell(pid);
+                let bottom = other.id;
+                app.workspace.add_instance(other);
+                assert!(split(
+                    &mut app.workspace.project_mut(pid).unwrap().layout,
+                    author_id,
+                    SplitDirection::Vertical,
+                    bottom
+                ));
+                let editor = has_pages.then(|| {
+                    app.open_editor_at(
+                        pid,
+                        None,
+                        ResourceOrigin::Chrome {
+                            near: Some(author_id),
+                        },
+                        OpenFocus::Focus,
+                        window,
+                        cx,
+                    )
+                    .expect("an editor in its own group")
+                });
+                cx.notify();
+                (pid, run, author_id, bottom, editor)
+            });
+            cx.run_until_parked();
+
+            main.update_app(cx, |app, window, cx| {
+                assert!(
+                    app.pane_grids
+                        .borrow()
+                        .layout(pid, main.handle().window_id())
+                        .is_some(),
+                    "the pane area must have drawn before Workflows covers it"
+                );
+                app.set_main_view(MainView::Workflows, window, cx);
+            });
+            cx.run_until_parked();
+
+            main.update_app(cx, |app, window, cx| {
+                assert_eq!(app.main_view, MainView::Workflows);
+                let workflow = Workflow::new("Nightly", pid);
+                let target = app
+                    .changes_target(&workflow, Some(&run), true)
+                    .expect("the workflow's worktree");
+                app.open_changes(target, window, cx);
+
+                assert_eq!(app.main_view, MainView::Panes);
+                let diff_id = app.active_instance.expect("the active diff");
+                let diff = app.editors[&diff_id].read(cx);
+                assert_eq!(diff.diff_dir(), Some(run.path.as_path()));
+                assert_eq!(window.focused(cx), Some(diff.focus_handle(cx)));
+                let project = app.workspace.project(pid).unwrap();
+                let layout = project.layout.as_ref().unwrap();
+                assert_eq!(layout.tab_group(author), Some([author].as_slice()));
+                if let Some(editor) = editor {
+                    assert_eq!(
+                        layout.tab_group(editor),
+                        Some([editor, diff_id].as_slice()),
+                        "the workflow diff should join the existing pages group"
+                    );
+                } else {
+                    let PaneNode::Split {
+                        direction: SplitDirection::Horizontal,
+                        children,
+                        ..
+                    } = layout
+                    else {
+                        panic!("the workflow diff should occupy a full-height right column");
+                    };
+                    assert_eq!(children.len(), 2);
+                    assert_eq!(children[0].collect_instances(), [author, bottom]);
+                    assert_eq!(children[1], PaneNode::leaf(diff_id));
+                }
+            });
+        });
+    }
+}
+
 /// The card, drawn on its own in a window of its own: a card is as big as it is
 /// whatever its outline says. They skip macOS, where `Root` needs the native
 /// window a test window lacks.
