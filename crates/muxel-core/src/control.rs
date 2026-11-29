@@ -350,8 +350,8 @@ fn known_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorCod
 /// script can act on; `error` says the same for people and may be reworded. Other
 /// failures (a bad command line, no agent by that name) carry only `error`.
 ///
-/// These refusals type nothing, except `input_changed` (its prompt was pasted,
-/// but Enter was withheld) and `keys_partly_pressed` (some keys went in). A lost
+/// These refusals type nothing, except `input_changed` (input was interrupted
+/// and may have reached the pane) and `keys_partly_pressed` (some keys went in). A lost
 /// reply after sending has an uncertain outcome;
 /// inspect the agent before retrying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -384,6 +384,8 @@ pub enum ErrorCode {
     /// with no deadline. A countdown whose wall-clock deadline elapsed (for
     /// example across suspend) omits that expired deadline too.
     Closing,
+    /// Muxel is quitting or restarting. Nothing was typed by this operation.
+    Departing,
     /// The pane isn't running this session, or its program failed to start.
     NotRunning,
     /// The agent's program has exited, or the addressed UUID is no longer in
@@ -394,7 +396,8 @@ pub enum ErrorCode {
     ClaimedElsewhere,
     /// The pane's terminal was replaced since the caller inspected it.
     LaunchMismatch,
-    /// The prompt was pasted but its delayed Enter was withheld.
+    /// The input changed before a send finished, or shutdown interrupted it.
+    /// `pasted: true` means some text or keys may already have reached the pane.
     InputChanged,
     /// The provider cannot insert these characters literally. Nothing was typed.
     UnsupportedInput,
@@ -1469,6 +1472,8 @@ usage: muxel ctl <command> [args]
 AGENT is an id from `panes` (also pane<ID>), a name, project/name, or `focused`.
 Never re-send text after an uncertain receipt. Follow the read-only `next` command to inspect the current pane; a pending_in_composer receipt does not authorize a later Enter.
 send, answer and keys refuse the caller's own pane unless --force is explicit.
+A `departing` refusal means muxel is quitting or restarting and nothing was typed.
+If shutdown interrupts a paste or key sequence, inspect the pane before retrying an `input_changed` reply with `pasted: true`.
 Everything after `--` is taken literally (for text that starts with -).
 Input to a pane kept in tmux goes to its tmux pane through tmux, never through the tmux client; agent panes need no shell grant.
 For `new` without --prompt, presets/defaults keep toolbar injection, resume and hooks; raw argv bypasses them.
@@ -2230,8 +2235,11 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
   `send` to the agent hasn't pressed Enter yet.
 - `closing` - input is refused while a pane is held for close. Reads (`status`, `show`, `screen`, `wait`) still work by id/name. `undo_until` is the countdown deadline (unix ms); once that clock deadline expires it is omitted and `reason` is `counting_down`, `checking`, `awaiting_decision` or `restoring`. Use Keep or Undo in muxel, or wait for restoration, before sending input. If the pane closes while `wait` polls or collects its result, it returns `exited` with an explanation instead of waiting indefinitely.
 - `launch_mismatch` - the terminal was replaced since the supplied `launch_id`.
-- `input_changed` - the prompt was pasted but Enter was withheld. Inspect
-  `screen` before retrying; the input is still there.
+- `departing` - muxel is quitting or restarting. Nothing was typed.
+- `input_changed` - input changed before the operation finished, or shutdown
+  interrupted typing. With `pasted: true`, the text or keys may already be in
+  the pane. Inspect `screen` before retrying. Interrupted key sequences name
+  how many presses were confirmed.
 - `unsupported_input` - the native provider cannot insert the supplied control
   characters or its multiline protocol could not be verified. Nothing was typed.
 - `tmux_pane_unresolved` - the agent's tmux pane, which takes its input, is
@@ -2593,6 +2601,7 @@ mod tests {
             (ErrorCode::Blocked, "blocked"),
             (ErrorCode::Starting, "starting"),
             (ErrorCode::Closing, "closing"),
+            (ErrorCode::Departing, "departing"),
             (ErrorCode::NotRunning, "not_running"),
             (ErrorCode::Exited, "exited"),
             (ErrorCode::ClaimedElsewhere, "claimed_elsewhere"),
@@ -2765,6 +2774,7 @@ mod tests {
             ErrorCode::Blocked,
             ErrorCode::Starting,
             ErrorCode::Closing,
+            ErrorCode::Departing,
             ErrorCode::NotRunning,
             ErrorCode::Exited,
             ErrorCode::ClaimedElsewhere,
