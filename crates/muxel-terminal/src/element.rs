@@ -2243,27 +2243,26 @@ mod tests {
         utf16_offset_to_byte_index, utf16_slice,
     };
     use crate::colors::TerminalPalette;
-    use crate::session::{CommandSpec, PaintMetrics, TerminalSession};
+    use crate::session::{CommandSpec, PaintMetrics, PtyReceiver, TerminalSession};
     use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
     use gpui::{Bounds, EntityId, InputHandler, TestAppContext, point, px, size};
     use std::sync::Arc;
     use uuid::Uuid;
 
-    fn spawn_fixture() -> Arc<TerminalSession> {
-        // The child's own output is never parsed, so the screen holds only
-        // bytes fed via `process_output`.
+    fn spawn_fixture() -> (Arc<TerminalSession>, PtyReceiver) {
+        // Keep the pane's output receiver alive so the PTY accepts input.
+        // Only bytes fed via `process_output` are parsed into the screen.
         #[cfg(windows)]
         let spec = CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()]);
         #[cfg(unix)]
         let spec = CommandSpec::program("/bin/cat", vec![]);
-        let (session, _output) = TerminalSession::spawn(spec, 40, 4).expect("spawn fixture");
-        session
+        TerminalSession::spawn(spec, 40, 4).expect("spawn fixture")
     }
 
     /// The text runs the first row paints, as (column, text), once a screen
     /// has parsed `bytes`.
     fn first_row_runs(bytes: &[u8]) -> Vec<(i32, String)> {
-        let session = spawn_fixture();
+        let (session, _output) = spawn_fixture();
         session.process_output(bytes);
         let metrics = PaintMetrics {
             cell_w: 8.0,
@@ -2306,7 +2305,7 @@ mod tests {
 
     #[test]
     fn wide_chars_and_zerowidth_combiners_stay_aligned() {
-        let session = spawn_fixture();
+        let (session, _output) = spawn_fixture();
         // Narrow text, CJK wide chars, narrow text, and a combining acute accent.
         session.process_output("a你好be\u{0301}".as_bytes());
         let metrics = PaintMetrics {
@@ -2379,7 +2378,7 @@ mod tests {
 
     #[test]
     fn decscusr_and_default_cursor_shape_interact_without_spurious_titles() {
-        let session = spawn_fixture();
+        let (session, _output) = spawn_fixture();
         let initial_title_gen = session.title_generation();
         assert_eq!(session.cursor_style().shape, TermCursorShape::Block);
 
@@ -2444,7 +2443,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         let lifetime = std::rc::Rc::new(());
-        let session = spawn_fixture();
+        let (session, _output) = spawn_fixture();
         let mut handler = TerminalInputHandler {
             instance_id: Uuid::new_v4(),
             session: session.clone(),
