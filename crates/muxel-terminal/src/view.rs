@@ -3401,6 +3401,11 @@ struct DrainTransport {
 }
 
 impl TerminalLaunch {
+    /// Discard the startup prompt of a late launch while keeping its new route usable.
+    pub fn suppress_startup(&self) {
+        self.session.suppress_startup();
+    }
+
     /// Suppress startup typing when installing this launch during departure.
     pub fn interrupt_pending_input(&self) {
         self.session.interrupt_pending_input();
