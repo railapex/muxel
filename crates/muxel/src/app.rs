@@ -129,6 +129,7 @@ use claude_launch::TerminalPreparation;
 mod tmux_install_modal;
 mod upkeep;
 mod watching;
+mod work_facts;
 
 use popout_lifecycle::loop_heartbeat;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};

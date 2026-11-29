@@ -148,21 +148,22 @@ feature is added or changed, update the matching entry here in the same change**
   that pane's stale finished or needs-input card.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process;
-  a popped-out terminal returns to the main window. Busy or uncertain terminals
-  ask first; confirmed busy closes still get Undo. Quiet closes recheck launch,
-  binding, input, completion, shell marks and children before expiry; changed work gets Close / Keep.
-  On Linux and macOS, a shell prompt counts as idle only when the shell owns
-  the foreground group, still runs its launched executable (or another
-  interactive shell it exec'd, like `exec zsh` in a `.bashrc`) and has no child
-  process in its own session. Background jobs and `exec` into any other
-  executable ask before closing, even with OSC 133 marks; incomplete process
-  information asks too. A child running on a terminal of its own, such as the
-  zpty worker zsh-async prompts keep, doesn't count. tmux and SSH panes also
-  need their local client childless, so an SSH ProxyJump asks. On the BSDs a
-  shell close always asks.
-  An OSC 7501 report counts as quiet only while idle or finished; an `error`
-  report asks, and any turn a report finishes during the countdown is changed
-  work. Batch closes offer Close all, Close only the idle ones, or Cancel; a
+  a popped-out terminal returns to the main window. With confirmation enabled,
+  Close asks about a running turn or command, a waiting question, a launch in
+  progress, an outstanding ctl reply, or a tmux session another client may use.
+  Confirmed closes still get Undo. When muxel can't establish that a pane is
+  idle, Close starts the countdown and shows the reason on the chip. A shell
+  with a typed but unsent line gets Undo. **Close only the idle ones** leaves
+  that line and other uncertain panes open. At expiry, Close rechecks the
+  launch, binding, input, completion, prompt and processes. Changed work gets
+  Close / Keep.
+  On Linux and macOS, foreground ownership and an empty process tree can
+  identify the direct default shell at its prompt. Background jobs and an
+  `exec` into a program that isn't a shell ask before closing. A child on a
+  terminal of its own, such as a zpty prompt worker, doesn't count. A child
+  of an SSH client, such as ProxyJump, does. An OSC 7501 idle or finished
+  report counts as quiet. An `error` report counts down with its reason.
+  Batch closes offer Close all, Close only the idle ones, or Cancel. A
   file answer needs the close to take every pane of its worktree, so leaving
   one open, or one exiting or closed by a peer before the close is accepted,
   drops the answer and that worktree asks again later.
@@ -172,9 +173,9 @@ feature is added or changed, update the matching entry here in the same change**
   still work. `undo_until` is present only during the countdown; checks,
   Close / Keep and restoration report their state without an expired deadline.
   If the pane disappears while `wait` polls or collects its result, `wait`
-  returns `exited` with an explanation. A shell counts down only with prompt
-  evidence, so local tmux shells on Unix, which can't pass OSC 133 through,
-  always ask. On Windows, muxel adds invisible prompt and command-start marks
+  returns `exited` with an explanation. On Linux and macOS, a local tmux shell
+  with a single client and no prompt marks gets Undo with an unmarked-prompt
+  reason. On Windows, muxel adds invisible prompt and command-start marks
   to the interactive PowerShell it launches. PowerShell loads your profile
   before installing the helper. The helper uses plain `-Command` text so it is
   readable in a process listing. PowerShell omits its startup banner for this
@@ -184,9 +185,9 @@ feature is added or changed, update the matching entry here in the same change**
   Close checks child processes again at expiry. Work that starts inside
   PowerShell after the last prompt can escape that check.
   The helper leaves the prompt and line reader alone in constrained language
-  mode. A theme that replaces the prompt later also stops supplying the marks,
-  so Close asks. The wrapper skips cmd, scripted PowerShell and exact-argument
-  launches.
+  mode. A theme that replaces the prompt later can also stop supplying the marks.
+  The wrapper skips cmd, scripted PowerShell and exact-argument launches.
+  An unmarked shell whose work is uncertain gets Undo.
   A tmux pane that only looks dead here (never connected, a
   failed restart, a detached client) asks too, since closing it kills a
   session that may still run its agent; its client exiting mid-countdown also

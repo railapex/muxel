@@ -1,8 +1,8 @@
 //! Real shell close decisions, with the test owning every command's lifetime.
 
 use super::{CommandSpec, PtyChunk, PtyReceiver, ShellCloseCheck, TerminalSession};
-use muxel_core::control::AgentState;
-use muxel_core::recoverable_close::{CloseDecision, CloseFacts, decide, shell_close_evidence};
+use muxel_core::pane_work::{PaneFacts, close_reading};
+use muxel_core::recoverable_close::{CloseDecision, CloseEvidence, CloseFacts, decide};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -86,24 +86,28 @@ impl Shell {
         })
     }
 
+    fn close_facts(&self, prompt_by_foreground: bool) -> CloseFacts {
+        let shell = self
+            .session
+            .shell_close_facts(&ShellCloseCheck::default(), prompt_by_foreground);
+        let (status, evidence, attributable) = close_reading(&PaneFacts::Shell(shell));
+        CloseFacts {
+            status,
+            evidence,
+            attributable,
+            awaiting_reply: false,
+            another_tmux_client: false,
+            session_may_outlive: false,
+            launch_id: None,
+            binding_rev: 0,
+            input_rev: 0,
+            completion_rev: 0,
+            shell_marks: shell.reading.marks,
+        }
+    }
+
     fn close_decision(&self) -> CloseDecision {
-        let (foreground, shell) = self.session.shell_close_probe(&ShellCloseCheck::default());
-        decide(
-            CloseFacts {
-                status: AgentState::Idle,
-                evidence: shell_close_evidence(None, false, foreground, shell.idle),
-                attributable: true,
-                awaiting_reply: false,
-                another_tmux_client: false,
-                session_may_outlive: false,
-                launch_id: None,
-                binding_rev: 0,
-                input_rev: 0,
-                completion_rev: 0,
-                shell_marks: shell.marks,
-            },
-            true,
-        )
+        decide(self.close_facts(true), true)
     }
 
     fn start_job(&mut self, foreground: bool) {
@@ -195,7 +199,10 @@ impl Shell {
             Some(pid as libc::pid_t),
             "exec keeps the shell's foreground group"
         );
-        assert!(crate::process_tree_unix::shell_has_no_session_children(pid));
+        assert_eq!(
+            crate::process_tree_unix::shell_has_session_children(pid),
+            Some(false)
+        );
     }
 }
 
@@ -256,7 +263,28 @@ fn an_idle_prompt_is_idle() {
             shell.close_decision(),
             CloseDecision::Hold { forced: false }
         );
+        assert_eq!(shell.close_facts(true).evidence, CloseEvidence::ShellPrompt);
+        assert_eq!(
+            shell.close_facts(false).evidence,
+            if marked {
+                CloseEvidence::ShellPrompt
+            } else {
+                CloseEvidence::UnmarkedPrompt
+            }
+        );
     }
+}
+
+#[test]
+fn an_input_echo_becomes_a_draft_only_after_the_screen_catches_up() {
+    let shell = Shell::start(true);
+    shell.session.write_input(b"echo unsent");
+    assert_eq!(
+        shell.close_facts(true).evidence,
+        CloseEvidence::UncheckedLine
+    );
+    shell.read_until("echo unsent");
+    assert_eq!(shell.close_facts(true).evidence, CloseEvidence::UnsentLine);
 }
 
 #[test]
