@@ -20,6 +20,14 @@ impl MuxelApp {
     }
 
     pub(super) fn quit_pending_input_rows(&self, cx: &App) -> Vec<String> {
+        self.pending_input_rows(cx, true)
+    }
+
+    pub(super) fn pending_restart_cancel_rows(&self, cx: &App) -> Vec<String> {
+        self.pending_input_rows(cx, false)
+    }
+
+    fn pending_input_rows(&self, cx: &App, include_tmux: bool) -> Vec<String> {
         let mut rows: Vec<_> = self
             .pending_inputs
             .pending()
@@ -40,17 +48,21 @@ impl MuxelApp {
             if session.pending_startup_input() {
                 terminal_rows.push(self.pending_input_row(&t("Startup prompt"), Some(iid)));
             }
-            for _ in 0..session.untracked_tmux_input_count() {
-                terminal_rows.push(self.pending_input_row(&t("Queued tmux input"), Some(iid)));
+            if include_tmux {
+                for _ in 0..session.untracked_tmux_input_count() {
+                    terminal_rows.push(self.pending_input_row(&t("Queued tmux input"), Some(iid)));
+                }
             }
         }
         for (&iid, ticket) in &self.terminal_launching {
-            if ticket.pending_startup.unwrap_or_else(|| {
-                ticket
-                    .startup
-                    .as_ref()
-                    .is_some_and(|owner| owner.is_pending())
-            }) {
+            if !ticket.suppress_startup
+                && ticket.pending_startup.unwrap_or_else(|| {
+                    ticket
+                        .startup
+                        .as_ref()
+                        .is_some_and(|owner| owner.is_pending())
+                })
+            {
                 terminal_rows.push(self.pending_input_row(&t("Startup prompt"), Some(iid)));
             }
         }
@@ -71,10 +83,16 @@ impl MuxelApp {
         }
     }
 
-    pub(super) fn interrupt_pending_input(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn interrupt_pending_input(&mut self, cx: &mut Context<Self>) -> Vec<String> {
         self.pending_inputs.depart();
-        for (_, session) in self.live_sessions(cx) {
-            session.interrupt_pending_input();
+        for ticket in self.terminal_launching.values_mut() {
+            ticket.suppress_startup = true;
+        }
+        let mut cancelled_tmux = Vec::new();
+        for (pane, session) in self.live_sessions(cx) {
+            for _ in 0..session.interrupt_pending_input() {
+                cancelled_tmux.push(self.pending_input_row(&t("Queued tmux input"), Some(pane)));
+            }
         }
         if let Some((recording, _pending)) = self.stt_recording.take() {
             cx.background_executor()
@@ -85,5 +103,6 @@ impl MuxelApp {
         }
         self.stt_state = super::SttState::Idle;
         self.stt_hold = false;
+        cancelled_tmux
     }
 }
