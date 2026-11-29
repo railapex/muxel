@@ -135,6 +135,7 @@ use claude_launch::TerminalPreparation;
 mod tmux_install_modal;
 mod upkeep;
 mod watching;
+mod work_facts;
 mod workflows_ctl;
 mod workflows_host;
 #[cfg(test)]
