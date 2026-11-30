@@ -17967,31 +17967,60 @@ impl MuxelApp {
         let Some(idx) = n.checked_sub(1).filter(|i| *i < self.presets.len()) else {
             return;
         };
-        let placement = self.new_agent_placement();
-        self.place_with_preset(self.active_instance, placement, idx, window, cx);
+        self.new_agent_from(idx, window, cx);
     }
 
     /// The toolbar's agent button: the current preset, where the setting puts
     /// new agents.
     fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let placement = self.new_agent_placement();
-        self.place_with_preset(
-            self.active_instance,
-            placement,
-            self.current_preset,
-            window,
-            cx,
-        );
+        self.new_agent_from(self.current_preset, window, cx);
     }
 
-    /// Settings → General → "New agents open": a tab in the focused pane, or a
-    /// pane of their own to its right. An empty project gets its first pane
-    /// either way.
-    fn new_agent_placement(&self) -> PlacementMode {
-        if self.settings.new_agents_open_as_panes() {
+    fn new_agent_from(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let setting = self.settings.new_agent_placement();
+        let follow_maximize = matches!(
+            setting,
+            muxel_core::NEW_AGENT_PANE | muxel_core::NEW_AGENT_LEFT
+        );
+        let leftmost = if setting == muxel_core::NEW_AGENT_LEFT
+            && self
+                .presets
+                .get(idx)
+                .is_none_or(|p| p.kind != muxel_core::PresetKind::Browser)
+        {
+            self.leftmost_session_group(window)
+        } else {
+            None
+        };
+        let target = leftmost
+            .as_ref()
+            .map(|(iid, _)| *iid)
+            .or(self.active_instance);
+        let placement = if setting == muxel_core::NEW_AGENT_PANE {
             PlacementMode::Split(SplitDirection::Horizontal)
         } else {
             PlacementMode::Tab
+        };
+        let Some(new) = self.place_with_preset(target, placement, idx, window, cx) else {
+            return;
+        };
+        let pid = self.window_pid(window);
+        if let Some((_, group)) = leftmost
+            && let Some(scroll) = pid.and_then(|pid| self.panes_scroll.get(&pid))
+        {
+            let offset = scroll.offset();
+            let left = px(group.start);
+            if left + offset.x < px(0.0) || px(group.end) + offset.x > scroll.bounds().size.width {
+                scroll.set_offset(point(-left.min(scroll.max_offset().x), offset.y));
+            }
+        }
+        if follow_maximize
+            && let Some(max) = self.maximized
+            && pid
+                .and_then(|pid| self.workspace.project(pid)?.layout.as_ref())
+                .is_some_and(|layout| layout.leaf_containing(max).is_some())
+        {
+            self.maximized = Some(new);
         }
     }
 
@@ -18004,9 +18033,32 @@ impl MuxelApp {
         instance
     }
 
+    fn leftmost_session_group(&self, window: &Window) -> Option<(Uuid, std::ops::Range<f32>)> {
+        let pid = self.window_pid(window)?;
+        let layout = self.workspace.project(pid)?.layout.as_ref()?;
+        let sessions: HashSet<_> = self
+            .workspace
+            .instances
+            .iter()
+            .filter(|i| i.project_id == pid && i.kind == InstanceKind::Terminal)
+            .map(|i| i.id)
+            .collect();
+        // While maximized, choose from the full layout at its last pane-area
+        // width. Before its first measurement the layout uses its minimum width.
+        let width = self
+            .panes_scroll
+            .get(&pid)
+            .map_or(0.0, |scroll| f32::from(scroll.bounds().size.width));
+        let (leaf, bounds) =
+            muxel_core::leftmost_group_with(layout, width, f32::from(MIN_PANE_WIDTH), |iid| {
+                sessions.contains(iid)
+            })?;
+        Some((leaf.displayed_instance(self.active_instance)?, bounds))
+    }
+
     /// Spawn an agent from `preset_idx` and place it (split or tab) at `target`,
     /// in the project `window` shows. The shared body behind every split /
-    /// new-tab path.
+    /// new-tab path. Returns the new terminal's ID when placement succeeds.
     fn place_with_preset(
         &mut self,
         target: Option<Uuid>,
@@ -18014,16 +18066,13 @@ impl MuxelApp {
         preset_idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
         // A toolbar click or shortcut acts on the window it came from. The
         // focused pane may be in another window; then the new pane goes to
         // this window's project, at its last-focused pane.
-        let Some(project) = self
+        let project = self
             .window_pid(window)
-            .and_then(|pid| self.workspace.project(pid))
-        else {
-            return;
-        };
+            .and_then(|pid| self.workspace.project(pid))?;
         let pid = project.id;
         let target = target
             .filter(|iid| {
@@ -18041,10 +18090,12 @@ impl MuxelApp {
         // A Browser-kind preset opens a browser pane, not a terminal.
         if preset.kind == muxel_core::PresetKind::Browser {
             self.place_browser_url(pid, &preset.url, target, placement, window, cx);
-            return;
+            return None;
         }
         let instance = self.instance_from_preset(pid, &preset);
+        let iid = instance.id;
         self.place_and_spawn(pid, instance, placement, target, None, window, cx);
+        self.active_instance.filter(|active| *active == iid)
     }
 
     /// Open a browser pane at `url` (a Browser-kind preset's homepage) in `pid`.
@@ -28368,26 +28419,17 @@ impl MuxelApp {
         match node {
             PaneNode::Leaf(ld) => {
                 // A leaf should never carry zero tabs (pane.rs prunes an emptied
-                // leaf in the same mutation), but guard the `tabs[leaf_active]`
-                // index below defensively: render_pane runs every frame for every
-                // leaf, so a transient empty leaf would panic the whole UI.
-                if ld.tabs.is_empty() {
+                // leaf in the same mutation), but render_pane runs every frame.
+                let Some(iid) = ld.displayed_instance(self.active_instance) else {
                     return div().size_full().into_any_element();
-                }
+                };
                 // Each pane is a tab group. The focused pane shows its focused
                 // tab (== active_instance); other panes show their own saved
                 // active tab. Aliasing `iid`/`is_active` keeps the controls block
                 // (split / maximize / pop-out / close) acting on the shown tab.
                 let entity = cx.entity(); // for per-tab context menus
                 let tabs = ld.tabs.clone();
-                let leaf_active = ld.active.min(tabs.len().saturating_sub(1));
-                let pane_has_focus = self.active_instance.is_some_and(|a| tabs.contains(&a));
-                let iid = if pane_has_focus {
-                    self.active_instance.unwrap()
-                } else {
-                    tabs[leaf_active]
-                };
-                let is_active = pane_has_focus;
+                let is_active = self.active_instance == Some(iid);
                 // Frame attribution: the group's card (`Body`) encloses its
                 // strip and content regions, which are subtracted from it.
                 let group = ui_profile::frame_group(tabs.len());
@@ -29447,7 +29489,13 @@ impl MuxelApp {
                         inset: false,
                     }]);
                 }
-                let leaf = div().size_full().min_w_0().min_h_0().p(px(3.0)).child(card);
+                let leaf = div()
+                    .debug_selector(|| format!("pane group {}", tabs[0]))
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(3.0))
+                    .child(card);
                 drop(body_scope);
                 ui_profile::wrap_region(ui_profile::Region::Body(group), leaf)
             }
@@ -31809,8 +31857,7 @@ impl MuxelApp {
                 cx.listener(|this, _e: &MouseDownEvent, window, cx| this.deselect_pane(window, cx)),
             );
 
-        // Preset split-button: the body opens the current preset as a tab in
-        // the focused pane; the caret picks the active preset / sets the default.
+        // The body opens the current preset. The caret picks it or sets the default.
         let current = self.current_agent_preset();
         let current_name = current.name.clone();
         let current_icon = preset_icon_obj(&current);
@@ -31837,10 +31884,12 @@ impl MuxelApp {
                         .small()
                         .icon(current_icon)
                         .label(current_name.clone())
-                        .tooltip(if self.settings.new_agents_open_as_panes() {
-                            t("New pane with the current preset")
-                        } else {
-                            t("New tab with the current preset")
+                        .tooltip(match self.settings.new_agent_placement() {
+                            muxel_core::NEW_AGENT_PANE => t("New pane with the current preset"),
+                            muxel_core::NEW_AGENT_LEFT => {
+                                t("Open the current preset in the leftmost terminal group")
+                            }
+                            _ => t("New tab with the current preset"),
                         })
                         .on_click(cx.listener(|this, _ev, window, cx| this.new_agent(window, cx))),
                 )
