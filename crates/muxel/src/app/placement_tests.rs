@@ -4,14 +4,14 @@
 //! the pane holding it.
 
 use super::hotbar::MainView;
-use super::popout_lifecycle_tests::{with_app, with_app_drawing};
+use super::popout_lifecycle_tests::{MainWindow, with_app, with_app_drawing, with_app_in_root};
 use super::{
-    AgentPreset, Instance, MuxelApp, OpenFocus, PaneNode, PaneView, Project, ResourceOrigin,
-    SecondaryWindow, WorkspaceWindow,
+    AgentPreset, EditorView, Instance, MuxelApp, OpenFocus, PaletteCommand, PaneNode, PaneView,
+    Project, ResourceOrigin, SearchItem, SecondaryWindow, WorkspaceWindow,
 };
 use gpui::{
-    AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, TestAppContext, Window,
-    WindowHandle,
+    AnyWindowHandle, AppContext, Context, Entity, FocusHandle, Focusable, Modifiers,
+    TestAppContext, VisualTestContext, Window, WindowHandle,
 };
 use muxel_core::{SplitDirection, add_tab, split};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
@@ -19,12 +19,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod arrange_coverage;
+
+mod arrange_focus;
+
 /// An inert command for every pane a test starts: it waits on input until killed.
 const WAIT: [&str; 4] = ["/d", "/q", "/c", "more"];
 
 /// A project with an empty layout. The first one made is the main window's.
-fn project(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, name: &str) -> Uuid {
-    main.update(cx, |app, _, _| {
+fn project(cx: &mut TestAppContext, main: impl MainWindow, name: &str) -> Uuid {
+    main.update_app(cx, |app, _, _| {
         let root = muxel_store::data_dir()
             .unwrap()
             .join(Uuid::new_v4().to_string());
@@ -32,7 +36,7 @@ fn project(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, name: &str) ->
         let pid = app.workspace.add_project(Project::new(name, root));
         app.workspace.active_project.get_or_insert(pid);
         app.current_workspace.get_or_insert_with(Uuid::new_v4);
-        app.main_window = Some(main.into());
+        app.main_window = Some(main.handle());
         app.show_terms = false;
         app.show_workspace_selector = false;
         app.use_tmux = false;
@@ -45,7 +49,6 @@ fn project(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, name: &str) ->
         app.current_preset = 0;
         pid
     })
-    .unwrap()
 }
 
 /// A terminal pane in `pid` to the right of `beside` (or the layout's first),
@@ -92,13 +95,13 @@ fn editor_focus(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, iid: Uuid
 /// Open `path` in project `pid` from window `window`, as the file browser does.
 fn open_file(
     cx: &mut TestAppContext,
-    main: WindowHandle<MuxelApp>,
+    main: impl MainWindow,
     window: impl Into<AnyWindowHandle>,
     pid: Uuid,
     path: &Path,
     origin: ResourceOrigin,
 ) -> Uuid {
-    let app = main.entity(cx).unwrap();
+    let app = main.app(cx).unwrap();
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |app, cx| {
             let path = Some(path.to_path_buf());
@@ -115,6 +118,345 @@ fn text_file(app: &MuxelApp, pid: Uuid, name: &str) -> PathBuf {
     let path = app.workspace.project(pid).unwrap().root_path.join(name);
     std::fs::write(&path, "notes\n").unwrap();
     PathBuf::from(path.to_string_lossy().trim_start_matches(r"\\?\"))
+}
+
+fn arrange_from_palette(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
+    app.open_search_palette(window, cx);
+    choose_arrange(app, window, cx);
+}
+
+fn choose_arrange(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<MuxelApp>) {
+    app.search_selected = app
+        .search_results
+        .iter()
+        .position(|item| matches!(item, SearchItem::RunCommand(PaletteCommand::ArrangeProject)))
+        .expect("Arrange this project appears in the palette");
+    app.confirm_search(window, cx);
+}
+
+fn saved_arrange_layout(app: &MuxelApp, pid: Uuid) -> serde_json::Value {
+    // PaneNode equality compares visible content and omits pane IDs and split history.
+    serde_json::to_value(&app.workspace.project(pid).unwrap().layout).unwrap()
+}
+
+fn click_arrange_undo(cx: &mut TestAppContext, main: impl MainWindow) {
+    let mut visual = VisualTestContext::from_window(main.handle(), cx);
+    let undo = visual
+        .debug_bounds("undo-arrange")
+        .expect("title-bar Undo is drawn");
+    visual.simulate_click(undo.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[test]
+fn arrange_uses_drawn_reading_order_after_panes_narrow() {
+    with_app_in_root(|cx, main| {
+        cx.simulate_window_resize(main.handle(), gpui::size(gpui::px(2400.0), gpui::px(800.0)));
+        let pid = project(cx, main.clone(), "repo");
+        let (top, bottom) = main.update_app(cx, |app, window, cx| {
+            let top = pane(app, pid, None);
+            let bottom = pane(app, pid, Some(top));
+            let mut row = |session, sizes| {
+                let page = Instance::editor(pid, None);
+                let page_id = page.id;
+                app.workspace.add_instance(page);
+                PaneNode::Split {
+                    direction: SplitDirection::Horizontal,
+                    sizes,
+                    children: vec![PaneNode::leaf(page_id), PaneNode::leaf(session)],
+                }
+            };
+            app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::Split {
+                direction: SplitDirection::Vertical,
+                sizes: vec![350.0, 350.0],
+                children: vec![
+                    row(top, vec![600.0, 1800.0]),
+                    row(bottom, vec![360.0, 2040.0]),
+                ],
+            });
+            app.sidebar_collapsed = true;
+            window.refresh();
+            cx.notify();
+            (top, bottom)
+        });
+        let resize = |cx: &mut TestAppContext, width| {
+            cx.simulate_window_resize(main.handle(), gpui::size(gpui::px(width), gpui::px(800.0)));
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(main.handle(), cx);
+            let mut origin = |iid| {
+                visual
+                    .debug_bounds(format!("arrange-pane-{iid}").leak())
+                    .expect("session pane is drawn")
+                    .origin
+            };
+            (origin(top), origin(bottom))
+        };
+        let (top_wide, bottom_wide) = resize(cx, 2400.0);
+        assert!(bottom_wide.x < top_wide.x);
+        let (top_narrow, bottom_narrow) = resize(cx, 900.0);
+        assert_eq!(top_narrow.x, bottom_narrow.x, "drawn left edges align");
+        assert!(top_narrow.y < bottom_narrow.y);
+        main.update_app(cx, arrange_from_palette);
+        main.read_app(cx, |app, _| {
+            assert_eq!(group(app, pid, top), [top, bottom]);
+        });
+    });
+}
+
+#[test]
+fn arrange_from_palette_and_undo_restore_the_tree_and_its_focus() {
+    with_app_in_root(|cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let (first, second, first_path, second_path) = main.update_app(cx, |app, _, _| {
+            let first = pane(app, pid, None);
+            let second = pane(app, pid, Some(first));
+            (
+                first,
+                second,
+                text_file(app, pid, "first.txt"),
+                text_file(app, pid, "second.txt"),
+            )
+        });
+        let open_page = |cx: &mut TestAppContext, path: &Path| {
+            open_file(
+                cx,
+                main.clone(),
+                main.handle(),
+                pid,
+                path,
+                ResourceOrigin::Chrome { near: None },
+            )
+        };
+        let page = open_page(cx, &first_path);
+        let other_page = open_page(cx, &second_path);
+        let (before, keys) = main.update_app(cx, |app, window, cx| {
+            let mut tree = Some(PaneNode::leaf(first));
+            assert!(add_tab(&mut tree, first, page));
+            assert!(split(&mut tree, first, SplitDirection::Horizontal, second));
+            assert!(split(
+                &mut tree,
+                first,
+                SplitDirection::Vertical,
+                other_page
+            ));
+            let Some(PaneNode::Split { sizes, .. }) = &mut tree else {
+                panic!("expected a split");
+            };
+            *sizes = vec![0.65, 0.35];
+            app.workspace.project_mut(pid).unwrap().layout = tree;
+            app.focus_instance(page, window, cx);
+            app.toggle_maximize(page, cx);
+            (
+                saved_arrange_layout(app, pid),
+                app.editors[&page].read(cx).focus_handle(cx),
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(focused(cx, main.handle()), Some(keys.clone()));
+
+        main.update_app(cx, arrange_from_palette);
+        cx.run_until_parked();
+        assert_eq!(focused(cx, main.handle()), Some(keys.clone()));
+        main.update_app(cx, |app, window, cx| {
+            let project = app.workspace.project(pid).unwrap();
+            let Some(PaneNode::Split {
+                direction,
+                children,
+                ..
+            }) = &project.layout
+            else {
+                panic!("expected sessions and pages columns");
+            };
+            assert_eq!(*direction, SplitDirection::Horizontal);
+            assert_eq!(children.len(), 2);
+            assert_eq!(children[0].collect_instances(), [first, second]);
+            assert_eq!(children[1].collect_instances(), [page, other_page]);
+            assert_eq!(front_tab(app, pid, page), page);
+            assert_eq!(app.active_instance, Some(page));
+            assert_eq!(project.last_focused_instance, Some(page));
+            assert_eq!(app.maximized, Some(page));
+            app.focus_instance(other_page, window, cx);
+            assert_eq!(front_tab(app, pid, page), other_page);
+            assert_eq!(app.maximized, Some(other_page));
+        });
+        cx.run_until_parked();
+
+        click_arrange_undo(cx, main.clone());
+
+        assert_eq!(focused(cx, main.handle()), Some(keys));
+        main.read_app(cx, |app, _| {
+            assert_eq!(saved_arrange_layout(app, pid), before);
+            assert_eq!(front_tab(app, pid, first), page);
+            assert_eq!(app.active_instance, Some(page));
+            assert_eq!(
+                app.workspace.project(pid).unwrap().last_focused_instance,
+                Some(page)
+            );
+            assert_eq!(app.maximized, Some(page));
+            assert!(!app.arrange_notices.contains_key(&pid));
+        });
+    });
+}
+
+#[test]
+fn arrange_undo_returns_keys_to_a_rebuilt_editor() {
+    with_app_in_root(|cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        let (session, path) = main.update_app(cx, |app, _, _| {
+            (pane(app, pid, None), text_file(app, pid, "notes.txt"))
+        });
+        let page = open_file(
+            cx,
+            main.clone(),
+            main.handle(),
+            pid,
+            &path,
+            ResourceOrigin::Chrome { near: None },
+        );
+        let old_editor = main.update_app(cx, |app, window, cx| {
+            let mut tree = Some(PaneNode::leaf(session));
+            assert!(add_tab(&mut tree, session, page));
+            app.workspace.project_mut(pid).unwrap().layout = tree;
+            app.focus_instance(page, window, cx);
+            let editor = app.editors[&page].clone();
+            arrange_from_palette(app, window, cx);
+            editor
+        });
+        cx.run_until_parked();
+
+        let new_keys = main.update_app(cx, |app, window, cx| {
+            let config = app.editor_config();
+            let replacement = cx.new(|cx| EditorView::open(Some(path), config, window, cx));
+            let keys = replacement.read(cx).focus_handle(cx);
+            assert_ne!(keys, old_editor.read(cx).focus_handle(cx));
+            app.editors.insert(page, replacement);
+            app.focus_instance(session, window, cx);
+            assert!(!keys.is_focused(window));
+            keys
+        });
+        cx.run_until_parked();
+
+        click_arrange_undo(cx, main.clone());
+
+        assert_eq!(focused(cx, main.handle()), Some(new_keys));
+        main.read_app(cx, |app, _| assert_eq!(app.active_instance, Some(page)));
+    });
+}
+
+#[test]
+fn arrange_undo_expires_even_if_arrange_is_repeated_without_changes() {
+    with_app_in_root(|cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        main.update_app(cx, |app, window, cx| {
+            let first = pane(app, pid, None);
+            pane(app, pid, Some(first));
+            arrange_from_palette(app, window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(29));
+        cx.run_until_parked();
+        main.update_app(cx, |app, window, cx| {
+            assert!(app.arrange_notices[&pid].undo.is_some());
+            arrange_from_palette(app, window, cx);
+            assert!(app.arrange_notices[&pid].undo.is_some());
+            assert_eq!(app.arrange_notices[&pid].message, "Already arranged");
+        });
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        main.read_app(cx, |app, _| {
+            assert!(!app.arrange_notices.contains_key(&pid))
+        });
+    });
+}
+
+#[test]
+fn second_arrange_keeps_the_first_snapshot_when_a_missing_tab_record_arrives() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        main.update_app(cx, |app, window, cx| {
+            let first = pane(app, pid, None);
+            let page = Instance::editor(pid, None);
+            let page_id = page.id;
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            assert!(split(layout, first, SplitDirection::Vertical, page_id));
+            let original = saved_arrange_layout(app, pid);
+            app.arrange_project(pid, window, cx);
+            assert_eq!(group(app, pid, first), [first, page_id]);
+            app.workspace.add_instance(page);
+            app.arrange_project(pid, window, cx);
+            assert_eq!(group(app, pid, first), [first]);
+            app.undo_arrange(pid, window, cx);
+            assert_eq!(saved_arrange_layout(app, pid), original);
+        });
+    });
+}
+
+#[test]
+fn arrange_undo_revalidates_a_resize_after_the_button_was_drawn() {
+    with_app_in_root(|cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        main.update_app(cx, |app, window, cx| {
+            let session = pane(app, pid, None);
+            let page = Instance::editor(pid, None);
+            let iid = page.id;
+            app.workspace.add_instance(page);
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            assert!(add_tab(layout, session, iid));
+            arrange_from_palette(app, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            VisualTestContext::from_window(main.handle(), cx)
+                .debug_bounds("undo-arrange")
+                .is_some()
+        );
+
+        main.update_app(cx, |app, window, cx| {
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            let Some(PaneNode::Split { sizes, .. }) = layout else {
+                panic!("expected sessions and pages columns");
+            };
+            *sizes = vec![0.7, 0.3];
+            let resized = saved_arrange_layout(app, pid);
+            assert!(app.arrange_notices[&pid].undo.is_some());
+            // Call the click handler before the next frame can invalidate Undo.
+            app.undo_arrange(pid, window, cx);
+            assert_eq!(saved_arrange_layout(app, pid), resized);
+            assert!(app.arrange_notices[&pid].undo.is_none());
+            assert_eq!(
+                app.arrange_notices[&pid].message,
+                "Layout changed. Undo unavailable."
+            );
+        });
+    });
+}
+
+#[test]
+fn closing_a_tab_withdraws_arrange_undo_without_reopening_it() {
+    with_app_in_root(|cx, main| {
+        let pid = project(cx, main.clone(), "repo");
+        main.update_app(cx, |app, window, cx| {
+            let first = pane(app, pid, None);
+            let second = pane(app, pid, Some(first));
+            arrange_from_palette(app, window, cx);
+            assert_eq!(group(app, pid, first), [first, second]);
+            assert!(app.arrange_notices[&pid].undo.is_some());
+
+            app.close_instance(second, cx);
+
+            assert_eq!(group(app, pid, first), [first]);
+            assert!(app.workspace.instance(second).is_none());
+            assert!(app.arrange_notices[&pid].undo.is_none());
+            assert_eq!(
+                app.arrange_notices[&pid].message,
+                "Tabs changed. Undo unavailable."
+            );
+            let closed = saved_arrange_layout(app, pid);
+            app.undo_arrange(pid, window, cx);
+            assert_eq!(saved_arrange_layout(app, pid), closed);
+        });
+    });
 }
 
 #[test]
@@ -160,27 +502,54 @@ fn a_link_opens_beside_the_pane_it_was_clicked_in_not_the_focused_one() {
 /// A second window showing `pid`, as a monitor's window does.
 fn secondary_window(
     cx: &mut TestAppContext,
-    main: WindowHandle<MuxelApp>,
+    main: impl MainWindow,
     pid: Uuid,
 ) -> WindowHandle<WorkspaceWindow> {
-    let app = main.entity(cx).unwrap();
+    let app = main.app(cx).unwrap();
     let weak = app.downgrade();
     let display_uuid = Uuid::new_v4();
     let secondary =
         cx.add_window(|window, cx| WorkspaceWindow::new(weak, pid, display_uuid, window, cx));
     let view = secondary.entity(cx).unwrap();
     let handle: AnyWindowHandle = secondary.into();
-    app.update(cx, |app, _| {
-        app.secondary_windows.push(SecondaryWindow {
-            pid,
-            display_uuid,
-            window_id: handle.window_id(),
-            handle,
-            view,
-            active: true,
-        });
+    app.update(cx, |app, cx| {
+        app.secondary_windows
+            .push(SecondaryWindow::new(pid, display_uuid, handle, view, cx));
     });
     secondary
+}
+
+#[test]
+fn arrange_from_a_second_window_uses_the_project_that_opened_the_palette() {
+    with_app_in_root(|cx, main| {
+        let first = project(cx, main.clone(), "main");
+        let other = project(cx, main.clone(), "second");
+        let secondary = secondary_window(cx, main.clone(), other);
+        let (original, left, right) = main.update_app(cx, |app, _, _| {
+            let pane_a = pane(app, first, None);
+            pane(app, first, Some(pane_a));
+            let left = pane(app, other, None);
+            let right = pane(app, other, Some(left));
+            (saved_arrange_layout(app, first), left, right)
+        });
+        let app = main.app(cx).unwrap();
+        let original_focus = secondary
+            .update(cx, |view, window, cx| {
+                window.focus(&view.focus_handle, cx);
+                app.update(cx, |app, cx| app.open_search_palette(window, cx));
+                view.focus_handle.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        main.update_app(cx, choose_arrange);
+        cx.run_until_parked();
+        assert_eq!(focused(cx, secondary), Some(original_focus));
+        main.read_app(cx, |app, _| {
+            assert_eq!(group(app, other, left), [left, right]);
+            assert_eq!(saved_arrange_layout(app, first), original);
+            assert!(app.arrange_notices[&other].undo.is_some());
+        });
+    });
 }
 
 /// A project shows in one window at a time. When the main window's project
