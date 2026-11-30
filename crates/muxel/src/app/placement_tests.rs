@@ -349,6 +349,257 @@ fn toolbar_and_shortcut_agents_open_in_the_window_they_came_from() {
 }
 
 #[test]
+fn leftmost_group_uses_the_invoking_projects_terminal_groups() {
+    with_app(|cx, main| {
+        let shown = project(cx, main, "main");
+        let other = project(cx, main, "second");
+        let main_pane = main.update(cx, |app, _, _| pane(app, shown, None)).unwrap();
+        let secondary = secondary_window(cx, main, other);
+        let app = main.entity(cx).unwrap();
+        secondary
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.settings.new_agent_placement = "left".into();
+                    app.maximized = Some(main_pane);
+                    let top = Instance::editor(other, None);
+                    let bottom = Instance::editor(other, None);
+                    let (top_page, bottom_page) = (top.id, bottom.id);
+                    app.workspace.add_instance(top);
+                    app.workspace.add_instance(bottom);
+                    let layout = &mut app.workspace.project_mut(other).unwrap().layout;
+                    *layout = Some(PaneNode::leaf(top_page));
+                    assert!(split(
+                        layout,
+                        top_page,
+                        SplitDirection::Vertical,
+                        bottom_page
+                    ));
+
+                    // Pages only: start in the focused group.
+                    app.active_instance = Some(bottom_page);
+                    app.new_agent(window, cx);
+                    let first = app.active_instance.unwrap();
+                    assert_eq!(group(app, other, first), [bottom_page, first]);
+
+                    // Top row: page | session. Middle row: page + session tabs.
+                    // Bottom row: session. The middle beats the top on x and the bottom on y.
+                    let right = pane(app, other, Some(top_page));
+                    let lower = Instance::shell(other);
+                    let lower_id = lower.id;
+                    app.workspace.add_instance(lower);
+                    let layout = &mut app.workspace.project_mut(other).unwrap().layout;
+                    assert!(split(
+                        layout,
+                        bottom_page,
+                        SplitDirection::Vertical,
+                        lower_id
+                    ));
+                    muxel_core::set_active_tab(layout, bottom_page);
+                    app.workspace
+                        .project_mut(other)
+                        .unwrap()
+                        .last_focused_instance = Some(right);
+                    app.active_instance = Some(main_pane);
+                    app.new_agent_preset(1, window, cx);
+                    let shortcut = app.active_instance.unwrap();
+                    assert_eq!(group(app, other, shortcut), [bottom_page, first, shortcut]);
+                    assert_eq!(front_tab(app, other, bottom_page), shortcut);
+                    app.active_instance = Some(right);
+                    app.new_agent(window, cx);
+                    let toolbar = app.active_instance.unwrap();
+                    assert_eq!(
+                        group(app, other, toolbar),
+                        [bottom_page, first, shortcut, toolbar]
+                    );
+                    assert_eq!(front_tab(app, other, bottom_page), toolbar);
+
+                    // Selecting a preset with a saved group target uses that group.
+                    app.open_place_menu(
+                        right,
+                        super::PlacementMode::Tab,
+                        window.mouse_position(),
+                        cx,
+                    );
+                    app.pick_place_agent(0, window, cx);
+                    let local = app.active_instance.unwrap();
+                    assert_eq!(group(app, other, right), [right, local]);
+                    // Embedded browser presets also stay with the focused group.
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let mut browser = AgentPreset::browser();
+                        browser.url = "about:blank".into();
+                        app.presets.push(browser);
+                        app.new_agent_preset(app.presets.len(), window, cx);
+                        let page = app.active_instance.unwrap();
+                        assert_eq!(
+                            app.workspace.instance(page).unwrap().kind,
+                            muxel_core::InstanceKind::Browser
+                        );
+                        assert_eq!(group(app, other, right), [right, local, page]);
+                    }
+                    assert_eq!(app.maximized, Some(main_pane));
+                })
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn workflow_steps_keep_their_placement_with_leftmost_selected() {
+    use crate::workflow_engine::{Host, StepSpawn, Ticket};
+    use muxel_core::workflow::run::StepKind;
+
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        main.update(cx, |app, window, cx| {
+            app.settings.new_agent_placement = "left".into();
+            let left = pane(app, pid, None);
+            app.focus_instance(left, window, cx);
+            app.toggle_maximize(left, cx);
+            let step = StepSpawn {
+                ticket: Ticket {
+                    workflow: Uuid::new_v4(),
+                    run: Uuid::new_v4(),
+                },
+                kind: StepKind::Author,
+                project: pid,
+                preset: app.presets[0].clone(),
+                pane_name: "Author".into(),
+                prompt: "Inspect the change.".into(),
+                auto_mode_presses: 0,
+                dir: app.workspace.project(pid).unwrap().root_path.clone(),
+                worktree: None,
+                beside: None,
+            };
+            let (author, reviewer) = app
+                .with_workflow_engine(window, cx, |_, host, _| {
+                    let author = host.spawn_step(step.clone()).unwrap();
+                    let reviewer = host
+                        .spawn_step(StepSpawn {
+                            kind: StepKind::Review {
+                                step: 0,
+                                attempt: 1,
+                            },
+                            pane_name: "Reviewer".into(),
+                            beside: Some(author),
+                            ..step
+                        })
+                        .unwrap();
+                    (author, reviewer)
+                })
+                .unwrap();
+            let layout = app.workspace.project(pid).unwrap().layout.as_ref().unwrap();
+            assert_eq!(layout.collect_instances(), [left, author, reviewer]);
+            assert_eq!(group(app, pid, left), [left]);
+            assert_eq!(group(app, pid, author), [author, reviewer]);
+            assert_eq!(front_tab(app, pid, author), author);
+            assert_eq!(app.active_instance, Some(left));
+            assert_eq!(app.maximized, Some(left));
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn leftmost_launch_inherits_the_displayed_tabs_worktree() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        main.update(cx, |app, window, cx| {
+            app.settings.new_agent_placement = "left".into();
+            let a = pane(app, pid, None);
+            let b = Instance::shell(pid);
+            let b_id = b.id;
+            app.workspace.add_instance(b);
+            let wid = Uuid::new_v4();
+            let root = app.workspace.project(pid).unwrap().root_path.clone();
+            for (tab, name, worktree) in [(a, "a", Uuid::new_v4()), (b_id, "b", wid)] {
+                let path = root.join(name);
+                std::fs::create_dir(&path).unwrap();
+                let instance = app.workspace.instance_mut(tab).unwrap();
+                instance.use_worktree = true;
+                instance.worktree_id = Some(worktree);
+                instance.worktree_path = Some(path);
+                instance.worktree_branch = Some(name.into());
+            }
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            assert!(add_tab(layout, a, b_id));
+            app.active_instance = Some(b_id);
+            app.new_agent(window, cx);
+            let file = muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap();
+            let saved = muxel_store::load_workspace_from(&file).unwrap();
+            let new = saved.instance(app.active_instance.unwrap()).unwrap();
+            assert_ne!(new.id, b_id);
+            assert_eq!(
+                new.worktree_id,
+                Some(wid),
+                "hidden first tab supplied the checkout"
+            );
+            assert_eq!(new.working_directory(), Some(root.join("b").as_path()));
+
+            // Focus determines which tab is drawn even if the stored index differs.
+            let editor = Instance::editor(pid, None);
+            let page = editor.id;
+            app.workspace.add_instance(editor);
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            assert!(add_tab(layout, a, page));
+            muxel_core::set_active_tab(layout, a);
+            app.active_instance = Some(page);
+            app.new_agent(window, cx);
+            let new = app
+                .workspace
+                .instance(app.active_instance.unwrap())
+                .unwrap();
+            assert_ne!(new.id, page);
+            assert_eq!(new.worktree_id, None, "the displayed page has no worktree");
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn explicit_split_keeps_the_original_groups_maximize() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        main.update(cx, |app, window, cx| {
+            let original = pane(app, pid, None);
+            app.focus_instance(original, window, cx);
+            app.toggle_maximize(original, cx);
+            app.add_agent(SplitDirection::Horizontal, window, cx);
+            assert_ne!(app.active_instance, Some(original));
+            assert_eq!(app.maximized, Some(original));
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn foreground_session_stays_visible_when_a_group_is_maximized() {
+    with_app(|cx, main| {
+        for setting in ["pane", "left"] {
+            let pid = project(cx, main, setting);
+            main.update(cx, |app, window, cx| {
+                app.workspace.active_project = Some(pid);
+                app.settings.new_agent_placement = setting.into();
+                let left = pane(app, pid, None);
+                let right = pane(app, pid, Some(left));
+                app.focus_instance(right, window, cx);
+                app.toggle_maximize(right, cx);
+                app.new_agent(window, cx);
+                let new = app.workspace.instances.last().unwrap().id;
+                assert_eq!(app.active_instance, Some(new));
+                assert_eq!(
+                    app.shown_layout_tabs(),
+                    [new],
+                    "visible session for {setting}"
+                );
+                assert_eq!(app.maximized, Some(new));
+            })
+            .unwrap();
+        }
+    });
+}
+
+#[test]
 fn a_file_opened_beside_a_maximized_pane_ends_the_maximize() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
