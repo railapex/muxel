@@ -40,10 +40,10 @@ pub enum FocusDir {
 
 /// A leaf's relative rectangle within the layout ([0,1] in both axes).
 #[derive(Clone, Copy, Debug)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
+pub(crate) struct Rect {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
     h: f32,
 }
 
@@ -60,11 +60,9 @@ fn ranges_overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> bool {
     a0 < b1 && b0 < a1
 }
 
-fn collect_leaf_rects(node: &PaneNode, rect: Rect, from: Uuid, out: &mut Vec<(Rect, Uuid, bool)>) {
+fn collect_leaf_rects<'a>(node: &'a PaneNode, rect: Rect, out: &mut Vec<(Rect, &'a LeafData)>) {
     match node {
-        PaneNode::Leaf(ld) => {
-            out.push((rect, ld.active_instance(), ld.tabs.contains(&from)));
-        }
+        PaneNode::Leaf(leaf) => out.push((rect, leaf)),
         PaneNode::Split {
             direction,
             sizes,
@@ -91,19 +89,16 @@ fn collect_leaf_rects(node: &PaneNode, rect: Rect, from: Uuid, out: &mut Vec<(Re
                         ..rect
                     },
                 };
-                collect_leaf_rects(child, child_rect, from, out);
+                collect_leaf_rects(child, child_rect, out);
                 off += frac;
             }
         }
     }
 }
 
-/// The active instance of the nearest pane in `dir` from the pane currently
-/// holding `from`. Panes overlapping the source's perpendicular span win (by
-/// nearest edge); otherwise the nearest by straight-line distance. `None` if
-/// there's no pane that way (or `from` isn't in the tree).
-pub fn focus_in_direction(root: &PaneNode, from: Uuid, dir: FocusDir) -> Option<Uuid> {
-    let mut leaves: Vec<(Rect, Uuid, bool)> = Vec::new();
+/// Every leaf with its rectangle in the layout ([0,1] in both axes), in reading order.
+pub(crate) fn leaf_rects(root: &PaneNode) -> Vec<(Rect, &LeafData)> {
+    let mut leaves = Vec::new();
     collect_leaf_rects(
         root,
         Rect {
@@ -112,24 +107,29 @@ pub fn focus_in_direction(root: &PaneNode, from: Uuid, dir: FocusDir) -> Option<
             w: 1.0,
             h: 1.0,
         },
-        from,
         &mut leaves,
     );
-    let src = leaves.iter().find(|(_, _, is_src)| *is_src)?.0;
+    leaves
+}
+
+/// The active instance of the nearest pane in `dir` from the pane currently
+/// holding `from`. Panes overlapping the source's perpendicular span win (by
+/// nearest edge); otherwise the nearest by straight-line distance. `None` if
+/// there's no pane that way (or `from` isn't in the tree).
+pub fn focus_in_direction(root: &PaneNode, from: Uuid, dir: FocusDir) -> Option<Uuid> {
+    let leaves = leaf_rects(root);
+    let src = leaves.iter().find(|(_, leaf)| leaf.tabs.contains(&from))?.0;
 
     let mut best_overlap: Option<(Uuid, f32)> = None; // (instance, primary distance)
     let mut best_any: Option<(Uuid, f32)> = None; // (instance, squared distance)
-    for (rect, inst, is_src) in &leaves {
-        if *is_src {
-            continue;
-        }
+    for (rect, leaf) in leaves {
         let in_dir = match dir {
             FocusDir::Left => rect.cx() < src.cx() - 1e-4,
             FocusDir::Right => rect.cx() > src.cx() + 1e-4,
             FocusDir::Up => rect.cy() < src.cy() - 1e-4,
             FocusDir::Down => rect.cy() > src.cy() + 1e-4,
         };
-        if !in_dir {
+        if !in_dir || leaf.tabs.contains(&from) {
             continue;
         }
         let (primary, overlaps) = match dir {
@@ -144,13 +144,13 @@ pub fn focus_in_direction(root: &PaneNode, from: Uuid, dir: FocusDir) -> Option<
         };
         if overlaps {
             if best_overlap.is_none_or(|(_, s)| primary < s) {
-                best_overlap = Some((*inst, primary));
+                best_overlap = Some((leaf.active_instance(), primary));
             }
         } else {
             let (dx, dy) = (rect.cx() - src.cx(), rect.cy() - src.cy());
             let euclid = dx * dx + dy * dy;
             if best_any.is_none_or(|(_, s)| euclid < s) {
-                best_any = Some((*inst, euclid));
+                best_any = Some((leaf.active_instance(), euclid));
             }
         }
     }
@@ -158,38 +158,37 @@ pub fn focus_in_direction(root: &PaneNode, from: Uuid, dir: FocusDir) -> Option<
 }
 
 /// Rect edges closer than this count as shared.
-const EDGE_EPSILON: f32 = 1e-4;
+pub(crate) const EDGE_EPSILON: f32 = 1e-4;
 
-/// The pane bordering `from`'s pane on its right, or on its left when nothing
-/// borders the right: where a resource `from` opened belongs. Of several panes
-/// along that edge, the one sharing most of it wins, then the first in reading
-/// order. Returns that pane's active instance; `None` when nothing borders
-/// either side (`from` is alone in its row) or `from` isn't in the tree.
+/// The active tab in the pane bordering `from` on the right, or on the left
+/// when nothing borders the right. The longest shared edge wins, then reading
+/// order. Returns `None` if there is no side neighbor or `from` isn't in the tree.
 pub(crate) fn side_neighbor(root: &PaneNode, from: Uuid) -> Option<Uuid> {
-    let mut leaves: Vec<(Rect, Uuid, bool)> = Vec::new();
-    collect_leaf_rects(
-        root,
-        Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 1.0,
-            h: 1.0,
-        },
-        from,
-        &mut leaves,
-    );
-    let src = leaves.iter().find(|(_, _, is_src)| *is_src)?.0;
+    side_neighbor_where(root, from, |_| true)
+}
+
+pub(crate) fn side_neighbor_where(
+    root: &PaneNode,
+    from: Uuid,
+    eligible: impl Fn(&LeafData) -> bool,
+) -> Option<Uuid> {
+    let leaves = leaf_rects(root);
+    let src = leaves.iter().find(|(_, leaf)| leaf.tabs.contains(&from))?.0;
     let bordering = |right: bool| {
         let edge = if right { src.x + src.w } else { src.x };
         let mut best: Option<(Uuid, f32)> = None;
-        for (rect, inst, is_src) in &leaves {
+        for (rect, leaf) in &leaves {
             let facing_edge = if right { rect.x } else { rect.x + rect.w };
             let shared = (src.y + src.h).min(rect.y + rect.h) - src.y.max(rect.y);
-            if *is_src || (facing_edge - edge).abs() > EDGE_EPSILON || shared <= EDGE_EPSILON {
+            if leaf.tabs.contains(&from)
+                || (facing_edge - edge).abs() > EDGE_EPSILON
+                || shared <= EDGE_EPSILON
+                || !eligible(leaf)
+            {
                 continue;
             }
             if best.is_none_or(|(_, most)| shared > most + EDGE_EPSILON) {
-                best = Some((*inst, shared));
+                best = Some((leaf.active_instance(), shared));
             }
         }
         best.map(|(inst, _)| inst)
@@ -954,6 +953,39 @@ pub fn split_beside(
     };
     root.normalize();
     true
+}
+
+/// Append a full-height column, taking an even share of the layout's width.
+pub(crate) fn append_column(root: PaneNode, new_instance: Uuid) -> PaneNode {
+    let fresh = PaneNode::leaf(new_instance);
+    let mut widened = match root {
+        PaneNode::Split {
+            direction: SplitDirection::Horizontal,
+            mut sizes,
+            mut children,
+        } => {
+            let total: f32 = sizes.iter().sum();
+            let share = if total > 0.0 && !children.is_empty() {
+                total / children.len() as f32
+            } else {
+                1.0
+            };
+            sizes.push(share);
+            children.push(fresh);
+            PaneNode::Split {
+                direction: SplitDirection::Horizontal,
+                sizes,
+                children,
+            }
+        }
+        other => PaneNode::Split {
+            direction: SplitDirection::Horizontal,
+            sizes: vec![1.0, 1.0],
+            children: vec![other, fresh],
+        },
+    };
+    widened.normalize();
+    widened
 }
 
 /// Pull the single tab `dragged` out of its current pane and place it as a new

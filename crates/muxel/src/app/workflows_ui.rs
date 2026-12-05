@@ -3068,6 +3068,88 @@ mod tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod changes_tests {
+    use super::{Instance, OpenFocus, PaneNode, Project, ResourceOrigin, RunWorktree, Workflow};
+    use crate::app::hotbar::MainView;
+    use crate::app::popout_lifecycle_tests::with_app;
+    use gpui::Focusable;
+    use muxel_core::Worktree;
+    use uuid::Uuid;
+
+    #[test]
+    fn workflow_view_changes_shows_and_focuses_the_diff_with_the_other_pages() {
+        with_app(|cx, main| {
+            main.update(cx, |app, window, cx| {
+                let root = muxel_store::data_dir().unwrap();
+                let pid = app.workspace.add_project(Project::new("Workflow", &root));
+                app.workspace.active_project = Some(pid);
+                app.main_window = Some(main.into());
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+
+                let worktree = Worktree {
+                    id: Uuid::new_v4(),
+                    project_id: pid,
+                    name: "run".into(),
+                    path: root.join("run"),
+                    branch: "workflow/run".into(),
+                    color: 0,
+                    detached: false,
+                    base: None,
+                };
+                let run = RunWorktree {
+                    id: worktree.id,
+                    path: worktree.path.clone(),
+                    branch: worktree.branch.clone(),
+                };
+                app.workspace.add_worktree(worktree);
+
+                let mut author = Instance::shell(pid);
+                author.worktree_id = Some(run.id);
+                let author_id = author.id;
+                app.workspace.add_instance(author);
+                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(author_id));
+                let editor = app
+                    .open_editor_at(
+                        pid,
+                        None,
+                        ResourceOrigin::Chrome {
+                            near: Some(author_id),
+                        },
+                        OpenFocus::Focus,
+                        window,
+                        cx,
+                    )
+                    .expect("an editor in its own group");
+
+                app.set_main_view(MainView::Workflows, window, cx);
+                assert_eq!(app.main_view, MainView::Workflows);
+                let workflow = Workflow::new("Nightly", pid);
+                let target = app
+                    .changes_target(&workflow, Some(&run), true)
+                    .expect("the workflow's worktree");
+                app.open_changes(target, window, cx);
+
+                assert_eq!(app.main_view, MainView::Panes);
+                let diff_id = app.active_instance.expect("the active diff");
+                let diff = app.editors[&diff_id].read(cx);
+                assert_eq!(diff.diff_dir(), Some(run.path.as_path()));
+                assert_eq!(window.focused(cx), Some(diff.focus_handle(cx)));
+                let project = app.workspace.project(pid).unwrap();
+                let layout = project.layout.as_ref().unwrap();
+                assert_eq!(layout.tab_group(author_id), Some([author_id].as_slice()));
+                assert_eq!(
+                    layout.tab_group(editor),
+                    Some([editor, diff_id].as_slice()),
+                    "the workflow diff should join the existing pages group"
+                );
+            })
+            .unwrap();
+        });
+    }
+}
+
 /// The card, drawn on its own in a window of its own: a card is as big as it is
 /// whatever its outline says. They skip macOS, where `Root` needs the native
 /// window a test window lacks.
