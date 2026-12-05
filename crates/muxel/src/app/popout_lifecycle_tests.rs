@@ -1,4 +1,4 @@
-use super::codex_capture_tests::{TempRoot, stop_app_processes};
+use super::codex_capture_tests::{with_app_at, with_test_window};
 use super::{Instance, MuxelApp, Project, Workspace, WorkspaceMeta};
 use crate::theme;
 use gpui::{AppContext, Entity, TestAppContext, WindowHandle};
@@ -64,7 +64,13 @@ pub(super) fn with_app_drawing(
     draw: bool,
     run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
 ) {
-    in_a_test_app(draw, |cx| cx.add_window(MuxelApp::new), run);
+    with_app_at(lifecycle_root(), draw, run);
+}
+
+fn lifecycle_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.wip/lifecycle-tests")
+        .join(Uuid::new_v4().to_string())
 }
 
 /// The test's main window: the app as its root view, or inside a
@@ -130,59 +136,11 @@ fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
             app = Some(view.clone());
             gpui_component::Root::new(view, window, cx)
         });
-        InRoot {
-            window,
-            app: app.unwrap(),
-        }
+        let app = app.unwrap();
+        let weak = app.downgrade();
+        (InRoot { window, app }, weak)
     };
-    in_a_test_app(true, open, run);
-}
-
-fn in_a_test_app<W: MainWindow>(
-    draw: bool,
-    open: impl FnOnce(&mut TestAppContext) -> W,
-    run: impl FnOnce(&mut TestAppContext, W),
-) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.wip/lifecycle-tests")
-        .join(Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    // Declared first, dropped last: the lease is held until the root is gone,
-    // so the next app test can't start while it is still being removed.
-    let _storage = muxel_store::test_support::set_root(root.clone());
-    let _temp = TempRoot(root.clone());
-    assert_eq!(muxel_store::data_dir(), Some(root.join("data")));
-    assert_eq!(muxel_store::config_dir(), Some(root.join("config")));
-    // Drop the app and all of its tasks before restoring normal storage paths.
-    let mut cx = TestAppContext::single();
-    if !draw {
-        cx.skip_drawing();
-    }
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        theme::register_bundled_themes(cx);
-        cx.set_global(theme::UiScale(1.0));
-        cx.set_global(theme::UiFontSize(14.0));
-        theme::apply_initial_theme("", cx);
-    });
-    let window = open(&mut cx);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run(&mut cx, window.clone())
-    }));
-    // Failed regressions must stop every process they created before the app
-    // and its isolated storage scope disappear, and a pane's process must be
-    // gone before its folder under the root can be removed.
-    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(app) = window.app(&cx) {
-            stop_app_processes(&mut cx, &app);
-        }
-    }));
-    drop(window);
-    drop(cx);
-    if let Err(panic) = result.and(stopped) {
-        std::panic::resume_unwind(panic);
-    }
+    with_test_window(lifecycle_root(), true, open, run);
 }
 
 #[test]

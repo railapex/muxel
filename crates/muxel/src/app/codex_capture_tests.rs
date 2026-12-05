@@ -5,12 +5,16 @@ use super::session_discovery::{
     inject_codex_resume_lookup,
 };
 use crate::theme;
-use gpui::{Entity, TestAppContext, WindowHandle};
+use gpui::{TestAppContext, WeakEntity, WindowHandle};
 use muxel_core::{AgentPreset, CodexResumePath, CodexSession, Instance, Project, RemoteRef};
-use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession};
+use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use std::time::Instant;
 use uuid::Uuid;
@@ -109,6 +113,32 @@ fn a_root_that_will_not_go_names_the_path_that_refused() {
 
 pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>)) {
     let root = std::env::temp_dir().join(format!("muxel-codex-capture-{}", Uuid::new_v4()));
+    with_app_at(root, false, run);
+}
+
+pub(super) fn with_app_at(
+    root: PathBuf,
+    draw: bool,
+    run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
+) {
+    with_test_window(
+        root,
+        draw,
+        |cx| {
+            let window = cx.add_window(MuxelApp::new);
+            let app = window.entity(cx).unwrap().downgrade();
+            (window, app)
+        },
+        run,
+    );
+}
+
+pub(super) fn with_test_window<W>(
+    root: PathBuf,
+    draw: bool,
+    open: impl FnOnce(&mut TestAppContext) -> (W, WeakEntity<MuxelApp>),
+    run: impl FnOnce(&mut TestAppContext, W),
+) {
     std::fs::create_dir_all(&root).unwrap();
     let root = root.canonicalize().unwrap();
     // Declared first, dropped last: the lease is held until the root is gone,
@@ -118,90 +148,114 @@ pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelA
     assert_eq!(muxel_store::data_dir(), Some(root.join("data")));
     assert_eq!(muxel_store::config_dir(), Some(root.join("config")));
     let mut cx = TestAppContext::single();
-    cx.skip_drawing();
-    cx.update(|cx| {
+    if !draw {
+        cx.skip_drawing();
+    }
+    let processes = Rc::new(RefCell::new(BTreeMap::new()));
+    let observer = cx.update(|cx| {
         gpui_component::init(cx);
         theme::register_bundled_themes(cx);
         cx.set_global(theme::UiScale(1.0));
         cx.set_global(theme::UiFontSize(14.0));
         theme::apply_initial_theme("", cx);
+        let processes = Rc::clone(&processes);
+        cx.observe_new::<TerminalView>(move |view, _, _| {
+            PaneProcess::capture(&mut processes.borrow_mut(), view.session());
+        })
     });
-    let window = cx.add_window(MuxelApp::new);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut cx, window)));
-    // A failed test's processes must not outlive the root either.
-    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        stop_pane_processes(&mut cx, window)
+    let mut main_app = None;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (window, app) = open(&mut cx);
+        main_app = Some(app);
+        run(&mut cx, window);
     }));
+    drop(observer);
+    let mut processes = processes.take();
+    // A panic inside an entity update can unwind the app's GPUI lease.
+    // Even if reading that snapshot fails, all previously captured PIDs
+    // must still be stopped and waited for.
+    let snapshot = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(app) = main_app.and_then(|app| app.upgrade()) {
+            app.read_with(&cx, |app, cx| {
+                let popouts = app
+                    .popouts
+                    .values()
+                    .filter_map(|popout| popout.terminal_view());
+                for view in app.terminals.values().chain(popouts) {
+                    PaneProcess::capture(&mut processes, view.read(cx).session());
+                }
+            });
+        }
+    }));
+    let stopped = catch_unwind(AssertUnwindSafe(|| stop_pane_processes(&processes)));
     drop(cx);
-    if let Err(panic) = result.and(stopped) {
-        std::panic::resume_unwind(panic);
+    if let Err(panic) = result.and(snapshot).and(stopped) {
+        resume_unwind(panic);
     }
 }
 
-/// Kills every pane's child and waits until it, and each process it started,
-/// has exited. A pane runs in a folder under the test root, and Windows won't
-/// remove a folder that is a live process's current folder. `kill` returns
-/// before the child has gone. Tests kill cmd just after spawning it, while it
-/// is still in its start folder (it moves to the Windows directory once it
-/// sees a `\\?\` path), so under load the root's removal could reach that
-/// folder first. A process the child started in that folder (a fixture's
-/// `more`) isn't killed at all. It ends when the pane's console closes after
-/// the child exits, later still.
-pub(super) fn stop_pane_processes(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
-    if let Ok(app) = window.entity(&*cx) {
-        stop_app_processes(cx, &app);
-    }
+/// Keep the child's identity across a pane close without keeping its PTY alive.
+struct PaneProcess {
+    child: ChildHandle,
+    session: Weak<TerminalSession>,
 }
 
-/// [`stop_pane_processes`] for the app itself, as a test holds it when its
-/// window shows it inside a gpui-component `Root`.
-pub(super) fn stop_app_processes(cx: &mut TestAppContext, app: &Entity<MuxelApp>) {
-    let sessions: Vec<Arc<TerminalSession>> = app.read_with(cx, |app, cx| {
-        let popouts = app
-            .popouts
-            .values()
-            .filter_map(|popout| popout.terminal_view());
-        app.terminals
-            .values()
-            .chain(popouts)
-            .map(|view| view.read(cx).session().clone())
-            .collect()
-    });
-    for session in sessions {
-        let Some(pid) = session.child_pid() else {
-            continue;
-        };
-        // The session's own handle keeps the child's PID from being reused.
-        let Some(child) = ChildHandle::open(pid) else {
-            continue;
-        };
-        session.kill();
-        assert!(
-            child.exits_within(Duration::from_secs(10)),
-            "a pane's process outlived its kill"
-        );
-        // Listed only now: a child that has exited can't start another.
-        for process in started_by(&child, pid) {
-            assert!(
-                process.exits_within(Duration::from_secs(10)),
-                "a process a pane started outlived the pane's console"
-            );
+impl PaneProcess {
+    fn capture(processes: &mut BTreeMap<u32, Self>, session: &Arc<TerminalSession>) {
+        if let Some(pid) = session.child_pid() {
+            processes.entry(pid).or_insert_with(|| Self {
+                child: ChildHandle::new(session),
+                session: Arc::downgrade(session),
+            });
         }
     }
 }
 
-/// The processes `child`, PID `pid`, started that are still running.
-///
-/// One counts only if it names `pid` as its parent and started after `child`.
-/// `child`'s handle keeps `pid` from being reused, so such a process can only
-/// be `child`'s own. An older one names `pid` by chance, from before Windows
-/// gave a dead parent's PID to `child`.
-fn started_by(child: &ChildHandle, pid: u32) -> Vec<ChildHandle> {
+fn stop_pane_processes(processes: &BTreeMap<u32, PaneProcess>) {
+    if processes.is_empty() {
+        return;
+    }
+    for pane in processes.values() {
+        if let Some(session) = pane.session.upgrade() {
+            session.kill();
+        }
+    }
+    let mut survivors = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (&pid, pane) in processes {
+        if !pane
+            .child
+            .exits_within(deadline.saturating_duration_since(Instant::now()))
+        {
+            survivors.push(pid);
+        }
+    }
+    // An exited pane can't start more children. Its console closes
+    // asynchronously, so a reader such as more.com can still hold its cwd.
+    let children = started_by(processes);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (pid, child) in children {
+        if !child.exits_within(deadline.saturating_duration_since(Instant::now())) {
+            survivors.push(pid);
+        }
+    }
+    assert!(
+        survivors.is_empty(),
+        "pane teardown timed out waiting for PIDs {survivors:?}"
+    );
+}
+
+/// Direct children of these panes. Retained handles pin the pane PIDs.
+/// An older process could name a PID from before Windows gave it to the pane.
+fn started_by(processes: &BTreeMap<u32, PaneProcess>) -> Vec<(u32, ChildHandle)> {
     let listed: Vec<(u32, ChildHandle)> = super::process_parent_map()
         .into_iter()
-        .filter(|&(_, parent)| parent == pid)
+        .filter(|(_, parent)| processes.contains_key(parent))
         .filter_map(|(process, _)| Some((process, ChildHandle::open(process)?)))
         .collect();
+    if listed.is_empty() {
+        return listed;
+    }
     // A listed process can exit, and its PID go to another, before it is
     // opened. An open handle keeps its PID, so a second list names the parent
     // of the process each handle holds.
@@ -209,9 +263,11 @@ fn started_by(child: &ChildHandle, pid: u32) -> Vec<ChildHandle> {
     listed
         .into_iter()
         .filter(|(process, handle)| {
-            parents.get(process) == Some(&pid) && handle.created() >= child.created()
+            parents
+                .get(process)
+                .and_then(|parent| processes.get(parent))
+                .is_some_and(|pane| handle.created() >= pane.child.created())
         })
-        .map(|(_, handle)| handle)
         .collect()
 }
 
