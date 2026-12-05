@@ -2258,14 +2258,13 @@ fn agent_output_terminal(
     window
         .update(cx, |app, window, cx| {
             let root = app.workspace.project(pid).unwrap().root_path.clone();
-            // cmd needs normal drive paths for both the script and its cwd.
+            // cmd needs a normal drive path for its cwd.
             let directory = root.to_string_lossy();
             let directory = directory.strip_prefix(r"\\?\").unwrap_or(&directory);
-            let folder = Path::new(directory).join(Uuid::new_v4().to_string());
-            std::fs::create_dir(&folder).unwrap();
-            let script = folder.join(format!("{agent}.cmd"));
-            // Keep the fixture alive in the process whose handle the test
-            // waits for. A separate reader can outlive cmd and hold its cwd.
+            let folder_name = Uuid::new_v4().to_string();
+            std::fs::create_dir(root.join(&folder_name)).unwrap();
+            let relative_script = format!(r".\{folder_name}\{agent}.cmd");
+            let script = Path::new(directory).join(&relative_script);
             std::fs::write(
                 &script,
                 format!("{output}:wait\r\n@set /p \"line=\" || exit /b\r\n@goto wait\r\n"),
@@ -2276,8 +2275,15 @@ fn agent_output_terminal(
             instance.program = Some(program.to_string());
             instance.custom_name = Some(name.into());
             let iid = instance.id;
+            // Launch cmd directly so the process the test waits for also owns
+            // the input loop and the project's working directory.
             let launch = TerminalLaunch::spawn(
-                CommandSpec::program(program.as_ref(), vec![]).with_cwd(directory),
+                CommandSpec::program(
+                    "cmd.exe",
+                    vec!["/d".into(), "/q".into(), "/c".into(), relative_script],
+                )
+                .with_cwd(directory)
+                .with_status_program(Some(agent.into())),
                 (80, 24),
             )
             .unwrap();

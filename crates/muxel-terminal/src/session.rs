@@ -233,7 +233,12 @@ impl ShellCloseCheck {
     pub fn at_departure(launch: Uuid, child: Option<bool>) -> Self {
         Self {
             departure: Some((launch, child)),
-            ..Self::default()
+            #[cfg(windows)]
+            processes: std::cell::OnceCell::new(),
+            #[cfg(windows)]
+            expiry: None,
+            #[cfg(test)]
+            after_child_probe: None,
         }
     }
 
