@@ -8,7 +8,8 @@
 //! first command over it. So a launch opens its PTY at the size measured here,
 //! waiting at most one frame for its pane to be laid out.
 
-use gpui::{App, IntoElement, SharedString, Styled, Window, canvas};
+use gpui::{App, IntoElement, Pixels, SharedString, Size, Styled, Window, WindowId, canvas};
+use muxel_core::PaneNode;
 use muxel_terminal::TerminalSession;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -26,10 +27,22 @@ pub(super) const PANE_LAYOUT_WAIT: Duration = Duration::from_millis(250);
 /// Shared with the measuring elements, which run while a window draws.
 pub(super) type SharedPaneGrids = Rc<RefCell<PaneGrids>>;
 
+pub(super) struct PaneGeometry {
+    pub(super) tree: PaneNode,
+    pub(super) positions: RefCell<HashMap<Uuid, (f32, f32)>>,
+}
+
+struct DrawnLayout {
+    owner: WindowId,
+    viewport: Size<Pixels>,
+    geometry: Rc<PaneGeometry>,
+}
+
 #[derive(Default)]
 pub(super) struct PaneGrids {
     /// The grid each tab's pane gave its terminal at the pane's latest layout.
     grids: HashMap<Uuid, (u16, u16)>,
+    drawn_layouts: HashMap<Uuid, DrawnLayout>,
     /// Launches waiting for their project's next layout, by project. Dropping
     /// a sender wakes its launch.
     waiting: HashMap<Uuid, Vec<async_channel::Sender<()>>>,
@@ -39,6 +52,24 @@ impl PaneGrids {
     /// The grid `iid`'s pane gave its terminal when it was last laid out.
     pub(super) fn grid(&self, iid: Uuid) -> Option<(u16, u16)> {
         self.grids.get(&iid).copied()
+    }
+
+    pub(super) fn record_layout(&mut self, pid: Uuid, window: &Window, geometry: Rc<PaneGeometry>) {
+        self.drawn_layouts.insert(
+            pid,
+            DrawnLayout {
+                owner: window.window_handle().window_id(),
+                viewport: window.viewport_size(),
+                geometry,
+            },
+        );
+    }
+
+    pub(super) fn drawn_layout(&self, pid: Uuid, window: &Window) -> Option<&PaneGeometry> {
+        let layout = self.drawn_layouts.get(&pid)?;
+        (layout.owner == window.window_handle().window_id()
+            && layout.viewport == window.viewport_size())
+        .then_some(layout.geometry.as_ref())
     }
 
     /// Resolves once `pid`'s panes have next been laid out.
@@ -53,6 +84,13 @@ impl PaneGrids {
     /// project may never draw again to clear it.
     pub(super) fn prune(&mut self, live: &HashSet<Uuid>) {
         self.grids.retain(|iid, _| live.contains(iid));
+        self.drawn_layouts.retain(|_, layout| {
+            layout
+                .geometry
+                .tree
+                .first_instance()
+                .is_some_and(|iid| live.contains(&iid))
+        });
         self.waiting.retain(|_, wakes| {
             wakes.retain(|wake| !wake.is_closed());
             !wakes.is_empty()
@@ -67,12 +105,20 @@ impl PaneGrids {
 pub(super) fn measure_pane(
     grids: SharedPaneGrids,
     tabs: Vec<Uuid>,
+    geometry: Option<(Rc<PaneGeometry>, Uuid)>,
     starting: Vec<Arc<TerminalSession>>,
     font_family: SharedString,
     font_size: f32,
 ) -> impl IntoElement {
     canvas(
         move |bounds, window: &mut Window, cx: &mut App| {
+            if let Some((geometry, pane_id)) = geometry {
+                let origin = window.pixel_snap_point(bounds.origin);
+                geometry
+                    .positions
+                    .borrow_mut()
+                    .insert(pane_id, (origin.x.into(), origin.y.into()));
+            }
             let grid = muxel_terminal::pane_grid(window, &font_family, font_size, bounds.size);
             let mut state = grids.borrow_mut();
             for tab in tabs {

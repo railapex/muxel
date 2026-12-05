@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+mod arrange;
+pub use arrange::{ArrangeTab, arrange_project_layout};
+
 /// How a split arranges its children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,10 +63,25 @@ fn ranges_overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> bool {
     a0 < b1 && b0 < a1
 }
 
-fn collect_leaf_rects(node: &PaneNode, rect: Rect, from: Uuid, out: &mut Vec<(Rect, Uuid, bool)>) {
+fn leaf_rects(root: &PaneNode) -> Vec<(Rect, &LeafData)> {
+    let mut leaves = Vec::new();
+    collect_leaf_rects(
+        root,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+        &mut leaves,
+    );
+    leaves
+}
+
+fn collect_leaf_rects<'a>(node: &'a PaneNode, rect: Rect, out: &mut Vec<(Rect, &'a LeafData)>) {
     match node {
         PaneNode::Leaf(ld) => {
-            out.push((rect, ld.active_instance(), ld.tabs.contains(&from)));
+            out.push((rect, ld));
         }
         PaneNode::Split {
             direction,
@@ -91,7 +109,7 @@ fn collect_leaf_rects(node: &PaneNode, rect: Rect, from: Uuid, out: &mut Vec<(Re
                         ..rect
                     },
                 };
-                collect_leaf_rects(child, child_rect, from, out);
+                collect_leaf_rects(child, child_rect, out);
                 off += frac;
             }
         }
@@ -103,24 +121,13 @@ fn collect_leaf_rects(node: &PaneNode, rect: Rect, from: Uuid, out: &mut Vec<(Re
 /// nearest edge); otherwise the nearest by straight-line distance. `None` if
 /// there's no pane that way (or `from` isn't in the tree).
 pub fn focus_in_direction(root: &PaneNode, from: Uuid, dir: FocusDir) -> Option<Uuid> {
-    let mut leaves: Vec<(Rect, Uuid, bool)> = Vec::new();
-    collect_leaf_rects(
-        root,
-        Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 1.0,
-            h: 1.0,
-        },
-        from,
-        &mut leaves,
-    );
-    let src = leaves.iter().find(|(_, _, is_src)| *is_src)?.0;
+    let leaves = leaf_rects(root);
+    let src = leaves.iter().find(|(_, leaf)| leaf.tabs.contains(&from))?.0;
 
     let mut best_overlap: Option<(Uuid, f32)> = None; // (instance, primary distance)
     let mut best_any: Option<(Uuid, f32)> = None; // (instance, squared distance)
-    for (rect, inst, is_src) in &leaves {
-        if *is_src {
+    for (rect, leaf) in &leaves {
+        if leaf.tabs.contains(&from) {
             continue;
         }
         let in_dir = match dir {
@@ -144,13 +151,13 @@ pub fn focus_in_direction(root: &PaneNode, from: Uuid, dir: FocusDir) -> Option<
         };
         if overlaps {
             if best_overlap.is_none_or(|(_, s)| primary < s) {
-                best_overlap = Some((*inst, primary));
+                best_overlap = Some((leaf.active_instance(), primary));
             }
         } else {
             let (dx, dy) = (rect.cx() - src.cx(), rect.cy() - src.cy());
             let euclid = dx * dx + dy * dy;
             if best_any.is_none_or(|(_, s)| euclid < s) {
-                best_any = Some((*inst, euclid));
+                best_any = Some((leaf.active_instance(), euclid));
             }
         }
     }
@@ -166,30 +173,22 @@ const EDGE_EPSILON: f32 = 1e-4;
 /// order. Returns that pane's active instance; `None` when nothing borders
 /// either side (`from` is alone in its row) or `from` isn't in the tree.
 pub(crate) fn side_neighbor(root: &PaneNode, from: Uuid) -> Option<Uuid> {
-    let mut leaves: Vec<(Rect, Uuid, bool)> = Vec::new();
-    collect_leaf_rects(
-        root,
-        Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 1.0,
-            h: 1.0,
-        },
-        from,
-        &mut leaves,
-    );
-    let src = leaves.iter().find(|(_, _, is_src)| *is_src)?.0;
+    let leaves = leaf_rects(root);
+    let src = leaves.iter().find(|(_, leaf)| leaf.tabs.contains(&from))?.0;
     let bordering = |right: bool| {
         let edge = if right { src.x + src.w } else { src.x };
         let mut best: Option<(Uuid, f32)> = None;
-        for (rect, inst, is_src) in &leaves {
+        for (rect, leaf) in &leaves {
             let facing_edge = if right { rect.x } else { rect.x + rect.w };
             let shared = (src.y + src.h).min(rect.y + rect.h) - src.y.max(rect.y);
-            if *is_src || (facing_edge - edge).abs() > EDGE_EPSILON || shared <= EDGE_EPSILON {
+            if leaf.tabs.contains(&from)
+                || (facing_edge - edge).abs() > EDGE_EPSILON
+                || shared <= EDGE_EPSILON
+            {
                 continue;
             }
             if best.is_none_or(|(_, most)| shared > most + EDGE_EPSILON) {
-                best = Some((*inst, shared));
+                best = Some((leaf.active_instance(), shared));
             }
         }
         best.map(|(inst, _)| inst)

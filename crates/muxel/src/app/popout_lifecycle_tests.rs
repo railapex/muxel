@@ -69,7 +69,7 @@ pub(super) fn with_app_drawing(
 
 /// The test's main window: the app as its root view, or inside a
 /// gpui-component `Root`.
-trait MainWindow: Clone {
+pub(super) trait MainWindow: Clone {
     fn handle(&self) -> gpui::AnyWindowHandle;
 
     /// The app, while the window holds it.
@@ -106,7 +106,7 @@ impl MainWindow for WindowHandle<MuxelApp> {
 /// The main window as muxel opens it: the app inside a gpui-component
 /// `Root`, which a window needs to draw an input.
 #[derive(Clone)]
-struct InRoot {
+pub(super) struct InRoot {
     window: WindowHandle<gpui_component::Root>,
     app: Entity<MuxelApp>,
 }
@@ -122,7 +122,7 @@ impl MainWindow for InRoot {
 }
 
 /// [`with_app_drawing`], drawing, with the main window inside a `Root`.
-fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
+pub(super) fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
     let open = |cx: &mut TestAppContext| {
         let mut app = None;
         let window = cx.add_window(|window, cx| {
