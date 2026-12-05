@@ -101,6 +101,17 @@ feature is added or changed, update the matching entry here in the same change**
   active pane. A terminal shows its agent's icon and a file, diff or browser
   page a file, diff or globe icon, on its tab, its sidebar row, the All agents
   list and in search.
+- **Arrange this project** groups the current window’s docked tabs into two
+  equal columns, with sessions on the left and files, diffs and web pages on
+  the right. A project with only one kind gets a single group. Run it from
+  the command palette or the project’s sidebar menu while its panes are
+  visible. An empty project hides the palette command and disables the menu
+  item. Tabs follow the panes’ displayed order, left to right and then
+  top to bottom. A maximized or unmeasured layout uses its saved split
+  proportions. The focused pane keeps the keyboard. For 30 seconds, **Undo**
+  in the title bar restores the previous layout and keyboard focus. Visiting
+  a tab keeps Undo available. Editing the layout or opening or closing a tab
+  withdraws it.
 - **New agents open as tabs** — the toolbar's agent button and `Ctrl+Alt+1–9`
   add the new agent as a tab in the focused pane, so starting an agent never adds
   a column. Settings → General → **Open in** switches them to **New pane**
@@ -2099,6 +2110,9 @@ feature is added or changed, update the matching entry here in the same change**
   is raised automatically when needed — but a confirmation about a *pane*
   ("Close terminal?", "Close other tabs?") opens in the window showing that
   pane, and raises it, so the prompt is never stranded on another monitor.
+- **Keyboard focus in a second project window** stays in that window when
+  you click empty toolbar space or select a pane whose input is still loading.
+  The window can receive shortcuts while the pane starts.
 - **No auto-created project** — start empty; add projects via a folder picker.
 - **No duplicate projects** — opening a folder that's already a project in this
   workspace is refused with an “already open” error instead of adding a second

@@ -70,10 +70,10 @@ pub use appimage::{foreign_muxel_appimage_mounts, own_appimage};
 pub use diff::{SplitRow, split_diff};
 pub use gui_path::{augmented_linux_path, augmented_macos_path};
 pub use pane::{
-    FocusDir, LeafData, PaneNode, SplitDirection, add_tab, add_tab_at, focus_in_direction,
-    move_into_split, move_into_tabs, move_pane_beside, move_tab_to, place_peer_panes, remove,
-    set_active_tab, set_split_sizes, set_tab_order, split, split_beside, swap_instances,
-    swap_panes,
+    ArrangeTab, FocusDir, LeafData, PaneNode, SplitDirection, add_tab, add_tab_at,
+    arrange_project_layout, focus_in_direction, move_into_split, move_into_tabs, move_pane_beside,
+    move_tab_to, place_peer_panes, remove, set_active_tab, set_split_sizes, set_tab_order, split,
+    split_beside, swap_instances, swap_panes,
 };
 pub use readaloud::{ReadAloudAuto, ReadAloudScope};
 pub use shell::{join_preset_args, join_words, split_preset_args, split_words};
