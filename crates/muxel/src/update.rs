@@ -25,6 +25,15 @@ use windows::Win32::Storage::FileSystem::{
 /// The running app's version, baked in at compile time.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub const OFFICIAL_RELEASE: bool = cfg!(muxel_official_release);
+
+/// Also read from packaged binaries by the release job, including cross-built targets.
+pub const CHANNEL_LABEL: &str = if OFFICIAL_RELEASE {
+    "muxel update channel: official"
+} else {
+    "muxel update channel: source"
+};
+
 const LATEST_API: &str = "https://api.github.com/repos/projecthax/muxel/releases/latest";
 /// Public releases page, shown/opened when a self-update isn't possible.
 pub const RELEASES_URL: &str = "https://github.com/projecthax/muxel/releases";
@@ -145,9 +154,12 @@ fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// Query GitHub for the latest release; `Ok(None)` when already up to date (or
-/// there are no releases / the repo is private → 404).
+/// Query GitHub for the latest release. Source builds skip the request.
+/// Returns `Ok(None)` when no update is available.
 pub fn fetch_latest() -> Result<Option<UpdateInfo>> {
+    if !OFFICIAL_RELEASE {
+        return Ok(None);
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .build();
@@ -220,6 +232,9 @@ pub fn asset_for(kind: InstallKind, assets: &[(String, String)]) -> Option<&(Str
 
 /// Download `asset_url` and apply it for `kind`, returning how to relaunch.
 pub fn download_and_apply(kind: InstallKind, url: &str, version: &str) -> Result<RelaunchPlan> {
+    if !OFFICIAL_RELEASE {
+        bail!("this source build does not update itself");
+    }
     let work = std::env::temp_dir().join(format!("muxel-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).context("creating update temp dir")?;
