@@ -1,9 +1,8 @@
-use super::codex_capture_tests::{TempRoot, stop_pane_processes};
+use super::codex_capture_tests::with_app_at;
 use super::{
     Instance, MuxelApp, PaneNode, Project, RemoteHost, RemoteRestartCompletion, SecondaryWindow,
     WorkspaceWindow,
 };
-use crate::theme;
 use gpui::{AnyWindowHandle, TestAppContext, WindowHandle};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,36 +53,7 @@ pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelA
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.wip/restart-completion-tests")
         .join(Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    // Declared first, dropped last: the lease is held until the root is gone,
-    // so the next app test can't start while it is still being removed.
-    let _storage = muxel_store::test_support::set_root(root.clone());
-    let _temp = TempRoot(root.clone());
-    assert_eq!(muxel_store::data_dir(), Some(root.join("data")));
-    assert_eq!(muxel_store::config_dir(), Some(root.join("config")));
-    let mut cx = TestAppContext::single();
-    cx.skip_drawing();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        theme::register_bundled_themes(cx);
-        cx.set_global(theme::UiScale(1.0));
-        cx.set_global(theme::UiFontSize(14.0));
-        theme::apply_initial_theme("", cx);
-    });
-    let main = cx.add_window(MuxelApp::new);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut cx, main)));
-    // A failing regression must stop any replacement it created before the
-    // scoped root disappears, including a failure before a StopChild is retained,
-    // and a pane's process must be gone before its folder under the root can be
-    // removed.
-    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        stop_pane_processes(&mut cx, main)
-    }));
-    drop(cx);
-    if let Err(panic) = result.and(stopped) {
-        std::panic::resume_unwind(panic);
-    }
+    with_app_at(root, false, run);
 }
 
 #[test]
