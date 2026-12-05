@@ -31,6 +31,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lint muxel without default features
+        run: cargo clippy -p muxel --no-default-features --all-targets -- -D warnings
+      - name: Test dictation without local Whisper
+        run: |
+          cargo test -p muxel --no-default-features --bin muxel -- --exact app::dictation_tests::unavailable_saved_local_dictation_requires_an_explicit_provider_choice
+          cargo test -p muxel --no-default-features --bin muxel -- --exact stt::tests::unavailable_local_transcription_fails_the_preflight_before_model_download
 
   test:
     strategy:
