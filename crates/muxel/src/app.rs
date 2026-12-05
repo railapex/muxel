@@ -6309,6 +6309,8 @@ impl BusyWorkspace {
 
 /// State of the in-app updater (drives the title-bar button + update modal).
 enum UpdateState {
+    /// Built from source with the public updater disabled.
+    SourceBuild,
     /// No check has run yet this session.
     Idle,
     /// A check is in flight.
@@ -6327,6 +6329,30 @@ enum UpdateState {
     Restarting(RestartPhase),
     /// The last check or download failed.
     Error(String),
+}
+
+impl UpdateState {
+    fn for_build(official_release: bool) -> Self {
+        if official_release {
+            Self::Idle
+        } else {
+            Self::SourceBuild
+        }
+    }
+}
+
+#[cfg(test)]
+mod update_policy_tests {
+    use super::UpdateState;
+
+    #[test]
+    fn only_official_releases_start_ready_to_check_for_updates() {
+        assert!(matches!(
+            UpdateState::for_build(false),
+            UpdateState::SourceBuild
+        ));
+        assert!(matches!(UpdateState::for_build(true), UpdateState::Idle));
+    }
 }
 
 // --- Wake sequence ---------------------------------------------------------
@@ -9205,21 +9231,25 @@ impl MuxelApp {
             }
         });
 
-        // Check GitHub for a newer release shortly after launch, then once a day.
-        let update_timer = cx.spawn(async move |view: WeakEntity<Self>, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
-            loop {
-                if view
-                    .update(cx, |this, cx| this.check_for_updates(cx))
-                    .is_err()
-                {
-                    break;
+        let update_state = UpdateState::for_build(crate::update::OFFICIAL_RELEASE);
+        let update_timer = if matches!(update_state, UpdateState::Idle) {
+            cx.spawn(async move |view: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                loop {
+                    if view
+                        .update(cx, |this, cx| this.check_for_updates(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs(24 * 60 * 60))
+                        .await;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_secs(24 * 60 * 60))
-                    .await;
-            }
-        });
+            })
+        } else {
+            Task::ready(())
+        };
 
         // Re-skin terminals whenever the active theme changes. NOTE: this must
         // NOT write `self.theme` or persist — the Theme global is also mutated by
@@ -9877,7 +9907,7 @@ impl MuxelApp {
             bounds_save_task: None,
             show_terms,
             install_kind,
-            update_state: UpdateState::Idle,
+            update_state,
             show_update_modal: false,
             _update_timer: update_timer,
             show_search_palette: false,
@@ -15432,6 +15462,9 @@ impl MuxelApp {
         ) {
             return;
         }
+        if !crate::update::OFFICIAL_RELEASE {
+            return;
+        }
         self.update_state = UpdateState::Checking;
         cx.notify();
         let notify_enabled = self.notifications_enabled;
@@ -15469,6 +15502,9 @@ impl MuxelApp {
 
     /// Download the matching release asset and apply it (off the UI thread).
     fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        if !crate::update::OFFICIAL_RELEASE {
+            return;
+        }
         let kind = self.install_kind;
         let (url, version) = match &self.update_state {
             UpdateState::Available(info) => match crate::update::asset_for(kind, &info.assets) {
@@ -32419,7 +32455,9 @@ impl MuxelApp {
                             .ghost()
                             .icon(IconName::ArrowUp)
                             .selected(self.update_pending())
-                            .tooltip(if matches!(self.update_state, UpdateState::Checking) {
+                            .tooltip(if matches!(self.update_state, UpdateState::SourceBuild) {
+                                t("Software update")
+                            } else if matches!(self.update_state, UpdateState::Checking) {
                                 t("Checking for updates…")
                             } else if self.update_pending() {
                                 t("Update available")
@@ -35874,6 +35912,11 @@ impl MuxelApp {
         );
 
         match &self.update_state {
+            UpdateState::SourceBuild => {
+                body = body.child(div().text_sm().child(t(
+                    "This build was made from source and does not update itself.",
+                )));
+            }
             UpdateState::Idle => {
                 body = body.child(div().text_sm().child(t("Check for a newer version.")));
             }
@@ -36008,7 +36051,10 @@ impl MuxelApp {
                         .on_click(cx.listener(|this, _e, _w, cx| this.check_for_updates(cx))),
                 );
             }
-            UpdateState::Checking | UpdateState::Downloading | UpdateState::Restarting(_) => {}
+            UpdateState::SourceBuild
+            | UpdateState::Checking
+            | UpdateState::Downloading
+            | UpdateState::Restarting(_) => {}
         }
 
         modal_backdrop()
