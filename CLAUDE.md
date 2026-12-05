@@ -12,12 +12,14 @@ emulator running a PTY child process.
 
 ## Architecture
 
-Cargo workspace, four crates (depend downward only):
+Cargo workspace (crates depend downward only):
 
 - `crates/muxel-core` — the **pure** domain model: the pane layout tree
   (`PaneNode`), agent presets (`AgentPreset`), worktree naming, tmux arg helpers,
   and the persisted `Workspace` / `Project` / `Instance` / `Settings` types. No UI,
   no I/O — fully unit-tested. Most logic that *can* live here, should.
+- `crates/muxel-speech` — microphone capture, transcription, read-aloud and sound
+  alert playback. Depends on `muxel-core`; used by the app.
 - `crates/muxel-store` — persistence: workspaces, `workspace.json`, and settings,
   loaded/saved under the platform config/data dirs (XDG on Linux).
 - `crates/muxel-terminal` — the PTY child + `alacritty_terminal` emulator

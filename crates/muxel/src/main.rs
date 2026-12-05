@@ -32,15 +32,12 @@ mod session_binding;
 mod settings_model;
 mod settings_view;
 mod skills;
-mod sound;
 mod split;
-mod stt;
 mod task_launch;
 #[cfg(test)]
 mod test_support;
 mod theme;
 mod tmux_install;
-mod tts;
 mod ui_profile;
 mod update;
 mod user_data_dir;
@@ -51,6 +48,7 @@ mod workflow_git;
 use app::MuxelApp;
 use gpui::*;
 use gpui_component::{Root, TitleBar, *};
+use muxel_speech::{sound, stt, tts};
 use std::borrow::Cow;
 
 /// Persist panic details even when the GUI executable has no useful stderr.

@@ -40,7 +40,7 @@ const OPEN_FAILURE_MAY_BE_PERMISSION: bool = cfg!(target_os = "windows");
 /// Carries the whole user-facing message, so it reads correctly both as a root
 /// error and as the outer context on an underlying device error.
 #[derive(Debug)]
-pub struct MicUnavailable {
+struct MicUnavailable {
     message: String,
     /// Whether the OS microphone settings could fix this. False when the mic is
     /// merely absent: an app that has never *requested* the microphone isn't even
@@ -285,7 +285,7 @@ where
 /// doesn't spam stderr.
 //
 // whisper.cpp can't build for Windows on ARM (ggml's CPU backend rejects MSVC),
-// so `whisper-rs` is excluded on that target — see crates/muxel/Cargo.toml — and
+// so `whisper-rs` is excluded on that target — see crates/muxel-speech/Cargo.toml — and
 // the two functions that use it are gated out. The caller (app.rs) bails early
 // with a "use a Provider" message there, so local transcription is never reached.
 #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
@@ -389,7 +389,7 @@ pub fn transcribe_local(samples16k: &[f32], model_path: &Path, language: &str) -
 }
 
 /// Windows-on-ARM stub: whisper.cpp can't build there (ggml rejects MSVC on ARM —
-/// see crates/muxel/Cargo.toml), so local transcription is unavailable. Same
+/// see crates/muxel-speech/Cargo.toml), so local transcription is unavailable. Same
 /// signature as the real one so the caller stays platform-agnostic; it points the
 /// user at a Provider instead.
 #[cfg(all(target_os = "windows", target_arch = "aarch64"))]

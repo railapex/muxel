@@ -28,14 +28,14 @@ use symphonia::core::probe::Hint;
 
 /// A custom sound longer than this is cut short, so picking a song can't hold
 /// the speakers for minutes on every alert.
-pub const MAX_SECS: usize = 10;
+const MAX_SECS: usize = 10;
 /// A cut-short sound fades out over this long instead of stopping dead.
 const CUT_FADE_SECS: f32 = 0.25;
 
 /// Mono samples and their rate.
 pub struct Clip {
-    pub samples: Vec<f32>,
-    pub rate: u32,
+    samples: Vec<f32>,
+    rate: u32,
 }
 
 impl Clip {
@@ -48,7 +48,7 @@ impl Clip {
     }
 }
 
-/// Decode the audio file at `path` to mono, at most [`MAX_SECS`] long.
+/// Decode the audio file at `path` to mono, at most ten seconds long.
 pub fn decode(path: &Path) -> Result<Clip> {
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
@@ -240,7 +240,9 @@ mod tests {
     }
 
     fn temp_file(ext: &str) -> PathBuf {
-        let dir = crate::test_support::short_temp_path();
+        let mut hex = uuid::Uuid::new_v4().simple().to_string();
+        hex.truncate(8);
+        let dir = std::env::temp_dir().join(format!("mxl-{hex}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(format!("sound.{ext}"))
     }
