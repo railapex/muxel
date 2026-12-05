@@ -441,11 +441,11 @@ impl MuxelApp {
 
     pub(super) fn general_blocks(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Block> {
         let settings = &self.settings;
-        let as_panes = settings.new_agents_open_as_panes();
-        let place_seg = |value: &'static str, label: SharedString, selected: bool| {
+        let placement = settings.new_agent_placement();
+        let place_seg = |value: &'static str, label: SharedString| {
             Seg::new(
                 label,
-                selected,
+                placement == value,
                 cx.listener(move |this, _e, _w, cx| {
                     this.settings.new_agent_placement = value.to_string();
                     this.persist_settings();
@@ -530,11 +530,12 @@ impl MuxelApp {
             t("New agents"),
             vec![
                 form.choice_row(t("Open in"), "new-agent-place", vec![
-                            place_seg(muxel_core::NEW_AGENT_TAB, t("New tab"), !as_panes),
-                            place_seg(muxel_core::NEW_AGENT_PANE, t("New pane"), as_panes),
+                            place_seg(muxel_core::NEW_AGENT_TAB, t("New tab")),
+                            place_seg(muxel_core::NEW_AGENT_PANE, t("New pane")),
+                            place_seg(muxel_core::NEW_AGENT_LEFT, t("Leftmost group")),
                         ])
                 .desc(t(
-                    "For the toolbar's agent button and Ctrl+Alt+1–9. A new tab joins the focused pane; a new pane opens to its right.",
+                    "For the toolbar's agent button and Ctrl+Alt+1–9. New tab joins the focused group. New pane splits it to the right. Leftmost group puts sessions in the leftmost group with a terminal, or the focused group if none exists.",
                 ))
                 .keywords("placement"),
                 Row::new(t("Default preset"), default_preset)

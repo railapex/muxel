@@ -71,9 +71,9 @@ pub use diff::{SplitRow, split_diff};
 pub use gui_path::{augmented_linux_path, augmented_macos_path};
 pub use pane::{
     FocusDir, LeafData, PaneNode, SplitDirection, add_tab, add_tab_at, focus_in_direction,
-    move_into_split, move_into_tabs, move_pane_beside, move_tab_to, place_peer_panes, remove,
-    set_active_tab, set_split_sizes, set_tab_order, split, split_beside, swap_instances,
-    swap_panes,
+    leftmost_group_with, move_into_split, move_into_tabs, move_pane_beside, move_tab_to,
+    place_peer_panes, remove, set_active_tab, set_split_sizes, set_tab_order, split, split_beside,
+    swap_instances, swap_panes,
 };
 pub use readaloud::{ReadAloudAuto, ReadAloudScope};
 pub use shell::{join_preset_args, join_words, split_preset_args, split_words};
@@ -2417,6 +2417,8 @@ fn default_new_agent_placement() -> String {
 pub const NEW_AGENT_TAB: &str = "tab";
 /// [`Settings::new_agent_placement`]: a new agent gets a pane of its own.
 pub const NEW_AGENT_PANE: &str = "pane";
+/// A new session joins the leftmost group containing a terminal.
+pub const NEW_AGENT_LEFT: &str = "left";
 
 fn default_sound_done_when() -> String {
     DONE_CHIME_BACKGROUND.to_string()
@@ -2906,8 +2908,9 @@ pub struct Settings {
     #[serde(default = "default_terminal_mouse")]
     pub terminal_mouse: String,
     /// Where the toolbar's agent button and Ctrl+Alt+1–9 put a new agent:
-    /// [`NEW_AGENT_TAB`] (in the focused pane) or [`NEW_AGENT_PANE`] (a new pane
-    /// beside it). Anything else reads as a tab.
+    /// [`NEW_AGENT_TAB`] in the focused pane, [`NEW_AGENT_PANE`] beside it,
+    /// or [`NEW_AGENT_LEFT`] in the leftmost group holding a terminal.
+    /// Unrecognized values open a tab in the focused pane.
     #[serde(default = "default_new_agent_placement")]
     pub new_agent_placement: String,
     /// Diff window layout: `true` = side-by-side split, `false` = unified.
@@ -3192,10 +3195,18 @@ impl Settings {
         (self.pane_memory_limit_gb > 0).then(|| u64::from(self.pane_memory_limit_gb) << 30)
     }
 
-    /// Whether new agents get a pane of their own rather than a tab in the
-    /// focused pane (see [`Settings::new_agent_placement`]).
+    /// The effective "Open in" choice, including the fallback for newer files.
+    pub fn new_agent_placement(&self) -> &'static str {
+        match self.new_agent_placement.as_str() {
+            NEW_AGENT_PANE => NEW_AGENT_PANE,
+            NEW_AGENT_LEFT => NEW_AGENT_LEFT,
+            _ => NEW_AGENT_TAB,
+        }
+    }
+
+    /// Whether new agents get a pane of their own.
     pub fn new_agents_open_as_panes(&self) -> bool {
-        self.new_agent_placement == NEW_AGENT_PANE
+        self.new_agent_placement() == NEW_AGENT_PANE
     }
 
     /// Whether the done chime also rings for the pane you're looking at (see
@@ -4523,6 +4534,7 @@ mod settings_tests {
         v.as_object_mut().unwrap().remove("new_agent_placement");
         let s: Settings = serde_json::from_value(v).unwrap();
         assert_eq!(s.new_agent_placement, NEW_AGENT_TAB);
+        assert_eq!(s.new_agent_placement(), NEW_AGENT_TAB);
         let panes = Settings {
             new_agent_placement: NEW_AGENT_PANE.to_string(),
             ..Settings::default()
@@ -4539,6 +4551,14 @@ mod settings_tests {
             ..Settings::default()
         };
         assert!(!odd.new_agents_open_as_panes());
+        assert_eq!(odd.new_agent_placement(), NEW_AGENT_TAB);
+        let left = Settings {
+            new_agent_placement: "left".into(),
+            ..Settings::default()
+        };
+        let saved = serde_json::to_string(&left).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.new_agent_placement(), NEW_AGENT_LEFT);
     }
 
     #[test]

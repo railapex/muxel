@@ -21,6 +21,13 @@ pub enum SplitDirection {
 }
 
 impl SplitDirection {
+    fn minimum_width(self, widths: impl Iterator<Item = f32>) -> f32 {
+        match self {
+            Self::Horizontal => widths.sum(),
+            Self::Vertical => widths.fold(0.0, f32::max),
+        }
+    }
+
     pub fn flipped(self) -> Self {
         match self {
             Self::Horizontal => Self::Vertical,
@@ -96,6 +103,89 @@ fn collect_leaf_rects(node: &PaneNode, rect: Rect, from: Uuid, out: &mut Vec<(Re
             }
         }
     }
+}
+
+/// The leftmost eligible group in the allocated pane area, uppermost on a tie.
+/// With no measured width yet, the tree is laid out at its minimum width.
+pub fn leftmost_group_with(
+    root: &PaneNode,
+    width: f32,
+    leaf_min: f32,
+    matches: impl Fn(&Uuid) -> bool,
+) -> Option<&LeafData> {
+    // Measure subtrees once, bottom up. Each horizontal divider needs all
+    // its children's minimums before allocating their actual widths.
+    struct Column<'a> {
+        pane: &'a PaneNode,
+        minimum: f32,
+        children: Vec<Self>,
+    }
+
+    impl<'a> Column<'a> {
+        fn measure(pane: &'a PaneNode, leaf_min: f32) -> Self {
+            let (minimum, children) = match pane {
+                PaneNode::Leaf(_) => (leaf_min, Vec::new()),
+                PaneNode::Split {
+                    direction,
+                    children,
+                    ..
+                } => {
+                    let columns: Vec<_> = children
+                        .iter()
+                        .map(|c| Self::measure(c, leaf_min))
+                        .collect();
+                    (
+                        direction.minimum_width(columns.iter().map(|c| c.minimum)),
+                        columns,
+                    )
+                }
+            };
+            Self {
+                pane,
+                minimum,
+                children,
+            }
+        }
+
+        fn first(
+            &self,
+            width: f32,
+            matches: &impl Fn(&Uuid) -> bool,
+        ) -> Option<(f32, &'a LeafData)> {
+            match self.pane {
+                PaneNode::Leaf(leaf) => leaf.tabs.iter().any(matches).then_some((0.0, leaf)),
+                // Equal left edges occur in stacked rows. min_by keeps the first
+                // equally placed candidate, and rows are stored top to bottom.
+                PaneNode::Split {
+                    direction: SplitDirection::Vertical,
+                    ..
+                } => self
+                    .children
+                    .iter()
+                    .filter_map(|c| c.first(width, matches))
+                    .min_by(|a, b| a.0.total_cmp(&b.0)),
+                PaneNode::Split { sizes, .. } => {
+                    let preferred: Vec<_> = (0..self.children.len())
+                        .map(|i| sizes.get(i).copied().unwrap_or(1.0))
+                        .collect();
+                    let minimums: Vec<_> = self.children.iter().map(|c| c.minimum).collect();
+                    let widths = crate::geometry::proportional_sizes(width, &preferred, &minimums);
+                    let mut left = 0.0;
+                    for (child, width) in self.children.iter().zip(widths) {
+                        if let Some((offset, leaf)) = child.first(width, matches) {
+                            return Some((left + offset, leaf));
+                        }
+                        left += width;
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    let root = Column::measure(root, leaf_min);
+    root.first(width.max(root.minimum), &matches)
+        .map(|(_, leaf)| leaf)
 }
 
 /// The active instance of the nearest pane in `dir` from the pane currently
@@ -269,6 +359,16 @@ impl Serialize for SemanticPane<'_> {
 }
 
 impl LeafData {
+    /// The tab the group displays when app-wide focus may belong to another group.
+    pub fn displayed_instance(&self, focused: Option<Uuid>) -> Option<Uuid> {
+        focused.filter(|iid| self.tabs.contains(iid)).or_else(|| {
+            self.tabs
+                .get(self.active)
+                .or_else(|| self.tabs.last())
+                .copied()
+        })
+    }
+
     fn new(instance: Uuid) -> Self {
         Self {
             pane_id: Uuid::new_v4(),
@@ -394,13 +494,7 @@ impl PaneNode {
                 PaneNode::Leaf(ld) => {
                     // An emptied leaf is pruned in the same mutation and can't be
                     // deserialized, but this runs every frame: never index one.
-                    if ld.tabs.is_empty() {
-                        return;
-                    }
-                    out.push(match focused {
-                        Some(f) if ld.tabs.contains(&f) => f,
-                        _ => ld.tabs[ld.active.min(ld.tabs.len() - 1)],
-                    });
+                    out.extend(ld.displayed_instance(focused));
                 }
                 PaneNode::Split { children, .. } => {
                     for child in children {
@@ -495,13 +589,7 @@ impl PaneNode {
                 direction,
                 children,
                 ..
-            } => {
-                let widths = children.iter().map(|c| c.min_width(leaf_min));
-                match direction {
-                    SplitDirection::Horizontal => widths.sum(),
-                    SplitDirection::Vertical => widths.fold(0.0, f32::max),
-                }
-            }
+            } => direction.minimum_width(children.iter().map(|c| c.min_width(leaf_min))),
         }
     }
 
@@ -1550,6 +1638,30 @@ mod tests {
         let root = tree.as_ref().unwrap();
         let path = root.find_path(instance).unwrap();
         root.get_at_path(&path).unwrap().tabs().unwrap().0.to_vec()
+    }
+
+    #[test]
+    fn leftmost_terminal_follows_the_displayed_dividers() {
+        let (upper, lower) = (id(), id());
+        let row = |terminal, weights| PaneNode::Split {
+            direction: SplitDirection::Horizontal,
+            sizes: weights,
+            children: vec![PaneNode::leaf(id()), PaneNode::leaf(terminal)],
+        };
+        let choose = |width, lower_weights: Vec<f32>| {
+            let layout = PaneNode::Split {
+                direction: SplitDirection::Vertical,
+                sizes: vec![1.0, 1.0],
+                children: vec![row(upper, vec![1.0, 3.0]), row(lower, lower_weights)],
+            };
+            leftmost_group_with(&layout, width, 340.0, |id| [upper, lower].contains(id))
+                .and_then(|leaf| leaf.displayed_instance(None))
+        };
+        // At 2400 px the dividers are at 600 and 360. At 900 both stop at 340.
+        assert_eq!(choose(2400.0, vec![3.0, 17.0]), Some(lower));
+        assert_eq!(choose(900.0, vec![3.0, 17.0]), Some(upper));
+        // The saved zero gets the default weight of one: lower starts at 1200.
+        assert_eq!(choose(2400.0, vec![0.0, 1.0]), Some(upper));
     }
 
     #[test]
