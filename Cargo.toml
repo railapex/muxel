@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray"]
+members = ["crates/muxel", "crates/muxel-cloud", "crates/muxel-core", "crates/muxel-speech", "crates/muxel-store", "crates/muxel-terminal", "crates/muxel-tray"]
 exclude = ["vendor/portable-pty"]
 
 [patch.crates-io]
@@ -37,6 +37,7 @@ gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", 
 # --- workspace-internal crates (added in later phases) ---
 muxel-cloud = { path = "crates/muxel-cloud" }
 muxel-core = { path = "crates/muxel-core" }
+muxel-speech = { path = "crates/muxel-speech" }
 muxel-terminal = { path = "crates/muxel-terminal" }
 muxel-store = { path = "crates/muxel-store" }
 muxel-tray = { path = "crates/muxel-tray" }

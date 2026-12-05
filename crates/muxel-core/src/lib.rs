@@ -3014,7 +3014,7 @@ pub struct Settings {
     /// [`autopilot::auto_continue_message`].
     #[serde(default = "default_auto_continue_message")]
     pub auto_continue_message: String,
-    // --- Text-to-speech (the voice read-aloud speaks in; see crates/muxel/src/tts.rs) ---
+    // --- Text-to-speech (the voice read-aloud speaks in; see crates/muxel-speech/src/tts.rs) ---
     /// Which synthesizer speaks. Defaults to the OS voice: it needs no model and
     /// no key, so speech works on a fresh install with nothing configured.
     #[serde(default)]
