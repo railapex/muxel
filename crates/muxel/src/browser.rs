@@ -714,6 +714,10 @@ mod imp {
             self.address.read(cx).focus_handle(cx).is_focused(window)
         }
 
+        pub(crate) fn address_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+            Some(self.address.read(cx).focus_handle(cx))
+        }
+
         /// As the user does: focuses the address bar in `window`, the one
         /// showing the page, and types `text` into it.
         #[cfg(all(test, windows))]
@@ -1153,6 +1157,10 @@ mod imp {
 
         pub fn address_focused(&self, _window: &Window, _cx: &App) -> bool {
             false
+        }
+
+        pub(crate) fn address_focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
+            None
         }
 
         // No `reload` here: the placeholder has no toolbar and no page. Reload is

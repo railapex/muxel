@@ -64,6 +64,7 @@ use uuid::Uuid;
 mod accomplishments_ui;
 #[cfg(windows)]
 mod antigravity;
+mod arrange;
 #[cfg(all(test, windows))]
 mod claude_capture_tests;
 mod claude_launch;
@@ -7308,6 +7309,7 @@ pub struct MuxelApp {
     confirm_quit: bool,
     /// When set, the agent picker is shown: (target, placement, anchor point).
     place_menu: Option<(Uuid, PlacementMode, Point<Pixels>)>,
+    arrange_notices: HashMap<Uuid, arrange::ArrangeNotice>,
     /// While dragging a tab over a pane: (leaf anchor, insertion index) for the
     /// drop indicator. Cleared when no tab drag is in progress.
     tab_drop: Option<(Uuid, usize)>,
@@ -7404,6 +7406,7 @@ pub struct MuxelApp {
     _update_timer: Task<()>,
     /// Ctrl+P search palette (open files / jump to named instances).
     show_search_palette: bool,
+    search_palette_origin: Option<SearchPaletteOrigin>,
     search_input: Entity<InputState>,
     search_query: String,
     search_selected: usize,
@@ -7474,6 +7477,7 @@ struct TermSearch {
 /// An app action runnable from the Ctrl+P palette.
 #[derive(Clone, Copy)]
 enum PaletteCommand {
+    ArrangeProject,
     SplitRight,
     SplitDown,
     NewTab,
@@ -7503,6 +7507,13 @@ enum PaletteCommand {
     /// Run a saved workflow by hand. By id, not by its place in the list: a
     /// sync can reorder the list while the palette is open.
     RunWorkflow(Uuid),
+}
+
+/// Ctrl+P can open the main window's palette from a second project window.
+struct SearchPaletteOrigin {
+    window: AnyWindowHandle,
+    project: Uuid,
+    focus: Option<FocusHandle>,
 }
 
 /// The live view backing a pane — a terminal, a code editor, or a browser. Lets
@@ -7866,8 +7877,30 @@ struct SecondaryWindow {
     handle: AnyWindowHandle,
     window_id: WindowId,
     view: Entity<WorkspaceWindow>,
+    /// A window action can need root focus while its view is already updating.
+    focus_handle: FocusHandle,
     /// Whether this OS window is focused (notification "attended" + PTY focus).
     active: bool,
+}
+
+impl SecondaryWindow {
+    fn new(
+        pid: Uuid,
+        display_uuid: Uuid,
+        handle: AnyWindowHandle,
+        view: Entity<WorkspaceWindow>,
+        cx: &App,
+    ) -> Self {
+        Self {
+            pid,
+            display_uuid,
+            window_id: handle.window_id(),
+            handle,
+            focus_handle: view.read(cx).focus_handle.clone(),
+            view,
+            active: true,
+        }
+    }
 }
 
 /// Root view of a secondary workspace window: a full sidebar + toolbar + pane
@@ -9776,6 +9809,7 @@ impl MuxelApp {
             waking: false,
             confirm_quit: false,
             place_menu: None,
+            arrange_notices: HashMap::new(),
             tab_drop: None,
             pane_drop: None,
             confirm: None,
@@ -9886,6 +9920,7 @@ impl MuxelApp {
             show_update_modal: false,
             _update_timer: update_timer,
             show_search_palette: false,
+            search_palette_origin: None,
             search_input,
             search_query: String::new(),
             search_selected: 0,
@@ -10044,6 +10079,7 @@ impl MuxelApp {
             .collect();
         let repaired =
             workspace.detach_unused_worktrees(|worktree| local.contains(&worktree.project_id));
+        self.arrange_notices.clear();
         self.workspace = workspace;
         if repaired || shell_args_repaired {
             self.persist();
@@ -13756,6 +13792,7 @@ impl MuxelApp {
         if self.restart_committed {
             return true;
         }
+        self.check_arrange_notices(None);
         self.save_workspace_now()
     }
 
@@ -13939,6 +13976,7 @@ impl MuxelApp {
         self.reminders.reset();
         self.maximized = None;
         self.workspace = Workspace::default();
+        self.arrange_notices.clear();
         self.active_instance = None;
 
         self.current_workspace = Some(id);
@@ -14575,7 +14613,6 @@ impl MuxelApp {
     ) {
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
-        self.active_instance = Some(iid);
         if attend {
             // Deliberately selecting a pane clears its pending notification.
             self.clear_notifications_for(iid);
@@ -14618,11 +14655,29 @@ impl MuxelApp {
                 self.persist();
             }
         }
+        if attend && let Some(view) = self.terminals.get(&iid) {
+            // Attendance clears notification emphasis, not lifecycle state.
+            view.read(cx).session().clear_bell();
+        }
+        self.focus_instance_input(iid, None, window, cx);
+        cx.notify();
+    }
+
+    /// Keep the command target and keyboard together without changing the
+    /// pane's saved layout or treating restoration as a visit.
+    fn focus_instance_input(
+        &mut self,
+        iid: Uuid,
+        child: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_instance = Some(iid);
+        if let Some(child) = child {
+            window.focus(&child, cx);
+            return;
+        }
         if let Some(view) = self.terminals.get(&iid) {
-            if attend {
-                // Attendance clears notification emphasis, not lifecycle state.
-                view.read(cx).session().clear_bell();
-            }
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
         } else if let Some(ed) = self.editors.get(&iid) {
@@ -14645,9 +14700,8 @@ impl MuxelApp {
             // Deferred activation has selected the pane but has not created its
             // window-bound view yet. Neutral focus records the intent without
             // leaving keyboard input on a now-hidden pane from the old project.
-            window.focus(&self.focus_handle, cx);
+            window.focus(self.workspace_window_focus(window), cx);
         }
-        cx.notify();
     }
 
     /// Move keyboard focus off the active pane onto the app root (the "muxel" key
@@ -14655,8 +14709,17 @@ impl MuxelApp {
     /// instead of going to the focused terminal. Triggered by clicking app chrome.
     fn deselect_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         ui_profile::focus_action(ui_profile::FocusActionReason::AppRootChrome, None, window);
-        window.focus(&self.focus_handle, cx);
+        window.focus(self.workspace_window_focus(window), cx);
         cx.notify();
+    }
+
+    fn workspace_window_focus(&self, window: &Window) -> &FocusHandle {
+        let id = window.window_handle().window_id();
+        self.secondary_windows
+            .iter()
+            .find(|secondary| secondary.window_id == id)
+            .map(|secondary| &secondary.focus_handle)
+            .unwrap_or(&self.focus_handle)
     }
 
     /// Write raw bytes to the focused terminal's PTY (used by the Tab/Shift+Tab
@@ -14747,6 +14810,17 @@ impl MuxelApp {
     fn window_pid(&self, window: &Window) -> Option<Uuid> {
         self.secondary_pid_for(window)
             .or(self.workspace.active_project)
+    }
+
+    /// The project whose panes are on screen in this workspace window.
+    fn shown_project_for(&self, window: &Window) -> Option<Uuid> {
+        self.secondary_pid_for(window).or_else(|| {
+            if self.is_main_window(window) && !self.main_panes_covered() {
+                self.workspace.active_project
+            } else {
+                None
+            }
+        })
     }
 
     /// The pane `window` is on within `project`: the app-wide active pane if it
@@ -19514,6 +19588,20 @@ impl MuxelApp {
     // ===== Ctrl+P search palette =====
 
     fn open_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        self.search_palette_origin = self.arrangeable_project_for(window).map(|project| {
+            // Reopening the palette in place keeps the pane that had the keys.
+            self.search_palette_origin
+                .take()
+                .filter(|origin| {
+                    origin.window.window_id() == handle.window_id() && origin.project == project
+                })
+                .unwrap_or_else(|| SearchPaletteOrigin {
+                    window: handle,
+                    project,
+                    focus: window.focused(cx),
+                })
+        });
         self.show_search_palette = true;
         self.search_selected = 0;
         self.search_input
@@ -19532,7 +19620,37 @@ impl MuxelApp {
 
     fn close_search_palette(&mut self, cx: &mut Context<Self>) {
         self.show_search_palette = false;
+        self.search_palette_origin = None;
         cx.notify();
+    }
+
+    fn arrange_from_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(origin) = self.search_palette_origin.take() else {
+            return;
+        };
+        let target = origin.window;
+        let return_to_origin = target.window_id() != window.window_handle().window_id();
+        let arrange = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.arrangeable_project_for(window) != Some(origin.project) {
+                return;
+            }
+            if return_to_origin {
+                window.activate_window();
+            }
+            match origin.focus {
+                Some(focus) => window.focus(&focus, cx),
+                None => window.blur(),
+            }
+            this.arrange_project(origin.project, window, cx);
+        };
+        if return_to_origin {
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, target, cx, arrange);
+            });
+        } else {
+            arrange(self, window, cx);
+        }
     }
 
     /// Commands offered in the Ctrl+P palette (plus one per runner).
@@ -19553,6 +19671,9 @@ impl MuxelApp {
             NewWindow,
             ReadAloud,
         ];
+        if self.search_palette_origin.is_some() {
+            cmds.push(ArrangeProject);
+        }
         // Start over / stop only mean something once there is a reading.
         let has_reading = self.readings.current.is_some()
             || self
@@ -19598,6 +19719,7 @@ impl MuxelApp {
 
     fn palette_command_label(&self, cmd: PaletteCommand) -> String {
         match cmd {
+            PaletteCommand::ArrangeProject => t("Arrange this project").into(),
             PaletteCommand::SplitRight => t("Split pane right").into(),
             PaletteCommand::SplitDown => t("Split pane down").into(),
             PaletteCommand::NewTab => t("New tab").into(),
@@ -19670,6 +19792,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         match cmd {
+            PaletteCommand::ArrangeProject => self.arrange_from_search_palette(window, cx),
             PaletteCommand::SplitRight => self.add_agent(SplitDirection::Horizontal, window, cx),
             PaletteCommand::SplitDown => self.add_agent(SplitDirection::Vertical, window, cx),
             PaletteCommand::NewTab => self.new_tab(window, cx),
@@ -20001,6 +20124,7 @@ impl MuxelApp {
                 self.open_link_from(&url, self.active_instance, OpenFocus::Focus, window, cx);
             }
         }
+        self.search_palette_origin = None;
         cx.notify();
     }
 
@@ -23918,14 +24042,13 @@ impl MuxelApp {
                 Ok(handle) => {
                     let any: AnyWindowHandle = handle.into();
                     if let Some(view) = slot.borrow_mut().take() {
-                        this.secondary_windows.push(SecondaryWindow {
+                        this.secondary_windows.push(SecondaryWindow::new(
                             pid,
                             display_uuid,
-                            window_id: any.window_id(),
-                            handle: any,
+                            any,
                             view,
-                            active: true,
-                        });
+                            cx,
+                        ));
                     }
                     let prev_geom = this
                         .workspace
@@ -24270,6 +24393,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.check_arrange_notices(Some(cx.background_executor().now()));
         let layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
         let maximized_here = self.maximized.and_then(|max| {
             self.workspace
@@ -24287,12 +24411,12 @@ impl MuxelApp {
             self.render_remote_connect_failed(pid, &msg, cx)
         } else if let Some(leaf) = maximized_here {
             ui_profile::region(ui_profile::Region::Panes, || {
-                self.render_pane(&leaf, shown, cx)
+                self.render_pane(&leaf, None, shown, cx)
             })
         } else {
             match layout {
                 Some(root) => ui_profile::region(ui_profile::Region::Panes, || {
-                    self.render_pane_root(pid, &root, shown, cx)
+                    self.render_pane_root(pid, root, shown, cx)
                 }),
                 None => div()
                     .size_full()
@@ -24361,7 +24485,7 @@ impl MuxelApp {
         let root = self.attach_workspace_actions(root, cx);
         drop(actions);
         root.child(ui_profile::region(ui_profile::Region::Titlebar, || {
-            self.render_secondary_titlebar(sidebar_hidden, cx)
+            self.render_secondary_titlebar(sidebar_hidden, pid, window, cx)
         }))
         .child(ui_profile::wrap_region(
             ui_profile::Region::Shell,
@@ -28220,13 +28344,18 @@ impl MuxelApp {
     fn render_pane_root(
         &mut self,
         pid: Uuid,
-        root: &PaneNode,
+        root: PaneNode,
         shown: &DisplayEpoch,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let scroll = self.panes_scroll.entry(pid).or_default().clone();
         let min_w = px(root.min_width(f32::from(MIN_PANE_WIDTH)));
-        let panes = self.render_pane(root, shown, cx);
+        let geometry = std::rc::Rc::new(pane_grid::PaneGeometry {
+            tree: root,
+            positions: Default::default(),
+        });
+        let panes = self.render_pane(&geometry.tree, Some(&geometry), shown, cx);
+        let grids = self.pane_grids.clone();
         // X is the only scrolling axis here, and gpui redirects a *vertical* wheel
         // onto whichever single axis scrolls. Without this, rolling the wheel over
         // a terminal to walk its scrollback also dragged the whole pane strip
@@ -28255,6 +28384,11 @@ impl MuxelApp {
                     // are left with no body at all.
                     .child(div().h_full().flex_1().min_w(min_w).child(panes)),
             )
+            .on_children_prepainted(move |_, window, _| {
+                grids
+                    .borrow_mut()
+                    .record_layout(pid, window, geometry.clone());
+            })
             .child(ui_profile::region(
                 ui_profile::Region::PaneScrollbar,
                 || {
@@ -28350,7 +28484,12 @@ impl MuxelApp {
 
     /// Measures a pane body for its tabs' launches (`pane_grid::measure_pane`),
     /// moving along any of its terminals that hasn't drawn anything yet.
-    fn measure_pane(&self, tabs: &[Uuid], cx: &App) -> AnyElement {
+    fn measure_pane(
+        &self,
+        tabs: &[Uuid],
+        geometry: Option<(std::rc::Rc<pane_grid::PaneGeometry>, Uuid)>,
+        cx: &App,
+    ) -> AnyElement {
         let starting = tabs
             .iter()
             .filter_map(|tab| self.terminals.get(tab))
@@ -28362,6 +28501,7 @@ impl MuxelApp {
         pane_grid::measure_pane(
             self.pane_grids.clone(),
             tabs.to_vec(),
+            geometry,
             starting,
             self.settings.font_family.clone().into(),
             self.settings.font_size * self.settings.zoom,
@@ -28373,6 +28513,7 @@ impl MuxelApp {
     fn render_pane(
         &self,
         node: &PaneNode,
+        geometry: Option<&std::rc::Rc<pane_grid::PaneGeometry>>,
         shown: &DisplayEpoch,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -29445,7 +29586,11 @@ impl MuxelApp {
                                 },
                             ))
                             .child(content)
-                            .child(self.measure_pane(&tabs, cx))
+                            .child(self.measure_pane(
+                                &tabs,
+                                geometry.map(|geometry| (geometry.clone(), ld.pane_id)),
+                                cx,
+                            ))
                             .children(drop_overlay_zone.map(|z| drop_zone_overlay(z, accent))),
                     );
                 if is_active {
@@ -29459,6 +29604,8 @@ impl MuxelApp {
                     }]);
                 }
                 let leaf = div().size_full().min_w_0().min_h_0().p(px(3.0)).child(card);
+                #[cfg(test)]
+                let leaf = leaf.debug_selector(|| format!("arrange-pane-{}", ld.tabs[0]));
                 drop(body_scope);
                 ui_profile::wrap_region(ui_profile::Region::Body(group), leaf)
             }
@@ -29492,7 +29639,7 @@ impl MuxelApp {
                 // ~12 columns, which makes wide TUIs like Claude overflow). The
                 // cross axis (height for a horizontal split) keeps the default.
                 for (i, child) in children.iter().enumerate() {
-                    let pane = self.render_pane(child, shown, cx);
+                    let pane = self.render_pane(child, geometry, shown, cx);
                     let minimum = if horizontal {
                         child.min_width(f32::from(MIN_PANE_WIDTH))
                     } else {
@@ -31095,6 +31242,25 @@ impl MuxelApp {
                         move |menu, window, cx| {
                             let mut menu = menu
                                 .item(
+                                    PopupMenuItem::new(t("Arrange this project"))
+                                        .disabled(
+                                            entity.read(cx).arrangeable_project_for(window)
+                                                != Some(pid),
+                                        )
+                                        .on_click(window.listener_for(
+                                            &entity,
+                                            move |_, _, window, cx| {
+                                                let app = cx.weak_entity();
+                                                // Menu dismissal returns focus to the invoking pane.
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = app.update(cx, |this, cx| {
+                                                        this.arrange_project(pid, window, cx);
+                                                    });
+                                                });
+                                            },
+                                        )),
+                                )
+                                .item(
                                     PopupMenuItem::new(t("Rename"))
                                         .icon(Icon::empty().path("icons/pencil.svg"))
                                         .on_click(window.listener_for(
@@ -32332,6 +32498,8 @@ impl MuxelApp {
     fn render_secondary_titlebar(
         &self,
         sidebar_hidden: bool,
+        pid: Uuid,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         TitleBar::new()
@@ -32364,11 +32532,17 @@ impl MuxelApp {
                                     })),
                             ),
                     )
-                    .child(div().font_semibold().child(t("muxel"))),
+                    .child(div().font_semibold().child(t("muxel")))
+                    .children(self.render_arrange_notice(pid, window, cx)),
             )
     }
 
-    fn render_titlebar(&self, workspace_name: String, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(
+        &self,
+        workspace_name: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // The TitleBar registers the whole bar as a window-drag region (mouse-down
         // then start_window_move on the next move). A button click with the
         // slightest movement would start a window move and swallow the click — so
@@ -32412,6 +32586,11 @@ impl MuxelApp {
                             .child(workspace_name),
                     )
                     .child(div().flex_1())
+                    .children(
+                        self.workspace
+                            .active_project
+                            .and_then(|pid| self.render_arrange_notice(pid, window, cx)),
+                    )
                     .child(nodrag(self.render_close_chip(cx)))
                     .child(nodrag(
                         Button::new("global-search")
@@ -36167,6 +36346,7 @@ impl Focusable for MuxelApp {
 
 impl Render for MuxelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_arrange_notices(Some(cx.background_executor().now()));
         #[cfg(test)]
         MAIN_TEST_RENDERS.with(|count| count.set(count.get() + 1));
         // Before any early return: a render that shows no panes hides them all.
@@ -36305,12 +36485,12 @@ impl Render for MuxelApp {
             self.render_remote_connect_failed(fpid, &msg, cx)
         } else if let Some(leaf) = maximized_here {
             ui_profile::region(ui_profile::Region::Panes, || {
-                self.render_pane(&leaf, &shown, cx)
+                self.render_pane(&leaf, None, &shown, cx)
             })
         } else {
             match (active_layout, self.workspace.active_project) {
                 (Some(root), Some(pid)) => ui_profile::region(ui_profile::Region::Panes, || {
-                    self.render_pane_root(pid, &root, &shown, cx)
+                    self.render_pane_root(pid, root, &shown, cx)
                 }),
                 // A workspace with zero projects gets the full get-started state;
                 // projects-with-no-panes keeps the small transient hint (the
@@ -36609,7 +36789,7 @@ impl Render for MuxelApp {
         }
         let root = root
             .child(ui_profile::region(ui_profile::Region::Titlebar, || {
-                self.render_titlebar(active_name, cx)
+                self.render_titlebar(active_name, window, cx)
             }))
             .child(ui_profile::wrap_region(
                 ui_profile::Region::Shell,

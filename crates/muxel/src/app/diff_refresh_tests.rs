@@ -198,15 +198,9 @@ fn secondary_window(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> WindowHa
     });
     let view = view.unwrap();
     let handle: AnyWindowHandle = secondary.into();
-    main.app.update(cx, |app, _| {
-        app.secondary_windows.push(SecondaryWindow {
-            pid,
-            display_uuid,
-            window_id: handle.window_id(),
-            handle,
-            view,
-            active: true,
-        });
+    main.app.update(cx, |app, cx| {
+        app.secondary_windows
+            .push(SecondaryWindow::new(pid, display_uuid, handle, view, cx));
     });
     secondary
 }
