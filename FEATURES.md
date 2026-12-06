@@ -102,13 +102,19 @@ feature is added or changed, update the matching entry here in the same change**
   page a file, diff or globe icon, on its tab, its sidebar row, the All agents
   list and in search.
 - **New agents open as tabs** — the toolbar's agent button and `Ctrl+Alt+1–9`
-  add the new agent as a tab in the focused pane, so starting an agent never adds
-  a column. Settings → General → **Open in** switches them to **New pane**
-  instead, which opens each one in a pane of its own to the right of the
-  focused pane. An empty project gets its first pane either way. New Tab, New
-  Pane, Split Right/Down, the split buttons and dragging a tab to an edge keep
-  doing what they say, whatever the setting. In a per-monitor project window,
-  the toolbar and shortcuts act on that window's project.
+  open a tab in the focused group by default. Settings → General → New agents →
+  **Open in** also offers **New pane** to split to the right, and **Leftmost group**
+  to join the leftmost group containing a terminal in that window's project.
+  The upper group wins when the displayed left edges line up. A horizontally
+  scrolled pane strip brings the destination group into view. The new session
+  inherits the displayed tab's worktree. If that tab has none, the worktree
+  toggle chooses between the project root and a fresh worktree. With no terminal
+  group, or for a browser preset, Leftmost group uses the focused group. On
+  Linux, browser presets open in a separate window. An empty project gets its
+  first pane. With **Leftmost group** or **New pane**, maximize follows the
+  terminal started by the toolbar or preset shortcut in that project.
+  Each group's **+** adds a tab to that group. New Tab, New Pane, Split Right/Down,
+  the split buttons and dragging a tab to an edge keep their explicit destinations.
 - **Non-blocking agent creation** — a new agent tab paints and focuses first; PTY
   creation and child startup run on a worker, with stale launches discarded if the
   tab closes or is replaced before startup completes.
