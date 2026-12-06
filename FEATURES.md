@@ -91,7 +91,7 @@ feature is added or changed, update the matching entry here in the same change**
   remain. While a pane is maximized, selecting another agent (sidebar,
   notification, tray) moves the maximize to it, so that agent comes up full-size
   instead of hiding behind. A file, diff or page that opens in another pane ends
-  the maximize, so it shows beside the pane that opened it.
+  the maximize so that the new tab is visible.
 - **Pane cards** — rounded "card" panes with an accent ring + glow on the active
   pane, hover highlight, and a configurable border style.
 
@@ -1246,8 +1246,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **System webview, not bundled Chromium** — preview links agents print (or a
   locally hosted dev site) without leaving muxel. Uses the OS engine (WKWebView on
   macOS, WebView2 on Windows, WebKitGTK on Linux), so it's light on disk and memory.
-- **macOS/Windows: an embedded pane** — ctrl+click a URL and it opens as a browser
-  tab beside the terminal, with an address bar and Back / Forward / Reload buttons;
+- **macOS/Windows: an embedded pane** — Ctrl+click a URL to open a browser tab in
+  the project's pages group. It has an address bar and Back / Forward / Reload buttons.
   Reload refreshes the page you are actually on (several links deep, if that's where
   you are), not the pane's original URL. The URL persists and restores with the
   workspace. Clicking into the page makes it the active pane — so paste and the
@@ -1979,28 +1979,51 @@ feature is added or changed, update the matching entry here in the same change**
   and popping out preserves it as unsaved. Deleted or unreadable files remain open
   with a warning. The same behavior works in
   main, secondary, and popped-out editor windows.
-- **Resources open beside their pane** — a file, diff or web page opened from a
-  pane (a terminal link, a pane's diff button, an HTML **Preview**, a page's
-  new-window link) opens as a tab in the pane next to it, whatever that pane
-  holds: the one on its right, or on its left when it sits at the right edge. A
-  link goes beside the pane it was clicked in, even one that didn't have focus.
-  A pane with no neighbour in its row splits once, and its later opens join that
-  new column. Opens with no pane behind them (the file browser, palette, find
-  panel, sidebar or git panel) join the nearest pane of the same type instead,
-  and so do links from a popped-out terminal or page, which has left the layout;
-  those open in the window showing its project. A middle-click or **Open in
-  new tab** places the resource the same way and leaves focus where it is in
-  every window, even when the file jumps to a line or reloads. A file already
-  open anywhere (a remote one, on the same SSH host), or a page already showing
-  in the same project, is refreshed and
-  focused where it is: a popped-out one's own window comes to the front;
-  otherwise the window showing its project does, or the main window switches to
-  that project. When that's another window, the one the
-  link was clicked in keeps its own focus. A resource focused in the main window is
-  shown even when the Dashboard or another hotbar view covered the panes. Explicit New
-  Tab and New Pane commands still use the requested placement. Opening a
-  resource as a tab preserves the surrounding split geometry, including narrow
-  resource columns.
+- **Pages open with pages** — Ctrl/Cmd+click or **Open link** in a terminal
+  now keeps keyboard focus in that terminal in the main window and in project
+  windows. Previously the page took focus. If the page covers the focused tab,
+  the page receives that window's keyboard input. From a popped-out terminal,
+  the window showing the page comes forward with the page focused, as before
+  this change. If no window shows the terminal's project, the main window
+  switches to it and comes forward. A link that opens no page, such as one
+  handed to the system, brings no window forward. Reopening a popped-out page
+  from any window brings its pop-out forward and focuses it.
+  A file, diff or embedded web page opens in the project's rightmost group
+  containing only pages. The top group wins a tie.
+  A group with a terminal tab, visible or hidden, is ineligible. If there is
+  no pages-only group, the page gets a full-height column on the right when
+  the drawn layout shows every pane can keep at least 80 terminal columns.
+  Its width is one column of the widest row. Workflows, Files and Changes
+  can use the main window's last pane-area measurement while their view
+  covers it, whichever project drew it, so a file from another project picked
+  in the sidebar, or a Workflows diff for a project no window shows, can
+  take the right column too.
+  A change to the window size, panels or terminal font invalidates the fit
+  until the panes draw again. The fit calculation mirrors GPUI's pixel and
+  border rounding. A change to that rounding can shift the cutoff by one
+  terminal cell, admitting a 79-column pane or declining an 80-column fit.
+  If the width is unknown or too small, a pane opens its page in its right
+  neighbor, then its left, or splits beside itself when it has neither.
+  Panel opens and opens from a pane outside the layout join the nearest tab
+  of the requested kind in reading order. With no match, they split beside
+  their target, or the first pane if the target is missing. An empty project
+  takes the page as its only pane.
+  HTML **Preview** keeps the editor visible. It prefers a neighboring
+  pages-only group, then the rightmost other pages-only group. If there is
+  none, it splits beside the source when the measured layout fits the floor.
+  In a narrow or unmeasured layout it opens a tab in the pane beside the
+  editor, or splits beside a lone editor. Later previews reuse the
+  available group. Explicit New Tab and New Pane commands use their requested
+  placement.
+  When the page replaces a hotbar view, the window keeps focus on any
+  control that stays visible. If its focused control disappears, the page
+  receives keyboard input. Middle-click and **Open in new
+  tab** keep the focused tab in front. In a group without keyboard focus the
+  new page comes forward, so it can cover a page being read. Links from
+  popped-out panes open in the window showing their project.
+  An already-open file or diff is reused on the same host, and an embedded page
+  is reused in its project.
+  A foreground open shows the target project even when the Dashboard covers it.
 - **Resize preferences** — project, file/memory, and right-hand tool sidebars keep
   their preferred logical-pixel widths as the window changes size. The center
   splits redistribute proportionally at every level. Temporary minimum-size
@@ -2028,9 +2051,8 @@ feature is added or changed, update the matching entry here in the same change**
     worktree + its branch (enabled only when no instance is loaded in it).
   Works for local and remote (SSH) projects; panel width persists per workspace.
 - **Git diff pane** — a simpler read-only pane showing the working-tree diff for a
-  directory. From a pane's diff button it opens as a tab beside that pane; from
-  the project menu or a worktree's **View changes** it joins the nearest diff
-  tab, if there is one. A muxel worktree's diff compares it with the branch it was
+  directory. The pane's diff button, project menu and a worktree's **View changes**
+  all open it in the pages group. A muxel worktree's diff compares it with the branch it was
   made from, from where the two meet, as a pull request does: the worktree's
   commits and its uncommitted edits, without what that branch gained since. A
   worktree made before muxel recorded its branch compares with the project's

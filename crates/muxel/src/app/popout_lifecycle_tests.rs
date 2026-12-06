@@ -69,7 +69,7 @@ pub(super) fn with_app_drawing(
 
 /// The test's main window: the app as its root view, or inside a
 /// gpui-component `Root`.
-trait MainWindow: Clone {
+pub(super) trait MainWindow: Clone {
     fn handle(&self) -> gpui::AnyWindowHandle;
 
     /// The app, while the window holds it.
@@ -106,7 +106,7 @@ impl MainWindow for WindowHandle<MuxelApp> {
 /// The main window as muxel opens it: the app inside a gpui-component
 /// `Root`, which a window needs to draw an input.
 #[derive(Clone)]
-struct InRoot {
+pub(super) struct InRoot {
     window: WindowHandle<gpui_component::Root>,
     app: Entity<MuxelApp>,
 }
@@ -123,19 +123,37 @@ impl MainWindow for InRoot {
 
 /// [`with_app_drawing`], drawing, with the main window inside a `Root`.
 fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
+    with_rooted_app_at_size(None, run);
+}
+
+pub(super) fn with_rooted_app_at_size(
+    size: Option<gpui::Size<gpui::Pixels>>,
+    run: impl FnOnce(&mut TestAppContext, InRoot),
+) {
     let open = |cx: &mut TestAppContext| {
         let mut app = None;
-        let window = cx.add_window(|window, cx| {
+        let make_root = |window: &mut gpui::Window,
+                         cx: &mut gpui::Context<gpui_component::Root>| {
             let view = cx.new(|cx| MuxelApp::new(window, cx));
             app = Some(view.clone());
             gpui_component::Root::new(view, window, cx)
-        });
+        };
+        let window = match size {
+            Some(size) => cx.open_window(size, make_root),
+            None => cx.add_window(make_root),
+        };
         InRoot {
             window,
             app: app.unwrap(),
         }
     };
     in_a_test_app(true, open, run);
+}
+
+pub(super) fn with_rooted_app(
+    run: impl FnOnce(&mut TestAppContext, gpui::AnyWindowHandle, Entity<MuxelApp>),
+) {
+    with_app_in_root(|cx, main| run(cx, main.handle(), main.app));
 }
 
 fn in_a_test_app<W: MainWindow>(
