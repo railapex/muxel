@@ -5,16 +5,17 @@
 //! have left since. Two agents say so when they do, if muxel runs them directly
 //! on this computer: Codex names its thread in the window title, and Claude runs
 //! muxel's `SessionStart` hook, whose record is a file. That file is read off the
-//! UI thread, as late as possible, and compared with the pane on it, in the
-//! update that types.
+//! UI thread, as late as possible. The read counts only for the pane as it was
+//! then, so it's checked on the UI thread, in the update that types or answers.
 
 use super::{
     Answer, App, CtlResult, MuxelApp, TerminalSession, is_claude_program, is_codex_program,
+    passes_own_settings,
 };
-use crate::session_binding;
+use crate::session_binding::{self, HandledClaudeRecord};
 use gpui::{AsyncApp, WeakEntity};
-use muxel_core::InstanceKind;
 use muxel_core::control::{self as ctl, AgentInfo, ErrorCode};
+use muxel_core::{Instance, InstanceKind};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -39,7 +40,7 @@ pub(super) struct ClaudeHook {
     launch: Uuid,
     launched_at: SystemTime,
     /// The last hook record muxel took from this launch.
-    handled: Option<String>,
+    handled: Option<HandledClaudeRecord>,
 }
 
 /// What the hook's files said for `hook`.
@@ -58,13 +59,15 @@ impl ClaudeHook {
                 self.pane,
                 &self.session_id,
                 self.launched_at,
-                self.handled.as_deref(),
+                self.handled.as_ref(),
             )
             .unwrap_or_else(|error| {
                 log::warn!("could not read a Claude session hook record: {error}");
                 false
             })
         });
+        #[cfg(all(test, windows))]
+        super::conversation_tests::during_read();
         HookRead {
             hook: self,
             confirmed,
@@ -73,24 +76,16 @@ impl ClaudeHook {
 }
 
 impl Conversation {
-    /// The conversation the agent is confirmed to be in.
+    /// The conversation the agent is confirmed to be in. A read made before the
+    /// pane moved on says nothing: with `/clear` run twice, muxel can have taken
+    /// the first record since, with the second waiting where the first was.
     pub(super) fn confirmed(&self, read: Option<&HookRead>) -> Option<&str> {
         match self {
             Self::Unknown => None,
             Self::Named(id) => Some(id),
-            Self::Hook(now) => {
-                let read = read?;
-                let confirmed = if read.hook == *now {
-                    read.confirmed
-                } else {
-                    // Since the read, muxel took a record from this launch. That
-                    // record names the conversation now stored.
-                    read.hook.launch == now.launch
-                        && now.handled.is_some()
-                        && read.hook.handled != now.handled
-                };
-                confirmed.then_some(now.session_id.as_str())
-            }
+            Self::Hook(now) => read
+                .filter(|read| read.confirmed && read.hook == *now)
+                .map(|_| now.session_id.as_str()),
         }
     }
 }
@@ -111,14 +106,10 @@ impl MuxelApp {
 
     fn held_conversation(&self, iid: Uuid, cx: &App) -> Option<Conversation> {
         let inst = self.workspace.instance(iid)?;
-        let local = self.workspace.project(inst.project_id)?.remote.is_none();
         let view = self.terminal_view(iid)?.read(cx);
         let session = view.session();
-        if !local
-            || inst.kind != InstanceKind::Terminal
-            || inst.literal_argv
-            || inst.tmux_session.is_some()
-            || session.delivers_through_tmux()
+        if inst.kind != InstanceKind::Terminal
+            || self.never_confirmed(inst, session).is_some()
             || view.exited()
             || view.launch_error().is_some()
         {
@@ -127,8 +118,7 @@ impl MuxelApp {
         let session_id = inst.session_id.clone()?;
         let program = inst.program.as_deref();
         if is_codex_program(program) {
-            session
-                .title_names_conversation(&session_id)
+            (session.title_in_conversation(&session_id) == Some(true))
                 .then_some(Conversation::Named(session_id))
         } else if is_claude_program(program) {
             let handled = self
@@ -164,96 +154,195 @@ impl MuxelApp {
         read: Option<&HookRead>,
         cx: &App,
     ) -> CtlResult<()> {
-        ctl::check_session_id(
-            Some(&pin.session_id),
-            self.control_conversation(iid, cx).confirmed(read),
-        )
+        let now = self.control_conversation(iid, cx);
+        let confirmed = now.confirmed(read);
+        if confirmed.is_none() && self.titled_elsewhere(iid, &pin.session_id, cx) {
+            return Err(ctl::left_conversation(&pin.session_id, None));
+        }
+        ctl::check_session_id(Some(&pin.session_id), confirmed)
     }
 
-    /// tmux takes a paste when it gets to it, after muxel's last look at the
-    /// conversation, so a pinned send can't be kept to it there.
+    /// Whether a Codex names another thread than `session_id`, one that muxel may
+    /// not have learned of.
+    fn titled_elsewhere(&self, iid: Uuid, session_id: &str, cx: &App) -> bool {
+        let codex = self
+            .workspace
+            .instance(iid)
+            .is_some_and(|inst| is_codex_program(inst.program.as_deref()));
+        codex
+            && self.terminal_view(iid).is_some_and(|view| {
+                let session = view.read(cx).session();
+                session.title_in_conversation(session_id) == Some(false)
+            })
+    }
+
+    /// Refuse a pinned send that would wait for ever to be confirmed.
     pub(super) fn check_pin_supported(
         &self,
         iid: Uuid,
         session: &Arc<TerminalSession>,
     ) -> CtlResult<()> {
-        let through_tmux = session.delivers_through_tmux()
-            || self
-                .workspace
-                .instance(iid)
-                .is_some_and(|inst| inst.tmux_session.is_some());
-        if through_tmux {
-            return Err(ctl::Error::new(
-                ErrorCode::ParameterUnsupported,
-                "--session-id can't be used with an agent kept in tmux: tmux takes the text after muxel's last check",
-            )
-            .with_reason("tmux_delivery"));
-        }
-        Ok(())
+        let never = self
+            .workspace
+            .instance(iid)
+            .and_then(|inst| self.never_confirmed(inst, session));
+        let Some((reason, why)) = never else {
+            return Ok(());
+        };
+        Err(ctl::Error::new(
+            ErrorCode::ParameterUnsupported,
+            format!(
+                "--session-id can't be used with this agent: {why}. Send without it, or don't send"
+            ),
+        )
+        .with_reason(reason))
     }
 
-    /// Give `agents` the `session_id`s known here, and return what `read_sessions`
-    /// still has to read for the rest. An agent gets one only beside a
-    /// `launch_id`: without that it isn't running, and no send reaches it.
-    pub(super) fn known_sessions(&self, agents: &mut [AgentInfo], cx: &App) -> Vec<SessionRead> {
-        let mut reads = Vec::new();
-        for (index, agent) in agents.iter_mut().enumerate() {
-            if agent.launch_id.is_none() {
-                continue;
-            }
-            match self.control_conversation(agent.uuid, cx) {
-                Conversation::Unknown => {}
-                Conversation::Named(id) => agent.session_id = Some(id),
-                Conversation::Hook(hook) => reads.push(SessionRead { index, hook }),
+    /// Why muxel can never confirm the conversation of a pane launched as this one
+    /// was: a `reason`, and the same in words.
+    fn never_confirmed(
+        &self,
+        inst: &Instance,
+        session: &TerminalSession,
+    ) -> Option<(&'static str, &'static str)> {
+        let program = inst.program.as_deref();
+        let claude = is_claude_program(program);
+        let remote = self
+            .workspace
+            .project(inst.project_id)
+            .is_none_or(|project| project.remote.is_some());
+        if remote {
+            Some((
+                "remote_project",
+                "muxel can't see an agent on another host change conversation",
+            ))
+        } else if inst.tmux_session.is_some() || session.delivers_through_tmux() {
+            Some((
+                "tmux_delivery",
+                "it's kept in tmux, which takes the text after muxel's last check",
+            ))
+        } else if inst.literal_argv || !(claude || is_codex_program(program)) {
+            Some((
+                "unsupported_agent",
+                "only a Claude or Codex started from a preset tells muxel which conversation it's in",
+            ))
+        } else if claude && passes_own_settings(&inst.args) {
+            Some((
+                "own_settings",
+                "it was given its own --settings, so it doesn't run the hook that tells muxel which conversation it's in",
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// What has to be read to confirm each of `agents` in its conversation.
+    pub(super) fn session_hooks(&self, agents: &[AgentInfo], cx: &App) -> SessionHooks {
+        SessionHooks(
+            agents
+                .iter()
+                .map(|agent| self.control_hook(agent.uuid, cx))
+                .collect(),
+        )
+    }
+
+    /// The answer `sessions` holds, each agent with the `session_id` it's
+    /// confirmed in now. An agent gets one only beside its current `launch_id`:
+    /// without that it isn't running, and no send reaches it.
+    pub(in crate::app) fn answer_sessions(&self, sessions: Sessions, cx: &App) -> Value {
+        let Sessions {
+            mut agents,
+            reads,
+            reply,
+        } = sessions;
+        for (agent, read) in agents.iter_mut().zip(reads) {
+            let launch = self
+                .terminal_view(agent.uuid)
+                .map(|view| view.read(cx).session().id);
+            if agent.launch_id.is_some() && agent.launch_id == launch {
+                agent.session_id = self
+                    .control_conversation(agent.uuid, cx)
+                    .confirmed(read.as_ref())
+                    .map(str::to_string);
             }
         }
-        reads
+        reply(agents)
     }
 
     /// Answer with `reply(agents)`, each with the `session_id` it's confirmed in.
     pub(super) fn answer_with_sessions(
         &self,
-        mut agents: Vec<AgentInfo>,
+        agents: Vec<AgentInfo>,
         cx: &App,
         reply: impl FnOnce(Vec<AgentInfo>) -> Value + Send + 'static,
     ) -> Answer {
-        let reads = self.known_sessions(&mut agents, cx);
-        if reads.is_empty() {
-            return Answer::Now(Ok(reply(agents)));
+        let hooks = self.session_hooks(&agents, cx);
+        if hooks.0.iter().all(Option::is_none) {
+            // Nothing to read, so nothing to leave the UI thread for.
+            return Answer::Now(Ok(
+                self.answer_sessions(Sessions::read(agents, hooks, reply), cx)
+            ));
         }
-        Answer::Later(Box::new(move || {
-            read_sessions(&mut agents, reads);
-            Ok(reply(agents))
-        }))
+        Answer::Sessions(Box::new(move || Sessions::read(agents, hooks, reply)))
     }
 }
 
-/// What a pinned send to `iid` has to read now: nothing unless it's a Claude.
+/// How often a pinned send reads a Claude's hook files before it gives up on a
+/// pane that keeps moving on meanwhile. One new reading is enough unless Claude
+/// changes conversation again just then.
+const HOOK_READS: usize = 3;
+
+/// What a pinned send to `iid` goes by: nothing unless it's a Claude, and nothing
+/// for one that moved on during each read.
 pub(super) async fn read_hook(
     app: &WeakEntity<MuxelApp>,
     iid: Uuid,
     cx: &mut AsyncApp,
 ) -> Option<HookRead> {
-    let hook = app
+    let mut hook = app
         .read_with(cx, |app, cx| app.control_hook(iid, cx))
         .ok()??;
-    let read = cx
-        .background_executor()
-        .spawn(async move { hook.read() })
-        .await;
-    Some(read)
+    for _ in 0..HOOK_READS {
+        let read = cx
+            .background_executor()
+            .spawn(async move { hook.read() })
+            .await;
+        hook = app
+            .read_with(cx, |app, cx| app.control_hook(iid, cx))
+            .ok()??;
+        if hook == read.hook {
+            return Some(read);
+        }
+    }
+    None
 }
 
-/// A Claude whose `session_id` waits for its hook's files: `agents[index]`.
-pub(super) struct SessionRead {
-    index: usize,
-    hook: ClaudeHook,
+/// The hooks to read for a list of agents: `None` for one that isn't a Claude
+/// muxel can confirm.
+pub(super) struct SessionHooks(Vec<Option<ClaudeHook>>);
+
+/// An answer about `agents`, once their Claudes' hooks have been read.
+pub(in crate::app) struct Sessions {
+    agents: Vec<AgentInfo>,
+    reads: Vec<Option<HookRead>>,
+    reply: Box<dyn FnOnce(Vec<AgentInfo>) -> Value + Send>,
 }
 
-/// Finish what `known_sessions` began. Reads files: not for the UI thread.
-pub(super) fn read_sessions(agents: &mut [AgentInfo], reads: Vec<SessionRead>) {
-    for SessionRead { index, hook } in reads {
-        let read = hook.read();
-        agents[index].session_id = read.confirmed.then_some(read.hook.session_id);
+impl Sessions {
+    /// Reads files: not for the UI thread unless every hook is `None`.
+    pub(super) fn read(
+        agents: Vec<AgentInfo>,
+        hooks: SessionHooks,
+        reply: impl FnOnce(Vec<AgentInfo>) -> Value + Send + 'static,
+    ) -> Self {
+        Self {
+            agents,
+            reads: hooks
+                .0
+                .into_iter()
+                .map(|hook| hook.map(ClaudeHook::read))
+                .collect(),
+            reply: Box::new(reply),
+        }
     }
 }

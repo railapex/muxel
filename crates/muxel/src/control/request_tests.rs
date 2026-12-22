@@ -111,6 +111,9 @@ fn a_request_this_muxel_does_not_know_is_refused_before_the_app() {
         }
     }
     assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
+    // Written as an array, a field has a place instead of a name to go by.
+    let (reply, admitted) = send(2, json!(["send", "a", "hi", false, LAUNCH, true]));
+    assert!(admitted.is_none() && reply["ok"] == false, "{reply}");
 }
 
 /// The same beside the command, where `caller_instance_id` is itself a guard: it

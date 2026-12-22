@@ -5,25 +5,45 @@ use super::super::popout_lifecycle_tests::with_app_drawing;
 use super::super::{MuxelApp, claude_test_home};
 use super::pending_input_tests::add_terminal;
 use super::request_tests::{ask, ask_during};
-use super::{AfterHook, Answer};
+use super::{Answer, SUBMIT_DELAY_MS};
+use crate::control::Incoming;
 use crate::session_binding;
 use gpui::{TestAppContext, WindowHandle};
 use muxel_core::control::{Command, ErrorCode};
 use muxel_core::session_discovery::SessionProvider;
+use muxel_core::tmux::Socket;
+use muxel_core::{AgentPreset, Instance, RemoteLayout};
 use muxel_terminal::{CommandSpec, TerminalSession, TmuxInputRoute};
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::os::windows::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 const A: &str = "01a1543c-9700-7000-8000-00000000000a";
 const B: &str = "01a1543c-9700-7000-8000-00000000000b";
+const C: &str = "01a1543c-9700-7000-8000-00000000000c";
+
+thread_local! {
+    /// What else happens during the next reads of a Claude's hook files, one
+    /// change a read. The test's thread runs the app's background work too.
+    static DURING_READS: RefCell<VecDeque<Box<dyn FnOnce()>>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// The files have been read, and muxel hasn't gone by them yet.
+pub(super) fn during_read() {
+    if let Some(change) = DURING_READS.with_borrow_mut(VecDeque::pop_front) {
+        change();
+    }
+}
 
 /// A pane over a program that echoes its input, which muxel takes for `program`
 /// with `A` stored as its conversation.
+#[derive(Clone)]
 struct Agent {
     pane: Uuid,
     session: Arc<TerminalSession>,
@@ -135,34 +155,60 @@ impl Agent {
         }
     }
 
+    /// Every command whose reply describes the pane.
+    fn described_by(&self) -> [Value; 4] {
+        [
+            json!({"cmd":"status","agent":self.pane}),
+            json!({"cmd":"status"}),
+            json!({"cmd":"panes"}),
+            json!({"cmd":"show","agent":self.pane}),
+        ]
+    }
+
+    /// The pane's `session_id` in the reply to `command`.
+    fn session_id(
+        &self,
+        cx: &mut TestAppContext,
+        window: WindowHandle<MuxelApp>,
+        command: Value,
+    ) -> Value {
+        fn entry<'a>(value: &'a Value, pane: &Value) -> Option<&'a Value> {
+            match value {
+                Value::Object(fields) if fields.get("uuid") == Some(pane) => Some(value),
+                Value::Object(fields) => fields.values().find_map(|value| entry(value, pane)),
+                Value::Array(items) => items.iter().find_map(|value| entry(value, pane)),
+                _ => None,
+            }
+        }
+        let reply = ask(cx, window, 1, command);
+        let pane = json!(self.pane);
+        entry(&reply, &pane).unwrap_or_else(|| panic!("no such pane: {reply}"))["session_id"]
+            .clone()
+    }
+
     /// The pane's `session_id`, which every reply that describes it agrees on.
     fn reported(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Value {
-        let mut ask = |command: Value| ask(cx, window, 1, command)["result"].take();
-        let one = ask(json!({"cmd":"status","agent":self.pane}));
-        let every = ask(json!({"cmd":"status"}));
-        let panes = ask(json!({"cmd":"panes"}));
-        let show = ask(json!({"cmd":"show","agent":self.pane}));
-        let mine = |agents: &Value| {
-            let agents = agents.as_array().unwrap();
-            agents
-                .iter()
-                .find(|agent| agent["uuid"] == json!(self.pane))
-                .cloned()
-                .unwrap()
-        };
-        let projects = panes["projects"].as_array().unwrap();
-        let project = projects
-            .iter()
-            .find(|project| !project["agents"].as_array().unwrap().is_empty())
-            .unwrap();
-        for info in [
-            mine(&every["agents"]),
-            mine(&project["agents"]),
-            show["agent"].clone(),
-        ] {
-            assert_eq!(info["session_id"], one["session_id"], "{info}");
+        let [first, rest @ ..] = self
+            .described_by()
+            .map(|command| self.session_id(cx, window, command));
+        for other in rest {
+            assert_eq!(other, first);
         }
-        one["session_id"].clone()
+        first
+    }
+
+    /// `change` happens in the middle of the next read of Claude's hook files,
+    /// or of the one after those already planned.
+    fn during_next_read(
+        &self,
+        cx: &TestAppContext,
+        window: WindowHandle<MuxelApp>,
+        change: impl FnOnce(&Agent, &mut TestAppContext, WindowHandle<MuxelApp>) + 'static,
+    ) {
+        let (agent, mut cx) = (self.clone(), cx.clone());
+        DURING_READS.with_borrow_mut(|changes| {
+            changes.push_back(Box::new(move || change(&agent, &mut cx, window)));
+        });
     }
 
     fn send(&self, session_id: &str) -> Value {
@@ -172,7 +218,8 @@ impl Agent {
         })
     }
 
-    /// A send pinned to `session_id` types nothing and gives `reason`.
+    /// A send pinned to `session_id` types nothing and gives `reason`, which is
+    /// about the conversation or else about an agent muxel never confirms.
     fn refuses(
         &self,
         cx: &mut TestAppContext,
@@ -183,7 +230,11 @@ impl Agent {
         let before = self.session.input_rev();
         let reply = ask(cx, window, 5, self.send(session_id));
         assert_eq!(self.session.input_rev(), before, "it typed: {reply}");
-        assert_eq!(reply["code"], "launch_mismatch", "{reply}");
+        let code = match reason {
+            "conversation_changed" | "conversation_unconfirmed" => "session_mismatch",
+            _ => "parameter_unsupported",
+        };
+        assert_eq!(reply["code"], code, "{reply}");
         assert_eq!(reply["reason"], reason, "{reply}");
         assert!(reply.get("pasted").is_none(), "{reply}");
     }
@@ -207,6 +258,7 @@ fn with_agent(program: &str, test: impl Fn(&mut TestAppContext, WindowHandle<Mux
         let session = agent.session.clone();
         test(cx, window, agent);
         session.kill();
+        DURING_READS.with_borrow(|changes| assert!(changes.is_empty(), "a read is missing"));
     });
 }
 
@@ -232,10 +284,15 @@ fn an_agent_is_in_the_conversation_it_names_not_the_one_muxel_stored() {
             agent.accepts(cx, window, A);
             agent.refuses(cx, window, B, "conversation_changed");
 
-            // It says it's in B before muxel has learned what B is.
+            // It says it's in B before muxel has learned what B is. That it has
+            // left A can be read off Codex's title, but not yet off a record.
             agent.enter(program, B);
             assert_eq!(agent.reported(cx, window), Value::Null, "{program}");
-            agent.refuses(cx, window, A, "conversation_unconfirmed");
+            let left = match program {
+                "codex" => "conversation_changed",
+                _ => "conversation_unconfirmed",
+            };
+            agent.refuses(cx, window, A, left);
             agent.refuses(cx, window, B, "conversation_unconfirmed");
 
             agent.learn(cx, window, B);
@@ -244,6 +301,17 @@ fn an_agent_is_in_the_conversation_it_names_not_the_one_muxel_stored() {
             agent.accepts(cx, window, B);
         });
     }
+}
+
+/// As it doesn't while Codex starts.
+#[test]
+fn a_codex_whose_title_names_no_thread_is_unconfirmed() {
+    with_agent("codex", |cx, window, agent| {
+        start(cx, window, &agent, "codex");
+        agent.session.process_probe_output(b"\x1b]0;Codex\x07");
+        assert_eq!(agent.reported(cx, window), Value::Null);
+        agent.refuses(cx, window, A, "conversation_unconfirmed");
+    });
 }
 
 /// `launch_id` holds through a change of conversation, which is why there's a
@@ -295,10 +363,7 @@ fn a_change_between_the_request_and_the_paste_types_nothing() {
     with_agent("codex", |cx, window, agent| {
         start(cx, window, &agent, "codex");
         let before = agent.session.input_rev();
-        for (learned, reason) in [
-            (false, "conversation_unconfirmed"),
-            (true, "conversation_changed"),
-        ] {
+        for learned in [false, true] {
             agent.title(A);
             agent.learn(cx, window, A);
             let answer = window
@@ -323,33 +388,243 @@ fn a_change_between_the_request_and_the_paste_types_nothing() {
                 .unwrap();
             cx.run_until_parked();
             let error = rx.try_recv().expect("it was typed").unwrap_err();
-            assert_eq!(error.code, Some(ErrorCode::LaunchMismatch));
-            assert_eq!(error.reason.as_deref(), Some(reason));
+            assert_eq!(error.code, Some(ErrorCode::SessionMismatch));
+            assert_eq!(error.reason.as_deref(), Some("conversation_changed"));
             assert_eq!(error.pasted, None);
             assert_eq!(agent.session.input_rev(), before);
         }
     });
     with_agent("claude", |cx, window, agent| {
         start(cx, window, &agent, "claude");
-        let before = agent.session.input_rev();
-        let answer = window
-            .update(cx, |app, _, cx| {
-                app.control_command(send(&agent), None, None, cx)
+        // The files bear A out, and then muxel takes a record of B.
+        agent.during_next_read(cx, window, |agent, cx, window| {
+            agent.hook("clear", B);
+            agent.learn(cx, window, B);
+        });
+        agent.refuses(cx, window, A, "conversation_changed");
+    });
+}
+
+/// `/clear` twice in a row. Reading the first record, muxel can't confirm B yet.
+/// By the time it goes by what it read it has taken that record, and the next
+/// one is waiting.
+#[test]
+fn a_read_from_before_the_pane_moved_on_confirms_nothing() {
+    with_agent("claude", |cx, window, agent| {
+        start(cx, window, &agent, "claude");
+        agent.hook("clear", B);
+        agent.during_next_read(cx, window, |agent, cx, window| {
+            agent.learn(cx, window, B);
+            agent.hook("clear", C);
+        });
+        agent.refuses(cx, window, B, "conversation_unconfirmed");
+
+        // With no other record waiting, reading again settles it.
+        agent.during_next_read(cx, window, |agent, cx, window| {
+            agent.learn(cx, window, C);
+        });
+        agent.accepts(cx, window, C);
+    });
+}
+
+#[test]
+fn a_pane_that_moves_on_during_every_read_is_unconfirmed() {
+    with_agent("claude", |cx, window, agent| {
+        start(cx, window, &agent, "claude");
+        agent.hook("clear", B);
+        for (taken, waiting) in [(B, Some(A)), (A, Some(B)), (B, None)] {
+            agent.during_next_read(cx, window, move |agent, cx, window| {
+                agent.learn(cx, window, taken);
+                if let Some(waiting) = waiting {
+                    agent.hook("clear", waiting);
+                }
+            });
+        }
+        agent.refuses(cx, window, B, "conversation_unconfirmed");
+        // It's in B, and has stopped moving.
+        agent.accepts(cx, window, B);
+    });
+}
+
+/// The reply is put together off the UI thread, and Claude can leave meanwhile.
+#[test]
+fn a_reply_names_no_conversation_the_agent_left_while_it_was_put_together() {
+    with_agent("claude", |cx, window, agent| {
+        start(cx, window, &agent, "claude");
+        for (command, next) in agent.described_by().into_iter().zip([B, A, B, A]) {
+            agent.during_next_read(cx, window, move |agent, cx, window| {
+                agent.hook("clear", next);
+                agent.learn(cx, window, next);
+            });
+            let said = agent.session_id(cx, window, command.clone());
+            assert_eq!(said, Value::Null, "{command}");
+            assert_eq!(agent.reported(cx, window), next);
+        }
+    });
+}
+
+/// Another muxel sharing the project's layout can store another conversation
+/// for the pane, whose agent runs on in its own.
+#[test]
+fn a_conversation_taken_from_a_peer_is_not_confirmed() {
+    for program in ["codex", "claude"] {
+        with_agent(program, |cx, window, agent| {
+            start(cx, window, &agent, program);
+            agent.enter(program, B);
+            agent.learn(cx, window, B);
+            assert_eq!(agent.reported(cx, window), B, "{program}");
+            window
+                .update(cx, |app, window, cx| {
+                    let pid = app.workspace.instance(agent.pane).unwrap().project_id;
+                    let project = app.workspace.project(pid).unwrap();
+                    let newer = project.layout_updated_at.unwrap_or(0) + 1;
+                    let mut peer = RemoteLayout::capture(project, &app.workspace, newer);
+                    let pane = peer.instances.iter_mut().find(|i| i.id == agent.pane);
+                    pane.unwrap().session_id = Some(A.into());
+                    app.adopt_peer_layout(pid, peer, window, cx);
+                    let stored = app.workspace.instance(agent.pane).unwrap();
+                    assert_eq!(stored.session_id.as_deref(), Some(A));
+                })
+                .unwrap();
+            assert_eq!(agent.reported(cx, window), Value::Null, "{program}");
+            let reason = match program {
+                "codex" => "conversation_changed",
+                _ => "conversation_unconfirmed",
+            };
+            agent.refuses(cx, window, A, reason);
+        });
+    }
+}
+
+/// The hook's files can take a while to read. Nobody waits for the send any more.
+#[test]
+fn a_send_nobody_waits_for_types_nothing_once_the_hook_has_been_read() {
+    with_agent("claude", |cx, window, agent| {
+        start(cx, window, &agent, "claude");
+        for quitting in [false, true] {
+            let before = agent.session.input_rev();
+            let (reply, answer) = std::sync::mpsc::channel();
+            let (finished, written) = async_channel::bounded(1);
+            agent.during_next_read(cx, window, move |_, cx, window| {
+                if !quitting {
+                    // The reply timed out, and the caller was told so.
+                    drop(finished);
+                    return;
+                }
+                window
+                    .update(cx, |app, _, _| {
+                        app.pending_inputs.depart();
+                        // The restart is called off. What it interrupted stays so.
+                        app.pending_inputs.resume();
+                    })
+                    .unwrap();
+                drop(finished);
+            });
+            let incoming = Incoming {
+                dispatch_claimed: Default::default(),
+                command: serde_json::from_value(agent.send(A)).unwrap(),
+                caller_instance_id: None,
+                task_launch_hash: None,
+                reply,
+                written: Some(written),
+            };
+            window
+                .update(cx, |app, _, cx| app.answer_control(incoming, cx))
+                .unwrap();
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(Duration::from_millis(SUBMIT_DELAY_MS));
+            assert_eq!(agent.session.input_rev(), before, "quitting: {quitting}");
+            let answered = answer.try_recv().ok().map(|reply| json!(reply));
+            if quitting {
+                let answered = answered.expect("no answer");
+                assert_eq!(answered["code"], "departing", "{answered}");
+            } else {
+                assert_eq!(answered, None);
+            }
+        }
+        agent.accepts(cx, window, A);
+    });
+}
+
+/// A Claude pane, kept in tmux or not, and the command that launches it.
+fn claude_launch(
+    app: &mut MuxelApp,
+    project: Uuid,
+    tmux: bool,
+    before: impl FnOnce(Uuid),
+) -> (Uuid, String) {
+    let mut claude = Instance::from_preset(project, &AgentPreset::claude());
+    let pane = claude.id;
+    if tmux {
+        claude.tmux_session = Some("fixture".into());
+        // muxel starts no server for a named socket.
+        claude.tmux_socket = Some(Socket::Named(format!("fixture-{pane}")));
+    }
+    app.workspace.add_instance(claude);
+    before(pane);
+    let (spec, _) = app.command_for(pane, None).unwrap();
+    (pane, spec.args.join(" "))
+}
+
+/// A Claude kept in tmux can't be confirmed, and an old tmux doesn't give it the
+/// pane's id, so there a hook run at startup would only fail.
+#[test]
+fn only_a_claude_muxel_runs_directly_notes_its_start() {
+    with_agent("claude", |cx, window, agent| {
+        let settings = session_binding::claude_binding_dir(&agent.data).join("settings");
+        window
+            .update(cx, |app, _, _| {
+                let project = app.workspace.instance(agent.pane).unwrap().project_id;
+                for tmux in [false, true] {
+                    let (_, command) = claude_launch(app, project, tmux, |_| {});
+                    let given = std::fs::read_dir(&settings)
+                        .unwrap()
+                        .map(|entry| entry.unwrap())
+                        .find(|entry| command.contains(entry.file_name().to_str().unwrap()))
+                        .unwrap_or_else(|| panic!("no hook settings in {command}"));
+                    let given: Value =
+                        serde_json::from_slice(&std::fs::read(given.path()).unwrap()).unwrap();
+                    let matcher = given["hooks"]["SessionStart"][0]["matcher"].as_str();
+                    let sources: Vec<&str> = matcher.unwrap().split('|').collect();
+                    assert_eq!(sources.contains(&"startup"), !tmux, "{sources:?}");
+                    assert!(sources.contains(&"clear"), "{sources:?}");
+                }
             })
             .unwrap();
-        let Answer::AfterHook(AfterHook { hook, then }) = answer else {
-            panic!("a Claude's conversation was settled without its hook");
-        };
-        // The files bear A out, and then muxel takes a record of B.
-        let read = hook.read();
-        agent.hook("clear", B);
-        agent.learn(cx, window, B);
-        let answer = window.update(cx, |app, _, cx| then(app, read, cx)).unwrap();
-        let Answer::Now(Err(error)) = answer else {
-            panic!("the send went ahead on what the hook had said before");
-        };
-        assert_eq!(error.reason.as_deref(), Some("conversation_changed"));
-        assert_eq!(agent.session.input_rev(), before);
+    });
+}
+
+/// The note is told from the next launch's own by the time it was written, which
+/// a clock set back in between would turn around.
+#[test]
+fn a_launch_removes_the_startup_note_of_the_one_before() {
+    with_agent("claude", |cx, window, agent| {
+        window
+            .update(cx, |app, _, _| {
+                let project = app.workspace.instance(agent.pane).unwrap().project_id;
+                let noted = |pane| {
+                    let clock_set_back = SystemTime::UNIX_EPOCH;
+                    session_binding::claude_hook_confirms(
+                        &agent.data,
+                        pane,
+                        A,
+                        clock_set_back,
+                        None,
+                    )
+                    .unwrap()
+                };
+                let (pane, _) = claude_launch(app, project, false, |pane| {
+                    let before = Agent {
+                        pane,
+                        ..agent.clone()
+                    };
+                    before.hook("startup", A);
+                    assert!(noted(pane));
+                });
+                assert!(!noted(pane));
+            })
+            .unwrap();
     });
 }
 
@@ -376,7 +651,7 @@ fn a_change_between_the_paste_and_enter_withholds_enter() {
             });
             assert!(left.get(), "nothing was pasted: {reply}");
             assert_eq!(agent.session.input_rev(), before + 1, "Enter: {reply}");
-            assert_eq!(reply["code"], "launch_mismatch", "{program}: {reply}");
+            assert_eq!(reply["code"], "session_mismatch", "{program}: {reply}");
             assert_eq!(reply["reason"], "conversation_changed", "{reply}");
             assert_eq!(reply["pasted"], true, "{reply}");
             assert!(reply["error"].as_str().unwrap().contains("`screen`"));
@@ -384,36 +659,46 @@ fn a_change_between_the_paste_and_enter_withholds_enter() {
     }
 }
 
+/// Trying again would never help, so the reply doesn't read as "not yet".
 #[test]
-fn no_conversation_is_confirmed_where_a_change_would_go_unseen() {
+fn an_agent_whose_change_of_conversation_would_go_unseen_refuses_every_pinned_send() {
     // An agent that never says it has changed conversation, and a shell.
     for program in ["gemini", "cmd.exe"] {
         with_agent(program, |cx, window, agent| {
             agent.title(A);
             assert_eq!(agent.reported(cx, window), Value::Null, "{program}");
-            agent.refuses(cx, window, A, "conversation_unconfirmed");
+            agent.refuses(cx, window, A, "unsupported_agent");
         });
     }
-    // A Codex that names A itself, but on another host or as a bare command.
-    for remote in [true, false] {
-        with_agent("codex", |cx, window, agent| {
-            start(cx, window, &agent, "codex");
+    // Confirmed in A, but for one thing about how the pane was launched.
+    for (program, launched, reason) in [
+        ("codex", "on another host", "remote_project"),
+        ("codex", "as a literal command", "unsupported_agent"),
+        ("claude", "with its own settings", "own_settings"),
+    ] {
+        with_agent(program, |cx, window, agent| {
+            start(cx, window, &agent, program);
             window
                 .update(cx, |app, _, _| {
                     let instance = app.workspace.instance_mut(agent.pane).unwrap();
-                    instance.literal_argv = !remote;
                     let project = instance.project_id;
-                    if remote {
-                        app.workspace.project_mut(project).unwrap().remote =
-                            Some(muxel_core::RemoteRef {
-                                host_id: Uuid::new_v4(),
-                                remote_root: "/srv/fixture".into(),
-                            });
+                    match launched {
+                        "as a literal command" => instance.literal_argv = true,
+                        "with its own settings" => {
+                            instance.args = vec!["--settings".into(), "mine.json".into()];
+                        }
+                        _ => {
+                            app.workspace.project_mut(project).unwrap().remote =
+                                Some(muxel_core::RemoteRef {
+                                    host_id: Uuid::new_v4(),
+                                    remote_root: "/srv/fixture".into(),
+                                });
+                        }
                     }
                 })
                 .unwrap();
-            assert_eq!(agent.reported(cx, window), Value::Null, "remote: {remote}");
-            agent.refuses(cx, window, A, "conversation_unconfirmed");
+            assert_eq!(agent.reported(cx, window), Value::Null, "{launched}");
+            agent.refuses(cx, window, A, reason);
         });
     }
 }

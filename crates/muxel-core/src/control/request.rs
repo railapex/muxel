@@ -22,6 +22,8 @@ struct CommandSpec {
     versioned: &'static [(&'static str, u32)],
 }
 
+/// A command and fields at version 1, which `capabilities` never lists. Give a new
+/// command a version above 1 if scripts should find it there.
 const fn plain(name: &'static str, fields: &'static [&'static str]) -> CommandSpec {
     CommandSpec {
         name,

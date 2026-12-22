@@ -1049,15 +1049,21 @@ fn wait_prompt_delivery_with(
 
 /// What a failed check on creation `request_id` tells the caller.
 fn creation_poll_error(mut error: control::Error, request_id: Uuid) -> control::Error {
+    let query = format!("ctl new-status {request_id}");
     // Its own code and words say nothing was done, and here that would read as
-    // the creation being refused.
-    if error.code == Some(ErrorCode::UnsupportedRequest) {
+    // the creation being refused. This program's check would be refused again.
+    let next = if error.code == Some(ErrorCode::UnsupportedRequest) {
         error = "the running muxel didn't take the status check, so whether this creation went \
                  through is unknown"
             .into();
-    }
+        format!(
+            "query this creation with the running muxel's own program, the `exe` in its control file: `EXE {query}`"
+        )
+    } else {
+        format!("query this creation with `muxel {query}` when the host is available")
+    };
     error.message = format!(
-        "{}; query this creation with `muxel ctl new-status {request_id}` when the host is available; do not repeat `new` because the original request may still be waiting",
+        "{}; {next}; do not repeat `new` because the original request may still be waiting",
         error.message,
     );
     error
@@ -1354,7 +1360,7 @@ mod tests {
             (withheld, serde_json::json!(true), "unconfirmed"),
         ] {
             let reply = first_request_failure(send, error);
-            assert_eq!(reply["code"], "launch_mismatch", "{reply}");
+            assert_eq!(reply["code"], "session_mismatch", "{reply}");
             assert_eq!(reply["reason"], "conversation_changed", "{reply}");
             assert_eq!(reply["pasted"], pasted, "{reply}");
             assert_eq!(reply["outcome"], outcome, "{reply}");
@@ -1411,7 +1417,11 @@ mod tests {
             assert_eq!(reply.get("outcome").and_then(|o| o.as_str()), outcome);
             let message = reply["error"].as_str().unwrap();
             assert!(!message.contains("nothing was done"), "{reply}");
-            assert!(message.contains(&format!("new-status {id}")), "{reply}");
+            // The check this program makes is the one that was just refused.
+            assert!(
+                message.contains(&format!("`EXE ctl new-status {id}`")),
+                "{reply}"
+            );
             assert!(message.contains("do not repeat `new`"), "{reply}");
         }
     }
