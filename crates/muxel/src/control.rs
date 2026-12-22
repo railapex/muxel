@@ -1262,8 +1262,9 @@ mod tests {
     /// beside the failure, it waits for that turn rather than calling the task
     /// failed. A turn seen while the task was pending didn't confirm it, so it
     /// doesn't count; a pane idle at the failure, a paste whose Enter never went
-    /// in and a task never typed still end the wait as `submission_failed`. The
-    /// replies come from the host's own startup tracking.
+    /// in, a task never typed and one lost with the agent launched with it still
+    /// end the wait as `submission_failed`. The replies come from the host's own
+    /// startup tracking.
     #[test]
     fn wait_follows_a_turn_an_unconfirmed_startup_task_may_have_started() {
         use control::WaitOutcome::{Blocked, Finished, SubmissionFailed};
@@ -1277,16 +1278,18 @@ mod tests {
             Entered,
             /// Passed as a launch argument, and never confirmed.
             Launched,
+            /// Passed as a launch argument to an agent that a restart replaced.
+            Dropped,
             /// Failed after its paste, before an Enter.
             Pasted,
             /// Failed before anything was typed.
             NotTyped,
         }
-        use Stage::{Entered, Launched, NotTyped, Pasted, Pending};
+        use Stage::{Dropped, Entered, Launched, NotTyped, Pasted, Pending};
         let reply = |state: &str, task: Stage| {
             let turn = StartupTurn::default();
             let owner = turn.claim().expect("a new task is unclaimed");
-            if !matches!(task, NotTyped | Launched) {
+            if !matches!(task, NotTyped | Launched | Dropped) {
                 owner.record_paste(true);
             }
             if matches!(task, Pending | Entered) {
@@ -1299,6 +1302,11 @@ mod tests {
                     assert!(owner.argument_admitted());
                     owner.argument_finished(Some(1));
                     owner.fail(StartupFailure::ArgumentUnconfirmed);
+                }
+                Dropped => {
+                    assert!(owner.argument_admitted());
+                    owner.argument_finished(Some(1));
+                    turn.cancel();
                 }
                 Pasted | NotTyped => owner.fail(StartupFailure::NotReady),
             }
@@ -1329,6 +1337,8 @@ mod tests {
             (&[("working", Entered), ("idle", Entered)], Some(Finished)),
             (&[("working", Launched), ("idle", Launched)], Some(Finished)),
             (&[("idle", Launched)], Some(SubmissionFailed)),
+            // Whatever the pane runs now is another agent's work.
+            (&[("working", Dropped)], Some(SubmissionFailed)),
             (&[("blocked", Entered)], Some(Blocked)),
             (&[("working", Entered)], None),
             (&[("idle", Entered)], Some(SubmissionFailed)),
