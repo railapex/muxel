@@ -1204,7 +1204,6 @@ impl CommandSpec {
             owner.fail(muxel_core::control::StartupFailure::UnsupportedProvider);
             return Ok(false);
         }
-        let quotes_a_menu = crate::startup::quotes_a_menu(&task);
         let argv = builder.get_argv_mut();
         let (position, arguments) = if self.runs_codex() {
             // After `--`, a task that starts with a dash or names a
@@ -1223,9 +1222,6 @@ impl CommandSpec {
                 vec![format!("--prompt-interactive={task}").into()],
             )
         };
-        if quotes_a_menu {
-            owner.quotes_a_menu();
-        }
         if !owner.argument_admitted() {
             return Err(StartupLaunchCancelled.into());
         }
@@ -2931,7 +2927,9 @@ impl TerminalSession {
                     }
                 }
                 ProgramStatusEvent::Title(title) => {
-                    self.program_status.lock().starting = codex_title_starting(&title);
+                    self.program_status
+                        .lock()
+                        .observe_starting(codex_title_starting(&title));
                 }
                 ProgramStatusEvent::Query => {}
             }
