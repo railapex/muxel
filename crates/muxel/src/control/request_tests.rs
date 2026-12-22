@@ -86,6 +86,11 @@ fn a_request_this_muxel_does_not_know_is_refused_before_the_app() {
         (1, prompt(json!({"launch_id":LAUNCH}))),
         (3, prompt(json!({"launch_id":LAUNCH}))),
         (2, prompt(json!({}))),
+        (1, prompt(json!({"session_id":"s"}))),
+        // The version `launch_id` alone needs: a muxel that knows no
+        // `session_id` would take it.
+        (2, prompt(json!({"session_id":"s","launch_id":LAUNCH}))),
+        (5, prompt(json!({"launch_id":LAUNCH}))),
         (2, new(json!({"model":"sonnet"}))),
         (2, new(json!({"effort":"high"}))),
         (3, new(json!({}))),

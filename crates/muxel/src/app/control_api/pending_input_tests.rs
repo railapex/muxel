@@ -25,7 +25,7 @@ pub(super) fn add_shell(
     )
 }
 
-fn add_terminal(
+pub(super) fn add_terminal(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     spec: CommandSpec,
@@ -93,6 +93,7 @@ fn send_command(pane: Uuid) -> Command {
         text: "echo submitted".into(),
         force: true,
         launch_id: None,
+        session_id: None,
     }
 }
 
@@ -580,6 +581,7 @@ fn send_at_dispatch_timeout(
         text: "echo submitted".into(),
         force: false,
         launch_id: None,
+        session_id: None,
     };
     let request = Request {
         version: ctl::request_version(&command),

@@ -57,6 +57,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const GUARDED_SEND_VERSION: u32 = 2;
 /// Model/effort fields must never be silently ignored by older creation hosts.
 pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
+/// A send that must stay in one conversation. A host too old to check it
+/// refuses the version, so it can't type into another conversation instead.
+pub const PINNED_SEND_VERSION: u32 = 5;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -205,6 +208,10 @@ pub enum Command {
         /// Refuse if the pane no longer has this terminal launch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_id: Option<Uuid>,
+        /// Refuse unless muxel can confirm that the agent is in this
+        /// conversation (see [`check_session_id`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// Pick a numbered option of the question the agent is blocked on.
     Answer {
@@ -414,7 +421,9 @@ pub enum ErrorCode {
     /// Another request holds the shared tmux claim, or another `send` from this
     /// muxel hasn't pressed its Enter yet.
     ClaimedElsewhere,
-    /// The pane's terminal was replaced since the caller inspected it.
+    /// The pane's terminal was replaced since the caller inspected it, or the
+    /// agent isn't confirmed to be in the conversation the caller named:
+    /// `reason` is then `conversation_changed` or `conversation_unconfirmed`.
     LaunchMismatch,
     /// Closing or shutdown interrupted typing, or prompt input intervened before Enter.
     /// `pasted: true` means some text or keys may already have reached the pane.
@@ -529,6 +538,52 @@ pub fn check_launch_id(expected: Option<Uuid>, current: Option<Uuid>) -> Result<
     Ok(())
 }
 
+/// `reason` of a [`ErrorCode::LaunchMismatch`]: the agent has left the
+/// conversation the caller named.
+pub const CONVERSATION_CHANGED: &str = "conversation_changed";
+/// `reason` of a [`ErrorCode::LaunchMismatch`]: muxel can't tell which
+/// conversation the agent is in.
+pub const CONVERSATION_UNCONFIRMED: &str = "conversation_unconfirmed";
+
+/// Check immediately before pasting. `confirmed` is the conversation muxel can
+/// prove the agent is in, not the last one it stored. `--force` never overrides
+/// a mismatch.
+pub fn check_session_id(expected: Option<&str>, confirmed: Option<&str>) -> Result<(), Error> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let (reason, message) = match confirmed {
+        Some(current) if current.eq_ignore_ascii_case(expected) => return Ok(()),
+        Some(current) => (
+            CONVERSATION_CHANGED,
+            format!(
+                "the agent has left conversation {expected} and is in {current}: check `show` before sending again"
+            ),
+        ),
+        None => (
+            CONVERSATION_UNCONFIRMED,
+            format!(
+                "muxel can't confirm that the agent is in conversation {expected}: `status` gives a `session_id` when it can"
+            ),
+        ),
+    };
+    Err(Error::new(ErrorCode::LaunchMismatch, message).with_reason(reason))
+}
+
+/// A send for `expected` was pasted, and then its check failed, so its Enter was
+/// withheld. The text is still in the agent's input box, whichever conversation
+/// that now belongs to.
+pub fn left_conversation_after_paste(expected: &str) -> Error {
+    Error::new(
+        ErrorCode::LaunchMismatch,
+        format!(
+            "once the text was pasted, muxel could no longer confirm that the agent is in conversation {expected}, so Enter was withheld. The text may still be in the agent's input box: look at the pane with `screen` before sending anything"
+        ),
+    )
+    .with_reason(CONVERSATION_CHANGED)
+    .after_paste()
+}
+
 /// A pane cannot direct input at itself by accident. This uses the caller's
 /// declared environment value for convenience, not as an authorization check.
 pub fn check_self_target(caller: Option<Uuid>, target: Uuid, force: bool) -> Result<(), Error> {
@@ -602,6 +657,11 @@ pub struct AgentInfo {
     /// isn't running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<Uuid>,
+    /// The conversation the agent is in, only while muxel can confirm it: a send
+    /// for this `session_id` would pass [`check_session_id`]. `None` says muxel
+    /// can't tell, never that there is no conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// A prompt sent through `muxel ctl` whose turn hasn't ended yet.
     pub awaiting_reply: bool,
     /// What the agent's own screen says is still running beside its turn.
@@ -1474,9 +1534,10 @@ usage: muxel ctl <command> [args]
   status [AGENT]                 an agent's status (or every agent's)
   show AGENT [--full]            last prompt, last reply, pending question
   screen AGENT [--lines N]       raw terminal text (default 60 lines)
-  send AGENT TEXT [--force] [--launch-id ID]
+  send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]
                                  type TEXT and press Enter ('-' reads stdin);
-                                 --launch-id refuses a replaced terminal
+                                 --launch-id refuses a replaced terminal,
+                                 --session-id another conversation
   wait AGENT [--timeout SECS] [--full] [--turn]
                                  wait for the agent to finish, then show it;
                                  --turn stops at an observable turn end, even
@@ -1573,7 +1634,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
         }
         "send" => {
-            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. --force overrides working, blocked and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch."
+            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`; otherwise launch_mismatch gives the reason conversation_changed or conversation_unconfirmed, and with pasted: true Enter was withheld and the text is in the agent's input box. --force overrides working, blocked and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch."
         }
         "wait" => {
             "usage: muxel ctl wait AGENT [--timeout SECS] [--full] [--turn]\nWait for the turn and any subagent hold to finish, or for the agent to block, exit or time out, then show its result. Shell and monitor listings do not delay completion. Subagent holds last at most three hours. --turn stops at an observable turn end even during a subagent hold; it cannot override a provider still reporting Working."
@@ -1698,6 +1759,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     let mut turn = false;
     let mut force = false;
     let mut launch_id: Option<Uuid> = None;
+    let mut session_id: Option<String> = None;
     let mut lines: Option<usize> = None;
     let mut timeout: Option<u64> = None;
     let mut it = rest.iter();
@@ -1714,6 +1776,14 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
                 let value = it.next().ok_or("--launch-id needs an ID")?;
                 launch_id = Some(Uuid::parse_str(value).map_err(|_| "--launch-id needs a UUID")?);
             }
+            // A missing value must not take the next option as the ID, or send
+            // without the guard the caller asked for.
+            "--session-id" => {
+                let value = it
+                    .next()
+                    .filter(|value| !value.trim().is_empty() && !value.starts_with("--"));
+                session_id = Some(value.ok_or("--session-id needs an ID")?.clone());
+            }
             "--lines" => lines = Some(number(it.next(), "--lines")?),
             "--timeout" => timeout = Some(number(it.next(), "--timeout")?),
             flag if flag.starts_with("--") && flag.len() > 2 => {
@@ -1724,6 +1794,9 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     }
     if launch_id.is_some() && cmd != "send" {
         return Err("--launch-id is only valid with send".into());
+    }
+    if session_id.is_some() && cmd != "send" {
+        return Err("--session-id is only valid with send".into());
     }
     let agent = |words: &[String]| -> Result<String, String> {
         words
@@ -1784,6 +1857,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
                 text,
                 force,
                 launch_id,
+                session_id,
             }
         }
         "answer" => {
@@ -2222,7 +2296,22 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   includes the actual `launch_id` and `"pasted": true` for admission to the PTY
   writer (for an agent kept in tmux: tmux pasted it into the agent's tmux pane),
   not confirmation of agent delivery. A lost reply does not make a
-  retry safe; inspect the agent before typing again. A failure with `pasted: true`
+  retry safe; inspect the agent before typing again.
+  Add `--session-id ID` with the `session_id` from `panes` or `status` to type
+  only while the agent is still in that conversation. A `launch_id` can't tell
+  you this: it stays the same when a user runs `/clear` or `/resume` or opens a
+  new thread. muxel checks just before pasting and again before Enter, and
+  `--force` never bypasses it. With both options, both must hold. A refusal is
+  `launch_mismatch`, with the `reason` `conversation_changed` when the agent is in
+  another conversation and `conversation_unconfirmed` when muxel can't tell which
+  one it's in. `conversation_changed` with `pasted: true` means Enter was
+  withheld after the paste: your text is in the agent's input box, maybe in
+  another conversation, so look at `screen` and don't send it again. muxel can
+  only act on a change the agent has reported, so a prompt sent in the moment
+  before the report can still end that way, or even be submitted in the new
+  conversation if the report comes after Enter. An agent kept in tmux refuses the
+  option with `parameter_unsupported` and the `reason` `tmux_delivery`.
+  A failure with `pasted: true`
   means the prompt may have reached the agent, in whole or in part; a paste tmux
   refused typed nothing and has no `pasted`. Check `screen` before
   retrying. A `working` error with `reason: just_submitted` means the prior
@@ -2346,6 +2435,16 @@ same conversation), so check `show` before relying on what you saw. It stays the
 same when the agent switches conversation by itself, as with Claude's `/resume`,
 and is left out while the agent is starting and once it has exited.
 
+A `session_id` is the conversation the agent is in now, and is there only when
+muxel can confirm it: `send --session-id` checks the same thing. Left out, it
+means muxel can't tell, not that there is no conversation. That is always so for
+an agent other than Claude and Codex, on a remote host or in tmux. A Codex
+confirms its thread in its window title, and a Claude through the hook muxel
+starts it with, so either can lack one for a moment after it starts or changes
+conversation. A new Codex thread lacks one until its first prompt, so send that one
+without `--session-id`. A Claude lacks one for good when its hooks are turned off
+or its preset passes its own `--settings`.
+
 ## Workflows
 
 A workflow runs coding agents on a project, on a schedule or on request: an
@@ -2398,7 +2497,12 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
 - `claimed_elsewhere` - another request holds the shared tmux claim, or another
   `send` to the agent hasn't pressed Enter yet.
 - `closing` - input is refused while a pane is held for close. Reads (`status`, `show`, `screen`, `wait`) still work by id/name. `undo_until` is the countdown deadline (unix ms); once that clock deadline expires it is omitted and `reason` is `counting_down`, `checking`, `awaiting_decision` or `restoring`. Use Keep or Undo in muxel, or wait for restoration, before sending input. If the pane closes while `wait` polls or collects its result, it returns `exited` with an explanation instead of waiting indefinitely.
-- `launch_mismatch` - the terminal was replaced since the supplied `launch_id`.
+- `launch_mismatch` - the terminal was replaced since the supplied `launch_id`, or
+  the agent isn't confirmed to be in the supplied `session_id`. For the second,
+  `reason` is `conversation_changed` (it's in another one) or
+  `conversation_unconfirmed` (muxel can't tell; `status` shows no `session_id`).
+  Nothing was typed unless the reply has `pasted: true`: then Enter was withheld
+  and the text is in the agent's input box, so look at `screen`.
 - `departing` - muxel is quitting or restarting. Nothing was typed.
 - `input_changed` - closing or shutdown interrupted input, or muxel observed another
   input attempt after the paste and withheld Enter. Of forwarded pointer events,
@@ -2880,11 +2984,13 @@ mod tests {
                 text: "hi".into(),
                 force: false,
                 launch_id: None,
+                session_id: None,
             }
         );
-        // No launch guard: older requests retain their original shape.
+        // No guard: older requests retain their original shape.
         let line = serde_json::to_string(&defaults).unwrap();
         assert!(!line.contains("launch_id"), "{line}");
+        assert!(!line.contains("session_id"), "{line}");
         assert!(!line.contains("caller_instance_id"), "{line}");
         assert!(!line.contains("task_launch_token"), "{line}");
         let caller = Request {
@@ -3023,12 +3129,19 @@ mod tests {
             text: "hi".into(),
             force: false,
             launch_id: None,
+            session_id: None,
         };
         assert_eq!(super::request_version(&send), 1);
         if let Command::Send { launch_id, .. } = &mut send {
             *launch_id = Some(id(42));
         }
         assert_eq!(super::request_version(&send), 2);
+        // With both guards the later version wins: a host that knows only
+        // `launch_id` must not type.
+        if let Command::Send { session_id, .. } = &mut send {
+            *session_id = Some("conversation".into());
+        }
+        assert_eq!(super::request_version(&send), 5);
     }
 
     #[test]
@@ -3040,6 +3153,25 @@ mod tests {
         for current in [None, Some(id(43))] {
             let error = super::check_launch_id(Some(launch), current).unwrap_err();
             assert_eq!(error.code, Some(ErrorCode::LaunchMismatch));
+        }
+    }
+
+    #[test]
+    fn a_pinned_send_needs_its_own_conversation_confirmed() {
+        let check = |confirmed| super::check_session_id(Some("019b-aa"), confirmed);
+        assert_eq!(super::check_session_id(None, None), Ok(()));
+        assert_eq!(super::check_session_id(None, Some("019b-bb")), Ok(()));
+        assert_eq!(check(Some("019b-aa")), Ok(()));
+        assert_eq!(check(Some("019B-AA")), Ok(()));
+        for (confirmed, reason) in [
+            (Some("019b-bb"), "conversation_changed"),
+            (Some("019b-a"), "conversation_changed"),
+            (None, "conversation_unconfirmed"),
+        ] {
+            let error = check(confirmed).unwrap_err();
+            assert_eq!(error.code, Some(ErrorCode::LaunchMismatch));
+            assert_eq!(error.reason.as_deref(), Some(reason));
+            assert_eq!(error.pasted, None, "nothing was typed yet");
         }
     }
 
@@ -3068,13 +3200,36 @@ mod tests {
                 agent: "a".into(),
                 text: "hi".into(),
                 force: true,
-                launch_id: Some(id(42))
+                launch_id: Some(id(42)),
+                session_id: None,
+            }))
+        );
+        assert_eq!(
+            parse_cli(&words(&[
+                "send",
+                "a",
+                "--session-id",
+                "019b-aa",
+                "--launch-id",
+                &launch,
+                "hi"
+            ])),
+            Ok(CliCommand::Request(Command::Send {
+                agent: "a".into(),
+                text: "hi".into(),
+                force: false,
+                launch_id: Some(id(42)),
+                session_id: Some("019b-aa".into()),
             }))
         );
         for args in [
             words(&["send", "a", "hi", "--launch-id"]),
             words(&["send", "a", "hi", "--launch-id", "invalid"]),
             words(&["status", "a", "--launch-id", &launch]),
+            words(&["send", "a", "hi", "--session-id"]),
+            words(&["send", "a", "hi", "--session-id", ""]),
+            words(&["send", "a", "hi", "--session-id", "--force"]),
+            words(&["status", "a", "--session-id", "019b-aa"]),
             words(&["send", "a", "hi", "--once", "key"]),
         ] {
             assert!(parse_cli(&args).is_err(), "{args:?}");
@@ -3086,13 +3241,14 @@ mod tests {
                 agent: "a".into(),
                 text: "--launch-id text".into(),
                 force: false,
-                launch_id: None
+                launch_id: None,
+                session_id: None,
             }))
         );
     }
 
     #[test]
-    fn an_agent_shows_its_launch_id_only_while_it_runs() {
+    fn an_agent_shows_its_launch_and_conversation_only_when_it_has_them() {
         let mut info = AgentInfo {
             id: short_id(id(7)),
             uuid: id(7),
@@ -3107,6 +3263,7 @@ mod tests {
             status: Some(AgentState::NotRunning),
             status_since: None,
             launch_id: None,
+            session_id: None,
             awaiting_reply: false,
             background: None,
             turn_over: false,
@@ -3120,10 +3277,13 @@ mod tests {
         };
         let json = serde_json::to_value(&info).unwrap();
         assert!(json.get("launch_id").is_none(), "{json}");
+        assert!(json.get("session_id").is_none(), "{json}");
         info.status = Some(AgentState::Idle);
         info.launch_id = Some(id(42));
+        info.session_id = Some("019b-aa".into());
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["launch_id"], id(42).to_string());
+        assert_eq!(json["session_id"], "019b-aa");
         assert_eq!(serde_json::from_value::<AgentInfo>(json).unwrap(), info);
     }
 
@@ -3182,6 +3342,10 @@ mod tests {
             assert!(text.contains(&word), "the skill doesn't explain {word}");
         }
         assert!(text.contains("--launch-id ID"));
+        assert!(text.contains("--session-id ID"));
+        for reason in [super::CONVERSATION_CHANGED, super::CONVERSATION_UNCONFIRMED] {
+            assert!(text.contains(&format!("`{reason}`")), "{reason}");
+        }
         assert!(text.contains("\"pasted\": true"));
         assert!(!text.contains("--once"));
         assert!(text.contains("launch_id"));
@@ -3744,6 +3908,7 @@ Steps:
                 text: "fix the tests".into(),
                 force: false,
                 launch_id: None,
+                session_id: None,
             }))
         );
         assert_eq!(
@@ -3753,6 +3918,7 @@ Steps:
                 text: "--help --force".into(),
                 force: false,
                 launch_id: None,
+                session_id: None,
             }))
         );
         assert_eq!(

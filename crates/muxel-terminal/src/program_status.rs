@@ -594,6 +594,11 @@ impl ProgramStatusSnapshot {
         }
     }
 
+    /// Whether the last title observed that names a thread names `thread`.
+    pub fn in_thread(&self, thread: &str) -> bool {
+        self.thread.is_some() && self.thread == ThreadKey::from_field(thread)
+    }
+
     pub fn adopt_binding(&mut self, revision: u64) {
         self.binding_revision = revision;
         self.clear_binding();

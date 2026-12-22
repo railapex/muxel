@@ -1614,10 +1614,31 @@ feature is added or changed, update the matching entry here in the same change**
   completion or ambiguous drafts are left for inspection. Claude and Grok get no
   automatic retry. Text is never pasted again, and an unconfirmed receipt does
   not authorize resending it.
+- **Sends that stay in one conversation** — `launch_id` stays the same when an
+  agent changes conversation by itself (`/clear`, `/resume`, a new thread), so a
+  script that read one conversation could type into the next. `status`, `panes`
+  and `show` give a `session_id` while muxel can confirm which conversation the
+  agent is in, and `send --session-id ID` types only while it's still that one.
+  muxel checks just before pasting and again before Enter, and `--force` never
+  bypasses it. With `--launch-id` too, both must hold. It refuses as
+  `launch_mismatch`, with `reason` `conversation_changed` (the agent is in
+  another conversation) or `conversation_unconfirmed` (muxel can't tell). If the
+  agent leaves after the paste, Enter is withheld and the reply is
+  `conversation_changed` with `pasted: true`: the text is in its input box.
+  Only a Claude or Codex that muxel runs directly on this computer can be
+  confirmed. A Codex names its thread in the window title muxel sets up for it,
+  and a new thread has no `session_id` until its first prompt. A Claude runs
+  muxel's `SessionStart` hook, which also notes a fresh start, so that a Claude
+  whose hooks are turned off, or whose preset passes its own `--settings`, shows
+  no `session_id` rather than one muxel couldn't see it leave. Other agents, remote ones and those kept in tmux show none either, and
+  one in tmux refuses the option as `parameter_unsupported` with `reason`
+  `tmux_delivery`. muxel can act only on a change the agent has reported: a prompt
+  sent in the moment before the report can still land in the new conversation's
+  box, and is submitted there if the report comes after Enter.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status` and
-  `send.launch_id`. Those at version 1 aren't listed, so a script should use an
+  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
+  and `send.session_id`. Those at version 1 aren't listed, so a script should use an
   option it knows to need a later version only when it is. The list says nothing
   of what the settings allow or whether an agent is ready. It needs outside
   control on, but no workspace open, and muxel looks at no pane to answer. A

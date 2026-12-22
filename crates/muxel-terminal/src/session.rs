@@ -9,6 +9,7 @@
 use crate::colors::TerminalPalette;
 use crate::listener::{
     EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, session_thread_field,
+    thread_names,
 };
 use crate::profile;
 use crate::program_status::{
@@ -4324,6 +4325,20 @@ impl TerminalSession {
     /// changes. Muxel resolves and validates it before adopting the identity.
     pub fn session_id_hint(&self) -> Option<String> {
         self.session_id_hint.lock().clone()
+    }
+
+    /// Whether the program's title names conversation `id` now, as Codex's does
+    /// for the thread it has open. A title naming another thread ends that at
+    /// once, also while a synchronized update still holds it back from
+    /// [`Self::title`]: the program-status observer has read it by then.
+    pub fn title_names_conversation(&self, id: &str) -> bool {
+        let title = self.title.lock().clone();
+        title
+            .as_deref()
+            .and_then(session_thread_field)
+            .is_some_and(|thread| {
+                thread_names(id, thread) && self.program_status.lock().in_thread(thread)
+            })
     }
 
     /// Revision of the provider conversation bound to this live PTY launch.
@@ -9618,6 +9633,51 @@ mod input_rev_tests {
         session.process_probe_output(b"\x1b[?1003l\x1b[?1002h");
         session.report_mouse_motion(2, 0, side_button, false, false, false);
         assert_eq!(session.input_rev(), reported);
+        session.kill();
+    }
+}
+
+#[cfg(test)]
+mod title_conversation_tests {
+    use super::{CommandSpec, TerminalSession};
+
+    #[test]
+    fn a_title_names_its_conversation_until_another_thread_is_named() {
+        let spec = if cfg!(windows) {
+            CommandSpec::program(
+                "cmd.exe",
+                ["/d", "/q", "/c", "more"].map(String::from).to_vec(),
+            )
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        };
+        let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn");
+        let a = "01a1543c-9700-7000-8000-00000000000a";
+        let b = "01a1543c-9700-7000-8000-00000000000b";
+        let c = "01a1543c-9700-7000-8111-11111111111c";
+        let title = |text: &str| session.process_output(format!("\x1b]0;{text}\x07").as_bytes());
+        let named = || [a, b, c].map(|id| session.title_names_conversation(id));
+
+        assert_eq!(named(), [false; 3], "no title yet");
+        title(&format!("{a} | Ready"));
+        assert_eq!(named(), [true, false, false]);
+        title(&format!("[ ! ] Action Required | {b} | Ready"));
+        assert_eq!(named(), [false, true, false]);
+        // Codex shortens the thread; enough is left to tell these two apart.
+        title(&format!("{}... | Ready", &c[..29]));
+        assert_eq!(named(), [false, false, true]);
+        // Without a thread in it, the title says nothing of the conversation.
+        title("Codex");
+        assert_eq!(named(), [false; 3]);
+
+        // Inside a synchronized update the old title stays up, but the program
+        // has already said that it's in another thread.
+        title(&format!("{a} | Ready"));
+        session.process_output(format!("\x1b[?2026h\x1b]0;{b} | Ready\x07").as_bytes());
+        assert!(session.title().unwrap().contains(a));
+        assert_eq!(named(), [false; 3]);
+        session.process_output(b"\x1b[?2026l");
+        assert_eq!(named(), [false, true, false]);
         session.kill();
     }
 }
