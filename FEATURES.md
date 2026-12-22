@@ -107,6 +107,8 @@ feature is added or changed, update the matching entry here in the same change**
   Narrow panes can show just the number.
   Click it to see every tab in order and choose one to bring it into view.
   The checked tab is the current one. Choosing it again scrolls back to it.
+  The bar stays where you scrolled it when you switch projects, maximize the
+  pane or change the panes around it.
 - **New agents open as tabs** — the toolbar's agent button and `Ctrl+Alt+1–9`
   add the new agent as a tab in the focused pane, so starting an agent never adds
   a column. Settings → General → **Open in** switches them to **New pane**

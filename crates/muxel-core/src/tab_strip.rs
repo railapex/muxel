@@ -59,6 +59,9 @@ fn reveal_from(widths: &[f32], active: usize, viewport: f32, offset: f32) -> f32
 pub struct TabStripScroll {
     selection: Option<uuid::Uuid>,
     offset: f32,
+    // Where the row was left. A wider pane can cut the offset short of it.
+    place: f32,
+    tabs: usize,
     following: bool,
     focused: bool,
 }
@@ -85,16 +88,25 @@ impl TabStripScroll {
         // after a close or resize. Only additional movement is a scroll.
         let viewport = viewport.max(0.0);
         let max = (widths.iter().sum::<f32>() - viewport).max(0.0);
-        let current = offset.clamp(0.0, max);
-        let scrolled = (current - self.offset.min(max)).abs() > 0.01;
+        let given = offset.clamp(0.0, max);
+        let scrolled = (given - self.offset.min(max)).abs() > 0.01;
+        // Closing tabs can cut the offset short too, but for good.
+        let changed = self.tabs != widths.len();
+        if changed {
+            self.tabs = widths.len();
+            self.place = self.offset;
+        }
+        let current = if scrolled { given } else { self.place.min(max) };
         let reveal = reveal_from(widths, index, viewport, current);
-        self.offset = if self.selection != Some(active) || (self.following && !scrolled) {
-            reveal
-        } else {
-            current
-        };
+        let follow = self.selection != Some(active) || (self.following && !scrolled);
+        self.offset = if follow { reveal } else { current };
+        if (self.offset - self.place.min(max)).abs() > 0.01 {
+            self.place = self.offset;
+        }
         self.selection = Some(active);
-        self.following = (self.offset - reveal).abs() <= 0.5;
+        // Widening the pane can bring the selection into view by itself. That
+        // isn't a person returning to it.
+        self.following = (follow || scrolled || changed) && (self.offset - reveal).abs() <= 0.5;
         self.offset
     }
 }
@@ -198,6 +210,44 @@ mod tests {
         assert_eq!(
             strip.reveal_if_changed(last, 13, &renamed, 160.0, 1240.0),
             1260.0
+        );
+    }
+
+    #[test]
+    fn a_wider_row_gives_the_place_back_when_it_narrows_again() {
+        let first = uuid::Uuid::from_u128(1);
+        let widths = [100.0; 14];
+        // Scrolled away from the selection, then maximized until less of the
+        // row overflows or all of it fits, and restored.
+        for (wide, clamped) in [(1000.0, 400.0), (1400.0, 0.0)] {
+            let mut strip = TabStripScroll::default();
+            strip.reveal_if_changed(first, 0, &widths, 400.0, 0.0);
+            strip.reveal_if_changed(first, 0, &widths, 400.0, 700.0);
+            for _ in 0..2 {
+                let offset = strip.reveal_if_changed(first, 0, &widths, wide, 700.0);
+                assert_eq!(offset, clamped);
+            }
+            assert_eq!(
+                strip.reveal_if_changed(first, 0, &widths, 400.0, clamped),
+                700.0
+            );
+        }
+        // Scrolling or selecting in the wide row makes a new place.
+        let mut strip = TabStripScroll::default();
+        strip.reveal_if_changed(first, 0, &widths, 400.0, 0.0);
+        strip.reveal_if_changed(first, 0, &widths, 400.0, 700.0);
+        strip.reveal_if_changed(first, 0, &widths, 1000.0, 700.0);
+        strip.reveal_if_changed(first, 0, &widths, 1000.0, 200.0);
+        assert_eq!(
+            strip.reveal_if_changed(first, 0, &widths, 400.0, 200.0),
+            200.0
+        );
+        // Tabs that closed don't leave a place to jump to when others open.
+        strip.reveal_if_changed(first, 0, &widths, 400.0, 1000.0);
+        strip.reveal_if_changed(first, 0, &widths[..12], 400.0, 1000.0);
+        assert_eq!(
+            strip.reveal_if_changed(first, 0, &widths, 400.0, 800.0),
+            800.0
         );
     }
 
