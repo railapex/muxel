@@ -9,7 +9,10 @@ use super::{
     SecondaryWindow, WorkspaceWindow,
 };
 use crate::browser::BrowserView;
-use gpui::{AppContext, Entity, Focusable, Pixels, Task, VisualTestContext, px, size};
+use gpui::{
+    AppContext, Entity, Focusable, Modifiers, MouseButton, Pixels, Task, VisualTestContext, px,
+    size,
+};
 use gpui_component::input::{InputState, MoveToEnd};
 use muxel_core::SplitDirection;
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView};
@@ -433,5 +436,71 @@ fn a_page_shown_in_another_window_has_a_still_address_bar() {
             input.read_with(cx, |input, _| input.selected_range()),
             0..address.len()
         );
+    });
+}
+
+/// A pane tab's menu gives the keyboard back to what had it. The page has
+/// replaced that bar if it moved meanwhile, and here it moves twice.
+#[test]
+fn closing_a_menu_over_a_page_that_moved_leaves_the_keyboard_in_its_address_bar() {
+    with_terminal(|cx, fx| {
+        let page = fx.page(cx, "https://example.test/first");
+        cx.update(|window, cx| {
+            page.update(cx, |page, cx| {
+                page.type_address_for_test("example.test/th", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let tab: &'static str = format!("tab-{}", fx.terminal.simple()).leak();
+        let tab = cx.debug_bounds(tab).expect("the tab is drawn").center();
+        cx.simulate_mouse_down(tab, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(tab, MouseButton::Right, Modifiers::none());
+        let in_the_bar = cx.update(|window, cx| page.read(cx).address_focused(window, cx));
+        assert!(!in_the_bar, "the menu took no keyboard");
+        move_page(cx, fx, &page, "https://example.test/second");
+        move_page(cx, fx, &page, "https://example.test/third");
+
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("x");
+        assert_eq!(
+            page.read_with(cx, |page, cx| page.address_for_test(cx)),
+            "x",
+            "typing after the menu closed didn't replace the address"
+        );
+        let input = page.read_with(cx, |page, _| page.address_input_for_test());
+        assert_blinks(cx, &input);
+        leave(cx, &page, &input);
+        assert_still(cx, &input);
+        // gpui-component never lets go of a menu it opened, so gpui's leak check
+        // would fail a finished test.
+        std::mem::forget(cx.cx.clone());
+    });
+}
+
+/// A click can land after the tick saw the page move and before the window draws.
+#[test]
+fn a_click_just_after_the_page_moved_selects_its_new_address() {
+    with_terminal(|cx, fx| {
+        let page = fx.page(cx, "https://example.test/first");
+        let address = "https://example.test/second";
+        page.update(cx, |page, _| page.commit_for_test(address));
+        // One update, so the window draws after both.
+        cx.update(|window, cx| {
+            fx.app.update(cx, |app, cx| app.tick(window, cx));
+            page.update(cx, |page, cx| page.focus_address_for_test(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            page.read_with(cx, |page, cx| page.address_for_test(cx)),
+            address
+        );
+        let input = page.read_with(cx, |page, _| page.address_input_for_test());
+        assert_eq!(
+            input.read_with(cx, |input, _| input.selected_range()),
+            0..address.len()
+        );
+        assert_blinks(cx, &input);
+        leave(cx, &page, &input);
+        assert_still(cx, &input);
     });
 }

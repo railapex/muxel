@@ -371,6 +371,9 @@ mod imp {
         address_window: gpui::WindowId,
         /// The page moved since `address` was made, and nobody was typing in it.
         address_stale: bool,
+        /// The bars replaced so far that something can still give the keyboard
+        /// back to, as a menu opened over one does when it closes.
+        replaced_addresses: Vec<gpui::WeakFocusHandle>,
         url: String,
         /// Previous URL while a requested navigation has not committed yet.
         /// WebView2 reports the old page during that gap; do not sync it back.
@@ -418,7 +421,8 @@ mod imp {
     impl BrowserView {
         /// An address bar showing the start of `url`. A page that moves gets a new
         /// one. gpui-component blinks a box whose text changes if it was ever
-        /// clicked, focused or not, and gives no way to stop it.
+        /// clicked, focused or not, and gives no way to stop it. This can go once
+        /// gpui-component is at 0.11.0.
         fn address_bar(
             url: String,
             window: &mut Window,
@@ -430,6 +434,13 @@ mod imp {
                 window,
                 |this: &mut Self, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Focus => {
+                        // The page moved, and the click came before the draw that
+                        // makes a new bar. This one has the keyboard, so losing it
+                        // stops the blink a new address starts.
+                        if std::mem::take(&mut this.address_stale) {
+                            let url = this.url.clone();
+                            input.update(cx, |s, cx| s.set_value(url, window, cx));
+                        }
                         let handle = input.read(cx).focus_handle(cx);
                         // Select end-to-start so the whole URL is selected while
                         // the scheme and host remain at the visible edge.
@@ -473,17 +484,28 @@ mod imp {
         fn renew_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
             let here = Window::window_handle(window).window_id();
             let stale = self.address_stale && !self.address_focused(window, cx);
-            if !stale && self.address_window == here {
-                return;
+            if stale || self.address_window != here {
+                let text = if stale {
+                    self.url.clone()
+                } else {
+                    self.address.read(cx).value().to_string()
+                };
+                let replaced = self.address.read(cx).focus_handle(cx).downgrade();
+                self.replaced_addresses
+                    .retain(|bar| bar.upgrade().is_some());
+                self.replaced_addresses.push(replaced);
+                self.address = Self::address_bar(text, window, cx);
+                self.address_window = here;
+                self.address_stale = false;
             }
-            let text = if stale {
-                self.url.clone()
-            } else {
-                self.address.read(cx).value().to_string()
-            };
-            self.address = Self::address_bar(text, window, cx);
-            self.address_window = here;
-            self.address_stale = false;
+            // A menu closing gives the keyboard back to what had it, which can be a
+            // bar replaced while the menu was open. This one takes it.
+            if let Some(focused) = window.focused(cx)
+                && self.replaced_addresses.contains(&focused.downgrade())
+            {
+                let address = self.address.read(cx).focus_handle(cx);
+                window.focus(&address, cx);
+            }
         }
 
         pub fn new(
@@ -680,6 +702,7 @@ mod imp {
                 address,
                 address_window: Window::window_handle(window).window_id(),
                 address_stale: false,
+                replaced_addresses: Vec::new(),
                 url,
                 pending_navigation_from: None,
                 #[cfg(test)]
@@ -956,11 +979,11 @@ mod imp {
             // Don't stomp the address bar while the user is editing it. Its
             // replacement waits for a draw: `window` is the main one when no window
             // shows the page.
-            let address = self.address.read(cx);
-            let stale = address.value() != current && !address.focus_handle(cx).is_focused(window);
-            let newly_stale = stale && !self.address_stale;
-            self.address_stale = stale;
-            if changed || newly_stale {
+            let was_stale = self.address_stale;
+            if !self.address_focused(window, cx) {
+                self.address_stale = self.address.read(cx).value() != current;
+            }
+            if changed || (self.address_stale && !was_stale) {
                 cx.notify();
             }
             should_publish_url(changed, navigation_committed).then_some(current)
