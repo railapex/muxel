@@ -269,9 +269,7 @@ mod tests {
 mod imp {
     use super::*;
     use gpui_component::button::{Button, ButtonVariants as _};
-    use gpui_component::input::{
-        Input, InputEvent, InputState, MoveToEnd, MoveToStart, SelectToStart,
-    };
+    use gpui_component::input::{Input, InputEvent, InputState, MoveToEnd, SelectToStart};
     use gpui_component::{Icon, IconName, Sizable as _, h_flex};
     #[cfg(target_os = "windows")]
     use webview2_com::FocusChangedEventHandler;
@@ -413,17 +411,15 @@ mod imp {
     }
 
     impl BrowserView {
-        pub fn new(
-            instance_id: uuid::Uuid,
-            project_id: uuid::Uuid,
+        /// An address bar showing the start of `url`. A page that moves gets a new
+        /// one. gpui-component blinks a box whose text changes if it was ever
+        /// clicked, focused or not, and gives no way to stop it.
+        fn address_bar(
             url: String,
             window: &mut Window,
             cx: &mut Context<Self>,
-        ) -> Self {
-            #[cfg(not(target_os = "windows"))]
-            let _ = project_id;
-            crate::ui_profile::register_focus_pane(instance_id, window);
-            let address = cx.new(|cx| InputState::new(window, cx).default_value(url.clone()));
+        ) -> Entity<InputState> {
+            let address = cx.new(|cx| InputState::new(window, cx).default_value(url));
             cx.subscribe_in(
                 &address,
                 window,
@@ -448,15 +444,31 @@ mod imp {
                     InputEvent::Blur => {
                         // An unfocused address bar should show its scheme/host,
                         // not remain scrolled to the tail where editing ended.
-                        input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .dispatch_action(&MoveToStart, window, cx);
+                        // Scroll it and leave the caret alone: gpui-component
+                        // starts a blink on any caret move, and in a bar that has
+                        // lost focus nothing stops it.
+                        input.update(cx, |s, cx| {
+                            s.set_scroll_offset(point(px(0.), px(0.)), cx);
+                        });
                     }
                     _ => {}
                 },
             )
             .detach();
+            address
+        }
+
+        pub fn new(
+            instance_id: uuid::Uuid,
+            project_id: uuid::Uuid,
+            url: String,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            #[cfg(not(target_os = "windows"))]
+            let _ = project_id;
+            crate::ui_profile::register_focus_pane(instance_id, window);
+            let address = Self::address_bar(url.clone(), window, cx);
 
             // Build the native webview from a spawned task, never inline here.
             //
@@ -750,6 +762,11 @@ mod imp {
             self.address.read(cx).value().to_string()
         }
 
+        #[cfg(all(test, windows))]
+        pub(crate) fn address_input_for_test(&self) -> Entity<InputState> {
+            self.address.clone()
+        }
+
         /// Reload the page the webview is *currently* on.
         ///
         /// This is wry's native reload, not a re-navigation to `self.url` and not a
@@ -911,15 +928,7 @@ mod imp {
             let address_stale = address.value() != current;
             let address_focused = address.focus_handle(cx).is_focused(window);
             if address_stale && !address_focused {
-                let url = current.clone();
-                self.address.update(cx, |s, cx| {
-                    s.set_value(url, window, cx);
-                    s.set_scroll_offset(point(px(0.), px(0.)), cx);
-                });
-                self.address
-                    .read(cx)
-                    .focus_handle(cx)
-                    .dispatch_action(&MoveToStart, window, cx);
+                self.address = Self::address_bar(current.clone(), window, cx);
             }
             if changed || address_stale {
                 cx.notify();
