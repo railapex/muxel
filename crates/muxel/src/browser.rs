@@ -366,6 +366,11 @@ mod imp {
         /// tell "still starting" apart from "gave up".
         webview_failed: bool,
         address: Entity<InputState>,
+        /// The window `address` was made for. gpui-component stops a box's blink
+        /// when that window takes focus from it, and in no other.
+        address_window: gpui::WindowId,
+        /// The page moved since `address` was made, and nobody was typing in it.
+        address_stale: bool,
         url: String,
         /// Previous URL while a requested navigation has not committed yet.
         /// WebView2 reports the old page during that gap; do not sync it back.
@@ -430,6 +435,10 @@ mod imp {
                         // the scheme and host remain at the visible edge.
                         handle.dispatch_action(&MoveToEnd, window, cx);
                         handle.dispatch_action(&SelectToStart, window, cx);
+                        // The next paint would still scroll to the end.
+                        input.update(cx, |s, cx| {
+                            s.set_scroll_offset(point(px(0.), px(0.)), cx);
+                        });
                     }
                     InputEvent::PressEnter { .. } => {
                         let typed = input.read(cx).value().trim().to_string();
@@ -456,6 +465,25 @@ mod imp {
             )
             .detach();
             address
+        }
+
+        /// Make a new address bar if the page moved, or if `window`, which is
+        /// drawing the page, isn't the one the bar was made for. A project can
+        /// change windows, and its pages load on while no window shows it.
+        fn renew_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            let here = Window::window_handle(window).window_id();
+            let stale = self.address_stale && !self.address_focused(window, cx);
+            if !stale && self.address_window == here {
+                return;
+            }
+            let text = if stale {
+                self.url.clone()
+            } else {
+                self.address.read(cx).value().to_string()
+            };
+            self.address = Self::address_bar(text, window, cx);
+            self.address_window = here;
+            self.address_stale = false;
         }
 
         pub fn new(
@@ -650,6 +678,8 @@ mod imp {
                 webview: None,
                 webview_failed: false,
                 address,
+                address_window: Window::window_handle(window).window_id(),
+                address_stale: false,
                 url,
                 pending_navigation_from: None,
                 #[cfg(test)]
@@ -923,14 +953,14 @@ mod imp {
             if changed {
                 self.url = current.clone();
             }
-            // Don't stomp the address bar while the user is editing it.
+            // Don't stomp the address bar while the user is editing it. Its
+            // replacement waits for a draw: `window` is the main one when no window
+            // shows the page.
             let address = self.address.read(cx);
-            let address_stale = address.value() != current;
-            let address_focused = address.focus_handle(cx).is_focused(window);
-            if address_stale && !address_focused {
-                self.address = Self::address_bar(current.clone(), window, cx);
-            }
-            if changed || address_stale {
+            let stale = address.value() != current && !address.focus_handle(cx).is_focused(window);
+            let newly_stale = stale && !self.address_stale;
+            self.address_stale = stale;
+            if changed || newly_stale {
                 cx.notify();
             }
             should_publish_url(changed, navigation_committed).then_some(current)
@@ -1020,7 +1050,8 @@ mod imp {
     }
 
     impl Render for BrowserView {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renew_address(window, cx);
             let toolbar = h_flex()
                 .gap_1()
                 .px_2()

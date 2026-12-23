@@ -4,7 +4,10 @@
 //! for as long as the page is on screen.
 
 use super::popout_lifecycle_tests::with_visual_app;
-use super::{Instance, MuxelApp, OpenFocus, PaneNode, PlacementMode, Project, ResourceOrigin};
+use super::{
+    Instance, MuxelApp, OpenFocus, PaneNode, PlacementMode, Project, ResourceOrigin,
+    SecondaryWindow, WorkspaceWindow,
+};
 use crate::browser::BrowserView;
 use gpui::{AppContext, Entity, Focusable, Pixels, Task, VisualTestContext, px, size};
 use gpui_component::input::{InputState, MoveToEnd};
@@ -80,6 +83,15 @@ fn wait(cx: &mut VisualTestContext, time: Duration) {
 }
 
 impl Fixture {
+    /// Another project, with nothing in it.
+    fn project(&self, cx: &mut VisualTestContext, name: &str) -> Uuid {
+        let root = muxel_store::data_dir().unwrap().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        self.app.update(cx, |app, _| {
+            app.workspace.add_project(Project::new(name, root))
+        })
+    }
+
     /// A page drawn beside the terminal, which keeps focus.
     fn page(&self, cx: &mut VisualTestContext, url: &str) -> Entity<BrowserView> {
         let (iid, page) = cx.update(|window, cx| {
@@ -116,6 +128,75 @@ impl Fixture {
                 .update(cx, |app, cx| app.focus_instance(iid, window, cx))
         });
         cx.run_until_parked();
+    }
+}
+
+/// A page whose project has a window of its own, in front of the main one.
+struct OwnWindow {
+    cx: VisualTestContext,
+    pid: Uuid,
+    iid: Uuid,
+    page: Entity<BrowserView>,
+}
+
+impl OwnWindow {
+    fn new(cx: &mut VisualTestContext, fx: &Fixture, url: &str) -> Self {
+        let pid = fx.project(cx, "pages");
+        let app = fx.app.clone();
+        let window = cx.cx.add_window(|window, cx| {
+            let display_uuid = Uuid::new_v4();
+            let weak = app.downgrade();
+            let view = cx.new(|cx| WorkspaceWindow::new(weak, pid, display_uuid, window, cx));
+            let handle = window.window_handle();
+            app.update(cx, |app, _| {
+                app.secondary_windows.push(SecondaryWindow {
+                    pid,
+                    display_uuid,
+                    window_id: handle.window_id(),
+                    handle,
+                    view: view.clone(),
+                    active: true,
+                })
+            });
+            gpui_component::Root::new(view, window, cx)
+        });
+        let mut own = VisualTestContext::from_window(window.into(), &cx.cx);
+        own.simulate_resize(size(px(1400.0), px(800.0)));
+        let (iid, page) = own.update(|window, cx| {
+            window.activate_window();
+            app.update(cx, |app, cx| {
+                let iid = app
+                    .open_browser_in_project(
+                        pid,
+                        url.into(),
+                        ResourceOrigin::Chrome { near: None },
+                        None,
+                        OpenFocus::Background,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                (iid, app.browsers[&iid].clone())
+            })
+        });
+        wait(&mut own, Duration::from_secs(1));
+        Self {
+            cx: own,
+            pid,
+            iid,
+            page,
+        }
+    }
+
+    /// As a click on `pid` in this window's sidebar does.
+    fn show(&mut self, fx: &Fixture, pid: Uuid) {
+        self.cx.update(|window, cx| {
+            let id = window.window_handle().window_id();
+            fx.app.update(cx, |app, cx| {
+                app.repoint_secondary_window(id, pid, window, cx)
+            });
+        });
+        self.cx.run_until_parked();
     }
 }
 
@@ -171,12 +252,34 @@ fn click_address(cx: &mut VisualTestContext, page: &Entity<BrowserView>) {
     cx.run_until_parked();
 }
 
+/// A click as gpui-component takes it: it focuses the box and starts its blink.
+fn press(cx: &mut VisualTestContext, input: &Entity<InputState>) {
+    cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+    cx.run_until_parked();
+    assert!(is_focused(cx, input));
+}
+
+/// Focus goes from the address bar to the page's pane.
+fn leave(cx: &mut VisualTestContext, page: &Entity<BrowserView>, input: &Entity<InputState>) {
+    cx.update(|window, cx| {
+        let pane = page.read(cx).focus_handle(cx);
+        window.focus(&pane, cx);
+    });
+    cx.run_until_parked();
+    assert!(!is_focused(cx, input));
+}
+
 /// The webview reports `url`, as it does for a redirect or a link followed, and
-/// the app's tick brings it to the address bar.
-fn move_page(cx: &mut VisualTestContext, fx: &Fixture, page: &Entity<BrowserView>, url: &str) {
+/// the app's tick, which runs in the main window `cx`, picks it up.
+fn commit(cx: &mut VisualTestContext, fx: &Fixture, page: &Entity<BrowserView>, url: &str) {
     page.update(cx, |page, _| page.commit_for_test(url));
     cx.update(|window, cx| fx.app.update(cx, |app, cx| app.tick(window, cx)));
     cx.run_until_parked();
+}
+
+/// [`commit`], for a page on screen: its address bar follows.
+fn move_page(cx: &mut VisualTestContext, fx: &Fixture, page: &Entity<BrowserView>, url: &str) {
+    commit(cx, fx, page, url);
     assert_eq!(
         page.read_with(cx, |page, cx| page.address_for_test(cx)),
         url
@@ -200,6 +303,7 @@ fn a_page_that_moves_leaves_its_address_bar_still() {
             0..address.len()
         );
         assert_blinks(cx, &input);
+        assert_eq!(scrolled(cx, &input), px(0.0), "the click shows the tail");
     });
 }
 
@@ -225,8 +329,8 @@ fn an_address_bar_the_user_left_is_still() {
     });
 }
 
-/// Typing an address and pressing Enter: the bar was in use, and the page then
-/// reports the address in full.
+/// An address typed and opened: the bar was in use, and the page then reports the
+/// address in full. The test navigates and moves focus itself, as Enter does.
 #[test]
 fn an_address_typed_and_opened_leaves_its_bar_still() {
     with_terminal(|cx, fx| {
@@ -251,5 +355,83 @@ fn an_address_typed_and_opened_leaves_its_bar_still() {
             0..address.len()
         );
         assert_blinks(cx, &input);
+        assert_eq!(scrolled(cx, &input), px(0.0), "the click shows the tail");
+    });
+}
+
+/// The tick keeps following a page whose project no window shows, and it runs in
+/// the main window. A bar made there never hears that it lost focus in the
+/// project's own window, and blinks on.
+#[test]
+fn a_page_that_moved_while_hidden_comes_back_with_a_still_address_bar() {
+    with_terminal(|cx, fx| {
+        let mut own = OwnWindow::new(cx, fx, "https://example.test");
+        let other = fx.project(cx, "other");
+        own.show(fx, other);
+        let address = long_address();
+        commit(cx, fx, &own.page, &address);
+        let saved = fx.app.read_with(cx, |app, _| {
+            app.workspace.instance(own.iid).unwrap().browser_url.clone()
+        });
+        assert_eq!(
+            saved.as_ref(),
+            Some(&address),
+            "the hidden page was not synced"
+        );
+
+        own.show(fx, own.pid);
+        let (cx, page) = (&mut own.cx, &own.page);
+        assert_eq!(
+            page.read_with(cx, |page, cx| page.address_for_test(cx)),
+            address
+        );
+        let input = page.read_with(cx, |page, _| page.address_input_for_test());
+        press(cx, &input);
+        let (notified, _) = ten_idle_seconds(cx, &input);
+        assert!((18..=21).contains(&notified), "blinked {notified} times");
+        leave(cx, page, &input);
+        assert_still(cx, &input);
+        assert_eq!(scrolled(cx, &input), px(0.0));
+
+        // The bar hears that it gained focus, too.
+        press(cx, &input);
+        assert_eq!(
+            input.read_with(cx, |input, _| input.selected_range()),
+            0..address.len()
+        );
+    });
+}
+
+/// A page that stayed where it was, whose project the main window then shows.
+#[test]
+fn a_page_shown_in_another_window_has_a_still_address_bar() {
+    with_terminal(|cx, fx| {
+        let address = "https://example.test/page";
+        let mut own = OwnWindow::new(cx, fx, address);
+        let other = fx.project(cx, "other");
+        own.show(fx, other);
+        cx.update(|window, cx| {
+            window.activate_window();
+            fx.app.update(cx, |app, cx| {
+                app.workspace.active_project = Some(own.pid);
+                app.active_instance = Some(own.iid);
+                cx.notify();
+            });
+        });
+        wait(cx, Duration::from_secs(1));
+
+        let input = own
+            .page
+            .read_with(cx, |page, _| page.address_input_for_test());
+        press(cx, &input);
+        assert_blinks(cx, &input);
+        leave(cx, &own.page, &input);
+        assert_still(cx, &input);
+
+        press(cx, &input);
+        assert_eq!(
+            input.read_with(cx, |input, _| input.selected_range()),
+            0..address.len()
+        );
     });
 }
