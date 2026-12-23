@@ -1134,8 +1134,11 @@ impl MuxelApp {
             )));
         }
         for a in rows {
-            let stale =
-                now.saturating_sub(a.presence.at_ms) > muxel_core::cloud::activity::STALE_AFTER_MS;
+            let at_ms = a.presence.at_ms;
+            let stale = self.drawn.at((now / 1000) as i64, move |now| {
+                (now as u64 * 1000).saturating_sub(at_ms)
+                    > muxel_core::cloud::activity::STALE_AFTER_MS
+            });
             let mut who = self.member_name(Some(team.id), a.user_id);
             if !a.presence.device_name.is_empty() {
                 who = format!("{who} · {}", a.presence.device_name);

@@ -960,13 +960,17 @@ impl MuxelApp {
             .confirm_delete
             .as_ref()
             .is_some_and(|(p, i)| *p == pid && *i == id);
-        let when: SharedString = match r.due {
-            Some(due) => format!("{} · {}", fmt_due(due, now), relative_due(due, now)).into(),
-            None => t("Can't read this time; fix it in the file"),
-        };
+        let reminder = r.clone();
+        let (when, is_due) = self.drawn.at(now, move |now| {
+            let when: SharedString = match reminder.due {
+                Some(due) => format!("{} · {}", fmt_due(due, now), relative_due(due, now)).into(),
+                None => t("Can't read this time; fix it in the file"),
+            };
+            (when, reminder.is_due(now))
+        });
         let when_color = if r.due.is_none() {
             cx.theme().danger
-        } else if ringing || r.is_due(now) {
+        } else if ringing || is_due {
             cx.theme().warning
         } else {
             muted

@@ -2888,6 +2888,9 @@ feature is added or changed, update the matching entry here in the same change**
   with no terminal text, URLs, titles, or paths.
 - **Cross-platform** — Linux (x86_64 + arm64), macOS (Intel + Apple Silicon), and
   Windows (x86_64 + arm64).
+- **Still when nothing changes** — a window is drawn again only when something in
+  it changes, so one you leave open with idle agents draws nothing. Ages,
+  countdowns and dates count as a change when they would read differently.
 - **One title bar on every Linux desktop** — muxel's windows draw their own title
   bar, window controls, resize border, and shadow (client-side decorations), so an
   X11 window manager or a decorating Wayland compositor (such as KDE) doesn't add a

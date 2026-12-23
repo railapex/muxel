@@ -1587,7 +1587,10 @@ impl MuxelApp {
             Upcoming::At(at) => (
                 format!(
                     "{summary} · {}",
-                    tf("next run {when}", &[("when", &time_until(at, now))])
+                    tf(
+                        "next run {when}",
+                        &[("when", &self.card_time(now, move |now| time_until(at, now)))]
+                    )
                 ),
                 pal.dim,
             ),
@@ -1773,6 +1776,20 @@ impl MuxelApp {
         }
     }
 
+    /// A time on a card, as `write` words it for the clock.
+    fn card_time(&self, now: u64, write: impl Fn(u64) -> String + 'static) -> String {
+        self.drawn
+            .at(i64::try_from(now).unwrap_or(i64::MAX), move |now| {
+                write(u64::try_from(now).unwrap_or_default())
+            })
+    }
+
+    /// How long ago `record` finished.
+    fn time_since_run(&self, record: &RunRecord, now: u64) -> String {
+        let finished = record.finished_at;
+        self.card_time(now, move |now| time_since(finished, now))
+    }
+
     /// The last finished run: how it ended, when, what it changed, and a line on
     /// it. Then the due run that was skipped since, if one was.
     fn last_result(&self, card: &WorkflowCard, form: &Form, inner: Pixels, now: u64) -> AnyElement {
@@ -1791,7 +1808,7 @@ impl MuxelApp {
                     .text_xs()
                     .text_color(pal.dim)
                     .child(outcome_tag(record.outcome))
-                    .child(time_since(record.finished_at, now));
+                    .child(self.time_since_run(record, now));
                 if let Some(files) = record.files_changed {
                     facts = facts.child(files_changed_label(files));
                 }
@@ -1836,10 +1853,11 @@ impl MuxelApp {
             }
         }
         if let Some(skip) = card.file.and_then(pending_skip) {
+            let at = skip.at;
             result = result.child(div().w(inner).text_xs().text_color(pal.dim).child(format!(
                 "{} · {}",
                 skip_label(skip.reason),
-                time_since(skip.at, now)
+                self.card_time(now, move |now| time_since(at, now))
             )));
         }
         result.into_any_element()
@@ -2094,7 +2112,7 @@ impl MuxelApp {
                         this.toggle_workflow_run_open(wid, rid, cx)
                     }))
                     .child(outcome_tag(record.outcome))
-                    .child(time_since(record.finished_at, now))
+                    .child(self.time_since_run(record, now))
                     .child(elapsed_label(
                         record.finished_at.saturating_sub(record.started_at),
                     ))

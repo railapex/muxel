@@ -83,6 +83,7 @@ mod default_preset_tests;
 mod diff_panes;
 #[cfg(test)]
 mod diff_refresh_tests;
+mod drawn;
 #[cfg(test)]
 mod editor_save_tests;
 #[cfg(all(test, windows))]
@@ -90,6 +91,8 @@ mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
 mod hotbar;
+#[cfg(all(test, not(target_os = "macos")))]
+mod idle_redraw_tests;
 #[cfg(test)]
 mod issue_palette_tests;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -2565,6 +2568,13 @@ fn reattach_backoff(attempts: Option<u32>) -> Duration {
         .min(REATTACH_BACKOFF_MAX)
 }
 
+/// Put `value` in `slot`. Returns whether that changed it.
+fn set_changed<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    *slot = value;
+    changed
+}
+
 /// What runs beside a turn, for a person. Counted by what the agent's screen lists.
 fn background_label(work: muxel_core::control::BackgroundWork) -> String {
     let count = |n: u32, one, other| tn(one, other, n as usize, &[("count", &n.to_string())]);
@@ -3912,10 +3922,7 @@ fn basename_of(command: &str) -> &str {
 }
 
 /// A rough "how long ago", for an imported conversation's last use.
-fn ago_label(secs: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+fn ago_label(secs: i64, now: i64) -> String {
     let delta = (now - secs).max(0);
     match delta {
         d if d < 90 => t("just now").to_string(),
@@ -7271,6 +7278,8 @@ pub struct MuxelApp {
     /// Last rendered lifecycle copy per instance. Age labels change at coarse
     /// minute/hour/day boundaries without changing the underlying status.
     last_activity_labels: HashMap<Uuid, String>,
+    /// What the windows show that can change with nothing asking for a frame.
+    drawn: drawn::Drawn,
     /// Restored panes whose CLI bootstrap status must not rewrite durable age.
     restoring_activity: HashSet<Uuid>,
     /// Per-pane auto-continue state (the pane's **Auto** toggle). Only panes the
@@ -10316,6 +10325,7 @@ impl MuxelApp {
             dev_console_window: None,
             last_status: HashMap::new(),
             last_activity_labels: HashMap::new(),
+            drawn: Default::default(),
             restoring_activity: HashSet::new(),
             auto: HashMap::new(),
             exit_logged: HashSet::new(),
@@ -16439,11 +16449,12 @@ impl MuxelApp {
                 this.status_refresh_in_flight = false;
                 this.status_polls = polls;
                 this.codex_name_index = codex_name_index;
+                let mut changed = false;
                 if let Some((available, gh, sshpass, tmux)) = programs {
-                    this.available_programs = available;
-                    this.gh_available = gh;
-                    this.sshpass_available = sshpass;
-                    this.tmux_available = tmux;
+                    changed |= set_changed(&mut this.available_programs, available);
+                    changed |= set_changed(&mut this.gh_available, gh);
+                    changed |= set_changed(&mut this.sshpass_available, sshpass);
+                    changed |= set_changed(&mut this.tmux_available, tmux);
                 }
                 // Keep only current projects (drop removed ones); overwrite the
                 // local branches that were re-read. Remote ones are maintained by
@@ -16452,21 +16463,26 @@ impl MuxelApp {
                 this.project_branches.retain(|id, _| ids.contains(id));
                 this.project_branch_lists.retain(|id, _| ids.contains(id));
                 for (id, b, list) in branches {
+                    changed |= this.project_branches.get(&id) != Some(&b)
+                        || this.project_branch_lists.get(&id) != Some(&list);
                     this.project_branches.insert(id, b);
                     this.project_branch_lists.insert(id, list);
                 }
                 if let Some(changes) = changes {
-                    this.worktree_changes = changes.into_iter().collect();
+                    let changes = changes.into_iter().collect();
+                    changed |= set_changed(&mut this.worktree_changes, changes);
                 }
                 match codex_names {
-                    Some(Ok(Some(names))) => this.codex_session_names = names,
+                    Some(Ok(Some(names))) => {
+                        changed |= set_changed(&mut this.codex_session_names, names);
+                    }
                     Some(Ok(None)) => {}
                     Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                        this.codex_session_names.clear();
+                        changed |= set_changed(&mut this.codex_session_names, HashMap::new());
                     }
                     Some(Err(_)) => {}
                     None => {
-                        this.codex_session_names.clear();
+                        changed |= set_changed(&mut this.codex_session_names, HashMap::new());
                         this.codex_name_index = Default::default();
                     }
                 }
@@ -16492,7 +16508,9 @@ impl MuxelApp {
                 if name_changed && this.auto_name_save_due.is_none() {
                     this.auto_name_save_due = Some(Instant::now() + Duration::from_secs(3));
                 }
-                cx.notify();
+                if changed || name_changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -16546,16 +16564,25 @@ impl MuxelApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.remote_branch_poll_inflight = false;
+                let changed = results.iter().any(|(pid, _, _, read)| match read {
+                    integrations::BranchRead::Read(branch, list) => {
+                        this.project_branches.get(pid) != Some(branch)
+                            || this.project_branch_lists.get(pid) != Some(list)
+                    }
+                    _ => false,
+                });
                 let notices = land_branch_reads(
                     &mut this.project_branches,
                     &mut this.project_branch_lists,
                     &mut this.branch_read_failures,
                     results,
                 );
+                if changed || !notices.is_empty() {
+                    cx.notify();
+                }
                 for (title, detail) in notices {
                     this.add_event(NotifKind::Error, title, detail);
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -17151,9 +17178,11 @@ impl MuxelApp {
                 name_changed |= inst.update_auto_name(name);
             }
         }
+        if name_changed {
+            cx.notify();
+        }
         if name_changed && self.auto_name_save_due.is_none() {
             self.auto_name_save_due = Some(Instant::now() + Duration::from_secs(3));
-            cx.notify();
         } else if self
             .auto_name_save_due
             .is_some_and(|due| Instant::now() >= due)
@@ -17845,6 +17874,9 @@ impl MuxelApp {
         activity_changed |= popout_activity.persist;
         dirty |= popout_activity.redraw;
         if activity_changed {
+            // A new turn can end in the state it began in. What a pane needs of a
+            // person has changed all the same.
+            dirty = true;
             self.persist();
         }
 
@@ -17886,6 +17918,7 @@ impl MuxelApp {
         self.tick_auto_continue(cx);
         // Sync remote projects' layouts to their hosts (change-detect + debounce).
         self.tick_remote_sync(window, cx);
+        dirty |= self.drawn.out_of_date(self, now_epoch, cx);
         if dirty {
             if let Some(generation) = status_notify_generation {
                 ui_profile::status_dirty_root_notify(generation, status_transition_count);
@@ -18565,6 +18598,27 @@ impl MuxelApp {
             tf("{title}: memory limit reached", &[("title", title)]),
             body,
         );
+    }
+
+    /// A frame of `window` starts (see [`drawn`]). Days are shown by name
+    /// ("Today"), so every window is redrawn when the date changes.
+    fn start_frame(&self, window: &Window) {
+        self.drawn.start_frame(window.window_handle().window_id());
+        self.drawn.at(chrono::Utc::now().timestamp(), |now| {
+            chrono::DateTime::from_timestamp(now, 0)
+                .map(|now| now.with_timezone(&chrono::Local).date_naive())
+        });
+    }
+
+    /// The feed's entries, in few enough bits to compare every second. Entries
+    /// are added in many places, most of them with no way to ask for a frame.
+    fn feed_shown(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        for entry in &self.notifications {
+            (entry.id, &entry.title, &entry.subtitle).hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// Add a generic event notification to the sidebar feed (replaces pop-up
@@ -25948,6 +26002,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.start_frame(window);
         let layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
         let maximized_here = self.maximized.and_then(|max| {
             self.workspace
@@ -28019,6 +28074,51 @@ impl MuxelApp {
         self.terminal_launches
             .get(&iid)
             .map(|&(at, _)| at.elapsed())
+    }
+
+    /// What a row about `iid` tells of it beside its name: its status, how long it
+    /// has been so, and whether it's loading, stopped or a finish already read.
+    fn agent_shown(&self, iid: Uuid, now: i64, cx: &App) -> (AgentStatus, String, [bool; 3]) {
+        let instance = self.workspace.instance(iid);
+        let restoring = self.restoring_activity.contains(&iid);
+        let status = self.terminals.get(&iid).map_or(AgentStatus::Idle, |view| {
+            let starting = self.in_startup_window(iid);
+            shown_terminal_status(view.read(cx), instance, restoring, starting)
+        });
+        let status = persisted_status(status, instance, restoring);
+        let activity = instance.map(|instance| &instance.activity);
+        let label = activity.map(|activity| {
+            let beside = self
+                .terminal_view(iid)
+                .and_then(|view| view.read(cx).background_work());
+            localized_activity_label(status, activity, beside, now)
+        });
+        let stopped = instance.is_some_and(|instance| {
+            instance.is_stopped_literal(
+                self.terminals.contains_key(&iid),
+                self.terminal_launching.contains_key(&iid),
+            )
+        });
+        (
+            status,
+            label.unwrap_or_default(),
+            [
+                self.terminal_is_loading(iid, cx),
+                stopped,
+                done_is_read(status, activity),
+            ],
+        )
+    }
+
+    /// Redraw the row about `iid` that this frame is about to draw once it would
+    /// tell something else. Called before the row reads any of it: what changes
+    /// in between is then drawn twice rather than missed.
+    fn watch_agent(&self, iid: Uuid, cx: &App) {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.drawn
+            .watch(self.agent_shown(iid, now, cx), move |app, now, cx| {
+                app.agent_shown(iid, now, cx)
+            });
     }
 
     /// The configured startup delay of `instance`'s preset.
@@ -32043,6 +32143,7 @@ impl MuxelApp {
                         .child(project.name.clone()),
                 );
             for iid in project.instances() {
+                self.watch_agent(iid, cx);
                 let inst = self.workspace.instance(iid);
                 let title = inst
                     .map(|i| i.display_name().to_string())
@@ -33689,6 +33790,7 @@ impl MuxelApp {
                 }
                 let mut shown_wt: HashSet<Uuid> = HashSet::new();
                 for (wid_opt, iid) in ordered {
+                    self.watch_agent(iid, cx);
                     // Emit the worktree subheader before its first instance.
                     if let Some(wid) = wid_opt
                         && shown_wt.insert(wid)
@@ -37325,6 +37427,11 @@ impl MuxelApp {
             .workspace
             .project(state.project)
             .map_or_else(String::new, |p| p.name.clone());
+        let ago = |at: i64| {
+            self.drawn.at(chrono::Utc::now().timestamp(), move |now| {
+                ago_label(at, now)
+            })
+        };
 
         let body: AnyElement = match state.found.as_deref() {
             None => v_flex()
@@ -37382,7 +37489,7 @@ impl MuxelApp {
                             muted,
                         ),
                         ImportSource::Conversation { modified, .. } => (
-                            tf("conversation, {when}", &[("when", &ago_label(*modified))]),
+                            tf("conversation, {when}", &[("when", &ago(*modified))]),
                             t("Nothing is running on it. Starts the agent and resumes where it left off.")
                                 .to_string(),
                             ok,
@@ -38805,6 +38912,9 @@ impl Render for MuxelApp {
         MAIN_TEST_RENDERS.with(|count| count.set(count.get() + 1));
         // Before any early return: a render that shows no panes hides them all.
         self.shown.advance();
+        self.start_frame(window);
+        self.drawn
+            .watch(self.feed_shown(), |app, _, _| app.feed_shown());
         let shown = self.shown.clone();
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Main);
         let prep = ui_profile::region_scope(ui_profile::Region::Prep);
