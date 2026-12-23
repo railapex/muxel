@@ -3,6 +3,8 @@
 //! gpui-component `Root`, as muxel opens it, since an editor needs one to
 //! paint; on macOS that `Root` asks gpui's test window for an NSView it can't
 //! give, so these run on Windows and Linux.
+use super::hotbar::MainView;
+use super::workflows_host::WorkflowResult;
 use super::{
     GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin, SecondaryWindow, WorkspaceWindow,
 };
@@ -12,6 +14,7 @@ use crate::file_watch::test_backend::TestBackend;
 use crate::integrations::git_launches;
 use crate::test_support::TestRepo;
 use crate::theme;
+use crate::workflow_engine::{Delivery, Ticket};
 use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext, Window,
     WindowHandle,
@@ -19,7 +22,7 @@ use gpui::{
 use gpui_component::Root;
 use muxel_core::diff_schedule::{BACKSTOP, MIN_GAP, POLL};
 use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -774,6 +777,321 @@ fn switching_projects_stops_showing_the_last_ones_changes() {
     });
 }
 
+/// The Changes panel, docked beside the panes with its first list read.
+fn dock_changes(cx: &mut TestAppContext, main: &Main) {
+    main.update(cx, |app, _, cx| app.toggle_git_diff(cx));
+    seconds_pass(cx, main, 1);
+    assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+}
+
+/// `seconds` go by with the app's one-second status refresh, whose timer
+/// `with_app` stops.
+fn seconds_pass(cx: &mut TestAppContext, main: &Main, seconds: usize) {
+    for _ in 0..seconds {
+        wait(cx, Duration::from_millis(500));
+        wait(cx, Duration::from_millis(500));
+        main.update(cx, |app, _, cx| app.refresh_status(cx));
+        cx.run_until_parked();
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_covered_changes_panel_runs_no_git_and_refreshes_once_shown() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        let covers: [fn(&mut MuxelApp, bool); 2] = [
+            |app, covered| {
+                app.main_view = if covered {
+                    MainView::Dashboard
+                } else {
+                    MainView::Panes
+                }
+            },
+            |app, covered| app.show_workspace_selector = covered,
+        ];
+        for (n, cover) in covers.into_iter().enumerate() {
+            let set = |cx: &mut TestAppContext, covered: bool| {
+                main.update(cx, |app, _, cx| {
+                    cover(app, covered);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            };
+            set(cx, true);
+            let file = format!("new-{n}.txt");
+            std::fs::write(fx.a.path().join(&file), "new\n").unwrap();
+            let launches = launches_while(|| seconds_pass(cx, main, 6));
+            assert_eq!(launches, 0, "git ran behind cover {n}");
+            // Frames only: no time passes.
+            set(cx, false);
+            let listed = changes_shown(cx, main).unwrap();
+            assert!(listed.contains(&file), "cover {n}: {listed:?}");
+        }
+    });
+}
+
+/// Docked or as the full view, the list on screen costs one `git status` each
+/// time. A list that comes back the same draws nothing.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_changes_panel_on_screen_polls_and_redraws_only_for_news() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        for view in [MainView::Panes, MainView::Changes] {
+            main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
+            cx.run_until_parked();
+            let launches = launches_while(|| seconds_pass(cx, main, 6));
+            assert_eq!(launches, 4, "{view:?}: one git status every 1.5 s");
+        }
+        let main_renders = || super::MAIN_TEST_RENDERS.with(|count| count.get());
+        let before = main_renders();
+        assert_eq!(launches_while(|| tick(cx)), 1);
+        assert_eq!(main_renders(), before, "the same list drew a frame");
+        add_line(&fx.a);
+        tick(cx);
+        assert_eq!(changes_shown(cx, main), Some(vec!["notes.txt".to_string()]));
+        assert!(main_renders() > before, "the new list wasn't drawn");
+    });
+}
+
+/// No time passes here: what muxel did itself shows without waiting for the
+/// next poll.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn the_changes_panel_refreshes_after_muxels_own_git_and_a_project_switch() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        add_line(&fx.a);
+        seconds_pass(cx, main, 2);
+        let status = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                let files = app.shown_git_diff_files().expect("a list");
+                files.iter().map(|f| f.status.clone()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(status(cx), [" M"]);
+        main.update(cx, |app, window, cx| {
+            app.run_git_source(
+                GitSource::Project(fx.pid),
+                "Staged".into(),
+                "Stage failed".into(),
+                |loc| crate::integrations::git_stage_path(loc, "notes.txt"),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(status(cx), ["M "], "the list from before staging");
+
+        let b = project_on_b(cx, main, fx);
+        main.update(cx, |app, window, cx| app.select_project(b, window, cx));
+        cx.run_until_parked();
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()), "B's own list");
+    });
+}
+
+/// The Worktrees tab keeps to the same rules as the Files tab.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_covered_worktrees_tab_isnt_read_until_its_shown() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        dock_changes(cx, main);
+        main.update(cx, |app, _, cx| {
+            app.set_git_diff_tab(super::GitDiffTab::Worktrees, cx)
+        });
+        cx.run_until_parked();
+        let uncommitted = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                app.git_diff_worktree_files[&wt.wid].uncommitted.len()
+            })
+        };
+        let show = |cx: &mut TestAppContext, view: MainView| {
+            main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
+            cx.run_until_parked();
+        };
+        let edit = || std::fs::write(wt.path.join("notes.txt"), "third\n").unwrap();
+        show(cx, MainView::Dashboard);
+        edit();
+        // The status refresh counts a worktree's changes itself, so the list
+        // tells whether the tab ran git, not the number of launches.
+        seconds_pass(cx, main, 4);
+        assert_eq!(uncommitted(cx), 0, "the covered tab was read");
+        show(cx, MainView::Panes);
+        assert_eq!(uncommitted(cx), 1, "the list from before it was covered");
+        // Discarding a worktree's work runs outside the shared git task.
+        main.update(cx, |app, _, cx| app.discard_worktree_changes(wt.wid, cx));
+        cx.run_until_parked();
+        assert_eq!(uncommitted(cx), 0, "the list from before the discard");
+        edit();
+        seconds_pass(cx, main, 2);
+        assert_eq!(uncommitted(cx), 1, "no poll on screen");
+    });
+}
+
+/// Commit all takes in every changed file, so it waits for a list that began to
+/// be read after the panel was shown. Frames are drawn between the steps, and git
+/// runs only when a step lets it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_waits_for_a_list_read_since_the_panel_was_shown() {
+    with_app(|cx, main, fx| {
+        let show = |cx: &mut TestAppContext, view: MainView| {
+            main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
+        };
+        let commit = |cx: &mut TestAppContext, message: &str| {
+            main.update(cx, |app, window, cx| {
+                app.git_diff_commit_input.update(cx, |input, cx| {
+                    input.set_value(message.to_string(), window, cx)
+                });
+                app.git_diff_panel_commit_all(window, cx);
+            });
+        };
+        let last_commit = || fx.a.git(&["log", "-1", "--format=%s"]).trim().to_string();
+        dock_changes(cx, main);
+        show(cx, MainView::Dashboard);
+        cx.run_until_parked();
+        std::fs::write(fx.a.path().join("unseen.txt"), "new\n").unwrap();
+        show(cx, MainView::Panes);
+        commit(cx, "too early");
+
+        // Covered and shown again before that read ran: it began too soon to
+        // count, so its landing lets nothing through.
+        show(cx, MainView::Dashboard);
+        show(cx, MainView::Panes);
+        let launches = git_launches();
+        while git_launches() < launches + 2 {
+            commit(cx, "too early");
+            assert!(cx.executor().tick(), "the second read never ran");
+        }
+        cx.run_until_parked();
+        assert_eq!(last_commit(), "seed", "it committed a file nobody had seen");
+        assert_eq!(
+            changes_shown(cx, main),
+            Some(vec!["unseen.txt".to_string()])
+        );
+        commit(cx, "seen");
+        cx.run_until_parked();
+        assert_eq!(last_commit(), "seen");
+    });
+}
+
+/// Git that muxel runs outside its shared git task ends with a refresh too, also
+/// when it stopped halfway. No time passes.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn git_from_the_file_browser_and_a_workflow_refreshes_the_changes_panel() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        let status = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                let files = app.shown_git_diff_files().expect("a list");
+                files.iter().map(|f| f.status.clone()).collect::<Vec<_>>()
+            })
+        };
+        let added = fx.a.path().join("added.txt");
+        std::fs::write(&added, "new\n").unwrap();
+        main.update(cx, |app, _, cx| app.load_file_browser(fx.pid, cx));
+        seconds_pass(cx, main, 2);
+        assert_eq!(status(cx), ["??"]);
+        main.update(cx, |app, _, cx| app.git_add_from_browser(added, cx));
+        cx.run_until_parked();
+        assert_eq!(status(cx), ["A "], "the list from before Add to git");
+
+        // A workflow staged everything, and a hook refused its commit.
+        add_line(&fx.a);
+        fx.a.git(&["add", "-A"]);
+        main.update(cx, |app, window, cx| {
+            let ticket = Ticket {
+                workflow: Uuid::new_v4(),
+                run: Uuid::new_v4(),
+            };
+            let delivery = Delivery::Published(Err("a hook refused".into()));
+            app.workflow_inbox
+                .push(WorkflowResult::Delivery { ticket, delivery });
+            app.observe_workflows(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            status(cx),
+            ["A ", "M "],
+            "the list from before the workflow"
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn merge_and_close_refreshes_the_worktrees_tab() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        fx.a.commit(&[("notes.txt", "first\nother\n")], "in its way");
+        dock_changes(cx, main);
+        main.update(cx, |app, _, cx| {
+            app.set_git_diff_tab(super::GitDiffTab::Worktrees, cx)
+        });
+        cx.run_until_parked();
+        let merge_and_close = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, cx| {
+                app.review_worktree(wt.wid, cx);
+                let question = app.pending_worktree_dispose.pop_front().unwrap();
+                let merge = super::WorktreeDisposeAction::Merge("saved".into());
+                app.execute_worktree_dispose(question, merge, cx);
+            });
+            cx.run_until_parked();
+        };
+        let uncommitted = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                let changes = app.git_diff_worktree_files.get(&wt.wid)?;
+                Some(
+                    changes
+                        .uncommitted
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        assert_eq!(uncommitted(cx), Some(vec!["draft.txt".to_string()]));
+        // It commits the draft, and the merge then conflicts.
+        merge_and_close(cx);
+        assert!(wt.path.exists(), "a worktree that didn't merge stays");
+        assert_eq!(uncommitted(cx), Some(Vec::new()), "the list from before");
+
+        let branches = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| app.shown_git_diff_branches().to_vec())
+        };
+        assert!(branches(cx).contains(&"muxel/wt".to_string()));
+        fx.a.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        merge_and_close(cx);
+        assert!(!wt.path.exists(), "the worktree is merged and gone");
+        assert!(!branches(cx).contains(&"muxel/wt".to_string()));
+    });
+}
+
 /// A project can be opened in a folder below its repository's root, and git
 /// lists its changes from the root, files outside the folder included. Open
 /// file finds each listed file, and the file browser marks the folder's.
@@ -802,31 +1120,93 @@ fn a_project_below_its_repositorys_root_finds_its_listed_files() {
         let mut listed = changes_shown(cx, main).expect("the folder's changes are read");
         listed.sort();
         assert_eq!(listed, ["app/src/main.rs", "docs/notes.md"]);
-        let (opened, marked) = main.update(cx, |app, _, _| {
-            (
-                ["app/src/main.rs", "docs/notes.md"].map(|rel| {
-                    app.changes_file(GitSource::Project(fx.pid), rel)
-                        .map(|(_, path)| path)
-                }),
-                app.file_browser_status
-                    .get(&folder.join("src").join("main.rs"))
-                    .cloned(),
-            )
+        for (rel, file) in [("app/src/main.rs", &in_folder), ("docs/notes.md", &outside)] {
+            let opened = open_file(cx, main, fx.pid, rel);
+            assert_eq!(
+                opened,
+                std::fs::canonicalize(file).ok(),
+                "Open file on {rel}"
+            );
+        }
+        let marked = main.update(cx, |app, _, _| {
+            app.file_browser_status
+                .get(&folder.join("src").join("main.rs"))
+                .cloned()
         });
-        let resolved =
-            |path: Option<&PathBuf>| path.and_then(|path| std::fs::canonicalize(path).ok());
-        assert_eq!(
-            opened.each_ref().map(|path| resolved(path.as_ref())),
-            [&in_folder, &outside].map(|path| resolved(Some(path))),
-            "Open file: {opened:?}"
-        );
         assert_eq!(marked.as_deref(), Some(" M"), "the browser's mark");
+    });
+}
+
+/// Open file on `rel` in the project's list, and the file that opened, if one is
+/// focused.
+fn open_file(cx: &mut TestAppContext, main: &Main, pid: Uuid, rel: &str) -> Option<PathBuf> {
+    main.update(cx, |app, window, cx| {
+        app.open_changes_file(GitSource::Project(pid), rel.into(), window, cx);
+    });
+    cx.run_until_parked();
+    main.update(cx, |app, _, cx| {
+        let editor = app.editors.get(&app.active_instance?)?;
+        std::fs::canonicalize(editor.read(cx).path()?).ok()
+    })
+}
+
+/// Point the folder link `at` at `to`: a junction on Windows, which needs no
+/// rights a symlink does.
+fn link_folder(at: &Path, to: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(at);
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([at, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(at);
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+}
+
+/// The project's folder is a link, switched from one checkout to another that
+/// has the same files. Open file must not open, and later save, the first one's.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn open_file_follows_a_folder_link_to_another_checkout() {
+    with_app(|cx, main, fx| {
+        for repo in [&fx.a, &fx.b] {
+            repo.commit(
+                &[("README.md", "one\n"), ("src/main.rs", "one\n")],
+                "layout",
+            );
+            std::fs::write(repo.path().join("README.md"), "two\n").unwrap();
+        }
+        let link = crate::test_support::short_temp_path();
+        link_folder(&link, &fx.a.path().join("src"));
+        main.update(cx, |app, _, _| {
+            app.workspace.project_mut(fx.pid).unwrap().root_path = link.clone();
+        });
+        let in_a = open_file(cx, main, fx.pid, "README.md");
+        link_folder(&link, &fx.b.path().join("src"));
+        let in_b = open_file(cx, main, fx.pid, "README.md");
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+        let readme = |repo: &TestRepo| std::fs::canonicalize(repo.path().join("README.md")).ok();
+        assert_eq!(in_a, readme(&fx.a));
+        assert_eq!(in_b, readme(&fx.b), "the other checkout's file");
     });
 }
 
 /// Initializing a new repository inside a project folder that previously sat
 /// below an outer repository's root must not leave Open file using the outer
-/// repository's cached prefix after a refresh.
+/// repository's prefix.
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -879,16 +1259,10 @@ fn refreshing_changes_rereads_the_folders_repository_place() {
             changes_shown(cx, main),
             Some(vec!["src/main.rs".to_string()])
         );
-        let opened = main.update(cx, |app, _, _| {
-            app.changes_file(GitSource::Project(fx.pid), "src/main.rs")
-                .map(|(_, path)| path)
-        });
         assert_eq!(
-            opened
-                .as_ref()
-                .and_then(|path| std::fs::canonicalize(path).ok()),
+            open_file(cx, main, fx.pid, "src/main.rs"),
             std::fs::canonicalize(&file).ok(),
-            "Open file resolved against stale outer prefix: {opened:?}"
+            "Open file resolved against the outer repository"
         );
     });
 }
@@ -1009,74 +1383,25 @@ fn a_remote_projects_changes_follow_its_folder_on_the_host() {
     });
 }
 
-/// A Changes row's Open file opens the listed file where git listed it: on
-/// the host for a remote project, whatever its local label, with the host's
-/// `/` between the folder and the path.
+/// When git can't say where the project's folder sits in its repository, Open
+/// file declines to guess a path from the project folder, and says so.
 #[test]
 #[cfg_attr(
     target_os = "macos",
     ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
 )]
-fn a_remote_projects_changed_file_opens_on_the_host() {
+fn open_file_opens_nothing_when_git_cant_place_the_folder() {
     with_app(|cx, main, fx| {
+        let git_dir = fx.a.path().join(".git");
+        let aside = fx.a.path().join("git-aside");
+        std::fs::rename(&git_dir, &aside).unwrap();
+        let opened = open_file(cx, main, fx.pid, "notes.txt");
+        std::fs::rename(&aside, &git_dir).unwrap();
+        assert_eq!(opened, None, "Open file guessed a path");
         main.update(cx, |app, _, _| {
-            let project = app.workspace.project_mut(fx.pid).unwrap();
-            project.remote = Some(muxel_core::RemoteRef {
-                host_id: Uuid::new_v4(),
-                remote_root: "/srv/app".into(),
-            });
-            app.git_diff_files_from = app.changes_source();
-            app.git_diff_files_place = Some(crate::integrations::RepoPlace {
-                top: "/srv/app".into(),
-                prefix: String::new(),
-            });
-            let opened = |app: &MuxelApp| {
-                app.changes_file(GitSource::Project(fx.pid), "src/main.rs")
-                    .map(|(pid, path)| (pid, path.to_string_lossy().into_owned()))
-            };
-            let on_the_host = Some((fx.pid, "/srv/app/src/main.rs".to_string()));
-            // As created, the label is the host's folder.
-            app.workspace.project_mut(fx.pid).unwrap().root_path = PathBuf::from("/srv/app");
-            assert_eq!(opened(app), on_the_host);
-            app.workspace.project_mut(fx.pid).unwrap().root_path = fx.b.path().to_path_buf();
-            assert_eq!(opened(app), on_the_host, "it opened the label's folder");
+            let told = app.notifications.last().expect("a notice");
+            assert_eq!(told.subtitle, "notes.txt", "{}", told.title);
         });
-    });
-}
-
-/// When a Changes list is shown without a known repository place (for example,
-/// `git_place` failed during a refresh), Open file must decline to guess a
-/// path from the project folder rather than opening a wrong location.
-#[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
-)]
-fn changes_file_returns_none_when_place_is_unknown() {
-    with_app(|cx, main, fx| {
-        let repo = fx.a.path();
-        fx.a.commit(&[("app/src/main.rs", "one\n")], "layout");
-        let folder = repo.join("app");
-        std::fs::write(folder.join("src").join("main.rs"), "two\n").unwrap();
-        main.update(cx, |app, _, cx| {
-            app.workspace.project_mut(fx.pid).unwrap().root_path = folder.clone();
-            app.refresh_git_diff_panel(cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            changes_shown(cx, main),
-            Some(vec!["app/src/main.rs".to_string()])
-        );
-
-        let opened = main.update(cx, |app, _, _| {
-            app.git_diff_files_place = None;
-            assert!(app.shown_git_diff_files().is_some());
-            app.changes_file(GitSource::Project(fx.pid), "app/src/main.rs")
-        });
-        assert_eq!(
-            opened, None,
-            "Open file guessed a path without a known place"
-        );
     });
 }
 

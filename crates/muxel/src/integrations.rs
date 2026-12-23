@@ -2056,6 +2056,22 @@ impl RepoPlace {
     pub fn in_folder<'a>(&self, path: &'a str) -> Option<&'a str> {
         path.strip_prefix(self.prefix.as_str())
     }
+
+    /// The file git lists as `path` from the root: under `folder`, which sits
+    /// here, when it lies in that, else under the root. A host's path joins with
+    /// `/` whatever this machine's separator, as git lists it.
+    pub fn file(&self, folder: &Path, path: &str, on_host: bool) -> PathBuf {
+        let (base, rest) = match self.in_folder(path) {
+            Some(rest) => (folder, rest),
+            None => (Path::new(self.top.as_str()), path),
+        };
+        if on_host {
+            let base = base.to_string_lossy();
+            PathBuf::from(format!("{}/{rest}", base.trim_end_matches('/')))
+        } else {
+            base.join(rest)
+        }
+    }
 }
 
 /// Where `loc`'s folder sits in its repository, or `None` outside one.
@@ -9167,7 +9183,7 @@ mod tests {
     #[test]
     fn a_folders_place_in_its_repository() {
         let (repo, folder) = repo_with_a_project_folder();
-        let below = git_place(&RepoLoc::Local(folder));
+        let below = git_place(&RepoLoc::Local(folder.clone()));
         let at_root = git_place(&RepoLoc::Local(repo.clone()));
         let outside = git_place(&RepoLoc::Local(
             std::env::temp_dir().join("muxel-no-such-folder"),
@@ -9186,10 +9202,30 @@ mod tests {
             Some("src/main.rs")
         );
         assert_eq!(below.in_folder("docs/notes.md"), None);
+        assert_eq!(
+            below.file(&folder, "crates/app/src/main.rs", false),
+            folder.join("src/main.rs")
+        );
+        assert_eq!(
+            below.file(&folder, "docs/notes.md", false),
+            Path::new(&below.top).join("docs/notes.md")
+        );
         let at_root = at_root.expect("the root is in its repository");
         assert_eq!(at_root.prefix, "");
         assert_eq!(at_root.in_folder("docs/notes.md"), Some("docs/notes.md"));
         assert_eq!(outside, None);
+
+        // On a host, whatever separator this machine uses.
+        let on_host = RepoPlace {
+            top: "/srv/app".into(),
+            prefix: "web/".into(),
+        };
+        let file = |path| {
+            let file = on_host.file(Path::new("/srv/app/web"), path, true);
+            file.to_string_lossy().into_owned()
+        };
+        assert_eq!(file("web/src/main.rs"), "/srv/app/web/src/main.rs");
+        assert_eq!(file("docs/notes.md"), "/srv/app/docs/notes.md");
     }
 
     /// A filename containing git pathspec glob characters (`[ab].txt`) must be
