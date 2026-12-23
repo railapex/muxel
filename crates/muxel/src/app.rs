@@ -22596,10 +22596,19 @@ impl MuxelApp {
                         )
                     })
                     .and_then(|target| {
+                        // An agent can switch the project while the question is open.
+                        let now = integrations::repo_current_branch(&root);
+                        anyhow::ensure!(
+                            now.as_ref() == Some(&d.base_label),
+                            "{}",
+                            tf(
+                                "The project is on {target} now, not {asked}, so nothing was merged.",
+                                &[("target", &target), ("asked", &d.base_label)],
+                            )
+                        );
                         // Recheck at execution: the agent could edit during its hold.
                         if integrations::worktree_change_count(&d.path) > 0 {
-                            let worktree = integrations::RepoLoc::Local(d.path.clone());
-                            integrations::git_commit(&worktree, message)?;
+                            integrations::commit_worktree(&d.path, message)?;
                         }
                         integrations::merge_branch(&root, &d.branch)?;
                         merged_into = Some(target);

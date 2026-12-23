@@ -856,10 +856,11 @@ feature is added or changed, update the matching entry here in the same change**
   rename a worktree inline or from the context menu.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently; otherwise a modal offers **Commit & close**,
-  **Merge & close**, **Discard**, or **Keep**. Merge & close needs a branch
-  checked out in the project, and keeps a worktree that still holds other work.
-  Commit & close needs one checked out in the worktree, to hold the commit. A
-  worktree with submodules is kept, since they can hold commits of their own.
+  **Merge & close**, **Discard**, or **Keep**. Merge & close needs the project
+  still on the branch it named, and keeps a worktree that still holds other work.
+  Commit & close needs a branch checked out in the worktree, to hold the commit.
+  Neither commits a conflict that isn't resolved and staged. A worktree with
+  submodules is kept, since they can hold commits of their own.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch

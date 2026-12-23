@@ -319,6 +319,62 @@ fn merge_and_close_works_when_the_folder_is_gone() {
     });
 }
 
+/// An agent working in the project itself can switch its branch before the answer.
+#[test]
+fn merge_and_close_merges_only_into_the_branch_it_named() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        last_pane_closed(cx, main, &wt);
+        fx.a.git(&["switch", "-q", "-c", "release"]);
+        let before = fx.a.git(&["rev-parse", "release"]);
+        answer(cx, main, WorktreeDisposeAction::Merge("work".into()));
+        assert_eq!(fx.a.git(&["rev-parse", "release"]), before);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let notice = last_notice(cx, main);
+        assert!(notice.contains("on release now, not main"), "{notice}");
+
+        // Asked again, it names the branch the project is on now.
+        review(cx, main, &wt);
+        answer(cx, main, WorktreeDisposeAction::Merge("work".into()));
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+        let subject = fx.a.git(&["log", "-1", "--format=%s", "release"]);
+        assert_eq!(subject.trim(), "worktree work");
+    });
+}
+
+/// An agent can stop in the middle of a merge. Staging everything would commit the
+/// conflict markers, and drop one side of a file that can't have any.
+#[test]
+fn a_conflict_nobody_resolved_is_not_committed() {
+    for action in [
+        WorktreeDisposeAction::Commit("saved".into()),
+        WorktreeDisposeAction::Merge("work".into()),
+    ] {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            fx.a.commit(&[("notes.txt", "first\nother\n")], "other");
+            let tips = || ["main", "muxel/wt"].map(|branch| fx.a.git(&["rev-parse", branch]));
+            let before = tips();
+            // Exits 1 on the conflict, which `git_out` would panic on.
+            let merge = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&wt.path)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["merge", "-q", "main"])
+                .output();
+            assert_eq!(merge.unwrap().status.code(), Some(1));
+            last_pane_closed(cx, main, &wt);
+            answer(cx, main, action);
+            assert_eq!(tips(), before);
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            let status = git_out(&wt.path, &["status", "--porcelain"]);
+            assert_eq!(status, "UU notes.txt");
+            let notice = last_notice(cx, main);
+            assert!(notice.contains("in conflict"), "{notice}");
+        });
+    }
+}
+
 /// What was committed inside a submodule is in the worktree and nowhere else.
 #[test]
 fn a_landed_worktree_with_a_submodule_is_kept() {

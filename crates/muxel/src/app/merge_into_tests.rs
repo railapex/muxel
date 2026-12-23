@@ -150,7 +150,7 @@ fn merge_and_close(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &Work
         branch: "muxel/wt".into(),
         changed: 0,
         unmerged: 1,
-        base_label: "base".into(),
+        base_label: "main".into(),
     };
     main.update(cx, |app, _, cx| {
         app.execute_worktree_dispose(choice, WorktreeDisposeAction::Merge("work".into()), cx)

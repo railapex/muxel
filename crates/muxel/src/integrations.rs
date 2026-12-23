@@ -1848,9 +1848,13 @@ fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
 
 /// Commit everything in the worktree at `path` to the branch checked out there.
 /// On no branch, as in a paused rebase, nothing would hold the commit once the
-/// worktree is gone, so nothing is committed and this returns `false`.
+/// worktree is gone, so nothing is committed and this returns `false`. Fails if a
+/// file is in conflict: staging it would mark it resolved, conflict markers and all.
 pub fn commit_worktree(path: &Path, msg: &str) -> Result<bool> {
     let loc = RepoLoc::Local(path.to_path_buf());
+    if !git_read(&loc, &["ls-files", "--unmerged"])?.is_empty() {
+        bail!("the worktree has files in conflict: resolve and stage them first");
+    }
     if checked_out_branch(&loc).is_none() {
         return Ok(false);
     }
