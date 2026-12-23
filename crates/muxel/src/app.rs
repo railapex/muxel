@@ -26545,6 +26545,14 @@ impl MuxelApp {
         self.show_quit_confirm && on_top
     }
 
+    /// Whether the main window is currently drawing the question about a
+    /// worktree's changes.
+    fn main_draws_worktree_question(&self) -> bool {
+        !self.pending_worktree_dispose.is_empty()
+            && !self.show_terms
+            && !self.show_workspace_selector
+    }
+
     /// Whether project window `pid` is currently drawing the confirm modal.
     fn secondary_draws_confirm(&self, pid: Uuid) -> bool {
         self.confirm.is_some()
@@ -26579,7 +26587,7 @@ impl MuxelApp {
             .front()
             .is_some_and(|d| d.changed > 0);
         let run_field = self.show_run_dialog && self.run_dialog_content().is_some();
-        let quit = !self.show_keys;
+        let quit = !self.show_keys && !self.main_draws_worktree_question();
         main && !self.main_draws_confirm()
             && [
                 (commit_field, &self.dispose_commit_input),
@@ -26638,13 +26646,14 @@ impl MuxelApp {
     }
 
     /// Whether `window` shows a dialog on top: the reminder popup, or the
-    /// confirm, the shortcut list or the Quit question with no input drawn above
-    /// it holding the keyboard.
+    /// confirm, the question about a worktree's changes, the shortcut list or the
+    /// Quit question with no input drawn above it, or in it, holding the keyboard.
     fn dialog_shown_in(&self, window: &Window, cx: &App) -> bool {
+        let main = self.main_draws_worktree_question() || self.main_draws_quit();
         self.reminder_popup_in(window)
             || (self.confirm_in(window)
                 || self.shortcut_list_in(window)
-                || (self.main_draws_quit() && self.is_main_window(window)))
+                || (main && self.is_main_window(window)))
                 && !self.input_above_dialog(window, cx)
     }
 
@@ -26669,12 +26678,16 @@ impl MuxelApp {
             return true;
         }
         let confirm = !reminder && self.confirm_in(window);
-        let list = !reminder && !confirm && self.shortcut_list_in(window);
+        let worktree = !reminder && !confirm && self.main_draws_worktree_question();
+        let list = !reminder && !confirm && !worktree && self.shortcut_list_in(window);
         if escape {
             if reminder {
                 self.close_reminder_popup(cx);
             } else if confirm {
                 self.cancel_confirm(cx);
+            } else if worktree {
+                // As a click beside it does.
+                self.dispose_worktree_keep(cx);
             } else if list {
                 self.show_keys = false;
                 cx.notify();
@@ -37764,6 +37777,12 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                    // Its message field keeps its own keys, Escape too, until here.
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.dispose_worktree_keep(cx);
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
@@ -38001,9 +38020,11 @@ impl MuxelApp {
             return;
         }
         // Only a question that can be seen is answered by asking again: not one
-        // under something `quit_or_ask` puts away, nor one in a window that isn't the
-        // active one, such as a minimized window.
+        // under something `quit_or_ask` puts away or the question about a worktree's
+        // changes, nor one in a window that isn't the active one, such as a minimized
+        // window.
         let covered = self.main_draws_confirm()
+            || self.main_draws_worktree_question()
             || self.show_close_list
             || self.show_keys
             || self.reminders.popup
