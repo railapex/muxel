@@ -47,7 +47,8 @@ pub(super) struct DiffPanes {
     changes: Option<(Uuid, (Uuid, PathBuf))>,
     /// Counts the changes of `changes`, so a refresh knows the one it began in.
     pub(super) showing: u64,
-    /// No refresh begun since `changes` last changed has landed.
+    /// No refresh begun since `changes` last changed has landed, or the last one
+    /// brought no list.
     pub(super) unread: bool,
     /// When the timer below wakes; `None` while nothing is due without news.
     armed: Option<Instant>,
