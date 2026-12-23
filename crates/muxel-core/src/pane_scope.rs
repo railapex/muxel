@@ -24,7 +24,8 @@
 //! and read its `memory.events` to report a kill ([`oom_counts`]).
 //!
 //! This module only builds argv and parses files; whether `systemd-run` works
-//! here is checked by the app before it uses any of this.
+//! here, and which options it takes ([`SystemdRun`]), is checked by the app
+//! before it uses any of this.
 
 use uuid::Uuid;
 
@@ -54,8 +55,43 @@ pub fn instance_of(name: &str) -> Option<Uuid> {
         .flatten()
 }
 
+/// Tells `systemd-run` to leave the program's arguments alone. From systemd 258
+/// it otherwise puts a variable's value in place of `${NAME}` in them, and leaves
+/// out one that starts with `$`. A task or prompt can hold either.
+const LITERAL_ARGUMENTS: &str = "--expand-environment=no";
+
+/// An argument `systemd-run` leaves out unless told not to. `test` given nothing
+/// fails, so `test` with this succeeds only where arguments arrive unchanged.
+const TRIAL_ARGUMENT: &str = "$-";
+
+/// The `systemd-run` here, by the options it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemdRun {
+    /// systemd 254 or later, which knows `--expand-environment`.
+    TakesLiteral,
+    /// An older one. It refuses that option, and never changes the arguments.
+    Older,
+}
+
+impl SystemdRun {
+    /// The first one `works` accepts, told by running [`trial_argv`]. `None` where
+    /// no scope can be made that leaves its program's arguments alone.
+    pub fn find(mut works: impl FnMut(Self) -> bool) -> Option<Self> {
+        [Self::TakesLiteral, Self::Older]
+            .into_iter()
+            .find(|systemd_run| works(*systemd_run))
+    }
+}
+
+/// A command that succeeds where `systemd_run` can start a pane's program.
+pub fn trial_argv(systemd_run: SystemdRun, unit: &str) -> Vec<String> {
+    let mut argv = scope_argv(systemd_run, unit, None);
+    argv.extend(["test", TRIAL_ARGUMENT].map(String::from));
+    argv
+}
+
 /// The argv that comes before a pane's program: `systemd-run … --`.
-pub fn scope_argv(unit: &str, memory_limit: Option<u64>) -> Vec<String> {
+pub fn scope_argv(systemd_run: SystemdRun, unit: &str, memory_limit: Option<u64>) -> Vec<String> {
     let mut argv: Vec<String> = [
         "systemd-run",
         "--user",
@@ -68,6 +104,9 @@ pub fn scope_argv(unit: &str, memory_limit: Option<u64>) -> Vec<String> {
     ]
     .map(String::from)
     .into();
+    if systemd_run == SystemdRun::TakesLiteral {
+        argv.push(LITERAL_ARGUMENTS.into());
+    }
     argv.push(format!("--unit={unit}"));
     argv.push("--description=muxel pane".into());
     argv.extend(["-p".into(), "OOMPolicy=continue".into()]);
@@ -118,14 +157,18 @@ pub fn wrap_tmux_program(
 ///
 /// Where `systemd-run --user` doesn't work (macOS, a host without a user
 /// manager, a tmux server started without one's environment), `command` runs
-/// as before; a trial run of `true` decides, so a failing `systemd-run` never
-/// costs the pane its program. No memory limit is set: the pane memory limit
-/// setting is about this computer, and the remote host's size is unknown.
+/// as before; a trial run decides, so a failing `systemd-run` never costs the
+/// pane its program. The trials are [`SystemdRun::find`]'s, in its order. No
+/// memory limit is set: the pane memory limit setting is about this computer,
+/// and the remote host's size is unknown.
 pub fn remote_exec(command: &str) -> String {
     const SCOPE: &str = "systemd-run --user --scope --quiet --collect -p OOMPolicy=continue";
     format!(
-        "if command -v systemd-run >/dev/null 2>&1 && {SCOPE} true </dev/null >/dev/null 2>&1; \
-         then exec {SCOPE} '--description=muxel pane' -- {command}; fi; exec {command}"
+        "if command -v systemd-run >/dev/null 2>&1; then \
+         for literal in {LITERAL_ARGUMENTS} ''; do \
+         {SCOPE} $literal -- test '{TRIAL_ARGUMENT}' </dev/null >/dev/null 2>&1 && \
+         exec {SCOPE} $literal '--description=muxel pane' -- {command}; \
+         done; fi; exec {command}"
     )
 }
 
@@ -164,7 +207,8 @@ pub fn oom_counts(memory_events: &str) -> OomCounts {
 #[cfg(test)]
 mod tests {
     use super::{
-        OomCounts, instance_of, oom_counts, remote_exec, scope_argv, unit_name, wrap_tmux_program,
+        OomCounts, SystemdRun, instance_of, oom_counts, remote_exec, scope_argv, unit_name,
+        wrap_tmux_program,
     };
     use uuid::Uuid;
 
@@ -186,6 +230,7 @@ mod tests {
 
     #[test]
     fn the_scope_keeps_the_pane_alive_and_limits_it_when_asked() {
+        let scope_argv = |unit, limit| scope_argv(SystemdRun::TakesLiteral, unit, limit);
         let argv = scope_argv("muxel-pane-x.scope", Some(16 << 30));
         assert_eq!(
             &argv[..5],
@@ -205,8 +250,28 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_leaves_its_arguments_alone_where_systemd_would_change_them() {
+        use SystemdRun::{Older, TakesLiteral};
+        let literal = |systemd_run| {
+            let argv = scope_argv(systemd_run, "u.scope", None);
+            let options = argv.iter().take_while(|arg| *arg != "--");
+            options
+                .filter(|arg| *arg == "--expand-environment=no")
+                .count()
+        };
+        assert_eq!((literal(TakesLiteral), literal(Older)), (1, 0));
+
+        let find = |works: &[SystemdRun]| SystemdRun::find(|run| works.contains(&run));
+        // systemd 254 to 257 works either way, and 258 only when told.
+        assert_eq!(find(&[Older, TakesLiteral]), Some(TakesLiteral));
+        assert_eq!(find(&[TakesLiteral]), Some(TakesLiteral));
+        assert_eq!(find(&[Older]), Some(Older));
+        assert_eq!(find(&[]), None);
+    }
+
+    #[test]
     fn tmux_programs_run_as_they_would_have_inside_the_scope() {
-        let scope = scope_argv("u.scope", None);
+        let scope = scope_argv(SystemdRun::TakesLiteral, "u.scope", None);
         let n = scope.len();
         let args = vec!["--resume".to_string(), "abc".to_string()];
         let (program, wrapped) = wrap_tmux_program(&scope, Some("claude"), &args, "/bin/zsh");
@@ -234,10 +299,10 @@ mod tests {
     #[test]
     fn a_remote_program_runs_in_a_scope_when_the_host_can_make_one() {
         let cmd = remote_exec("\"${SHELL:-/bin/sh}\" -ilc 'exec claude'");
-        assert!(cmd.starts_with("if command -v systemd-run >/dev/null 2>&1 && "));
+        assert!(cmd.starts_with("if command -v systemd-run >/dev/null 2>&1; then "));
         assert!(cmd.contains(
-            "then exec systemd-run --user --scope --quiet --collect -p OOMPolicy=continue \
-             '--description=muxel pane' -- \"${SHELL:-/bin/sh}\" -ilc 'exec claude'; fi; "
+            "&& exec systemd-run --user --scope --quiet --collect -p OOMPolicy=continue $literal \
+             '--description=muxel pane' -- \"${SHELL:-/bin/sh}\" -ilc 'exec claude'; done; fi; "
         ));
         // Otherwise exactly as before.
         assert!(cmd.ends_with("; exec \"${SHELL:-/bin/sh}\" -ilc 'exec claude'"));
@@ -257,6 +322,80 @@ mod tests {
             .expect("run /bin/sh");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
         assert!(out.status.success());
+    }
+
+    /// Stands in for `systemd-run`, as `$FAKE` says: a `new` one drops an argument
+    /// that starts with `$` unless told not to, as systemd 258 does. An `old` one
+    /// doesn't know that option, and a `broken` one can't make a scope.
+    #[cfg(unix)]
+    const FAKE_SYSTEMD_RUN: &str = r#"#!/bin/sh
+literal=
+while :; do
+    case "$1" in
+        --) shift; break ;;
+        -p) shift ;;
+        --expand-environment=no) literal=yes ;;
+        -*) ;;
+        *) break ;;
+    esac
+    shift
+done
+case "$FAKE$literal" in
+    broken* | oldyes) exit 1 ;;
+    new)
+        for arg; do
+            shift
+            case "$arg" in '$'*) ;; *) set -- "$@" "$arg" ;; esac
+        done
+        ;;
+esac
+IN_SCOPE=yes
+export IN_SCOPE
+exec "$@"
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_gets_its_arguments_unchanged_whatever_systemd_run_does() {
+        use super::trial_argv;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("muxel-systemd-run-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("systemd-run");
+        std::fs::write(&script, FAKE_SYSTEMD_RUN).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+
+        let remote = remote_exec("/bin/sh -c 'echo \"${IN_SCOPE:-no}: $1\"' sh '$review it'");
+        let results = ["new", "old", "broken"].map(|fake| {
+            let run = |program: &std::path::Path, args: &[String]| {
+                Command::new(program)
+                    .args(args)
+                    .env("PATH", &path)
+                    .env("FAKE", fake)
+                    .output()
+                    .unwrap()
+            };
+            let local = SystemdRun::find(|systemd_run| {
+                let trial = trial_argv(systemd_run, "u.scope");
+                run(&script, &trial[1..]).status.success()
+            });
+            let out = run("/bin/sh".as_ref(), &["-c".into(), remote.clone()]);
+            (local, String::from_utf8(out.stdout).unwrap())
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            results,
+            [
+                (
+                    Some(SystemdRun::TakesLiteral),
+                    "yes: $review it\n".to_string()
+                ),
+                (Some(SystemdRun::Older), "yes: $review it\n".to_string()),
+                (None, "no: $review it\n".to_string()),
+            ]
+        );
     }
 
     #[test]

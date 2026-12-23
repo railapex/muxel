@@ -458,13 +458,18 @@ enum TmuxCommands {
     /// own with `OOMPolicy=continue` where the host can make one, so a process the
     /// kernel kills there for memory takes nothing else in the pane with it — the
     /// tmux server's `tmux-spawn-….scope` otherwise holds the agent and everything it
-    /// started, and systemd stops all of it. Elsewhere (macOS, no user manager) a trial
-    /// run of `true` fails and `command` runs as before. Port of
-    /// `pane_scope::remote_exec` (muxel-core); the string must match it exactly.
+    /// started, and systemd stops all of it. Elsewhere (macOS, no user manager) the trial
+    /// runs fail and `command` runs as before. From systemd 258, `systemd-run` changes a
+    /// `$` in the arguments unless told not to; one older than 254 doesn't know that
+    /// option, so a second trial goes without. Port of `pane_scope::remote_exec`
+    /// (muxel-core); the string must match it exactly.
     static func remoteExec(_ command: String) -> String {
         let scope = "systemd-run --user --scope --quiet --collect -p OOMPolicy=continue"
-        return "if command -v systemd-run >/dev/null 2>&1 && \(scope) true </dev/null >/dev/null 2>&1; "
-            + "then exec \(scope) '--description=muxel pane' -- \(command); fi; exec \(command)"
+        return "if command -v systemd-run >/dev/null 2>&1; then "
+            + "for literal in --expand-environment=no ''; do "
+            + "\(scope) $literal -- test '$-' </dev/null >/dev/null 2>&1 && "
+            + "exec \(scope) $literal '--description=muxel pane' -- \(command); "
+            + "done; fi; exec \(command)"
     }
 
     /// Creates a session's missing folder, which tmux would otherwise replace with the
