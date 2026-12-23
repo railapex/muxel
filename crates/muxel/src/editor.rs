@@ -172,6 +172,16 @@ pub(crate) fn read_disk_change(path: &Path, known: Option<DiskStamp>) -> Option<
     })
 }
 
+/// The stamp of a file that couldn't be opened. It never matches the file's own,
+/// so the next poll reads again: another program letting go of a file, or a
+/// change of who may read it, leaves the size and time as they were.
+fn read_again(stamp: DiskStamp) -> DiskStamp {
+    DiskStamp {
+        modified: None,
+        ..stamp
+    }
+}
+
 /// Whether `path` is a markdown file by extension.
 fn is_markdown_path(p: &Path) -> bool {
     p.extension()
@@ -220,6 +230,9 @@ impl EditorView {
             .unwrap_or("text")
             .to_string();
         let mut editor = Self::build(path, content, language, None, false, config, window, cx);
+        if let Some(Unreadable::Failed(_)) = unreadable {
+            editor.disk_stamp = editor.disk_stamp.map(read_again);
+        }
         editor.unreadable = unreadable;
         editor
     }
@@ -638,6 +651,13 @@ impl EditorView {
             }
             DiskChange::Unavailable { stamp, reason } => {
                 self.disk_stamp = Some(stamp);
+                if let Unreadable::Failed(_) = reason {
+                    self.disk_stamp = Some(read_again(stamp));
+                    let said = self.kept_over();
+                    if said.as_ref().or(self.save_block()) == Some(&reason) {
+                        return;
+                    }
+                }
                 self.set_unreadable(reason, window, cx);
             }
         }
@@ -645,15 +665,18 @@ impl EditorView {
     }
 
     /// The file can't be read as text. A pane without its text says why in the
-    /// text's place; one that has it keeps it, under a notice.
+    /// text's place; one that has it keeps it, under a notice. An empty one has
+    /// nothing to keep, and under a notice would look like an empty file.
     pub(crate) fn set_unreadable(
         &mut self,
         reason: Unreadable,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.lacks_text() {
+        let empty = !self.is_dirty(cx) && self.input.read(cx).text().len() == 0;
+        if self.lacks_text() || empty {
             self.remote_pending = false;
+            self.external_change = None;
             self.show_unreadable(Some(reason), window, cx);
         } else {
             self.external_change = Some(ExternalChange::Unavailable(reason));
@@ -1300,6 +1323,35 @@ mod tests {
             );
         }
 
+        /// The disk poll running `times` over, and how often the pane then asked
+        /// to be drawn.
+        fn poll_again(&mut self, times: usize) -> usize {
+            let editor = self.editor.clone();
+            let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = drawn.clone();
+            let _watch = self
+                .cx
+                .update(|cx| cx.observe(&editor, move |_, _| count.set(count.get() + 1)));
+            for _ in 0..times {
+                let stamp = editor.read_with(&self.cx, |e, _| e.disk_stamp());
+                if let Some(change) = read_disk_change(&self.path, stamp) {
+                    self.window
+                        .update(&mut self.cx, |_, window, cx| {
+                            editor.update(cx, |e, cx| e.apply_disk_change(change, window, cx))
+                        })
+                        .unwrap();
+                }
+            }
+            drawn.get()
+        }
+
+        /// The notice's **Keep open**.
+        fn keep_mine(&mut self) {
+            let editor = self.editor.clone();
+            self.cx
+                .update(|cx| editor.update(cx, |e, cx| e.keep_mine(cx)));
+        }
+
         /// Reopening the file after it was rewritten as `text`.
         fn reopen(&mut self, text: &str) {
             let editor = self.editor.clone();
@@ -1433,6 +1485,51 @@ mod tests {
                 })
             })
             .unwrap();
+    }
+
+    /// Windows PowerShell's `>` writes UTF-16 to a file that was empty, say.
+    #[test]
+    fn an_empty_pane_whose_file_turns_unreadable_is_never_saved_over_it() {
+        let mut reload = Reload::new("empty");
+        reload.poll("");
+        std::fs::write(&reload.path, b"\xff\xfeh\0i\0").unwrap();
+        reload.poll_again(1);
+        reload.keep_mine();
+        reload.editor.read_with(&reload.cx, |e, _| {
+            assert_eq!(e.save_block(), Some(&Unreadable::NotText));
+        });
+    }
+
+    /// Letting go of a file changes neither its size nor its time.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_held_is_read_once_it_lets_go() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        for opened_while_held in [true, false] {
+            let mut reload = Reload::new("held");
+            std::fs::write(&reload.path, "newer text\n").unwrap();
+            let mut alone = std::fs::OpenOptions::new();
+            let held = alone.read(true).share_mode(0).open(&reload.path).unwrap();
+            if opened_while_held {
+                let path = Some(reload.path.clone());
+                reload.editor = reload
+                    .window
+                    .update(&mut reload.cx, |_, window, cx| {
+                        cx.new(|cx| EditorView::open(path, EditorConfig::default(), window, cx))
+                    })
+                    .unwrap();
+            } else {
+                reload.poll_again(1);
+                reload.keep_mine();
+            }
+            assert_eq!(reload.poll_again(2), 0, "it drew the same answer again");
+            drop(held);
+            reload.poll_again(1);
+            reload.editor.read_with(&reload.cx, |e, cx| {
+                assert_eq!(e.text(cx), "newer text\n");
+                assert_eq!(e.save_block(), None);
+            });
+        }
     }
 
     #[test]
