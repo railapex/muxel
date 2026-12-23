@@ -205,6 +205,25 @@ fn commit_and_close_on_no_branch_keeps_the_worktree_and_commits_nothing() {
     });
 }
 
+/// The branch lands as asked. The worktree stays, since nothing holds what it has.
+#[test]
+fn merge_and_close_on_no_branch_merges_the_branch_and_leaves_the_files_as_they_are() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        git_out(&wt.path, &["switch", "-q", "--detach"]);
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        let before = git_out(&wt.path, &["rev-parse", "HEAD"]);
+        last_pane_closed(cx, main, &wt);
+        answer(cx, main, WorktreeDisposeAction::Merge("work".into()));
+        let subject = fx.a.git(&["log", "-1", "--format=%s", "main"]);
+        assert_eq!(subject.trim(), "worktree work");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert_eq!(git_out(&wt.path, &["rev-parse", "HEAD"]), before);
+        let status = git_out(&wt.path, &["status", "--porcelain"]);
+        assert_eq!(status, "?? draft.txt");
+    });
+}
+
 /// The commit goes to the branch that is checked out, and every branch stays.
 #[test]
 fn commit_and_close_leaves_the_commit_on_the_branch_that_is_checked_out() {
@@ -370,7 +389,8 @@ fn a_conflict_nobody_resolved_is_not_committed() {
             let status = git_out(&wt.path, &["status", "--porcelain"]);
             assert_eq!(status, "UU notes.txt");
             let notice = last_notice(cx, main);
-            assert!(notice.contains("in conflict"), "{notice}");
+            let named = format!("{} has files in conflict", wt.path.display());
+            assert!(notice.contains(&named), "{notice}");
         });
     }
 }

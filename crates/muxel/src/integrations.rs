@@ -1853,7 +1853,10 @@ fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
 pub fn commit_worktree(path: &Path, msg: &str) -> Result<bool> {
     let loc = RepoLoc::Local(path.to_path_buf());
     if !git_read(&loc, &["ls-files", "--unmerged"])?.is_empty() {
-        bail!("the worktree has files in conflict: resolve and stage them first");
+        bail!(
+            "{} has files in conflict: resolve and stage them first",
+            path.display()
+        );
     }
     if checked_out_branch(&loc).is_none() {
         return Ok(false);
