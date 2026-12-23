@@ -151,6 +151,8 @@ mod settings_kit;
 mod settings_lists;
 mod settings_pages;
 mod settings_shell;
+#[cfg(test)]
+mod shifted_shortcut_tests;
 mod skills_ui;
 mod sound_alerts;
 mod strip_button;
@@ -4602,14 +4604,19 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let mut bindings: Vec<KeyBinding> = settings_view::DEFAULT_KEYBINDINGS
-        .iter()
-        .filter_map(|(name, default, context)| {
-            let ks = overrides.get(name).copied().unwrap_or(default);
-            let ctx = resolve_binding_context(name, ks, *context, &passthrough);
-            keybinding_for(name, ks, ctx)
-        })
-        .collect();
+    // The last of two bindings on the same keys wins, so the user's own go after the
+    // defaults. One recorded on its default keys is a default, as in Settings.
+    let mut bindings: Vec<KeyBinding> = Vec::new();
+    let mut own: Vec<KeyBinding> = Vec::new();
+    for (name, default, context) in settings_view::DEFAULT_KEYBINDINGS {
+        let ks = overrides.get(name).copied().unwrap_or(default);
+        let ctx = resolve_binding_context(name, ks, *context, &passthrough);
+        let normalize = crate::settings_model::normalize_keystroke;
+        let is_default = normalize(ks) == normalize(default);
+        let list = if is_default { &mut bindings } else { &mut own };
+        list.extend(keybinding_for(name, ks, ctx));
+    }
+    bindings.append(&mut own);
     // Tab / Shift+Tab go to the focused terminal (the "Terminal" key context is
     // deeper than gpui-component Root's, so these shadow Root's focus-nav). These
     // are fixed PTY routing, not rebindable commands.
@@ -4672,10 +4679,11 @@ fn bound_actions(settings: &muxel_core::Settings) -> Vec<crate::settings_model::
 }
 
 /// Rebind after the keybindings changed from `prev` to `next`. gpui only ever
-/// adds bindings, so a keystroke an action moved away from is unbound first
-/// (a `NoAction` binding suppresses the ones before it); otherwise the old
-/// shortcut would keep firing until the next launch. The fresh bindings go on
-/// after, so they are unaffected.
+/// adds bindings, so a keystroke an action moved away from is unbound first;
+/// otherwise the old shortcut would keep firing until the next launch. Only that
+/// action is unbound, so whatever else uses the keystroke, such as the text
+/// field's own Undo, gets it back. The fresh bindings go on after, so they are
+/// unaffected.
 pub fn rebind_keys(prev: &muxel_core::Settings, next: &muxel_core::Settings, cx: &mut App) {
     let stale = crate::settings_model::stale_bindings(&bound_actions(prev), &bound_actions(next));
     let unbind: Vec<KeyBinding> = stale
@@ -4684,7 +4692,12 @@ pub fn rebind_keys(prev: &muxel_core::Settings, next: &muxel_core::Settings, cx:
             let mut chords = binding.keystroke.split_whitespace().peekable();
             chords.peek().is_some() && chords.all(|chord| Keystroke::parse(chord).is_ok())
         })
-        .map(|binding| KeyBinding::new(&binding.keystroke, NoAction, binding.context.as_deref()))
+        .filter_map(|binding| {
+            let (keystroke, context) = (&binding.keystroke, binding.context.as_deref());
+            let old = keybinding_for(&binding.action, keystroke, context)?;
+            let unbind = Unbind(old.action().name().into());
+            Some(KeyBinding::new(keystroke, unbind, context))
+        })
         .collect();
     cx.bind_keys(unbind);
     install_keybindings(next, cx);
@@ -5404,7 +5417,7 @@ fn prettify_keys(ks: &str) -> String {
         .map(|p| {
             let mut c = p.chars();
             match c.next() {
-                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
                 None => String::new(),
             }
         })

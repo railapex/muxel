@@ -225,7 +225,8 @@ fn split_chord(chord: &str) -> (Vec<&str>, &str) {
 }
 
 /// A keystroke in one canonical spelling, so `Shift-Ctrl-T` and `ctrl-shift-t`
-/// compare equal.
+/// compare equal. A letter outside ASCII keeps its case: gpui reports Ctrl+Shift+ö
+/// as `ctrl-Ö`, which is another shortcut than `ctrl-ö`.
 pub fn normalize_keystroke(keystroke: &str) -> String {
     keystroke
         .split_whitespace()
@@ -250,7 +251,7 @@ pub fn normalize_keystroke(keystroke: &str) -> String {
             };
             mods.sort_by_key(rank);
             mods.dedup();
-            mods.push(key.to_lowercase());
+            mods.push(key.to_ascii_lowercase());
             mods.join("-")
         })
         .collect::<Vec<_>>()
@@ -289,7 +290,7 @@ fn modifier_cap(modifier: &str) -> &'static str {
 }
 
 fn key_cap(key: &str) -> String {
-    match key.to_lowercase().as_str() {
+    match key.to_ascii_lowercase().as_str() {
         "up" => "↑".to_string(),
         "down" => "↓".to_string(),
         "left" => "←".to_string(),
@@ -302,7 +303,7 @@ fn key_cap(key: &str) -> String {
         lower => {
             let mut chars = lower.chars();
             match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
                 None => String::new(),
             }
         }
@@ -739,6 +740,15 @@ mod tests {
             normalize_keystroke("ctrl-shift-t")
         );
         assert_eq!(normalize_keystroke("ctrl--"), "ctrl--");
+    }
+
+    /// gpui reports Ctrl+Shift+ö as `ctrl-Ö`, with no Shift.
+    #[test]
+    fn a_letter_outside_ascii_keeps_its_case() {
+        assert_ne!(normalize_keystroke("ctrl-ö"), normalize_keystroke("ctrl-Ö"));
+        assert_eq!(key_caps("ctrl-ö"), ["Ctrl", "ö"]);
+        assert_eq!(key_caps("ctrl-Ö"), ["Ctrl", "Ö"]);
+        assert_eq!(key_caps("ctrl-ß"), ["Ctrl", "ß"]);
     }
 
     #[test]
