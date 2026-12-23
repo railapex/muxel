@@ -3729,7 +3729,35 @@ pub const PRESET_SEED_VERSION: u32 = 22;
 /// [`Settings::accepted_terms_version`]).
 pub const CURRENT_TERMS_VERSION: u32 = 1;
 
+/// Copying an item in `config.toml` by hand copies its id too. The first one
+/// keeps it, with the password saved under it and whatever refers to it. A later
+/// one gets the next id that is free. That is the same at every read, so where the
+/// file can't be saved, muxel Cloud doesn't see a new item each time.
+fn separate_ids<T>(items: &mut [T], id_of: fn(&mut T) -> &mut Uuid) {
+    use std::collections::HashSet;
+    let mut used: HashSet<Uuid> = items.iter_mut().map(|item| *id_of(item)).collect();
+    let mut seen = HashSet::new();
+    for item in items {
+        let id = id_of(item);
+        if !seen.insert(*id) {
+            while !used.insert(*id) {
+                *id = Uuid::from_u128(id.as_u128().wrapping_add(1));
+            }
+        }
+    }
+}
+
 impl Settings {
+    /// Give items that share an id one each: muxel goes by them.
+    pub fn repair_copied_ids(&mut self) {
+        separate_ids(&mut self.presets, |p| &mut p.id);
+        separate_ids(&mut self.runners, |r| &mut r.id);
+        separate_ids(&mut self.snippets, |s| &mut s.id);
+        separate_ids(&mut self.loops, |l| &mut l.id);
+        separate_ids(&mut self.remotes, |h| &mut h.id);
+        separate_ids(&mut self.identities, |i| &mut i.id);
+    }
+
     /// What read-aloud keeps and drops when it turns a reply into speech.
     pub fn speak_options(&self) -> readaloud::SpeakOptions {
         readaloud::SpeakOptions {

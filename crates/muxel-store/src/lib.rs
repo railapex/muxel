@@ -92,8 +92,12 @@ fn parse_settings_bytes(bytes: &[u8]) -> Result<Settings> {
     parse_settings(std::str::from_utf8(bytes).context("it isn't saved as UTF-8 text")?)
 }
 
+/// Every read of `config.toml` ends up here.
 pub fn parse_settings(text: &str) -> Result<Settings> {
-    toml::from_str(text).map_err(|error| settings_error(text, &error))
+    let mut settings: Settings =
+        toml::from_str(text).map_err(|error| settings_error(text, &error))?;
+    settings.repair_copied_ids();
+    Ok(settings)
 }
 
 /// Where parsing `text` stopped, and why, without anything from the file. toml
@@ -760,8 +764,8 @@ fn migrate_workspaces_at(base: &Path) -> WorkspacesIndex {
 mod tests {
     use super::*;
     use muxel_core::{
-        AgentPreset, EnvVar, Instance, InstanceKind, PaneNode, Project, Settings, Uuid, WindowGeom,
-        WorkspaceMeta, WorkspacesIndex,
+        AgentPreset, EnvVar, Identity, Instance, InstanceKind, Loop, PaneNode, Project, RemoteHost,
+        Settings, Uuid, WindowGeom, WorkspaceMeta, WorkspacesIndex,
     };
 
     #[test]
@@ -823,6 +827,47 @@ mod tests {
         assert_eq!(legacy.kind, InstanceKind::Terminal);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copied_item_gets_an_id_of_its_own_that_stays() {
+        fn ids(s: &Settings) -> [Vec<Uuid>; 6] {
+            [
+                s.presets.iter().map(|p| p.id).collect(),
+                s.runners.iter().map(|r| r.id).collect(),
+                s.snippets.iter().map(|x| x.id).collect(),
+                s.loops.iter().map(|l| l.id).collect(),
+                s.remotes.iter().map(|h| h.id).collect(),
+                s.identities.iter().map(|i| i.id).collect(),
+            ]
+        }
+        let text = |s: &Settings| toml::to_string_pretty(s).unwrap();
+        let first = Settings::default();
+        let copied = Settings {
+            presets: vec![first.presets[0].clone(); 2],
+            runners: vec![first.runners[0].clone(); 2],
+            snippets: vec![first.snippets[0].clone(); 2],
+            loops: vec![Loop::new("Tidy", Uuid::new_v4()); 2],
+            remotes: vec![RemoteHost::new("box", "box.example"); 2],
+            identities: vec![Identity::new("me"); 2],
+            ..first
+        };
+        let mut read = parse_settings(&text(&copied)).unwrap();
+        for (written, read) in ids(&copied).iter().zip(ids(&read)) {
+            assert_eq!(read[0], written[0], "the first keeps its id");
+            assert_ne!(read[1], read[0]);
+        }
+        // The same at the next read, whether or not it was saved in between.
+        assert_eq!(ids(&parse_settings(&text(&copied)).unwrap()), ids(&read));
+        assert_eq!(ids(&parse_settings(&text(&read)).unwrap()), ids(&read));
+
+        // A copy made later leaves the id the earlier one has by now.
+        let earlier = read.snippets[1].id;
+        read.snippets.insert(1, read.snippets[0].clone());
+        let read = parse_settings(&text(&read)).unwrap();
+        assert_eq!(read.snippets[2].id, earlier);
+        assert_ne!(read.snippets[1].id, earlier);
+        assert_ne!(read.snippets[1].id, read.snippets[0].id);
     }
 
     #[test]
