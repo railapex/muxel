@@ -1743,14 +1743,42 @@ feature is added or changed, update the matching entry here in the same change**
   completion or ambiguous drafts are left for inspection. Claude and Grok get no
   automatic retry. Text is never pasted again, and an unconfirmed receipt does
   not authorize resending it.
+- **Sends that stay in one conversation** — `launch_id` stays the same when an
+  agent changes conversation by itself (`/clear`, `/resume`, a new thread), so a
+  script that read one conversation could type into the next. `status`, `panes`
+  and `show` give a `session_id` while muxel can confirm which conversation the
+  agent is in, and `send --session-id ID` types only while it's still that one.
+  muxel checks just before pasting and again before Enter, and `--force` never
+  bypasses it. With `--launch-id` too, both must hold. What a refusal says to do
+  next:
+  - `session_mismatch`, `reason` `conversation_unconfirmed` — muxel can't tell
+    yet, as for a moment after the agent changes conversation. Try again in a few
+    seconds.
+  - `session_mismatch`, `reason` `conversation_changed` — the agent is in another
+    conversation. Read `status` and decide. If it left after the paste, Enter is
+    withheld and the reply has `pasted: true`: the text may be in its input box.
+  - `parameter_unsupported` — muxel can never tell for this agent. Send without
+    `--session-id`, or don't send.
+
+  Only a Claude or Codex that muxel runs directly on this computer can be
+  confirmed. Any other agent is refused with the `reason` `unsupported_agent`, a
+  remote one with `remote_project` and one kept in tmux with `tmux_delivery`. A
+  Codex names its thread in the window title muxel sets up for it, and a new
+  thread has no `session_id` until its first prompt. A Claude runs muxel's
+  `SessionStart` hook, which also notes a fresh start. One given its own
+  `--settings` doesn't run it (`own_settings`), and one whose hooks are turned
+  off stays unconfirmed, since muxel would never hear it leave. muxel can act only
+  on a change the agent has reported: a prompt sent in the moment around the
+  report can still land in the new conversation's box, and be submitted there.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status` and
-  `send.launch_id`. Those at version 1 aren't listed, so a script should use an
-  option it knows to need a later version only when it is. The list says nothing
-  of what the settings allow or whether an agent is ready. It needs outside
-  control on, but no workspace open, and muxel looks at no pane to answer. A
-  muxel from before this command fails it, and the CLI asks nothing else instead.
+  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
+  and `send.session_id`. Those at version 1 aren't listed, so a script should use
+  an option it knows to need a later version only when it is. A request that uses
+  several carries the highest of their versions. The list says nothing of what
+  the settings allow or whether an agent is ready. It needs outside control on,
+  but no workspace open, and muxel looks at no pane to answer. A muxel from
+  before this command fails it, and the CLI asks nothing else instead.
 - **Requests muxel can't honor in full are refused** — a program may write the
   JSON itself rather than run `muxel ctl`. A command muxel doesn't know, a field
   it doesn't know in or beside one it does (`new`'s options included), or a

@@ -7,7 +7,8 @@
 //! slow part of `show` and `screen` — reading a transcript, asking tmux for its
 //! scrollback — is gathered here and run on the background executor, as is the
 //! check, before typing into an agent, that muxel on another computer sharing its
-//! tmux session isn't mid-turn with it (see [`claim_agent`]).
+//! tmux session isn't mid-turn with it (see [`claim_agent`]), and the read that
+//! tells whether a Claude is still in its conversation (see [`conversation`]).
 
 use super::pending_input::{PendingInput, PendingKind};
 use super::*;
@@ -23,8 +24,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type CtlResult<T> = Result<T, ctl::Error>;
 
 mod approval;
+mod conversation;
 mod new;
 pub(super) use approval::PreparedCreation;
+use conversation::{HookRead, Pin, Sessions, read_hook};
+#[cfg(all(test, windows))]
+mod conversation_tests;
 #[cfg(test)]
 #[path = "control_api/new_tests.rs"]
 mod new_tests;
@@ -309,12 +314,29 @@ pub(super) fn control_launch_spec(
 pub(super) enum Answer {
     Now(CtlResult<Value>),
     Later(Box<dyn FnOnce() -> CtlResult<Value> + Send>),
+    /// Like `Later`, then back on the UI thread to see which conversation each
+    /// agent is in as the answer goes out.
+    Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
+    /// A send that must first know whether a Claude is still in its conversation.
+    AfterHook(AfterHook),
     Open {
         project: String,
         options: ctl::NewOptions,
     },
 }
+
+/// A pinned send held while its Claude's hook files are read. It's registered
+/// like any other input that waits, so muxel quitting ends it.
+pub(super) struct AfterHook {
+    iid: Uuid,
+    pending: PendingInput,
+    admitted_launch: Uuid,
+    input_epoch: u64,
+    then: Box<OnHookRead>,
+}
+
+type OnHookRead = dyn FnOnce(&mut MuxelApp, Option<HookRead>, &mut Context<MuxelApp>) -> Answer;
 
 /// What `send`, `answer` and `keys` type.
 enum Input {
@@ -379,6 +401,8 @@ pub(super) struct Typing {
     force: bool,
     /// `send --launch-id`: checked again immediately before the paste.
     launch_id: Option<Uuid>,
+    /// `send --session-id`: checked before the paste, and again before Enter.
+    pin: Option<Pin>,
     /// A prompt holds its pane from admission until its Enter is in: admitted,
     /// or through tmux, taken by tmux.
     in_flight: Option<SendInFlight>,
@@ -1050,11 +1074,48 @@ impl MuxelApp {
             reply,
             written,
         } = incoming;
+        let answer = self.control_command(command, caller_instance_id, task_launch_hash, cx);
+        self.give_answer(answer, reply, written, cx);
+    }
+
+    fn give_answer(
+        &mut self,
+        answer: Answer,
+        reply: std::sync::mpsc::Sender<ctl::Response>,
+        written: Option<async_channel::Receiver<()>>,
+        cx: &mut Context<Self>,
+    ) {
         let respond = |result: CtlResult<Value>| match result {
             Ok(value) => ctl::Response::ok(value),
             Err(error) => ctl::Response::err(error),
         };
-        match self.control_command(command, caller_instance_id, task_launch_hash, cx) {
+        match answer {
+            Answer::AfterHook(AfterHook {
+                iid,
+                pending,
+                admitted_launch,
+                input_epoch,
+                then,
+            }) => {
+                pending.attach_caller(reply, written, ctl::Response::err(departing()));
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    let read = read_hook(&this, iid, cx).await;
+                    let _ = this.update(cx, |app, cx| {
+                        let Some((reply, written)) = pending.take_caller() else {
+                            return;
+                        };
+                        let admitted = app.control_writable(iid, cx).and_then(|session| {
+                            check_admitted(&session, admitted_launch, input_epoch)
+                        });
+                        let answer = match admitted {
+                            Ok(()) => then(app, read, cx),
+                            Err(error) => Answer::Now(Err(error)),
+                        };
+                        app.give_answer(answer, reply, written, cx);
+                    });
+                })
+                .detach();
+            }
             Answer::Open { project, options } => {
                 self.admit_control_new(project, options, reply, cx);
             }
@@ -1067,6 +1128,15 @@ impl MuxelApp {
                         let _ = reply.send(respond(job()));
                     })
                     .detach();
+            }
+            Answer::Sessions(job) => {
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    let sessions = cx.background_executor().spawn(async move { job() }).await;
+                    let _ = this.update(cx, |app, cx| {
+                        let _ = reply.send(respond(Ok(app.answer_sessions(sessions, cx))));
+                    });
+                })
+                .detach();
             }
             Answer::Type(mut typing) => {
                 let pending = typing.pending.clone();
@@ -1188,22 +1258,26 @@ impl MuxelApp {
                 unreachable!("handled before workspace lookup")
             }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
-            Command::Panes { project } => {
-                Answer::Now(self.control_panes(project.as_deref(), now, cx))
-            }
+            Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
             Command::Status { agent: None } => {
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
                     .into_iter()
                     .map(|inst| self.control_info(inst, now, cx))
                     .collect();
-                Answer::Now(Ok(json!({ "agents": agents })))
+                self.answer_with_sessions(agents, cx, |agents| json!({ "agents": agents }))
             }
-            Command::Status { agent: Some(agent) } => Answer::Now(
-                self.control_resolve(&agent)
-                    .and_then(|iid| self.control_info_of(iid, now, cx))
-                    .map(|info| json!(info)),
-            ),
+            Command::Status { agent: Some(agent) } => {
+                let info = self
+                    .control_resolve(&agent)
+                    .and_then(|iid| self.control_info_of(iid, now, cx));
+                match info {
+                    Ok(info) => {
+                        self.answer_with_sessions(vec![info], cx, |agents| json!(agents[0]))
+                    }
+                    Err(error) => Answer::Now(Err(error)),
+                }
+            }
             Command::Show { agent, full } => match self.control_resolve(&agent) {
                 Ok(iid) => self.control_show(iid, full, now, cx),
                 Err(error) => Answer::Now(Err(error)),
@@ -1217,8 +1291,24 @@ impl MuxelApp {
                 text,
                 force,
                 launch_id,
+                session_id,
             } => match self.control_resolve_for_typing(&agent, caller_instance_id, force) {
-                Ok(iid) => typed(self.control_send(iid, text, force, launch_id, cx)),
+                Ok(iid) => {
+                    let Some(session_id) = session_id else {
+                        return typed(self.control_send(iid, text, force, launch_id, None, cx));
+                    };
+                    let send = move |app: &mut Self, read, cx: &mut Context<Self>| {
+                        let pin = Pin { session_id, read };
+                        typed(app.control_send(iid, text, force, launch_id, Some(pin), cx))
+                    };
+                    if self.control_hook(iid, cx).is_none() {
+                        return send(self, None, cx);
+                    }
+                    match self.after_hook(iid, Box::new(send), cx) {
+                        Ok(held) => Answer::AfterHook(held),
+                        Err(error) => Answer::Now(Err(error)),
+                    }
+                }
                 Err(error) => Answer::Now(Err(error)),
             },
             Command::Answer {
@@ -1442,10 +1532,11 @@ impl MuxelApp {
             status_since: ctl::status_since(&inst.activity),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
-                self.terminals
-                    .get(&inst.id)
+                self.terminal_view(inst.id)
                     .map(|view| view.read(cx).session().id),
             ),
+            // Can take a file read: see `answer_with_sessions`.
+            session_id: None,
             awaiting_reply: self
                 .control_turns
                 .get(&inst.id)
@@ -1525,7 +1616,7 @@ impl MuxelApp {
         json!({ "projects": projects })
     }
 
-    fn control_panes(&self, project: Option<&str>, now: i64, cx: &App) -> CtlResult<Value> {
+    fn control_panes(&self, project: Option<&str>, now: i64, cx: &App) -> Answer {
         let pids: Vec<Uuid> = match project {
             Some(query) => {
                 let named: Vec<(Uuid, &str)> = self
@@ -1534,16 +1625,16 @@ impl MuxelApp {
                     .iter()
                     .map(|p| (p.id, p.name.as_str()))
                     .collect();
-                vec![ctl::resolve_project(
-                    query,
-                    &named,
-                    self.workspace.active_project,
-                )?]
+                match ctl::resolve_project(query, &named, self.workspace.active_project) {
+                    Ok(pid) => vec![pid],
+                    Err(error) => return Answer::Now(Err(error.into())),
+                }
             }
             None => self.workspace.projects.iter().map(|p| p.id).collect(),
         };
         let instances = self.control_instances();
         let mut projects = Vec::new();
+        let mut agents: Vec<AgentInfo> = Vec::new();
         for pid in pids {
             let Some(project) = self.workspace.project(pid) else {
                 continue;
@@ -1553,20 +1644,29 @@ impl MuxelApp {
                 .as_ref()
                 .map(ctl::describe_layout)
                 .unwrap_or_default();
-            let agents: Vec<AgentInfo> = instances
-                .iter()
-                .filter(|i| i.project_id == pid)
-                .map(|inst| self.control_info_in(inst, panes.get(&inst.id).copied(), now, cx))
-                .collect();
+            let before = agents.len();
+            agents.extend(
+                instances
+                    .iter()
+                    .filter(|i| i.project_id == pid)
+                    .map(|inst| self.control_info_in(inst, panes.get(&inst.id).copied(), now, cx)),
+            );
             let mut value = self.control_project_fields(project);
             value["layout"] = layout;
-            value["agents"] = json!(agents);
-            projects.push(value);
+            projects.push((value, agents.len() - before));
         }
-        Ok(json!({
-            "focused": self.active_instance.map(ctl::short_id),
-            "projects": projects,
-        }))
+        let focused = self.active_instance.map(ctl::short_id);
+        self.answer_with_sessions(agents, cx, move |agents| {
+            let mut agents = agents.into_iter();
+            let projects: Vec<Value> = projects
+                .into_iter()
+                .map(|(mut value, count)| {
+                    value["agents"] = json!(agents.by_ref().take(count).collect::<Vec<_>>());
+                    value
+                })
+                .collect();
+            json!({ "focused": focused, "projects": projects })
+        })
     }
 
     // --- What an agent said ------------------------------------------------------
@@ -1601,14 +1701,21 @@ impl MuxelApp {
         let inst = self.workspace.instance(iid);
         let site = inst.and_then(|inst| self.control_claim_site(inst));
         let activity = inst.map(|inst| inst.activity.clone()).unwrap_or_default();
-        Answer::Later(Box::new(move || {
-            let mut value = show_value(info, source, &visible, sent, scope);
+        let agents = vec![info];
+        // As of the same moment as the screen.
+        let conversations = self.conversations(&agents, cx);
+        Answer::Sessions(Box::new(move || {
+            let mut value = show_value(&agents[0], source, &visible, sent, scope);
             value["controller"] = site
                 .as_ref()
                 .and_then(read_claim)
                 .map(|claim| controller_value(&claim, &value, &activity))
                 .unwrap_or(Value::Null);
-            Ok(value)
+            // After the transcript, which can take a while.
+            Sessions::read(agents, conversations, move |agents| {
+                value["agent"] = json!(agents[0]);
+                value
+            })
         }))
     }
 
@@ -1712,6 +1819,22 @@ impl MuxelApp {
         })
     }
 
+    /// Hold a send to `iid` until its Claude's hook has been read, then do `then`.
+    fn after_hook(&self, iid: Uuid, then: Box<OnHookRead>, cx: &App) -> CtlResult<AfterHook> {
+        let admitted = self.control_writable(iid, cx)?;
+        let pending = self
+            .pending_inputs
+            .begin(PendingKind::CtlSend, Some(iid))
+            .map_err(|_| departing())?;
+        Ok(AfterHook {
+            iid,
+            pending,
+            admitted_launch: admitted.id,
+            input_epoch: admitted.input_epoch(),
+            then,
+        })
+    }
+
     /// Typing into `iid`, checked against its state, with its claim site.
     fn control_typing(
         &self,
@@ -1744,6 +1867,7 @@ impl MuxelApp {
             activity: inst.activity.clone(),
             force,
             launch_id: None,
+            pin: None,
             in_flight: None,
             reply,
         })
@@ -1819,10 +1943,15 @@ impl MuxelApp {
         text: String,
         force: bool,
         launch_id: Option<Uuid>,
+        pin: Option<Pin>,
         cx: &mut Context<Self>,
     ) -> CtlResult<Typing> {
         let session = self.control_writable(iid, cx)?;
         ctl::check_launch_id(launch_id, Some(session.id))?;
+        if let Some(pin) = &pin {
+            self.check_pin_supported(iid, &session)?;
+            self.check_pin(iid, pin, pin.read.as_ref(), cx)?;
+        }
         if text.trim().is_empty() {
             return Err("nothing to send".into());
         }
@@ -1841,6 +1970,7 @@ impl MuxelApp {
             self.control_typing(iid, Input::Prompt(text), Some(turn), force, Value::Null, cx)?;
         Ok(Typing {
             launch_id,
+            pin,
             in_flight: Some(in_flight),
             ..typing
         })
@@ -1987,27 +2117,24 @@ impl MuxelApp {
             turn,
             reply,
             launch_id,
+            pin,
             force,
             in_flight,
             pending,
             ..
         } = typing;
-        if session.id != admitted_launch {
-            return Task::ready(Err(ctl::Error::new(
-                ErrorCode::LaunchMismatch,
-                "the queued input's terminal was replaced",
-            )));
-        }
-        if !session.accepts_input_epoch(input_epoch) {
-            return Task::ready(Err(ctl::Error::new(
-                ErrorCode::InputChanged,
-                "closing cancelled this queued input",
-            )));
+        if let Err(error) = check_admitted(&session, admitted_launch, input_epoch) {
+            return Task::ready(Err(error));
         }
         match typing.input {
             Input::Prompt(text) => {
                 // This is the same UI update as local keyboard input and PTY
                 // draining. Re-read after the asynchronous tmux claim settle.
+                if let Some(pin) = &pin
+                    && let Err(error) = self.check_pin(iid, pin, pin.read.as_ref(), cx)
+                {
+                    return Task::ready(Err(error));
+                }
                 let admission = self.control_send_admission(iid, force, cx);
                 if let Err(error) = self.control_trust_guard(iid, force, cx) {
                     return Task::ready(Err(error));
@@ -2047,16 +2174,23 @@ impl MuxelApp {
                         .timer(Duration::from_millis(SUBMIT_DELAY_MS))
                         .await;
                     // An unfocused pane parses its output up to 250 ms late, and a
-                    // trust question may be in it. An agent that never stops
-                    // drawing isn't asking one.
+                    // trust question or a change of conversation may be in it. An
+                    // agent that never stops drawing isn't asking one. `--force`
+                    // goes into a question, but never into another conversation.
                     for _ in 0..20 {
-                        if force || attempt.is_none() || !session.output_unparsed() {
+                        let question = !force && attempt.is_some();
+                        if !(question || pin.is_some()) || !session.output_unparsed() {
                             break;
                         }
                         cx.background_executor()
                             .timer(Duration::from_millis(25))
                             .await;
                     }
+                    // As late as it can be: the next update presses Enter.
+                    let read = match &pin {
+                        Some(_) => read_hook(&this, iid, cx).await,
+                        None => None,
+                    };
                     let enter = this.update(cx, |app, cx| -> CtlResult<ControlWrite> {
                         if pending.interrupted() {
                             return Err(departure_cancelled("this queued Enter").after_paste());
@@ -2067,13 +2201,23 @@ impl MuxelApp {
                             app.control_trust_guard(iid, force, cx).map(|()| live)
                         });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
+                        if let Some(pin) = &pin
+                            && app.check_pin(iid, pin, read.as_ref(), cx).is_err()
+                        {
+                            return Err(ctl::left_conversation_after_paste(&pin.session_id));
+                        }
                         if attempt.as_ref().is_some_and(|attempt| {
                             app.terminal_view(iid).is_none_or(|view| {
                                 view.read(cx).observe_prompt_submission(attempt)
                                     == muxel_terminal::PromptSubmissionState::Interrupted
                             })
                         }) {
-                            return Err(ctl::Error::from("the provider conversation changed after the paste, so Enter was withheld: check its `screen`").after_paste());
+                            // It may have left and come back, with the paste in
+                            // the conversation between.
+                            return Err(pin.as_ref().map_or_else(
+                                || ctl::Error::from("the provider conversation changed after the paste, so Enter was withheld: check its `screen`").after_paste(),
+                                |pin| ctl::left_conversation_after_paste(&pin.session_id),
+                            ));
                         }
                         // A status report confirms only a turn begun after
                         // this Enter, not one begun since the paste.
@@ -2136,6 +2280,13 @@ impl MuxelApp {
                                     // Recheck all input after the first Enter, including
                                     // pointer reports, before admitting a retry.
                                     if session.input_rev() != revision {
+                                        return Err(Unconfirmed::Interrupted);
+                                    }
+                                    // Only Codex gets this retry, so there's
+                                    // no hook file to read first.
+                                    if let Some(pin) = &pin
+                                        && app.check_pin(iid, pin, None, cx).is_err()
+                                    {
                                         return Err(Unconfirmed::Interrupted);
                                     }
                                     Some(write_prompt_enter(&session).map_err(|_| Unconfirmed::Interrupted)?)
@@ -2540,6 +2691,28 @@ fn departing() -> ctl::Error {
         ErrorCode::Departing,
         "muxel is quitting or restarting; nothing was typed",
     )
+}
+
+/// Whether input admitted to a pane's terminal earlier may still go to the one
+/// it has now.
+fn check_admitted(
+    session: &TerminalSession,
+    admitted_launch: Uuid,
+    input_epoch: u64,
+) -> CtlResult<()> {
+    if session.id != admitted_launch {
+        return Err(ctl::Error::new(
+            ErrorCode::LaunchMismatch,
+            "the queued input's terminal was replaced",
+        ));
+    }
+    if !session.accepts_input_epoch(input_epoch) {
+        return Err(ctl::Error::new(
+            ErrorCode::InputChanged,
+            "closing cancelled this queued input",
+        ));
+    }
+    Ok(())
 }
 
 fn tmux_write_unconfirmed(step: &str) -> ctl::Response {
@@ -3175,7 +3348,7 @@ fn controller_value(claim: &ctl::Claim, shown: &Value, activity: &AgentActivity)
 /// Claude's transcript while it is the conversation on screen, otherwise from the
 /// pane's text — and, for a blocked agent, the question on its screen.
 fn show_value(
-    info: AgentInfo,
+    info: &AgentInfo,
     source: ReplySource,
     visible: &str,
     sent: Option<String>,
@@ -3914,7 +4087,7 @@ mod prompt_submission_tests {
                     // A fresh shell pane can report Working, which only
                     // `--force` passes. A forced send still takes the marker.
                     let first = app
-                        .control_send(pane, "first".into(), true, None, cx)
+                        .control_send(pane, "first".into(), true, None, None, cx)
                         .unwrap();
                     let second = SendInFlight::begin(pane, false).unwrap_err();
                     assert_eq!(second.code, Some(ErrorCode::ClaimedElsewhere));
@@ -4026,7 +4199,7 @@ mod prompt_submission_tests {
                     );
 
                     let refused = [shell, fallback].map(|pane| {
-                        app.control_send(pane, "dir".into(), true, None, cx)
+                        app.control_send(pane, "dir".into(), true, None, None, cx)
                             .err()
                             .expect("typing refused")
                     });
@@ -4035,7 +4208,7 @@ mod prompt_submission_tests {
                     // The pane closes after the send is taken in, before
                     // its paste.
                     let typing = app
-                        .control_send(shell, "dir".into(), true, None, cx)
+                        .control_send(shell, "dir".into(), true, None, None, cx)
                         .expect("the send is taken in");
                     app.workspace.remove_instance_meta(shell);
                     let closed = app.control_press(typing, None, None, cx);
