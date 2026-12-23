@@ -368,17 +368,12 @@ fn the_tray_and_a_reminder_raise_the_main_window_from_a_projects_own() {
         let app = main.entity(cx).unwrap();
         let second = app.read_with(cx, |app, _| app.secondary_windows[0].handle);
         type Act = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
-        let acts: [(&str, Act); 3] = [
+        let acts: [(&str, Act); 2] = [
             ("Show muxel", |app, window, cx| {
                 app.handle_tray_action(muxel_tray::TrayAction::ShowWindow, window, cx)
             }),
             ("Quit", |app, window, cx| {
                 app.handle_tray_action(muxel_tray::TrayAction::Quit, window, cx)
-            }),
-            ("a reminder", |app, window, cx| {
-                app.reminders.popup = true;
-                app.reminders.raise_pending = true;
-                app.poll_reminders(window, cx)
             }),
         ];
         let main_in_front = |cx: &mut TestAppContext| {
@@ -395,6 +390,26 @@ fn the_tray_and_a_reminder_raise_the_main_window_from_a_projects_own() {
             })
             .unwrap();
             assert!(main_in_front(cx), "{what} raised the project's window");
+        }
+
+        // The workspace selector is drawn instead of the popup, so a reminder waits
+        // until it is gone.
+        for selector in [true, false] {
+            cx.update_window(second, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.update_window(second, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.show_terms = false;
+                    app.show_workspace_selector = selector;
+                    if selector {
+                        app.reminders.popup = true;
+                        app.reminders.raise_pending = true;
+                    }
+                    app.poll_reminders(window, cx)
+                })
+            })
+            .unwrap();
+            assert_eq!(main_in_front(cx), !selector, "selector open: {selector}");
         }
 
         // Closed before the tick came round, it has nothing left to show.
