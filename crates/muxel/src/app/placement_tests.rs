@@ -715,6 +715,48 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
     });
 }
 
+/// The window a dictation was stopped in closes while the main one is minimized
+/// and draws nothing, so no window has drawn the app since.
+#[test]
+fn a_dictation_ends_after_the_window_it_was_stopped_in_closes() {
+    with_app_drawing(true, |cx, main| {
+        project(cx, main, "main window");
+        let pid = project(cx, main, "second window");
+        main.update(cx, |app, window, cx| {
+            let display = cx.displays().into_iter().next().expect("a test display");
+            app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let app = main.entity(cx).unwrap();
+        let second = app.read_with(cx, |app, _| app.secondary_windows[0].handle);
+        cx.update_window(second, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let pending = app
+                    .pending_inputs
+                    .begin(super::pending_input::PendingKind::Dictation, None)
+                    .unwrap();
+                app.stt_recording = Some((crate::stt::Recording::silent(), pending));
+                app.stt_state = super::SttState::Recording;
+                app.toggle_speech(window, cx);
+            });
+        })
+        .unwrap();
+        let state = |cx: &TestAppContext| app.read_with(cx, |app, _| app.stt_state.clone());
+        assert!(matches!(state(cx), super::SttState::Busy(_)));
+
+        // The last frame is the second window's.
+        cx.update_window(second, |_, window, _| window.refresh())
+            .unwrap();
+        cx.skip_drawing();
+        cx.update_window(second, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let state = state(cx);
+        assert!(matches!(state, super::SttState::Error { .. }), "still busy");
+    });
+}
+
 /// A page in a project window keeps what the user is typing in its address
 /// bar. The tick that syncs the page runs in the main window, where that
 /// address bar never has focus, so a sync judged there replaced the typing.

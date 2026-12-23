@@ -26986,6 +26986,10 @@ impl MuxelApp {
         let target = self
             .active_instance
             .and_then(|iid| self.terminal_input_admission(iid, cx));
+        let project = target
+            .as_ref()
+            .and_then(|target| self.workspace.instance(target.iid))
+            .map(|agent| agent.project_id);
         let wake_targets = self.wake_targets(cx);
         let workspace = self.current_workspace;
         let engine = self.settings.stt_engine;
@@ -27058,7 +27062,10 @@ impl MuxelApp {
                     }
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            // Not `update_in`, which runs in the window that drew the app last.
+            // Once that one closes there is none, if the others are minimized,
+            // and dictation would stay busy until a restart.
+            Self::in_project_or_main(&this, project, cx, |this, window, cx| {
                 if pending.interrupted() {
                     return;
                 }
@@ -27626,7 +27633,8 @@ impl MuxelApp {
                 if pending.interrupted() {
                     break;
                 }
-                let Ok(was_dead) = this.update_in(cx, |this, window, cx| {
+                // In the main window, whichever drew last and even if none has.
+                let was_dead = Self::in_project_or_main(&this, None, cx, |this, window, cx| {
                     if this.current_workspace != workspace
                         || !this.launch_permitted(iid, muxel_core::TerminalLaunchReason::Wake)
                         || match &admission {
@@ -27646,14 +27654,15 @@ impl MuxelApp {
                     }
                     cx.notify();
                     was_dead
-                }) else {
+                });
+                let Some(was_dead) = was_dead else {
                     return; // window/app went away mid-sweep
                 };
                 relaunched += usize::from(was_dead);
                 cx.background_executor().timer(WAKE_STEP).await;
             }
 
-            let _ = this.update_in(cx, |this, window, cx| {
+            Self::in_project_or_main(&this, None, cx, |this, window, cx| {
                 this.waking = false;
                 if pending.interrupted() || this.current_workspace != workspace {
                     return;
