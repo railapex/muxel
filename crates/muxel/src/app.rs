@@ -4225,6 +4225,11 @@ fn notify(summary: String, body: String, focus: Option<Uuid>) {
 /// [`notify`], asking the desktop not to play its own sound when `quiet` — muxel
 /// is ringing its alert chime for the same event.
 fn notify_with(summary: String, body: String, focus: Option<Uuid>, quiet: bool) {
+    // A test's windows don't have the keyboard, and its notification would show
+    // on the desktop of whoever runs it.
+    if cfg!(test) {
+        return;
+    }
     std::thread::spawn(move || {
         let mut builder = notify_rust::Notification::new();
         builder
@@ -6460,6 +6465,31 @@ const WAKE_STEP: Duration = Duration::from_millis(400);
 /// How long the keyboard has to be away before a held recording ends.
 const HOLD_AWAY: Duration = Duration::from_millis(500);
 
+/// Whether `up` is the hold chord's key coming up.
+fn is_hold_key(up: &Keystroke, cx: &App) -> bool {
+    cx.key_bindings()
+        .borrow()
+        .bindings_for_action(&HoldSpeechToText)
+        .filter_map(|binding| binding.keystrokes().last())
+        .any(|down| may_be_release_of(down.inner(), up))
+}
+
+/// Whether `up` can be the release of the key pressed as `down`. A symbol goes by
+/// another name once Shift is up, and on some layouts so does a letter once Ctrl,
+/// Alt or Cmd is. Those count: to miss the hold key's release leaves the microphone
+/// on, and to take another key for it only ends the recording early.
+fn may_be_release_of(down: &Keystroke, up: &Keystroke) -> bool {
+    let printed = |key: &str| key.chars().count() == 1;
+    let symbol = |key: &str| printed(key) && !key.starts_with(|c: char| c.is_ascii_alphabetic());
+    let held = |key: &Keystroke| {
+        let modifiers = key.modifiers;
+        (modifiers.control, modifiers.alt, modifiers.platform)
+    };
+    up.key.eq_ignore_ascii_case(&down.key)
+        || (symbol(&up.key) && symbol(&down.key))
+        || (printed(&up.key) && printed(&down.key) && held(up) != held(down))
+}
+
 /// The wake command's report, once every pane has been visited.
 fn wake_report(relaunched: usize) -> String {
     if relaunched == 0 {
@@ -7466,7 +7496,7 @@ pub struct MuxelApp {
     stt_state: SttState,
     /// The in-flight microphone capture, held while `stt_state == Recording`.
     stt_recording: Option<(crate::stt::Recording, pending_input::PendingInput)>,
-    /// True from the hold chord's key-down to the next key-up, or until muxel is
+    /// True from the hold chord's key-down until its key comes up, or until muxel is
     /// no longer in front. It has had its one try, which may have failed.
     stt_hold: bool,
     /// The next look at whether the hold key was left behind in another app. It
@@ -9923,7 +9953,8 @@ impl MuxelApp {
             theme_mode: settings.theme_mode.clone(),
             use_tmux: settings.default_use_tmux,
             use_worktree: settings.default_use_worktree,
-            window_active: true,
+            // Started behind other windows, it doesn't have the keyboard.
+            window_active: window.is_window_active(),
             main_view: hotbar::MainView::Panes,
             sidebar_collapsed: false,
             secondary_sidebar_shown: HashSet::new(),
@@ -14367,10 +14398,8 @@ impl MuxelApp {
 
     /// Reopen the selector to switch workspaces (pre-selects the current one).
     fn open_workspace_selector(&mut self, cx: &mut Context<Self>) {
-        if self.stt_hold {
-            // The key comes up there, where nothing sees it.
-            self.drop_recording();
-        }
+        // Nothing there shows that the microphone is on.
+        self.drop_recording();
         self.refresh_workspace_selector();
         self.workspaces.current = self.current_workspace;
         self.workspace_busy = None;
@@ -25149,11 +25178,11 @@ impl MuxelApp {
             .on_action(
                 cx.listener(|this, _: &ReadAloudStop, _window, cx| this.stop_read_aloud_now(cx)),
             )
-            // Push-to-hold: releasing any key while a hold dictation is active
-            // stops recording and transcribes. Key-ups bubble up the focus tree
-            // to this root, so this fires even while a terminal pane is focused.
-            .on_key_up(cx.listener(|this, _ev: &KeyUpEvent, window, cx| {
-                if this.stt_hold {
+            // Push-to-hold: releasing the chord's key stops recording and
+            // transcribes. Key-ups bubble up the focus tree to this root, so this
+            // fires even while a terminal pane is focused.
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, cx| {
+                if this.stt_hold && is_hold_key(&ev.keystroke, cx) {
                     this.stop_hold(window, cx);
                 }
             }))
@@ -26971,7 +27000,8 @@ impl MuxelApp {
         }));
     }
 
-    /// Stop recording and forget what was said.
+    /// Stop recording and forget what was said. A hold ends too: on the workspace
+    /// selector nothing sees its key come up.
     fn drop_recording(&mut self) {
         self.stt_hold = false;
         self.stt_hold_check = None;
@@ -27007,7 +27037,9 @@ impl MuxelApp {
     /// recording — the words may be the wake phrase, whose whole job is to bring
     /// dead panes back, not to be typed into one.
     fn start_recording(&mut self, cx: &mut Context<Self>) {
-        if self.pending_inputs.departing() {
+        // A project's window can ask while the main one shows the selector, which
+        // has nothing to show that the microphone is on.
+        if self.pending_inputs.departing() || self.show_workspace_selector {
             return;
         }
         if !crate::stt::engine_available(self.settings.stt_engine) {
@@ -27050,6 +27082,8 @@ impl MuxelApp {
             cx.notify();
             return;
         };
+        // Before anything that can wait: what is said from here on isn't for muxel.
+        rec.turn_off();
         let target = self
             .active_instance
             .and_then(|iid| self.terminal_input_admission(iid, cx));
@@ -27086,9 +27120,12 @@ impl MuxelApp {
 
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let transcribing = pending.clone();
+            // On a thread of its own. A slow server or a download takes minutes, and
+            // there may be only two shared workers, which every timer needs too.
             let result = cx
                 .background_executor()
-                .spawn(async move {
+                .scheduler_executor()
+                .spawn_dedicated(move |_| async move {
                     let (samples, rate, channels) = rec.stop()?;
                     if transcribing.interrupted() {
                         anyhow::bail!("dictation interrupted");
@@ -27104,7 +27141,9 @@ impl MuxelApp {
                             crate::stt::check_local_transcription_cpu()?;
                             let dir =
                                 models_dir.ok_or_else(|| anyhow::anyhow!("no data directory"))?;
-                            let path = crate::stt::ensure_model(&model, &dir)?;
+                            let path = crate::stt::ensure_model(&model, &dir, || {
+                                transcribing.interrupted()
+                            })?;
                             if transcribing.interrupted() {
                                 anyhow::bail!("dictation interrupted");
                             }
@@ -39346,6 +39385,32 @@ mod readings_tests {
         read(&mut r, a, None, 2);
         r.hush(Some(2));
         assert_eq!(r.state(a), ReadState::Idle);
+    }
+}
+
+#[cfg(test)]
+mod hold_key_tests {
+    use super::may_be_release_of;
+    use gpui::Keystroke;
+
+    #[test]
+    fn the_hold_key_is_known_by_every_name_it_can_come_up_with() {
+        let release = |down: &str, up: &str| {
+            may_be_release_of(
+                &Keystroke::parse(down).unwrap(),
+                &Keystroke::parse(up).unwrap(),
+            )
+        };
+        assert!(release("ctrl-shift-h", "ctrl-shift-h"));
+        // The other keys of the chord came up first.
+        assert!(release("ctrl-shift-h", "h"));
+        assert!(release("ctrl-!", "ctrl-1"));
+        // Dvorak with the QWERTY layout for Cmd.
+        assert!(release("cmd-s", "o"));
+
+        assert!(!release("ctrl-shift-h", "ctrl-shift-left"));
+        assert!(!release("ctrl-shift-h", "ctrl-shift-g"));
+        assert!(!release("f5", "left"));
     }
 }
 
