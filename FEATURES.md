@@ -881,7 +881,7 @@ feature is added or changed, update the matching entry here in the same change**
   same way before it removes its worktree.
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
   resumed (spawn a new agent into them) or resolved later.
-- **Review workflow** — each worktree shows its uncommitted-change count;
+- **Review workflow** — each worktree of a local project shows its uncommitted-change count;
   right-click for **View changes** (opens the git-diff pane), **Review** /
   **Security Review** (spawns that runner *inside* the worktree to review its
   diff), **Discard changes** (reset the worktree to its base, keeping it), or
@@ -890,7 +890,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **GitHub PRs** — when the `gh` CLI is installed, the worktree menu also offers
   **Push branch**, **Create PR…** (push + open the PR-create page), and **Open PR**
   (open the branch's PR in a browser); these run off the main thread and toast the
-  result.
+  result. For a worktree of a remote project, these, **View changes** and the two
+  discards do nothing but say that it is on the host.
 
 ## Runners
 
