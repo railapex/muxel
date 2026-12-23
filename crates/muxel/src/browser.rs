@@ -367,6 +367,9 @@ mod imp {
         /// Set once the deferred build finished *and* failed, so `render` can
         /// tell "still starting" apart from "gave up".
         webview_failed: bool,
+        /// Enter in the address bar came before the page: give it the keyboard
+        /// once it's there.
+        focus_when_ready: bool,
         address: Entity<InputState>,
         url: String,
         /// Previous URL while a requested navigation has not committed yet.
@@ -442,6 +445,7 @@ mod imp {
                             // Navigation is done. Return GPUI focus to the pane,
                             // then hand OS keyboard focus back to the page.
                             this.focus_handle.focus(window, cx);
+                            this.focus_when_ready = this.webview.is_none();
                             this.focus_native(cx);
                         }
                     }
@@ -521,6 +525,12 @@ mod imp {
                         );
 
                         let builder = builder
+                            // Only a click into the page gives it the keyboard.
+                            // wry's default would take it as soon as the page is
+                            // there, from a pane somebody types in. Hiding a page
+                            // takes it too, so it starts hidden.
+                            .with_focused(false)
+                            .with_visible(false)
                             .with_url(&requested)
                             .with_initialization_script(COPY_SCRIPT)
                             .with_new_window_req_handler(move |url, _features| {
@@ -595,8 +605,8 @@ mod imp {
                     let wv = cx.new(|cx2| gpui_wry::WebView::new(wv, window, cx2));
                     // Re-apply whatever the pane changed while the build ran.
                     let visible = this.native_visible;
-                    if !visible {
-                        wv.update(cx, |wv, _| wv.hide());
+                    if visible {
+                        wv.update(cx, |wv, _| wv.show());
                     }
                     #[cfg(target_os = "windows")]
                     if crate::ui_profile::is_enabled() {
@@ -625,6 +635,13 @@ mod imp {
                         wv.update(cx, |wv, _| wv.load_url(&current));
                     }
                     this.webview = Some(wv);
+                    // Unless the keyboard went somewhere else meanwhile.
+                    if std::mem::take(&mut this.focus_when_ready)
+                        && this.focus_handle.is_focused(window)
+                        && window.is_window_active()
+                    {
+                        this.focus_native(cx);
+                    }
                     cx.notify();
                 });
             })
@@ -637,6 +654,7 @@ mod imp {
                 focus_handle: cx.focus_handle(),
                 webview: None,
                 webview_failed: false,
+                focus_when_ready: false,
                 address,
                 url,
                 pending_navigation_from: None,
