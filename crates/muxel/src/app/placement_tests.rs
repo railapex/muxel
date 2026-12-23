@@ -757,6 +757,49 @@ fn a_dictation_ends_after_the_window_it_was_stopped_in_closes() {
     });
 }
 
+/// The hold-to-talk key, pressed after a dictation that failed. With no agent to
+/// dictate to, each try fails before it opens the microphone.
+#[test]
+fn hold_to_talk_tries_once_per_press_after_an_error() {
+    with_app(|cx, main| {
+        let app = main.entity(cx).unwrap();
+        // Whether the key going down made a new try, in place of the last error.
+        let tries = |cx: &mut TestAppContext| {
+            app.update(cx, |app, cx| {
+                let last = super::SttState::Error {
+                    message: "the last one".into(),
+                    mic: false,
+                };
+                app.stt_state = last.clone();
+                app.start_hold(cx);
+                app.stt_state != last
+            })
+        };
+        let to_front = |cx: &mut TestAppContext| {
+            main.update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+        to_front(cx);
+        assert!(tries(cx), "the last error blocks the key");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!tries(cx), "a held key tried again");
+        main.update(cx, |app, window, cx| app.stop_hold(window, cx))
+            .unwrap();
+        assert!(tries(cx), "the key came up");
+
+        // Now it comes up in another app.
+        gpui::VisualTestContext::from_window(main.into(), cx).deactivate_window();
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+        }
+        to_front(cx);
+        assert!(tries(cx), "the key came up in another app");
+    });
+}
+
 /// A page in a project window keeps what the user is typing in its address
 /// bar. The tick that syncs the page runs in the main window, where that
 /// address bar never has focus, so a sync judged there replaced the typing.

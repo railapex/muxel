@@ -488,7 +488,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Speech-to-text dictation** — a toolbar mic button (or `Ctrl+Shift+M` to
   toggle, or hold `Ctrl+Shift+H` to push-to-talk) records the microphone and
   types the transcript into the **focused** agent's prompt, left unsubmitted so
-  you can review before pressing Enter (or enable auto-submit). Two engines,
+  you can review before pressing Enter (or enable auto-submit). Going to another
+  app while you hold the key ends the recording, like letting go. Two engines,
   chosen in Settings → Dictation: **Local** runs whisper.cpp entirely on your
   machine (the model downloads once on first use), or a **Provider** — any
   OpenAI-compatible `/audio/transcriptions` endpoint (OpenAI, Groq, a self-hosted

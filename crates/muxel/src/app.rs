@@ -6457,6 +6457,9 @@ enum UpdateState {
 /// How long the sweep dwells on each pane before moving to the next.
 const WAKE_STEP: Duration = Duration::from_millis(400);
 
+/// How often a held hold-to-talk key checks that muxel is still in front.
+const HOLD_CHECK: Duration = Duration::from_millis(250);
+
 /// The wake command's report, once every pane has been visited.
 fn wake_report(relaunched: usize) -> String {
     if relaunched == 0 {
@@ -7463,8 +7466,8 @@ pub struct MuxelApp {
     stt_state: SttState,
     /// The in-flight microphone capture, held while `stt_state == Recording`.
     stt_recording: Option<(crate::stt::Recording, pending_input::PendingInput)>,
-    /// True while a push-to-hold dictation is active (started on the hold chord's
-    /// key-down, stopped on the next key-up).
+    /// True from the hold chord's key-down to the next key-up, or until muxel is
+    /// no longer in front. It has had its one try, which may have failed.
     stt_hold: bool,
     /// Every pane's read-aloud, and which one the voice is on.
     readings: Readings,
@@ -26906,21 +26909,45 @@ impl MuxelApp {
         match self.stt_state {
             SttState::Recording => self.stop_and_transcribe(window, cx),
             SttState::Busy(_) => {}
-            _ => self.start_recording(cx),
+            _ => {
+                // Not the hold key's recording, so no key-up ends it.
+                self.stt_hold = false;
+                self.start_recording(cx)
+            }
         }
     }
 
-    /// Push-to-hold key-down: begin a hold dictation if idle.
+    /// Push-to-hold key-down: begin a hold dictation, also after a failed one.
+    /// A held key repeats, and one press is one try.
     fn start_hold(&mut self, cx: &mut Context<Self>) {
-        if self.stt_state != SttState::Idle {
-            return; // ignore key-repeat / already recording
+        if self.stt_hold || matches!(self.stt_state, SttState::Recording | SttState::Busy(_)) {
+            return;
         }
         self.stt_hold = true;
         self.start_recording(cx);
-        // If the device failed to open, don't leave the hold flag stuck.
-        if self.stt_state != SttState::Recording {
-            self.stt_hold = false;
-        }
+        // The key can come up in another app, and then its key-up never gets here.
+        cx.spawn(async move |this, cx| {
+            // Twice in a row: pressed in a project's window, the key brings the
+            // main one forward, and for a moment neither is in front.
+            let mut away = 0;
+            while away < 2 {
+                cx.background_executor().timer(HOLD_CHECK).await;
+                let in_front = this.read_with(cx, |this, _| {
+                    let project_window = this.secondary_windows.iter().any(|sec| sec.active);
+                    this.stt_hold
+                        .then_some(this.window_active || project_window)
+                });
+                match in_front {
+                    Ok(Some(true)) => away = 0,
+                    Ok(Some(false)) => away += 1,
+                    _ => return, // the key came up, or muxel is gone
+                }
+            }
+            Self::in_project_or_main(&this, None, cx, |this, window, cx| {
+                this.stop_hold(window, cx)
+            });
+        })
+        .detach();
     }
 
     /// Push-to-hold key-up: stop and transcribe.
