@@ -2669,7 +2669,10 @@ feature is added or changed, update the matching entry here in the same change**
   `Alt+1–9` (jump to a pane's Nth tab), `Ctrl+1–9` (switch to the Nth project)
   and `Ctrl+Alt+1–9` (open the Nth agent preset as a tab in the focused pane)
   ranges each show as one row and take their modifiers from any number chord. A
-  filter narrows the list by action or key. Also: a cheat-sheet overlay
+  filter narrows the list by action or key. The defaults with a symbol are written for
+  a US keyboard. On another layout, Windows and macOS use the key that stands in for
+  it, and the list shows that key. Linux goes by the character typed, so the list
+  there shows `Ctrl+?` for `Ctrl+Shift+/`. Also: a cheat-sheet overlay
   (`Ctrl+Shift+/`), `Ctrl+Shift+G` to toggle the "new agents get a git worktree"
   switch, `Ctrl+Shift+A` to focus the next agent needing attention (blocked, then
   done), and `Cmd+Q` (`Ctrl+Q` elsewhere) to quit from any focus.

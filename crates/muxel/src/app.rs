@@ -147,6 +147,8 @@ mod settings_kit;
 mod settings_lists;
 mod settings_pages;
 mod settings_shell;
+#[cfg(test)]
+mod shifted_shortcut_tests;
 mod skills_ui;
 mod sound_alerts;
 mod strip_button;
@@ -4598,14 +4600,22 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let mut bindings: Vec<KeyBinding> = settings_view::DEFAULT_KEYBINDINGS
-        .iter()
-        .filter_map(|(name, default, context)| {
-            let ks = overrides.get(name).copied().unwrap_or(default);
-            let ctx = resolve_binding_context(name, ks, *context, &passthrough);
-            keybinding_for(name, ks, ctx)
-        })
-        .collect();
+    let mut bindings: Vec<KeyBinding> = Vec::new();
+    let mut typed: Vec<(bool, KeyBinding)> = Vec::new();
+    for (name, default, context) in settings_view::DEFAULT_KEYBINDINGS {
+        let own = overrides.get(name).copied();
+        let ks = own.unwrap_or(default);
+        let ctx = resolve_binding_context(name, ks, *context, &passthrough);
+        let Some(binding) = keybinding_for(name, ks, ctx) else {
+            continue;
+        };
+        typed.extend(on_typed_chord(&binding, ks, cx).map(|binding| (own.is_some(), binding)));
+        bindings.push(binding);
+    }
+    // The last of two bindings on the same keys wins. These go first, the user's
+    // own after the defaults', so a shortcut recorded on the same keys keeps them.
+    typed.sort_by_key(|(own, _)| *own);
+    cx.bind_keys(typed.into_iter().map(|(_, binding)| binding));
     // Tab / Shift+Tab go to the focused terminal (the "Terminal" key context is
     // deeper than gpui-component Root's, so these shadow Root's focus-nav). These
     // are fixed PTY routing, not rebindable commands.
@@ -4635,6 +4645,56 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         bindings.push(KeyBinding::new("alt-cmd-h", HideOtherApps, None));
     }
     cx.bind_keys(bindings);
+}
+
+/// `binding` again, on the chord gpui reports when `keystroke`'s keys are pressed,
+/// if that isn't what `keystroke` says: see [`crate::settings_model::typed_keystroke`].
+/// Such a keystroke names the keys of a US keyboard. On other layouts gpui picks
+/// the key that stands in for each, on Windows and macOS.
+fn on_typed_chord(binding: &KeyBinding, keystroke: &str, cx: &App) -> Option<KeyBinding> {
+    let typed = crate::settings_model::typed_keystroke(keystroke)?;
+    KeyBinding::load(
+        &typed,
+        binding.action().boxed_clone(),
+        binding.predicate(),
+        true,
+        None,
+        cx.keyboard_mapper().as_ref(),
+    )
+    .ok()
+}
+
+/// `keystroke` with `map` applied to each chord it can read.
+fn map_chords(keystroke: &str, map: impl Fn(&str) -> Option<String>) -> String {
+    let chords = keystroke.split_whitespace();
+    let chords = chords.map(|chord| map(chord).unwrap_or_else(|| chord.to_string()));
+    chords.collect::<Vec<_>>().join(" ")
+}
+
+/// `keystroke` as the keys to press for it on this keyboard, to show. On Linux
+/// gpui can't tell which key types a character, so this gives the character.
+fn keys_to_press(keystroke: &str, cx: &App) -> String {
+    let mapper = cx.keyboard_mapper().as_ref();
+    map_chords(keystroke, |chord| {
+        let typed = crate::settings_model::typed_keystroke(chord);
+        let us_keys = typed.is_some();
+        let typed = typed.filter(|_| cfg!(not(any(windows, target_os = "macos"))));
+        let chord = Keystroke::parse(typed.as_deref().unwrap_or(chord)).ok()?;
+        Some(KeybindingKeystroke::new_with_mapper(chord, us_keys, mapper).unparse())
+    })
+}
+
+/// What gpui reports when `keystroke`'s keys are pressed, to compare shortcuts by.
+fn reported_keystroke(keystroke: &str, cx: &App) -> String {
+    let mapper = cx.keyboard_mapper().as_ref();
+    let reported = map_chords(keystroke, |chord| {
+        let typed = crate::settings_model::typed_keystroke(chord);
+        let us_keys = typed.is_some();
+        let chord = Keystroke::parse(typed.as_deref().unwrap_or(chord)).ok()?;
+        let chord = KeybindingKeystroke::new_with_mapper(chord, us_keys, mapper);
+        Some(chord.inner().unparse())
+    });
+    crate::settings_model::normalize_keystroke(&reported)
 }
 
 /// Every rebindable action as `settings` binds it: its keystroke (the user's
@@ -4678,7 +4738,12 @@ pub fn rebind_keys(prev: &muxel_core::Settings, next: &muxel_core::Settings, cx:
             let mut chords = binding.keystroke.split_whitespace().peekable();
             chords.peek().is_some() && chords.all(|chord| Keystroke::parse(chord).is_ok())
         })
-        .map(|binding| KeyBinding::new(&binding.keystroke, NoAction, binding.context.as_deref()))
+        .flat_map(|binding| {
+            let keystroke = &binding.keystroke;
+            let off = KeyBinding::new(keystroke, NoAction, binding.context.as_deref());
+            [on_typed_chord(&off, keystroke, cx), Some(off)]
+        })
+        .flatten()
         .collect();
     cx.bind_keys(unbind);
     install_keybindings(next, cx);
@@ -4700,9 +4765,14 @@ fn resolve_binding_context<'a>(
     if let Some(ctx) = explicit {
         return Some(ctx);
     }
+    // Listed by its keys, or by what they type.
+    let typed = |keystroke: &str| {
+        crate::settings_model::typed_keystroke(keystroke)
+            .unwrap_or_else(|| keystroke.trim().to_string())
+    };
     if passthrough
         .iter()
-        .any(|p| p.eq_ignore_ascii_case(keystroke.trim()))
+        .any(|p| typed(p).eq_ignore_ascii_case(&typed(keystroke)))
     {
         return Some("!Terminal");
     }
@@ -37365,7 +37435,7 @@ impl MuxelApp {
                     .find(|(name, _, _)| *name == "ShowKeys")
                     .map(|(_, default, _)| default.to_string())
             })
-            .map(|ks| prettify_keys(&ks))
+            .map(|ks| prettify_keys(&keys_to_press(&ks, cx)))
             .unwrap_or_default();
         div()
             .size_full()
@@ -37447,7 +37517,7 @@ impl MuxelApp {
             .iter()
             .map(|(name, default, _ctx)| {
                 let ks = overrides.get(name).copied().unwrap_or(default);
-                (humanize_action(name), prettify_keys(ks))
+                (humanize_action(name), prettify_keys(&keys_to_press(ks, cx)))
             })
             .collect();
         rows.push((

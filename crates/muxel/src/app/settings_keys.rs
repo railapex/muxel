@@ -61,11 +61,9 @@ impl MuxelApp {
 
     /// Bind `action` to `keystroke`. Binding it back to its default drops the
     /// override, so a later change of the default reaches it.
-    fn set_keystroke(&mut self, action: &str, keystroke: &str) {
+    fn set_keystroke(&mut self, action: &str, keystroke: &str, cx: &App) {
         self.settings.keybindings.retain(|k| k.action != action);
-        if model::normalize_keystroke(keystroke)
-            != model::normalize_keystroke(default_keystroke(action))
-        {
+        if reported_keystroke(keystroke, cx) != reported_keystroke(default_keystroke(action), cx) {
             self.settings.keybindings.push(muxel_core::KeyBindingCfg {
                 action: action.to_string(),
                 keystroke: keystroke.to_string(),
@@ -152,10 +150,11 @@ impl MuxelApp {
                 self.set_keystroke(
                     &format!("{id}{digit}"),
                     &model::range_keystroke(&modifiers, digit),
+                    cx,
                 );
             }
         } else {
-            self.set_keystroke(&id, &typed);
+            self.set_keystroke(&id, &typed, cx);
         }
         self.stop_key_recording(cx);
         self.commit_keybindings(&before, cx);
@@ -208,8 +207,11 @@ impl MuxelApp {
 
     /// Every row of Keybindings as it stands: folded where a range still
     /// shares its modifiers, spelled out digit by digit where it doesn't.
-    fn key_lines(&self) -> Vec<KeyLine> {
-        let bound = bound_actions(&self.settings);
+    fn key_lines(&self, cx: &App) -> Vec<KeyLine> {
+        let mut bound = bound_actions(&self.settings);
+        for binding in &mut bound {
+            binding.keystroke = reported_keystroke(&binding.keystroke, cx);
+        }
         let clashes = model::conflicts(&bound);
         let context_of = |action: &str| {
             bound
@@ -231,14 +233,14 @@ impl MuxelApp {
         let single = |row: &KeyRow, action: &str, label: SharedString| {
             let keystroke = self.effective_keystroke(action);
             let default = default_keystroke(action);
-            let changed =
-                model::normalize_keystroke(&keystroke) != model::normalize_keystroke(default);
+            let changed = reported_keystroke(&keystroke, cx) != reported_keystroke(default, cx);
+            let caps = |keystroke: &str| model::key_caps(&keys_to_press(keystroke, cx));
             KeyLine {
                 group: row.group,
                 id: action.to_string(),
                 label,
-                caps: model::key_caps(&keystroke),
-                default_caps: changed.then(|| model::key_caps(default)),
+                caps: caps(if changed { &keystroke } else { default }),
+                default_caps: changed.then(|| caps(default)),
                 context: context_of(action),
                 clashes: clashes_of(action),
                 range: false,
@@ -383,7 +385,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Vec<Row> {
         let section = SettingsSection::Keybindings.title();
-        self.key_lines()
+        self.key_lines(cx)
             .into_iter()
             .filter_map(|line| {
                 let group = t(line.group);
@@ -401,7 +403,7 @@ impl MuxelApp {
     ) -> AnyElement {
         let pal = form.pal;
         let filter = model::query_words(&self.settings_ui.kb_filter.read(cx).value());
-        let lines = self.key_lines();
+        let lines = self.key_lines(cx);
         let any_changed = !self.settings.keybindings.is_empty();
 
         let reset_w = form.rem * 11.0;
@@ -475,5 +477,40 @@ impl MuxelApp {
             ));
         }
         col.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::default_preset_tests::with_app;
+    use gpui::Keystroke;
+    use muxel_core::Settings;
+
+    /// Pressing Ctrl+Shift+/ is reported as `ctrl-?`, and the default is written
+    /// `ctrl-shift-/`: the same keys, so the row is back on its default.
+    #[test]
+    fn a_row_recorded_on_its_default_keys_is_unchanged_and_one_on_anothers_clashes() {
+        with_app(&Settings::default(), |app, _, cx| {
+            app.show_settings = true;
+            let mut record = |action: &str, cx: &mut gpui::Context<_>| {
+                app.start_key_recording(action.into(), cx);
+                assert!(app.record_keystroke(&Keystroke::parse("ctrl-?").unwrap(), cx));
+                let lines = app.key_lines(cx);
+                let line = lines
+                    .into_iter()
+                    .find(|line| line.id == "ShowKeys")
+                    .unwrap();
+                (line.caps, line.default_caps, line.clashes)
+            };
+            let (caps, default_caps, clashes) = record("ShowKeys", cx);
+            if cfg!(any(windows, target_os = "macos")) {
+                assert_eq!(caps, ["Ctrl", "Shift", "/"]);
+            } else {
+                assert_eq!(caps, ["Ctrl", "?"]);
+            }
+            assert_eq!((default_caps, clashes), (None, Vec::new()));
+            let (_, _, clashes) = record("ToggleSidebar", cx);
+            assert_eq!(clashes.len(), 1, "{clashes:?}");
+        });
     }
 }

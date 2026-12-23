@@ -992,7 +992,7 @@ impl MuxelApp {
                         .find(|(name, _, _)| *name == action)
                         .map(|(_, default, _)| default.to_string())
                 })
-                .map(|ks| prettify_keys(&ks))
+                .map(|ks| prettify_keys(&keys_to_press(&ks, cx)))
                 .unwrap_or_default()
         };
         let intro: SharedString = tf(

@@ -257,6 +257,57 @@ pub fn normalize_keystroke(keystroke: &str) -> String {
         .join(" ")
 }
 
+/// What a key of a US keyboard types with Shift held, where that is another
+/// character and not the same letter in upper case.
+const SHIFTED: &[(&str, &str)] = &[
+    ("`", "~"),
+    ("1", "!"),
+    ("2", "@"),
+    ("3", "#"),
+    ("4", "$"),
+    ("5", "%"),
+    ("6", "^"),
+    ("7", "&"),
+    ("8", "*"),
+    ("9", "("),
+    ("0", ")"),
+    ("-", "_"),
+    ("=", "+"),
+    ("[", "{"),
+    ("]", "}"),
+    ("\\", "|"),
+    (";", ":"),
+    ("'", "\""),
+    (",", "<"),
+    (".", ">"),
+    ("/", "?"),
+];
+
+/// `ctrl-shift-/` → `ctrl-?`: the chord gpui reports when those keys are
+/// pressed. With Shift held it reports what the key typed, and no Shift, so a
+/// binding that names the key itself never matches. `None` when `keystroke` has
+/// no such chord. Shift alone is left out: that is typing, not a shortcut.
+pub fn typed_keystroke(keystroke: &str) -> Option<String> {
+    let mut changed = false;
+    let chords: Vec<String> = keystroke
+        .split_whitespace()
+        .map(|chord| {
+            let (mut mods, key) = split_chord(chord);
+            let held = mods.len();
+            mods.retain(|m| !m.eq_ignore_ascii_case("shift"));
+            match SHIFTED.iter().find(|(plain, _)| *plain == key) {
+                Some((_, typed)) if !mods.is_empty() && mods.len() < held => {
+                    changed = true;
+                    mods.push(typed);
+                    mods.join("-")
+                }
+                _ => chord.to_string(),
+            }
+        })
+        .collect();
+    changed.then(|| chords.join(" "))
+}
+
 fn modifier_cap(modifier: &str) -> &'static str {
     match modifier.to_ascii_lowercase().as_str() {
         "ctrl" | "control" => "Ctrl",
@@ -645,7 +696,7 @@ mod tests {
         Bound, KEY_ROWS, ThemeInputs, action_label, conflicts, contrast, digit_chord,
         highlight_ranges, is_modifier_key, key_caps, matches, normalize_keystroke, palette,
         query_words, range_keystroke, range_modifiers, readable, row_actions, row_for_action,
-        stale_bindings,
+        stale_bindings, typed_keystroke,
     };
     use crate::settings_view::DEFAULT_KEYBINDINGS;
 
@@ -761,6 +812,29 @@ mod tests {
         let mut letter = keys("alt");
         letter[8] = "alt-x".to_string();
         assert_eq!(range_modifiers(&letter), None);
+    }
+
+    #[test]
+    fn shift_with_another_character_is_reported_as_that_character() {
+        assert_eq!(typed_keystroke("ctrl-shift-/").as_deref(), Some("ctrl-?"));
+        assert_eq!(
+            typed_keystroke("Shift-Alt-Ctrl--").as_deref(),
+            Some("Alt-Ctrl-_")
+        );
+        assert_eq!(
+            typed_keystroke("ctrl-k ctrl-shift-1").as_deref(),
+            Some("ctrl-k ctrl-!")
+        );
+        // Letters and named keys keep their Shift, and a recorded chord has none.
+        for same in [
+            "ctrl-shift-t",
+            "ctrl-shift-up",
+            "ctrl-?",
+            "ctrl-/",
+            "shift-/",
+        ] {
+            assert_eq!(typed_keystroke(same), None, "{same}");
+        }
     }
 
     #[test]
