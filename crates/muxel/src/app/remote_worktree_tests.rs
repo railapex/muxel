@@ -1,8 +1,8 @@
 //! A remote project's worktrees are on its host. Their paths can name other folders
 //! on this machine, and nothing done to one may reach those.
 use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, draws, with_app, worktree_of_a};
-use super::{ConfirmAction, GitDiffTab, GitSource, MuxelApp};
-use crate::integrations::{RepoLoc, git_stage_path, git_unstage_path};
+use super::{GitDiffTab, GitSource, MuxelApp, WorktreeChanges};
+use crate::integrations::{GitChange, RepoLoc, git_stage_path, git_unstage_path};
 use crate::test_support::git_out;
 use gpui::{Context, TestAppContext, Window};
 use muxel_core::{AgentPreset, Instance, RemoteHost, RemoteRef};
@@ -54,8 +54,18 @@ const ACTIONS: [(&str, Action); 8] = [
         }
     }),
     ("Discard a file", |app, wid, window, cx| {
-        let (src, path) = (GitSource::Worktree(wid), "notes.txt".into());
-        app.request_confirm("", "", "", ConfirmAction::DiscardFilePath { src, path }, cx);
+        // As a refresh lists it. On a host, a list from here can still be around.
+        let edited = GitChange {
+            status: " M".into(),
+            path: "notes.txt".into(),
+            orig: None,
+        };
+        let listed = WorktreeChanges {
+            uncommitted: vec![edited],
+            ..Default::default()
+        };
+        app.git_diff_worktree_files.insert(wid, listed);
+        app.ask_discard_file(GitSource::Worktree(wid), "notes.txt", cx);
         app.run_confirm(window, cx);
     }),
     ("View changes", MuxelApp::open_worktree_diff),
