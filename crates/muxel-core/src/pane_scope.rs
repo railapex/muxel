@@ -370,7 +370,8 @@ exec "$@"
         std::fs::write(&script, FAKE_SYSTEMD_RUN).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = script.to_str().unwrap().to_string();
-        let path = format!("{}:/usr/bin:/bin", dir.display());
+        // The trial scope runs `test`, which a Nix build has on PATH and not in /bin.
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
 
         let program = ["/bin/sh", "-c", "echo \"${IN_SCOPE:-no}: $1\"", "sh"];
         let task = "$review it";
