@@ -1,12 +1,14 @@
 //! Saving an editor pane never replaces a file whose text the pane doesn't
 //! have, and says why it didn't save. Its button and the save keys save that
-//! pane, docked or popped out.
+//! pane, docked or popped out. Renaming a file loses neither its unsaved edits
+//! nor another file.
 
 use super::default_preset_tests::with_app;
 use super::{
-    ConfirmAction, EditorSnapshot, MuxelApp, OpenFocus, ResourceOrigin, install_keybindings,
+    ConfirmAction, EditorSnapshot, MuxelApp, OpenFocus, RenameOrigin, RenameTarget, ResourceOrigin,
+    install_keybindings,
 };
-use crate::editor::{EditorView, MAX_EDITOR_BYTES, Unreadable};
+use crate::editor::{EditorView, ExternalChange, MAX_EDITOR_BYTES, Unreadable};
 use crate::theme;
 use gpui::{
     AppContext as _, Context, Entity, EntityInputHandler, TestAppContext, VisualTestContext, Window,
@@ -40,6 +42,34 @@ fn open(
         .open_editor_at(pid, Some(path), origin, OpenFocus::Focus, window, cx)
         .unwrap();
     (iid, app.editors[&iid].clone())
+}
+
+/// Rename the file at `path` in the file browser.
+fn rename(
+    app: &mut MuxelApp,
+    path: PathBuf,
+    name: &str,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) {
+    let target = RenameTarget::File(path);
+    app.start_rename(target, RenameOrigin::FileBrowser, String::new(), window, cx);
+    app.rename_input.update(cx, |input, cx| {
+        input.set_value(name.to_string(), window, cx);
+    });
+    app.commit_rename(window, cx);
+}
+
+fn type_in(editor: &Entity<EditorView>, window: &mut Window, cx: &mut Context<MuxelApp>) {
+    editor.read(cx).input_for_test().update(cx, |input, cx| {
+        input.replace_text_in_range(None, "typed ", window, cx);
+    });
+}
+
+/// `root` as a folder dialog gives it. On Windows an opened file's path is
+/// spelled another way.
+fn as_picked(root: &Path) -> PathBuf {
+    root.to_str().unwrap().trim_start_matches(r"\\?\").into()
 }
 
 #[test]
@@ -142,6 +172,90 @@ fn a_panes_save_button_saves_that_pane_only() {
         );
         assert!(!root.join("b.txt").exists());
         assert!(panes[1].1.read(cx).is_dirty(cx));
+    });
+}
+
+#[test]
+fn a_renamed_file_keeps_its_unsaved_edits() {
+    in_project(|app, root, window, cx| {
+        for (folder, old, new) in [
+            (root.to_path_buf(), "a.txt", "b.rs"),
+            (as_picked(root), "c.txt", "d.rs"),
+        ] {
+            std::fs::write(root.join(old), "saved").unwrap();
+            let (iid, editor) = open(app, root.join(old), window, cx);
+            type_in(&editor, window, cx);
+            editor.update(cx, |editor, cx| {
+                editor.set_external_change(ExternalChange::Modified("theirs".into()), cx);
+            });
+            rename(app, folder.join(old), new, window, cx);
+
+            let new = root.join(new);
+            assert_eq!(std::fs::read_to_string(&new).unwrap(), "saved");
+            let renamed = editor.read(cx);
+            assert_eq!(renamed.path(), Some(new.as_path()));
+            assert!(renamed.is_dirty(cx), "the edits count as saved");
+            let notice = renamed.external_change();
+            assert!(matches!(notice, Some(ExternalChange::Modified(_))));
+            // Where a restart finds the pane's file.
+            let pane = app.workspace.instance(iid).unwrap();
+            assert_eq!(pane.editor_path.as_ref(), Some(&new));
+
+            app.save_active_editor(window, cx);
+            assert_eq!(std::fs::read_to_string(&new).unwrap(), "typed saved");
+            assert!(!root.join(old).exists(), "saved under the old name");
+        }
+    });
+}
+
+#[test]
+fn a_rename_never_replaces_another_file() {
+    in_project(|app, root, window, cx| {
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        rename(app, root.join("a.txt"), "b.txt", window, cx);
+        assert_eq!((read("a.txt"), read("b.txt")), ("a".into(), "b".into()));
+        let said = app.notifications.remove(0);
+        assert_eq!(said.title, "Couldn't rename “a.txt” to “b.txt”");
+        let reason = "There is already a file or folder with that name.";
+        assert_eq!(said.subtitle, reason);
+
+        // The name it has, and that in another case, aren't another file's.
+        rename(app, root.join("a.txt"), "a.txt", window, cx);
+        rename(app, root.join("a.txt"), "A.txt", window, cx);
+        assert!(app.notifications.is_empty());
+        let mut entries = std::fs::read_dir(root).unwrap().flatten();
+        assert!(entries.any(|entry| entry.file_name() == "A.txt"));
+        // Unless case counts here, and this makes a second file.
+        std::fs::write(root.join("a.txt"), "second").unwrap();
+        rename(app, root.join("A.txt"), "a.txt", window, cx);
+        assert_eq!(read("a.txt"), "second");
+
+        app.notifications.clear();
+        rename(app, root.join("gone.txt"), "c.txt", window, cx);
+        let said = &app.notifications[0].title;
+        assert_eq!(said, "Couldn't rename “gone.txt” to “c.txt”");
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_popped_out_pane_saves_under_its_files_new_name() {
+    in_project(|app, root, window, cx| {
+        std::fs::write(root.join("a.txt"), "saved").unwrap();
+        let (iid, editor) = open(app, root.join("a.txt"), window, cx);
+        type_in(&editor, window, cx);
+        app.pop_out_instance(iid, window, cx);
+        assert!(app.popouts.contains_key(&iid));
+        rename(app, as_picked(root).join("a.txt"), "b.txt", window, cx);
+        app.save_editor(iid, window, cx);
+        let saved = std::fs::read_to_string(root.join("b.txt")).unwrap();
+        assert_eq!(saved, "typed saved");
+        assert!(!root.join("a.txt").exists(), "saved under the old name");
     });
 }
 

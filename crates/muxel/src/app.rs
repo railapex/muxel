@@ -28759,20 +28759,41 @@ impl MuxelApp {
     }
 
     /// Rename `old` to a sibling named `name` on disk, then remap the browser
-    /// file list, expanded set, and any open editors under `old` (file or dir).
+    /// file list, expanded set, and any editor panes under `old` (file or dir).
+    /// What already has that name is never replaced.
     fn rename_file_on_disk(&mut self, old: &Path, name: &str, cx: &mut Context<Self>) {
         let new = old.with_file_name(name);
-        if let Err(e) = std::fs::rename(old, &new) {
-            log::warn!("rename {} failed: {e}", old.display());
+        if new == old {
             return;
+        }
+        let was = old.file_name().unwrap_or_default();
+        let renamed = if rename_would_replace(old, &new) {
+            Err(t("There is already a file or folder with that name.").to_string())
+        } else {
+            std::fs::rename(old, &new).map_err(|e| e.to_string())
+        };
+        if let Err(reason) = renamed {
+            let title = tf(
+                "Couldn't rename “{name}” to “{new}”",
+                &[("name", &was.to_string_lossy()), ("new", name)],
+            );
+            return self.add_event(NotifKind::Error, title, reason);
+        }
+        // The browser has the project folder's path as it was picked. An editor
+        // has its file's real one, which on Windows is always spelled another way.
+        let mut moves = vec![(old.to_path_buf(), new.clone())];
+        if let Some(folder) = old.parent().and_then(|dir| dir.canonicalize().ok()) {
+            moves.push((folder.join(was), folder.join(name)));
         }
         // Replace `old` (or any path under `old/`) with the new prefix.
         let remap = |p: &Path| -> Option<PathBuf> {
-            if p == old {
-                Some(new.clone())
-            } else {
-                p.strip_prefix(old).ok().map(|rest| new.join(rest))
-            }
+            moves.iter().find_map(|(old, new)| {
+                if p == old {
+                    Some(new.clone())
+                } else {
+                    p.strip_prefix(old).ok().map(|rest| new.join(rest))
+                }
+            })
         };
         let folders = self.file_browser_folders.iter_mut();
         let folders = folders.chain(&mut self.file_browser_made);
@@ -28786,12 +28807,24 @@ impl MuxelApp {
             .iter()
             .map(|p| remap(p).unwrap_or_else(|| p.clone()))
             .collect();
-        // Repoint any open editor whose file moved.
-        let editors: Vec<_> = self.editors.iter().map(|(i, e)| (*i, e.clone())).collect();
-        for (_iid, ed) in editors {
-            let moved = ed.read(cx).path().and_then(remap);
-            if let Some(np) = moved {
-                ed.update(cx, |e, cx| e.set_path(np, cx));
+        // Repoint every editor pane whose file moved, popped out ones too. A
+        // remote project's file can have the same path.
+        let panes = self.workspace.instances.iter();
+        let moved: Vec<_> = panes
+            .filter(|pane| pane.kind == InstanceKind::Editor && self.shows_files_of(pane.id, None))
+            .filter_map(|pane| Some((pane.id, remap(pane.editor_path.as_deref()?)?)))
+            .collect();
+        for (iid, path) in moved {
+            if let Some(editor) = self.open_editor_view(iid) {
+                editor.update(cx, |editor, cx| editor.file_renamed(path.clone(), cx));
+            }
+            if let Some(pane) = self.workspace.instance_mut(iid) {
+                pane.title = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                pane.editor_path = Some(path);
             }
         }
         self.rebuild_file_browser_rows(cx);
@@ -38710,6 +38743,25 @@ impl MuxelApp {
 /// off — a folder whose files all fell past the cut simply vanished from the tree,
 /// which reads as "the browser is missing things" rather than "it stopped counting".
 pub(crate) const MAX_PROJECT_FILES: usize = 100_000;
+
+/// Whether renaming `old` to `new` would replace something else. Where case
+/// doesn't count, `old` also answers to its own name in another case, and only
+/// the folder's list tells that from a second file.
+fn rename_would_replace(old: &Path, new: &Path) -> bool {
+    if new.symlink_metadata().is_err() {
+        return false;
+    }
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    if folded(old) != folded(new) {
+        return true;
+    }
+    let entries = new.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+    entries.is_none_or(|entries| {
+        entries
+            .flatten()
+            .any(|entry| Some(entry.file_name().as_os_str()) == new.file_name())
+    })
+}
 
 /// List files under `root`, gitignore-aware, capped to keep the palette snappy.
 ///
