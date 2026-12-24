@@ -2109,6 +2109,8 @@ pub struct TerminalSession {
     pub(crate) task_not_started: Mutex<Option<crate::startup::StartupQuestion>>,
     /// Whether this terminal currently has keyboard focus (UI thread + drain).
     focused: AtomicBool,
+    /// Holds a signal once it got focus; see [`Self::focus_gained`].
+    focus_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// Set once Muxel deliberately submits a turn with Enter, for this whole
     /// launch. Startup title activity alone is not evidence that a turn
     /// completed. The runtime reducer uses the submission recorded in
@@ -2778,6 +2780,7 @@ impl TerminalSession {
             output_held: AtomicBool::new(false),
             task_not_started: Mutex::new(None),
             focused: AtomicBool::new(false),
+            focus_signal: async_channel::bounded(1),
             turn_submitted: AtomicBool::new(false),
             last_user_input: Mutex::new(None),
             submission_pending: AtomicBool::new(false),
@@ -4355,11 +4358,20 @@ impl TerminalSession {
     /// know whether their pane is the one the user is looking at.
     pub fn report_focus(&self, focused: bool) {
         self.focused.store(focused, Ordering::Relaxed);
+        if focused {
+            let _ = self.focus_signal.0.try_send(());
+        }
         if self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
             // Raw write: a focus report must not yank the viewport to the bottom
             // (e.g. clicking a scrolled-up pane to read its history).
             self.write_raw(if focused { b"\x1b[I" } else { b"\x1b[O" });
         }
+    }
+
+    /// Receives a signal when this terminal gets focus, from this call on.
+    pub(crate) fn focus_gained(&self) -> &async_channel::Receiver<()> {
+        let _ = self.focus_signal.1.try_recv();
+        &self.focus_signal.1
     }
 
     /// Whether the UI currently treats this terminal as focused (for paint/drain budget).
