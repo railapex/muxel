@@ -140,4 +140,11 @@ mod tests {
             assert!(NOUNS.contains(&noun), "unknown noun: {noun}");
         }
     }
+
+    /// Of the 900 there are, 300 tries should meet about 255.
+    #[test]
+    fn random_names_differ() {
+        let names: std::collections::HashSet<_> = (0..300).map(|_| random_name()).collect();
+        assert!(names.len() > 100, "only {} names: {names:?}", names.len());
+    }
 }
