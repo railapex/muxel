@@ -5454,9 +5454,12 @@ mod launch_tests {
 /// profile uses. Skipped where tmux isn't installed.
 #[cfg(all(test, unix))]
 mod tmux_startup_tests {
-    use super::{TitleProvider, startup_ready};
-    use crate::session::{CommandSpec, PtyChunk, TerminalSession};
+    use super::{
+        AgentStatus, RuntimeStatusState, TerminalStatusCoverage, TitleProvider, startup_ready,
+    };
+    use crate::session::{CommandSpec, PtyChunk, PtyReceiver, TerminalSession};
     use std::process::Command;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     /// A stand-in for Codex's idle editor: its Ready title, bracketed paste, a
@@ -5497,6 +5500,160 @@ sleep 30
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// A session as muxel starts Codex in, with `script` for Codex, and what muxel reads
+    /// from the client attached to it.
+    struct Codex {
+        server: Server,
+        session: Arc<TerminalSession>,
+        rx: PtyReceiver,
+        runtime: RuntimeStatusState,
+    }
+
+    impl Codex {
+        /// `script` gets the fixture's folder as its argument. With `running` the client
+        /// attaches to a session that an older muxel started, without passing titles on.
+        /// `None` without tmux.
+        fn start(script: &str, running: bool) -> Option<Self> {
+            if Command::new("tmux").arg("-V").output().is_err() {
+                eprintln!("tmux is not installed; skipping");
+                return None;
+            }
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let server = Server {
+                socket: format!("mxltest-{id}"),
+                dir: std::env::temp_dir().join(format!("muxel-tmux-titles-{id}")),
+            };
+            std::fs::create_dir_all(&server.dir).unwrap();
+            let path = server.dir.join("codex.sh");
+            std::fs::write(&path, script).unwrap();
+            let program = [path, server.dir.clone()].map(|path| path.display().to_string());
+            if running {
+                let started = server
+                    .tmux()
+                    .args(["new-session", "-d", "-s", "codex", "--"])
+                    .args(muxel_core::tmux::control_pane_program("sh", &program))
+                    .status()
+                    .unwrap();
+                assert!(started.success());
+            }
+            let mut args: Vec<String> = ["-L", &server.socket, "-f", "/dev/null"]
+                .map(String::from)
+                .into();
+            args.extend(muxel_core::tmux::launch_session_args(
+                "codex",
+                None,
+                Some("sh"),
+                &program,
+            ));
+            args.extend(muxel_core::tmux::agent_title_args("codex", Some("codex")));
+            let mut spec = CommandSpec::program("tmux", args);
+            spec.env_remove.push("TMUX".into());
+            let (session, rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn tmux client");
+            Some(Self {
+                server,
+                session,
+                rx,
+                runtime: RuntimeStatusState::new(TerminalStatusCoverage::ProviderVisible),
+            })
+        }
+
+        /// Read what tmux sends until `seen` holds for the status and the title.
+        fn until(&mut self, what: &str, seen: impl Fn(AgentStatus, &str) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                while let Ok(chunk) = self.rx.try_recv() {
+                    if let PtyChunk::Output(bytes) = chunk {
+                        self.session.process_output(&bytes);
+                    }
+                }
+                self.runtime.reconcile(
+                    &self.session,
+                    TitleProvider::Codex,
+                    &[],
+                    &[],
+                    false,
+                    Instant::now(),
+                );
+                let status = self.runtime.snapshot(&self.session).status;
+                let title = self.session.title().unwrap_or_default();
+                if seen(status, &title) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "never {what}: {status:?}, title {title:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn tmux(&self, args: &[&str]) -> String {
+            let out = self.server.tmux().args(args).output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "tmux {args:?}: {error}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    }
+
+    impl Drop for Codex {
+        fn drop(&mut self) {
+            self.session.kill();
+        }
+    }
+
+    /// Codex says in its title alone that it works or asks. A split that takes the focus
+    /// has a title of its own, and goes on when Codex ends.
+    #[test]
+    fn codex_in_tmux_has_the_state_its_own_title_tells() {
+        let script = r#"id=00000000-0000-4000-8000-000000000001
+title() { printf '\033]0;%s\007' "$1"; }
+step() { until [ -e "$dir/$1" ]; do sleep 0.05; done; }
+dir=$1
+title "$id | Ready"
+step working; title "$id | Working ⠋"
+step asking; title "[ ! ] Action Required | $id"
+step answered; title "$id | Working ⠙"
+step gone
+"#;
+        for running in [false, true] {
+            let Some(mut codex) = Codex::start(script, running) else {
+                return;
+            };
+            let dir = codex.server.dir.clone();
+            let step = |name: &str| std::fs::write(dir.join(name), "").unwrap();
+            step("working");
+            codex.until("working", |status, _| status == AgentStatus::Working);
+            let other = "printf '\\033]0;other | Ready\\007'; sleep 60";
+            codex.tmux(&["split-window", "-t", "=codex:", other]);
+            step("asking");
+            codex.until("asking", |status, _| status == AgentStatus::Blocked);
+            step("answered");
+            codex.until("working again", |status, _| status == AgentStatus::Working);
+            step("gone");
+            codex.until("over", |status, _| status == AgentStatus::Idle);
+            let panes = codex.tmux(&["list-panes", "-t", "=codex:", "-F", "pane"]);
+            assert_eq!(panes, "pane", "the split goes on");
+            // Only this session has its titles passed on.
+            assert_eq!(codex.tmux(&["show-options", "-gv", "set-titles"]), "off");
+        }
+    }
+
+    /// What a title says is Codex's text, or a model's. tmux 3.7 writes `_(` for `#(`.
+    #[test]
+    fn tmux_runs_and_expands_nothing_in_a_title() {
+        let script =
+            "printf '\\033]0;#(touch %s/ran) #{pane_id}, } | Working\\007' \"$1\"; sleep 60";
+        let Some(mut codex) = Codex::start(script, false) else {
+            return;
+        };
+        let dir = codex.server.dir.clone();
+        let sent = format!("#(touch {}/ran) #{{pane_id}}, }} | Working", dir.display());
+        codex.until("the title as it was sent", |_, title| {
+            title.replacen("_(", "#(", 1) == sent
+        });
+        assert!(!dir.join("ran").exists());
     }
 
     #[test]
@@ -13224,6 +13381,39 @@ mod provider_switch_tests {
         ) -> (AgentStatus, Option<AgentStatus>, bool) {
             let (status, _) = self.sample(session);
             (status, self.runtime.prev_raw, self.runtime.completion_armed)
+        }
+    }
+
+    /// Codex clears its title when it ends, and tmux passes an empty one on once Codex's
+    /// pane has ended beside a split. Nothing later would say that it no longer works.
+    #[test]
+    fn an_empty_title_ends_codexs_busy_state_and_finishes_nothing() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let (ready, working) = (format!("{id} | Ready"), format!("{id} | Working ⠋"));
+        let asking = format!("[ ! ] Action Required | {id}");
+        for (last, before, after) in [
+            (&working, AgentStatus::Working, AgentStatus::Idle),
+            (&asking, AgentStatus::Blocked, AgentStatus::Idle),
+            // A turn that had finished stays finished.
+            (&ready, AgentStatus::Done, AgentStatus::Done),
+        ] {
+            let (session, _receiver) = fixture();
+            let mut viewer = Viewer::new(TitleProvider::Codex);
+            let mut show = |title: &str| {
+                session.process_output(format!("\x1b]0;{title}\x07").as_bytes());
+                viewer.sample(&session).0
+            };
+            show(&ready);
+            session.try_submit_input(b"\r").unwrap();
+            show(&working);
+            assert_eq!(show(last), before);
+            assert_eq!(show(""), after, "{last}");
+            let finished = u64::from(before == AgentStatus::Done);
+            assert_eq!(
+                viewer.runtime.launch_completion_revision, finished,
+                "{last}"
+            );
+            session.kill();
         }
     }
 

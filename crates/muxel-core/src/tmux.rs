@@ -1086,6 +1086,11 @@ pub fn launch_session_args_with_command(
     v
 }
 
+/// Placeholder without the fix: tmux keeps every title to itself.
+pub fn agent_title_args(_session: &str, _program: Option<&str>) -> Vec<String> {
+    Vec::new()
+}
+
 /// Whether the tmux that printed `version` (`tmux -V`: `tmux 3.4`, `tmux 3.2a`,
 /// `tmux next-3.6`, `tmux master`) takes `new-session -e`, added in 3.2. Anything
 /// it can't read is taken as no, which only costs the variables.

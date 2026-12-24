@@ -2453,6 +2453,47 @@ mod tests {
         assert!(tagged.ends_with(&format!("; exec {untagged_exec}")));
     }
 
+    /// Last in the command, after the client's record: whatever a host's tmux makes of
+    /// them, nothing behind them is lost.
+    #[test]
+    fn a_codex_on_a_host_has_its_titles_passed_on_however_it_attaches() {
+        let h = host();
+        // A tagged client has two ways to attach.
+        for (program, tag, attaches, expected) in [
+            ("codex", None, 1, true),
+            ("codex", Some("ab12"), 2, true),
+            ("claude", Some("ab12"), 2, false),
+        ] {
+            let args = ssh_args(&SshSpec {
+                host: &h,
+                control_path: "/s",
+                remote_cwd: Some("/srv/app"),
+                program: Some(program),
+                args: &[],
+                use_tmux: true,
+                tmux_session: Some("s"),
+                tmux_socket: None,
+                tmux_client_tag: tag,
+            });
+            let passed: Vec<bool> = args
+                .last()
+                .unwrap()
+                .split("exec tmux \"$@\" ")
+                .skip(1)
+                .map(|attach| {
+                    let commands: Vec<&str> = attach.split(" ';' ").collect();
+                    let [.., on, format] = commands.as_slice() else {
+                        panic!("{attach}");
+                    };
+                    assert!(attach.contains("new-session -A -s s "));
+                    *on == "set -q -t '=s:' set-titles on"
+                        && format.starts_with("set -q -t '=s:' set-titles-string '#{W:")
+                })
+                .collect();
+            assert_eq!(passed, vec![expected; attaches], "{program} {tag:?}");
+        }
+    }
+
     #[test]
     fn claiming_the_window_size_clears_only_this_machines_client() {
         let cmd = claim_window_size_command(&"muxel_app_1".into(), "ab12");
