@@ -312,7 +312,7 @@ struct RuntimeStatusState {
     provider_settled: bool,
     completion_ready: bool,
     semantic_title_status: Option<AgentStatus>,
-    /// Only Codex's title says that it works, and it says Starting.
+    /// Only Codex's title says that it works. It says Starting, and came through tmux.
     only_starting: bool,
     /// Codex ended beside a tmux split while it was working or asking.
     ended_mid_turn: bool,
@@ -484,10 +484,12 @@ impl RuntimeStatusState {
         let (title_events, title_overflowed) = (evidence.titles, evidence.overflowed);
         let (_, title_text) = session.title_snapshot();
         // Codex says Starting while it boots, also into a resumed conversation that nobody
-        // has asked anything. It shows as work, but Ready after it finishes no turn, also
-        // none that was still open. What had finished before it counts.
+        // has asked anything. In tmux the title is all muxel gets of that. It shows as work,
+        // but Ready after it finishes no turn, also none that was still open. What had
+        // finished before it counts.
         let starting = |title: Option<&str>| {
             title_provider == TitleProvider::Codex
+                && session.titles_are_marked()
                 && title_status(title_provider, title, None) == Some(AgentStatus::Working)
                 && title.is_some_and(codex_title_starting)
         };
@@ -4678,7 +4680,7 @@ impl TerminalView {
         self.runtime.ended_mid_turn
     }
 
-    /// Whether this reads Working only because Codex's title says Starting.
+    /// Whether this reads Working only because Codex's title says Starting, in tmux.
     pub fn only_starting(&self) -> bool {
         self.runtime.only_starting
     }
@@ -13874,6 +13876,29 @@ mod provider_switch_tests {
                 last = viewer.sample(&session).0;
             }
             assert_eq!(last, AgentStatus::Idle, "{batches:?}");
+            assert_eq!(viewer.runtime.launch_completion_revision, 1, "{batches:?}");
+            session.kill();
+        }
+    }
+
+    /// Without tmux Starting counts as the work it shows as. A turn can end while Codex still
+    /// starts its MCP servers, and then Ready comes right after it.
+    #[test]
+    fn a_codex_without_tmux_finishes_a_turn_that_ends_while_it_starts() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let titles = ["Working ⠼", "Starting ⠼", "Ready"].map(|s| format!("\x1b]0;{id} | {s}\x07"));
+        for batches in [titles.to_vec(), vec![titles.concat()]] {
+            let (session, _receiver) = fixture();
+            let mut viewer = Viewer::new(TitleProvider::Codex);
+            session.process_output(titles[2].as_bytes());
+            viewer.sample(&session);
+            session.try_submit_input(b"\r").unwrap();
+            let mut last = AgentStatus::Idle;
+            for batch in &batches {
+                session.process_output(batch.as_bytes());
+                last = viewer.sample(&session).0;
+            }
+            assert_eq!(last, AgentStatus::Done, "{batches:?}");
             assert_eq!(viewer.runtime.launch_completion_revision, 1, "{batches:?}");
             session.kill();
         }
