@@ -301,6 +301,91 @@ fn wait_for_exit(cx: &mut TestAppContext, child: &StopChild) {
 }
 
 #[test]
+fn auto_continue_goes_on_in_a_popped_out_window() {
+    with_app(|cx, window| {
+        let (pane, _view, child) = popout_fixture_with_status(cx, window, Some("claude"));
+        let session = child.session.clone();
+        session.process_probe_output(
+            b"\x1b]7501;state=idle\x07\x1b[2J\x1b[H3 pending, 1 completed\r\n",
+        );
+        session.clear_bell();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.toggle_auto_continue(pane, cx);
+                for _ in 0..10 {
+                    app.tick(window, cx);
+                }
+                assert!(app.auto_continue_on(pane), "popping out switched it off");
+            })
+            .unwrap();
+        assert!(session.typed().1, "it typed nothing");
+        assert!(!session.has_submitted_turn());
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert!(session.has_submitted_turn(), "Enter never followed");
+    });
+}
+
+#[test]
+fn a_paused_reading_stays_with_a_popped_out_pane() {
+    with_app(|cx, window| {
+        let (pane, _view, _child) = popout_fixture(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let reading = super::PaneReading {
+                    pieces: vec!["First.".into(), "Second.".into()],
+                    next: 1,
+                };
+                app.readings.panes.insert(pane, reading);
+                app.tick(window, cx);
+                let kept = app.readings.panes.get(&pane).map(|reading| reading.next);
+                assert_eq!(kept, Some(1), "it would start over");
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn docking_a_pane_again_does_not_report_its_exit_again() {
+    with_app(|cx, window| {
+        let args = ["/d", "/q", "/c", "set /p line=&exit 7"];
+        let (pane, view, child) = popout_fixture_with_args(cx, window, None, &args);
+        child.session.write_input(b"\r");
+        wait_for_exit(cx, &child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !view.read_with(cx, |view, _| view.exited()) {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.notifications_enabled = false;
+                let reports = |app: &MuxelApp| {
+                    let titles = app.notifications.iter().map(|notice| &notice.title);
+                    titles
+                        .filter(|title| title.contains("exited unexpectedly"))
+                        .count()
+                };
+                app.redock_popout(pane, cx);
+                app.tick(window, cx);
+                assert_eq!(reports(app), 1);
+                app.pop_out_instance(pane, window, cx);
+                app.tick(window, cx);
+                app.redock_popout(pane, cx);
+                app.tick(window, cx);
+                assert_eq!(reports(app), 1);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn unrelated_app_updates_do_not_render_three_quiet_popouts() {
     with_app_drawing(true, |cx, window| {
         let fixtures: Vec<_> = (0..3).map(|_| popout_fixture(cx, window)).collect();
@@ -455,6 +540,15 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
         reset();
         window
             .update(cx, |app, _, cx| app.cancel_confirm(cx))
+            .unwrap();
+        draw(cx);
+        assert!(count(pane) > 0);
+        assert_eq!(count(other), 0);
+
+        // Its Auto switch.
+        reset();
+        window
+            .update(cx, |app, _, cx| app.toggle_auto_continue(pane, cx))
             .unwrap();
         draw(cx);
         assert!(count(pane) > 0);

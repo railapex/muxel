@@ -168,6 +168,9 @@ feature is added or changed, update the matching entry here in the same change**
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or
   needs-input card.
+- **Auto-continue and read-aloud go along** — a pane keeps its **Auto** switch and a
+  paused reading when it moves to its own window and back. The window's title bar has
+  the switch too.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
