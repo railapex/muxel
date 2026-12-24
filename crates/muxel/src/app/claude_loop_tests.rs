@@ -5,7 +5,7 @@
 //! turn falls between two loop heartbeats.
 
 use super::codex_capture_tests::with_app;
-use super::{MuxelApp, claude_test_home, unix_now};
+use super::{MuxelApp, SessionLeft, claude_test_home, unix_now};
 use gpui::{Task, TestAppContext, WindowHandle};
 use muxel_core::{AgentPreset, InjectionMode, Loop, PostRunAction, Project};
 use muxel_terminal::{AgentStatus, TerminalSession, TerminalStatusReason};
@@ -263,6 +263,30 @@ fn a_claude_loop_keeps_its_run_through_its_deferred_launch_and_closes_after_its_
                 assert!(!app.running_loops.contains_key(&pane));
             })
             .unwrap();
+    });
+}
+
+/// A client that somebody detached reads like a finished turn.
+#[test]
+fn an_exit_loop_leaves_a_detached_agent_running() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        run_turn(cx, window, pane, &session, |cx| heartbeat(cx, window));
+        window
+            .update(cx, |app, _, _| {
+                app.session_left.insert(pane, SessionLeft::Running);
+            })
+            .unwrap();
+        heartbeat(cx, window);
+        assert_eq!(
+            panes(cx, window, pid),
+            1,
+            "closing the pane ends its session"
+        );
+        assert!(!tracked(cx, window, pane), "the loop can't run again");
     });
 }
 

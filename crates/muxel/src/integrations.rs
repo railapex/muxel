@@ -461,9 +461,9 @@ fn remote_copy_path(base: &Path, pid: uuid::Uuid, remote: &str) -> PathBuf {
 /// owns (see `muxel_core::tmux::orphan_sessions`) — from muxel's own server and the
 /// default one alike: a pane from before muxel had its own server is still running
 /// on the default one, as is the user's own tmux, which Import offers. `None` when
-/// the host can't be reached or tmux isn't there; an empty list means "reached it,
-/// no sessions", and the two must not be confused — a blip would otherwise read as
-/// "nothing running".
+/// the host can't be reached or can't say; an empty list means "reached it, no
+/// sessions", as where there is no tmux, and the two must not be confused — a blip
+/// would otherwise read as "nothing running".
 pub fn list_remote_tmux_sessions(loc: &RepoLoc) -> Option<Vec<muxel_core::tmux::RemoteSession>> {
     let RepoLoc::Remote(c) = loc else {
         return None;
@@ -3415,10 +3415,12 @@ mod tmux_server_origin_tests {
 #[cfg(all(test, unix))]
 mod tmux_probe_tests {
     use super::{
-        ensure_tmux_server, kill_tmux_session_confirmed, local_tmux_has_session_confirmed,
-        local_tmux_root, restart_local_tmux, run_local_tmux_input, run_tmux_input, tmux_on,
+        RepoLoc, ensure_tmux_server, kill_tmux_session_confirmed, local_tmux_has_session_confirmed,
+        local_tmux_root, restart_local_tmux, run_local_tmux_input, run_tmux_input,
+        session_still_there, tmux_on,
     };
     use muxel_core::tmux::{SERVER_MARK_ENV, SessionTarget, Socket};
+    use muxel_terminal::{CommandSpec, PtyChunk, TerminalSession};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -3552,6 +3554,41 @@ mod tmux_probe_tests {
         }
         assert!(server.stop());
         assert!(!server.has("work"), "server gone");
+    }
+
+    /// A detached client and one whose program ended both end with 0.
+    #[test]
+    fn only_its_server_knows_whether_a_session_runs_without_its_client() {
+        let Some(server) = Server::new() else {
+            return;
+        };
+        server.start(&["agent"]);
+        let detach: &[&str] = &["detach-client", "-s", "=agent"];
+        let interrupt: &[&str] = &["send-keys", "-t", "=agent:", "C-c"];
+        for (end, runs) in [(detach, true), (interrupt, false)] {
+            let mut args = server.0.args();
+            args.extend(["attach-session", "-t", "=agent"].map(String::from));
+            let mut spec = CommandSpec::program("tmux", args);
+            spec.env_remove.push("TMUX".into());
+            let (_client, output) = TerminalSession::spawn(spec, 80, 24).unwrap();
+            let until = deadline();
+            let mut sent = false;
+            let code = loop {
+                if let Ok(PtyChunk::Exit { code, .. }) = output.try_recv() {
+                    break code;
+                }
+                let tmux = |args: &[&str]| tmux_on(&server.0).args(args).output().unwrap();
+                if !sent && !tmux(&["list-clients", "-t", "=agent"]).stdout.is_empty() {
+                    sent = tmux(end).status.success();
+                }
+                assert!(Instant::now() < until, "{end:?}: the client is still there");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(code, Some(0), "{end:?}");
+            let here = RepoLoc::Local(std::env::temp_dir());
+            let answer = session_still_there(&here, &server.target("agent"), deadline());
+            assert_eq!(answer.unwrap(), runs, "{end:?}");
+        }
     }
 
     #[test]
@@ -4047,6 +4084,33 @@ pub fn remote_tmux_launch_target(
     })
 }
 
+/// Whether `session`, whose client has ended, still runs where `loc` is. It doesn't only
+/// if tmux says so; anything else is an error. Run on a background executor.
+pub fn session_still_there(
+    loc: &RepoLoc,
+    session: &SessionTarget,
+    deadline: Instant,
+) -> Result<bool> {
+    let session = profile_tmux_target(session);
+    let RepoLoc::Remote(conn) = loc else {
+        let has =
+            |socket: &Socket| local_tmux_has_session_confirmed(socket, &session.name, deadline);
+        let owner = resolve_tmux_owner_with(&session, has)?;
+        return owner.socket.as_ref().map_or(Ok(false), has);
+    };
+    // The last line on stdout is tmux's: a login can print there, and ssh on stderr.
+    let has = muxel_core::tmux::has_session_args(&session.name);
+    let ask = format!("exec 2>&1; {}", ssh::session_tmux_command(&session, &has));
+    let out = run_tmux_output_until(remote_ssh_command(conn, ask), deadline)?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let said = said.lines().last().unwrap_or_default();
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) if muxel_core::tmux::has_session_absent(said) => Ok(false),
+        _ => bail!("{said} {}", ssh_error_message(&out)),
+    }
+}
+
 /// [`ssh::list_session_names_command_on`] `sockets` on the host, within `deadline`.
 fn remote_session_names(
     conn: &RemoteConn,
@@ -4059,7 +4123,7 @@ fn remote_session_names(
     );
     let out = run_tmux_output_until(remote_ssh_command(conn, command), deadline)?;
     if !out.status.success() {
-        bail!("{}", ssh_error_message(&out));
+        bail!("{}", remote_tmux_error(&out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -5547,10 +5611,7 @@ pub fn restart_remote_tmux<G>(
         || {
             let cmd = remote_ssh_command(conn, ssh::kill_and_confirm_command(&session));
             let out = run_tmux_output_until(cmd, deadline)?;
-            if !out.status.success() {
-                bail!("{}", ssh_error_message(&out))
-            }
-            Ok(())
+            confirmed_remote_kill(&out, &session, &conn.host.name)
         },
         || {
             if session.socket == Some(Socket::Default) {
@@ -5603,7 +5664,7 @@ pub fn resolve_remote_tmux_close(
     );
     let out = ssh_run(host, control_path, password, &command)?;
     if !out.status.success() {
-        bail!("{}", ssh_error_message(&out))
+        bail!("{}", remote_tmux_error(&out))
     }
     let sessions = ssh::parse_session_listings_for_migration_on(
         &String::from_utf8_lossy(&out.stdout),
@@ -5637,14 +5698,32 @@ pub fn kill_remote_tmux(
         password,
         &ssh::kill_and_confirm_command(&session),
     )?;
+    confirmed_remote_kill(&out, &session, &host.name)
+}
+
+/// What `host` answered to [`ssh::kill_and_confirm_command`].
+fn confirmed_remote_kill(
+    out: &std::process::Output,
+    session: &SessionTarget,
+    host: &str,
+) -> Result<()> {
     match out.status.code() {
         Some(0) => Ok(()),
         Some(ssh::TMUX_STILL_ALIVE) => {
-            bail!("tmux session “{session}” is still running on {}", host.name)
+            bail!("tmux session “{session}” is still running on {host}")
         }
-        Some(ssh::TMUX_MISSING) => bail!("no tmux on {}", host.name),
-        _ => bail!("{}", ssh_error_message(&out)),
+        _ => bail!("{}", remote_tmux_error(out)),
     }
+}
+
+/// Why a host couldn't say what runs in its tmux.
+fn remote_tmux_error(out: &std::process::Output) -> String {
+    if out.status.code() == Some(ssh::TMUX_MISSING) {
+        return "tmux isn't on the host any more, but it has run there, so muxel can't tell \
+                whether the session still does"
+            .into();
+    }
+    ssh_error_message(out)
 }
 
 /// Give this machine's tmux clients for `sessions` on `host` the window size again
@@ -7102,6 +7181,93 @@ mod tests {
         let file = root.join(name);
         let spelled = file.to_string_lossy().replace('\\', "/");
         (root, file, spelled)
+    }
+
+    /// Restart and close wait for this answer. A pane there runs without tmux, and so
+    /// may one that has a session on record: tmux is on by default for a new host.
+    #[test]
+    fn a_host_without_tmux_has_no_session_to_end() {
+        let (root, _, spelled) = host_folder("");
+        let session = SessionTarget::new("muxel_fixture_1", Some(Socket::Private));
+        let run = |command: &str| run_on_host(command, b"", &root.join("tmp"));
+        // All that this host's PATH has, and where a tmux server would have its socket.
+        let host = format!("cd '{spelled}' && export PATH=\"$PWD/bin\" TMUX_TMPDIR=\"$PWD\"");
+        let made = run(&format!(
+            "cd '{spelled}' && mkdir bin && for tool in ls id; do \
+             printf '#!/bin/sh\\nexec %s \"$@\"\\n' \"$(command -v $tool)\" > bin/$tool && \
+             chmod +x bin/$tool || exit 1; done"
+        ));
+        assert!(made.status.success());
+        let ask = |first: &str, command: String| {
+            let command = command.replace(&ssh::tmux_path_prelude(), &host);
+            run(&format!("{first}{command}"))
+        };
+        let end = |first: &str| {
+            let out = ask(first, ssh::kill_and_confirm_command(&session));
+            confirmed_remote_kill(&out, &session, "fixture").map_err(|error| error.to_string())
+        };
+        let list = |first: &str| {
+            let out = ask(first, ssh::list_session_names_command_on(&Socket::BOTH));
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            ssh::parse_session_listings_for_migration_on(&said, &Socket::BOTH)
+        };
+        // What a pane that starts in tmux ends with. Only its own code stops the retries.
+        let start = |first: &str| {
+            let spec = ssh::SshSpec {
+                host: &muxel_core::RemoteHost::new("fixture", "unused.invalid"),
+                control_path: "/unused",
+                remote_cwd: None,
+                program: None,
+                args: &[],
+                use_tmux: true,
+                tmux_session: Some(&session.name),
+                tmux_socket: session.socket.clone(),
+                tmux_client_tag: None,
+            };
+            ask(first, ssh::ssh_args(&spec).pop().unwrap())
+                .status
+                .code()
+        };
+        assert_eq!(end(""), Ok(()));
+        assert_eq!(list(""), Some(Vec::new()));
+        assert_eq!(start(""), Some(ssh::PANE_NO_TMUX_EXIT));
+
+        // A server still runs, or did, though its tmux is gone.
+        let left = run(&format!(
+            "cd '{spelled}' && mkdir \"tmux-$(id -u)\" && : > \"tmux-$(id -u)/mxl\""
+        ));
+        assert!(left.status.success());
+        assert!(end("").unwrap_err().contains("can't tell"));
+        assert_eq!(list(""), None);
+        assert_eq!(start(""), Some(127), "a session there is never tried again");
+
+        // With tmux there, an alias for it in the login shell leaves all of this readable.
+        // zsh takes one from .zshenv.
+        let made = run(&format!(
+            "cd '{spelled}' && printf '#!/bin/sh\\necho no server running on /x >&2; exit 1\\n' \
+             > bin/tmux && chmod +x bin/tmux"
+        ));
+        assert!(made.status.success());
+        let alias = "shopt -s expand_aliases 2>/dev/null; alias tmux='tmux -2'\n";
+        assert_eq!(end(alias), Ok(()));
+        assert_eq!(list(alias), Some(Vec::new()));
+        assert_eq!(start(alias), Some(1), "tmux itself wasn't started");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_session_isnt_gone_when_its_host_doesnt_answer() {
+        let (root, _, _) = host_folder("");
+        let session = SessionTarget::new("muxel_fixture_1", Some(Socket::Private));
+        let end = |command: &str| {
+            let out = run_on_host(command, b"", &root.join("tmp"));
+            confirmed_remote_kill(&out, &session, "fixture").map_err(|error| error.to_string())
+        };
+        let said = end("echo 'Connection timed out' >&2; exit 255");
+        assert_eq!(said, Err("Connection timed out".into()));
+        let said = end(&format!("exit {}", ssh::TMUX_STILL_ALIVE));
+        assert!(said.unwrap_err().contains("still running on fixture"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

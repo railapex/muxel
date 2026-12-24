@@ -1,9 +1,10 @@
 use super::{MuxelApp, launch_token_current};
 use crate::theme;
 use gpui::{TestAppContext, WindowHandle};
+use muxel_core::ssh::PANE_NO_TMUX_EXIT;
 use muxel_core::tmux::SessionTarget;
-use muxel_core::{Instance, PaneNode, Project, RemoteHost, RemoteRef};
-use muxel_terminal::{CommandSpec, TerminalLaunch};
+use muxel_core::{AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
+use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView, TmuxInputRoute};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,9 +12,12 @@ use uuid::Uuid;
 
 type Reply = anyhow::Result<SessionTarget>;
 type Pending = Arc<Mutex<Vec<Option<async_channel::Sender<Reply>>>>>;
+type StillRuns = anyhow::Result<bool>;
 
 thread_local! {
     static PROBES: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    static ASKED: RefCell<Vec<async_channel::Sender<StillRuns>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Replace only remote I/O. Dispatch, ticks, ownership and result landing still
@@ -25,6 +29,15 @@ pub(super) fn next_owner_probe() -> Option<async_channel::Receiver<Reply>> {
         let (send, receive) = async_channel::bounded(1);
         probes.lock().unwrap().push(Some(send));
         Some(receive)
+    })
+}
+
+/// The same for the question whether a session still runs without its client.
+pub(super) fn next_session_probe() -> Option<async_channel::Receiver<StillRuns>> {
+    PROBES.with_borrow(Option::is_some).then(|| {
+        let (send, receive) = async_channel::bounded(1);
+        ASKED.with_borrow_mut(|asked| asked.push(send));
+        receive
     })
 }
 
@@ -55,6 +68,7 @@ impl Probes {
 impl Drop for Probes {
     fn drop(&mut self) {
         PROBES.with_borrow_mut(|slot| *slot = None);
+        ASKED.with_borrow_mut(Vec::clear);
     }
 }
 
@@ -91,9 +105,83 @@ fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>, &Probe
     }
 }
 
-fn exited_remote_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Uuid {
-    let pane = window
+/// Give `pane` a program on this machine that ends with `code`, and wait for that. With
+/// `in_tmux` it counts as a tmux client.
+pub(super) fn run_to_its_end(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    code: i32,
+    in_tmux: bool,
+) {
+    let command = format!("/c exit {code}");
+    run_until(cx, window, pane, &command, in_tmux, TerminalView::exited);
+}
+
+/// Run `cmd.exe` with `args` in `pane` until it is `there`.
+fn run_until(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    args: &str,
+    in_tmux: bool,
+    there: fn(&TerminalView) -> bool,
+) {
+    window
         .update(cx, |app, window, cx| {
+            let (meta, _, size) = app
+                .prepare_terminal_spawn(pane, window, cx)
+                .unwrap()
+                .ready_parts()
+                .expect("non-Claude fixture must prepare synchronously");
+            let args = format!("/d {args}");
+            let args = args.split(' ').map(String::from).collect();
+            let mut command = CommandSpec::program("cmd.exe", args);
+            if in_tmux {
+                command = command.with_tmux_input(TmuxInputRoute::new("fixture", false, |_, _| {
+                    Err(std::io::ErrorKind::Unsupported.into())
+                }));
+            }
+            let launch = TerminalLaunch::spawn_for_instance(command, size, pane).unwrap();
+            app.finish_terminal_spawn(meta, Ok(launch), window, cx);
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // Output coalescing may be waiting on GPUI's virtual paint timer even
+        // though the real child has already exited.
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        let done = window
+            .read_with(cx, |app, cx| there(app.terminals[&pane].read(cx)))
+            .unwrap();
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "owned fixture did not get there");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn exited_remote_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Uuid {
+    let pane = remote_pane_ended_with(cx, window, 37, true);
+    window
+        .update(cx, |app, window, cx| app.spawn_terminal(pane, window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    pane
+}
+
+/// A pane with a tmux session on record on a host, whose connection has been tried again
+/// and again. Its last launch ended with `code`.
+fn remote_pane_ended_with(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    code: i32,
+    in_tmux: bool,
+) -> Uuid {
+    let pane = window
+        .update(cx, |app, window, _| {
             // Keep unrelated branch polling from launching SSH Git queries
             // while these ticks exercise the controlled owner-probe replies.
             app.remote_branch_poll_inflight = true;
@@ -109,35 +197,12 @@ fn exited_remote_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -
             app.main_window = Some(window.window_handle());
             app.use_tmux = false;
             app.use_worktree = false;
-            let (meta, _, size) = app
-                .prepare_terminal_spawn(iid, window, cx)
-                .unwrap()
-                .ready_parts()
-                .expect("non-Claude fixture must prepare synchronously");
-            let command =
-                CommandSpec::program("cmd.exe", vec!["/d".into(), "/c".into(), "exit 37".into()]);
-            let launch = TerminalLaunch::spawn_for_instance(command, size, iid).unwrap();
-            app.finish_terminal_spawn(meta, Ok(launch), window, cx);
             iid
         })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        // Output coalescing may be waiting on GPUI's virtual paint timer even
-        // though the real child has already exited.
-        cx.executor().advance_clock(Duration::from_millis(10));
-        cx.run_until_parked();
-        let exited = window
-            .read_with(cx, |app, cx| app.terminals[&pane].read(cx).exited())
-            .unwrap();
-        if exited {
-            break;
-        }
-        assert!(Instant::now() < deadline, "owned fixture did not exit");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    run_to_its_end(cx, window, pane, code, in_tmux);
     window
-        .update(cx, |app, window, cx| {
+        .update(cx, |app, _, _| {
             let host = RemoteHost::new("fixture", "unused.invalid");
             let instance = app.workspace.instance_mut(pane).unwrap();
             instance.use_tmux = true;
@@ -152,11 +217,216 @@ fn exited_remote_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -
             app.terminal_launches
                 .insert(pane, (Instant::now() - Duration::from_secs(120), false));
             app.reconnecting.insert(pane, 64);
-            app.spawn_terminal(pane, window, cx);
+        })
+        .unwrap();
+    pane
+}
+
+#[test]
+fn a_pane_on_a_host_without_tmux_waits_for_a_restart() {
+    with_app(|cx, window, probes| {
+        let iid = remote_pane_ended_with(cx, window, PANE_NO_TMUX_EXIT, true);
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                assert!(app.failed_launches[&iid].contains("no tmux on fixture"));
+                assert!(!app.terminals.contains_key(&iid), "it takes what is typed");
+                assert!(!app.reconnecting.contains_key(&iid));
+                // The pane had a wish of its own, too, and a session on record.
+                app.remotes.last_mut().unwrap().default_use_tmux = false;
+                let host = app.remote_host_for_instance(iid).unwrap();
+                let instance = app.workspace.instance(iid).unwrap();
+                assert!(!host.use_tmux(instance.use_tmux), "the switch does nothing");
+                assert_eq!(instance.tmux_session, None);
+                app.tick(window, cx);
+                assert!(
+                    !app.terminal_launching.contains_key(&iid),
+                    "it's tried again"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(probes.count(), 0);
+    });
+}
+
+/// muxel takes a conversation for started once ssh runs.
+#[test]
+fn a_conversation_that_never_started_isnt_resumed() {
+    with_app(|cx, window, _| {
+        let iid = remote_pane_ended_with(cx, window, PANE_NO_TMUX_EXIT, true);
+        let mut started_after = |started: bool| {
+            window
+                .update(cx, |app, _, _| {
+                    let preset = AgentPreset::claude();
+                    let instance = app.workspace.instance_mut(iid).unwrap();
+                    *instance = Instance {
+                        id: iid,
+                        session_started: started,
+                        tmux_session: Some("fixture".into()),
+                        tmux_socket: Some(crate::integrations::profile_tmux_socket()),
+                        ..Instance::from_preset(instance.project_id, &preset)
+                    };
+                    app.presets.push(preset);
+                    app.terminals.remove(&iid);
+                    app.failed_launches.remove(&iid);
+                })
+                .unwrap();
+            run_to_its_end(cx, window, iid, PANE_NO_TMUX_EXIT, true);
+            window
+                .update(cx, |app, window, cx| {
+                    assert!(app.workspace.instance(iid).unwrap().session_started);
+                    app.tick(window, cx);
+                    assert!(app.failed_launches.contains_key(&iid));
+                    app.workspace.instance(iid).unwrap().session_started
+                })
+                .unwrap()
+        };
+        assert!(
+            !started_after(false),
+            "Restart resumes one that isn't there"
+        );
+        assert!(started_after(true), "Restart starts over");
+    });
+}
+
+/// An older layout can name a session for a pane that runs without tmux.
+#[test]
+fn a_session_on_record_doesnt_make_a_program_a_tmux_client() {
+    with_app(|cx, window, _| {
+        let iid = remote_pane_ended_with(cx, window, 37, false);
+        window
+            .update(cx, |app, window, cx| {
+                // Nothing starts there before somebody has entered it.
+                app.remotes.last_mut().unwrap().auth = SshAuth::Password;
+                app.reconnecting.clear();
+                app.tick(window, cx);
+                assert!(!app.reconnecting.contains_key(&iid), "it's tried again");
+                assert!(app.terminals[&iid].read(cx).exited());
+            })
+            .unwrap();
+    });
+}
+
+/// A pane in tmux on a host, whose client ended with 0. A tick asks the session's owner,
+/// who says whether it still `runs`.
+fn asked_after_a_clean_end(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    runs: StillRuns,
+) -> Uuid {
+    let iid = remote_pane_ended_with(cx, window, 0, true);
+    window
+        .update(cx, |app, window, cx| {
+            app.settings.close_on_exit = true;
+            app.tick(window, cx);
+            let open = app.workspace.instance(iid).is_some();
+            assert!(open, "it closed without asking");
         })
         .unwrap();
     cx.run_until_parked();
-    pane
+    let asked = ASKED.with_borrow_mut(std::mem::take);
+    assert_eq!(asked.len(), 1, "how often the session's owner was asked");
+    asked[0].try_send(runs).unwrap();
+    cx.run_until_parked();
+    iid
+}
+
+/// tmux's client ends with 0 when its program does, and also when somebody detaches it to
+/// leave the program running.
+#[test]
+fn a_detached_pane_stays_open() {
+    for runs in [Ok(true), Err(anyhow::anyhow!("no answer"))] {
+        with_app(|cx, window, _| {
+            let iid = asked_after_a_clean_end(cx, window, runs);
+            window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    let open = app.workspace.instance(iid).is_some();
+                    assert!(open, "closing the pane ends the session");
+                })
+                .unwrap();
+            assert!(ASKED.with_borrow(Vec::is_empty), "it's asked every second");
+        });
+    }
+}
+
+/// A session of that name is somebody else's by then, as when another machine has just
+/// restarted the pane.
+#[test]
+fn a_pane_that_closes_by_itself_ends_no_session() {
+    for in_tmux in [true, false] {
+        with_app(|cx, window, _| {
+            let iid = if in_tmux {
+                asked_after_a_clean_end(cx, window, Ok(false))
+            } else {
+                remote_pane_ended_with(cx, window, 0, false)
+            };
+            window
+                .update(cx, |app, window, cx| {
+                    app.settings.close_on_exit = true;
+                    app.tick(window, cx);
+                    assert!(app.workspace.instance(iid).is_none(), "it stays open");
+                    // What a close asks the host to end, now or when it connects.
+                    let pid = app.workspace.active_project.unwrap();
+                    assert!(app.closed_sessions_of(pid).is_empty());
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Restart ends a pane's session before it starts a new one.
+#[test]
+fn restart_attaches_a_detached_pane_again() {
+    with_app(|cx, window, probes| {
+        let iid = remote_pane_ended_with(cx, window, 0, true);
+        let ends_the_session = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    app.restart_agent(iid, window, cx);
+                    assert!(!app.terminals.contains_key(&iid), "a real ssh started");
+                    app.terminal_restarts.contains(iid)
+                })
+                .unwrap()
+        };
+        // With the session's owner on record, a launch asks nobody and starts its program.
+        let set_owner = |cx: &mut TestAppContext, known: bool| {
+            window
+                .update(cx, |app, _, _| {
+                    app.terminal_launching.clear();
+                    let instance = app.workspace.instance_mut(iid).unwrap();
+                    instance.tmux_socket = known.then(crate::integrations::profile_tmux_socket);
+                })
+                .unwrap();
+        };
+        assert!(!ends_the_session(cx));
+        cx.run_until_parked();
+        assert_eq!(probes.count(), 1, "nothing attaches");
+        probes.fail(0, "no answer");
+        cx.run_until_parked();
+        assert!(!ends_the_session(cx), "the host didn't answer");
+        set_owner(cx, true);
+        run_to_its_end(cx, window, iid, 255, true);
+        set_owner(cx, false);
+        assert!(!ends_the_session(cx), "ssh came up, and then failed");
+
+        // A client that is there, first for a moment and then for a while.
+        set_owner(cx, true);
+        let there = TerminalView::has_visible_content;
+        run_until(cx, window, iid, "/k echo attached", true, there);
+        window
+            .update(cx, |app, window, cx| {
+                for (secs, detached) in [(0, true), (5, false)] {
+                    let launch = app.terminal_launches.get_mut(&iid).unwrap();
+                    launch.0 = Instant::now() - Duration::from_secs(secs);
+                    app.tick(window, cx);
+                    assert_eq!(app.may_be_detached(iid, cx), detached, "after {secs} s");
+                }
+            })
+            .unwrap();
+    });
 }
 
 #[test]
