@@ -1141,7 +1141,13 @@ fn option_line(line: &str) -> Option<QuestionOption> {
 pub fn pending_question(screen: &str) -> Option<Question> {
     let lines: Vec<&str> = screen.lines().collect();
     let bottom = lines.iter().rposition(|l| !l.trim().is_empty())?;
-    let reach = bottom.saturating_sub(QUESTION_REACH);
+    let empty = |i: usize| lines[i].trim().is_empty();
+    // Empty rows count once together: tmux's bar can be far below a card drawn at the top.
+    let reach = (0..bottom)
+        .rev()
+        .filter(|&i| !empty(i) || !empty(i + 1))
+        .nth(QUESTION_REACH - 1)
+        .unwrap_or(0);
 
     let last = (reach..=bottom)
         .rev()
@@ -3722,6 +3728,9 @@ mod tests {
              enter to submit answer | esc to interrupt\n",
         ] {
             assert!(asks_for_a_choice(card), "{card}");
+            // tmux's bar is on the last row, however little the agent has drawn.
+            let tall_pane = format!("{card}{}[demo0:codex*", "\n".repeat(60));
+            assert!(asks_for_a_choice(&tall_pane), "{tall_pane}");
         }
         for text in [
             "● Next:\n  1. Build\n  2. Test\n\nPress Esc to leave.\n",
