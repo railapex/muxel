@@ -187,6 +187,12 @@ pub(crate) enum Delivery {
     },
     /// `Ok` is the unix millisecond the fix instruction was submitted.
     FixSent(Result<i64, DeliveryFailure>),
+    /// The fix instruction was not typed. With `asking`, the author's pane waits
+    /// for the person's answer, or has a menu open where its prompt goes. Without,
+    /// it is working or its composer holds a draft.
+    FixNotTyped {
+        asking: bool,
+    },
     /// `Ok(Some(url))` from the pull-request stage, `Ok(None)` from the others.
     Published(Result<Option<String>, String>),
     /// Command step `command` of the workflow is over: how, and what it wrote,
@@ -336,6 +342,13 @@ impl Watching {
     }
 }
 
+/// A fix instruction the author hasn't got yet.
+struct PendingFix {
+    text: String,
+    /// The host held it back, and wasn't asked again since.
+    held: bool,
+}
+
 /// What a command step printed and how it ended, kept for the item it feeds.
 struct CommandOutcome {
     end: CommandEnd,
@@ -366,6 +379,7 @@ pub(crate) struct ActiveRun {
     workspace: Option<RunWorkspace>,
     steps: Vec<StepRecord>,
     watching: Option<Watching>,
+    fix: Option<PendingFix>,
     /// The cancel flag of the command step that is running, if one is.
     running_command: Option<Arc<AtomicBool>>,
     /// What each command step last printed, by its index in the workflow's
@@ -407,6 +421,7 @@ impl ActiveRun {
             workspace: None,
             steps: Vec::new(),
             watching: None,
+            fix: None,
             running_command: None,
             command_results: HashMap::new(),
             blocked: false,
@@ -599,6 +614,10 @@ impl ActiveRun {
                 );
                 let started_at = io.host.now().clock.now;
                 self.steps.push(self.fix_record(round, started_at));
+                self.fix = Some(PendingFix {
+                    text: text.clone(),
+                    held: false,
+                });
                 io.host.send_fix(self.ticket(), pane, text);
                 None
             }
@@ -1043,6 +1062,17 @@ impl ActiveRun {
             (Phase::Fixing { round, .. }, Delivery::FixSent(result)) if !self.state.fix_sent => {
                 self.fix_sent(io, round, result)
             }
+            (Phase::Fixing { round, .. }, Delivery::FixNotTyped { asking })
+                if !self.state.fix_sent =>
+            {
+                // An answer sets the agent to work, and its keys can read as a
+                // draft: neither ends a run that waited for it.
+                if asking || self.watching.is_some() {
+                    self.hold_fix(io, round, asking);
+                    return;
+                }
+                self.fix_sent(io, round, Err(DeliveryFailure::Busy))
+            }
             (Phase::Publishing(_), Delivery::Published(Ok(url))) => {
                 if let Some(url) = url {
                     self.pr_url = Some(url);
@@ -1105,6 +1135,9 @@ impl ActiveRun {
         round: u8,
         result: Result<i64, DeliveryFailure>,
     ) -> RunEvent {
+        self.fix = None;
+        self.watching = None;
+        self.blocked = false;
         match result {
             Ok(at_ms) => {
                 let Some(pane) = self.state.author_pane else {
@@ -1129,8 +1162,35 @@ impl ActiveRun {
         }
     }
 
+    /// Keep a fix instruction until the person has dealt with what is up in the
+    /// author's pane, and tell them once. [`Self::observe`] tries it again.
+    fn hold_fix(&mut self, io: &mut Io<'_>, round: u8, asking: bool) {
+        let timeout_secs = self.timeout_secs();
+        let (Some(pane), Some(fix)) = (self.state.author_pane, self.fix.as_mut()) else {
+            return;
+        };
+        fix.held = true;
+        self.blocked = asking;
+        let kind = StepKind::Fix { round };
+        let watching = self.watching.get_or_insert_with(|| {
+            Watching::new(pane, kind, timeout_secs, Some(DeliveryFact::Pending))
+        });
+        if !std::mem::replace(&mut watching.notified, true) {
+            io.host.notify(Notice::Blocked {
+                workflow: self.workflow.id,
+                name: self.workflow.name.clone(),
+                kind,
+                pane,
+            });
+        }
+    }
+
     /// Look at the watched step's pane once.
     fn observe(&mut self, io: &mut Io<'_>) {
+        // It may be on its way in.
+        if self.fix.as_ref().is_some_and(|fix| !fix.held) {
+            return;
+        }
         let Some(watching) = self.watching.as_mut() else {
             return;
         };
@@ -1148,7 +1208,23 @@ impl ActiveRun {
             blocked_at: fact.blocked_at,
         };
         let (pane, kind) = (watching.pane, watching.kind);
-        match step_progress(&mut watching.watch, &sample) {
+        let progress = step_progress(&mut watching.watch, &sample);
+        if let (Some(fix), StepKind::Fix { round }) = (self.fix.as_mut(), kind) {
+            if let StepProgress::Ended(end) = progress {
+                let failure = match end {
+                    TurnEnd::TimedOut => DeliveryFailure::Busy,
+                    _ => DeliveryFailure::WriteFailed,
+                };
+                let event = self.fix_sent(io, round, Err(failure));
+                self.apply(io, event);
+            } else {
+                fix.held = false;
+                let text = fix.text.clone();
+                io.host.send_fix(self.ticket(), pane, text);
+            }
+            return;
+        }
+        match progress {
             StepProgress::Waiting => self.blocked = false,
             StepProgress::Blocked => {
                 self.blocked = true;
@@ -3232,12 +3308,21 @@ mod tests {
 
     #[test]
     fn a_fix_that_cannot_be_sent_needs_attention() {
+        for refusal in [
+            Delivery::FixSent(Err(DeliveryFailure::Busy)),
+            Delivery::FixNotTyped { asking: false },
+        ] {
+            refused_fix_needs_attention(refusal);
+        }
+    }
+
+    fn refused_fix_needs_attention(refusal: Delivery) {
         let mut rig = Rig::new(1);
         rig.workflow.max_fix_rounds = 1;
         rig.reach_review();
         rig.settle(pane(2));
         rig.verdict(Verdict::Changes, CHANGES);
-        rig.deliver(Delivery::FixSent(Err(DeliveryFailure::Busy)));
+        rig.deliver(refusal);
 
         assert!(!rig.host.closed());
         assert_eq!(
@@ -3263,6 +3348,94 @@ mod tests {
         assert_eq!(fix.end, Some(TurnEnd::NotDelivered(DeliveryFailure::Busy)));
         assert!(fix.finished_at.is_some());
         assert_eq!(record.fix_rounds, 1);
+    }
+
+    /// A menu is up in the author's pane, where Enter would pick from it.
+    #[test]
+    fn a_fix_waits_for_the_person_and_goes_in_once_they_have_answered() {
+        let mut rig = Rig::new(1);
+        rig.workflow.max_fix_rounds = 1;
+        rig.reach_review();
+        rig.settle(pane(2));
+        rig.verdict(Verdict::Changes, CHANGES);
+        let author = pane(1);
+        let kind = StepKind::Fix { round: 1 };
+        let tries = |rig: &Rig| {
+            let sent = |call: &&Call| matches!(call, Call::SendFix(_, to, _) if *to == author);
+            let calls = rig.host.calls.iter();
+            calls.filter(sent).cloned().collect::<Vec<_>>()
+        };
+        // Asked twice, then working on the answer.
+        for (tried, asking) in [(1, true), (2, true), (3, false)] {
+            assert_eq!(tries(&rig).len(), tried);
+            rig.deliver(Delivery::FixNotTyped { asking });
+            assert_eq!(rig.run().blocked(), asking);
+            assert_eq!(rig.run().watched_pane(), Some(author));
+            rig.host.advance(1_000);
+            rig.observe();
+        }
+        // The last try is on its way in, and isn't made twice.
+        rig.host.advance(1_000);
+        rig.observe();
+        let tried = tries(&rig);
+        assert_eq!(tried.len(), 4);
+        assert!(tried.iter().all(|call| *call == tried[0]));
+        let told = Notice::Blocked {
+            workflow: rig.id(),
+            name: "Nightly".to_string(),
+            kind,
+            pane: author,
+        };
+        assert_eq!(rig.host.notices(), vec![told]);
+
+        let fix_at = rig.host.now_ms;
+        rig.deliver(Delivery::FixSent(Ok(fix_at)));
+        assert!(!rig.run().blocked());
+        rig.settle(author);
+        assert_eq!(
+            rig.run().phase(),
+            Phase::Review {
+                step: 0,
+                attempt: 2
+            }
+        );
+        assert_eq!(tries(&rig).len(), 4);
+    }
+
+    /// Nobody answers, or the author's pane is closed.
+    #[test]
+    fn a_fix_that_waits_too_long_or_loses_its_pane_needs_attention() {
+        for closed in [false, true] {
+            let mut rig = Rig::new(1);
+            rig.workflow.max_fix_rounds = 1;
+            rig.workflow.step_timeout_minutes = 1;
+            rig.reach_review();
+            rig.settle(pane(2));
+            rig.verdict(Verdict::Changes, CHANGES);
+            if closed {
+                rig.host.samples.remove(&pane(1));
+            }
+            let mut waited = 0;
+            while rig.engine.active(rig.id()).is_some() {
+                assert!(waited <= 61, "still waiting");
+                rig.deliver(Delivery::FixNotTyped { asking: true });
+                rig.host.advance(1_000);
+                rig.observe();
+                waited += 1;
+            }
+            let record = rig.record();
+            assert_eq!(
+                record.outcome,
+                RunOutcome::NeedsAttention(Attention::FixNotSent)
+            );
+            let failure = if closed {
+                DeliveryFailure::WriteFailed
+            } else {
+                assert!(waited >= 60, "gave up after {waited} s");
+                DeliveryFailure::Busy
+            };
+            assert_eq!(record.steps[2].end, Some(TurnEnd::NotDelivered(failure)));
+        }
     }
 
     #[test]

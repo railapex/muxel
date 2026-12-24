@@ -3,14 +3,17 @@
 
 use super::super::MuxelApp;
 use super::super::popout_lifecycle_tests::with_app_drawing;
+use super::super::workflows_host::WorkflowResult;
 use super::pending_input_tests::{self, add_shell, add_terminal, answered, poll_app};
 use super::request_tests::{ask, ask_during};
+use crate::workflow_engine::{Delivery, Host as _, Ticket};
 use gpui::{TestAppContext, WindowHandle};
 use muxel_core::control::{Command, ErrorCode};
+use muxel_core::workflow::run::DeliveryFailure;
 use muxel_terminal::{AgentStatus, CommandSpec, TerminalSession};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// A pane over a program that shows and reads nothing, which muxel takes for
@@ -247,6 +250,75 @@ fn a_send_does_not_pick_from_an_open_menu() {
         let forced = agent.send(cx, window, true, |_| ());
         assert_eq!(forced["result"]["pasted"], true, "{forced}");
     });
+}
+
+/// A workflow types its fix into the author's pane without `ctl`. A menu holds it
+/// back, for the run to try again, and one that opens after the paste gets no Enter.
+#[test]
+fn a_workflows_fix_does_not_pick_from_an_open_menu() {
+    for menu_after_paste in [false, true] {
+        with_agents(|cx, window, agent| {
+            let fix = |cx: &mut TestAppContext| {
+                let ticket = Ticket {
+                    workflow: Uuid::new_v4(),
+                    run: Uuid::new_v4(),
+                };
+                window
+                    .update(cx, |app, window, cx| {
+                        app.with_workflow_engine(window, cx, |_, host, _| {
+                            host.send_fix(ticket, agent.pane, "Fix what the review found.".into());
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+            };
+            let delivered = |cx: &mut TestAppContext| {
+                cx.executor()
+                    .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
+                cx.run_until_parked();
+                window
+                    .update(cx, |app, _, _| {
+                        match std::mem::take(&mut app.workflow_inbox).as_slice() {
+                            [WorkflowResult::Delivery { delivery, .. }] => delivery.clone(),
+                            other => panic!("{} results", other.len()),
+                        }
+                    })
+                    .unwrap()
+            };
+            let before = agent.session.input_rev();
+            if menu_after_paste {
+                agent.draw_box("");
+                fix(cx);
+                let pasted = agent.session.input_rev();
+                assert!(pasted > before, "the fix was not pasted");
+                agent.open_menu();
+                let refused = Delivery::FixSent(Err(DeliveryFailure::Busy));
+                assert_eq!(delivered(cx), refused, "{}", agent.program);
+                assert_eq!(agent.session.input_rev(), pasted, "Enter picked from it");
+                return;
+            }
+            agent.open_menu();
+            fix(cx);
+            let asking = Delivery::FixNotTyped { asking: true };
+            assert_eq!(delivered(cx), asking, "{}", agent.program);
+            assert_eq!(agent.session.input_rev(), before, "it typed into the menu");
+            // The person picks a row. For a moment the key could be text that the
+            // box doesn't show yet.
+            agent.session.write_input(b"1");
+            agent.draw_box("");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let sent = loop {
+                fix(cx);
+                let sent = delivered(cx);
+                if sent != (Delivery::FixNotTyped { asking: false }) {
+                    break sent;
+                }
+                assert!(Instant::now() < deadline, "the key still reads as a draft");
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(matches!(sent, Delivery::FixSent(Ok(_))), "{sent:?}");
+        });
+    }
 }
 
 /// A pane without focus can be a quarter of a second behind what its agent wrote.

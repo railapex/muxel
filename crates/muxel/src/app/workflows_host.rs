@@ -14,7 +14,7 @@
 //! shell. It opens without taking focus, and without tmux. The one other thing
 //! a run types is its fix instruction, which has a sender of its own
 //! (`send_fix`) that refuses anything but an idle agent whose composer is
-//! empty; none of it goes through the `muxel ctl` typing path.
+//! showing and empty; none of it goes through the `muxel ctl` typing path.
 
 use super::control_api::{ControlTurn, SUBMIT_DELAY_MS};
 use super::pending_input::PendingKind;
@@ -36,6 +36,7 @@ use muxel_core::workflow::run::{
 use muxel_core::workflow::step::{DeliveryFact, PaneFact};
 use muxel_core::workflow::verdict::{Verdict, verdict_from_reply, verdict_from_report};
 use muxel_core::workflow::{Isolation, LocalClock, Workflow};
+use muxel_terminal::SendRefusal;
 use std::sync::atomic::AtomicBool;
 
 /// How long making a run's worktree may take, in seconds.
@@ -527,25 +528,42 @@ fn delivery_fact(
     }
 }
 
+/// Why a fix instruction may not be typed into a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixRefusal {
+    /// It is no agent's prompt, or not one a fix can go into.
+    Never,
+    /// The agent is working or holds a draft.
+    Busy,
+    /// The person has to answer the agent, or close its menu, first.
+    Asking,
+}
+
 /// Why a fix instruction may not be typed into a pane now, if it may not. A
 /// shell, a launch that fell back to one, an agent with no verified prompt
 /// protocol and text that is not one line are never typed into. An agent that
-/// is working, waiting on a question, or has text in its composer (a person's
-/// draft, as far as the run can tell) is busy: the run does not interrupt it.
+/// is working, or has text in its composer (a person's draft, as far as the run
+/// can tell) is busy: the run does not interrupt it. One that is asking the
+/// person something, or has a menu open where its prompt goes, holds the fix back
+/// until they have answered.
 fn fix_send_refusal(
     state: Option<AgentState>,
-    draft_latched: bool,
+    drafting: bool,
+    menu_open: bool,
     fallback_shell: bool,
     verified_agent: bool,
     single_line: bool,
-) -> Option<DeliveryFailure> {
+) -> Option<FixRefusal> {
     if fallback_shell || !verified_agent || !single_line {
-        return Some(DeliveryFailure::WriteFailed);
+        return Some(FixRefusal::Never);
     }
-    if !matches!(state, Some(AgentState::Idle | AgentState::Done)) || draft_latched {
-        return Some(DeliveryFailure::Busy);
+    let idle = matches!(state, Some(AgentState::Idle | AgentState::Done));
+    let asking = state == Some(AgentState::Blocked) || (idle && menu_open);
+    if asking {
+        Some(FixRefusal::Asking)
+    } else {
+        (!idle || drafting).then_some(FixRefusal::Busy)
     }
-    None
 }
 
 /// A review's report file: its text when it is a plain file with something in
@@ -662,9 +680,9 @@ impl AppHost<'_, '_> {
     }
 
     /// The session a fix instruction may be typed into, or why it may not be.
-    fn fix_target(&self, pane: Uuid, text: &str) -> Result<Arc<TerminalSession>, DeliveryFailure> {
+    fn fix_target(&self, pane: Uuid, text: &str) -> Result<Arc<TerminalSession>, FixRefusal> {
         let cx: &App = &*self.cx;
-        let nothing_to_type_into = DeliveryFailure::WriteFailed;
+        let nothing_to_type_into = FixRefusal::Never;
         if self.app.is_closing(pane) {
             return Err(nothing_to_type_into);
         }
@@ -678,9 +696,19 @@ impl AppHost<'_, '_> {
             .terminal_view(pane)
             .ok_or(nothing_to_type_into)?
             .read(cx);
+        let refusal = view.send_refusal();
+        let typed = view.runtime_snapshot().draft_latched;
+        let drafting = match refusal {
+            // Nothing since the last Enter but, say, an arrow key isn't a draft.
+            Some(SendRefusal::RecentInput) => typed,
+            Some(_) => true,
+            // The box was read and is empty, whatever was typed.
+            None => typed && !view.checks_sends(),
+        };
         match fix_send_refusal(
             self.app.control_state(instance, cx),
-            view.runtime_snapshot().draft_latched,
+            drafting,
+            refusal == Some(SendRefusal::Menu),
             view.launch_error().is_some(),
             muxel_core::has_verified_startup(instance.program.as_deref()),
             !text.contains(['\n', '\r']),
@@ -844,8 +872,13 @@ impl Host for AppHost<'_, '_> {
     fn send_fix(&mut self, ticket: Ticket, pane: Uuid, text: String) {
         let session = match self.fix_target(pane, &text) {
             Ok(session) => session,
-            Err(failure) => {
-                self.deliver_later(ticket, Delivery::FixSent(Err(failure)));
+            Err(refusal) => {
+                let delivery = match refusal {
+                    FixRefusal::Never => Delivery::FixSent(Err(DeliveryFailure::WriteFailed)),
+                    FixRefusal::Busy => Delivery::FixNotTyped { asking: false },
+                    FixRefusal::Asking => Delivery::FixNotTyped { asking: true },
+                };
+                self.deliver_later(ticket, delivery);
                 return;
             }
         };
@@ -1087,6 +1120,10 @@ impl MuxelApp {
         let session = view.session();
         if session.id != launch || view.exited() {
             return Err(failed);
+        }
+        // A menu that opened since would take the Enter.
+        if view.send_refusal() == Some(SendRefusal::Menu) {
+            return Err(DeliveryFailure::Busy);
         }
         session.mark_prompt_submitted();
         let at_ms = chrono::Utc::now().timestamp_millis();
@@ -1872,7 +1909,7 @@ mod tests {
 #[cfg(test)]
 mod pane_tests {
     use super::{
-        REPORT_MAX_BYTES, delivery_fact, fix_send_refusal, place_step, resolve_verdict,
+        FixRefusal, REPORT_MAX_BYTES, delivery_fact, fix_send_refusal, place_step, resolve_verdict,
         step_instance,
     };
     use crate::workflow_engine::{StepSpawn, Ticket};
@@ -2105,44 +2142,42 @@ mod pane_tests {
     fn a_fix_goes_only_to_an_idle_agent_with_an_empty_composer() {
         for state in EVERY_STATE {
             let idle = matches!(state, Some(AgentState::Idle | AgentState::Done));
-            assert_eq!(
-                fix_send_refusal(state, false, false, true, true),
-                (!idle).then_some(DeliveryFailure::Busy),
-                "{state:?}"
-            );
-            // A draft makes any state busy.
-            assert_eq!(
-                fix_send_refusal(state, true, false, true, true),
-                Some(DeliveryFailure::Busy),
-                "{state:?} with a draft"
-            );
+            let blocked = state == Some(AgentState::Blocked);
+            // An open menu reads as a draft too when keys went into it.
+            for (draft, menu) in [(false, false), (true, false), (false, true), (true, true)] {
+                let expected = if blocked || (idle && menu) {
+                    Some(FixRefusal::Asking)
+                } else if idle && !draft {
+                    None
+                } else {
+                    Some(FixRefusal::Busy)
+                };
+                assert_eq!(
+                    fix_send_refusal(state, draft, menu, false, true, true),
+                    expected,
+                    "{state:?}, draft: {draft}, menu: {menu}"
+                );
+            }
         }
     }
 
     #[test]
     fn a_fix_is_never_typed_into_a_shell_an_unverified_agent_or_several_lines() {
         for state in EVERY_STATE {
-            for draft in [false, true] {
-                assert_eq!(
-                    fix_send_refusal(state, draft, true, true, true),
-                    Some(DeliveryFailure::WriteFailed),
-                    "a fallback shell, {state:?}"
-                );
-                assert_eq!(
-                    fix_send_refusal(state, draft, false, false, true),
-                    Some(DeliveryFailure::WriteFailed),
-                    "an unverified agent, {state:?}"
-                );
-                assert_eq!(
-                    fix_send_refusal(state, draft, false, true, false),
-                    Some(DeliveryFailure::WriteFailed),
-                    "several lines, {state:?}"
-                );
-                // The first three outrank busy, even for a pane that is idle.
-                assert_eq!(
-                    fix_send_refusal(state, draft, true, false, false),
-                    Some(DeliveryFailure::WriteFailed)
-                );
+            for busy in [false, true] {
+                // These outrank everything the pane shows.
+                for (fallback_shell, verified, single_line) in [
+                    (true, true, true),
+                    (false, false, true),
+                    (false, true, false),
+                    (true, false, false),
+                ] {
+                    assert_eq!(
+                        fix_send_refusal(state, busy, busy, fallback_shell, verified, single_line),
+                        Some(FixRefusal::Never),
+                        "{state:?}, shell: {fallback_shell}, verified: {verified}, one line: {single_line}"
+                    );
+                }
             }
         }
     }
