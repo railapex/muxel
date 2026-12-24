@@ -2390,6 +2390,189 @@ fn only_the_agent_in_the_window_in_front_is_told_it_has_focus() {
     });
 }
 
+/// Two terminals beside each other in `pid`, both started from `window`.
+fn two_in_one_project(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    window: AnyWindowHandle,
+    pid: Uuid,
+) -> [(Uuid, Arc<TerminalSession>); 2] {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let [a, b] = [(); 2].map(|()| {
+                let (iid, view) = live_terminal(app, pid, window, cx);
+                (iid, view.read(cx).session().clone())
+            });
+            let mut layout = Some(PaneNode::leaf(a.0));
+            assert!(split(&mut layout, a.0, SplitDirection::Horizontal, b.0));
+            app.workspace.project_mut(pid).unwrap().layout = layout;
+            [a, b]
+        })
+    })
+    .unwrap()
+}
+
+/// Move `pid` from the main window to one of its own.
+fn to_its_own_window(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+    pid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(main, |_, window, cx| {
+        let display = cx.displays().into_iter().next().expect("a test display");
+        app.update(cx, |app, cx| {
+            app.open_project_on_monitor(pid, display.id(), display.uuid().unwrap(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let own = app.secondary_windows.iter().find(|own| own.pid == pid);
+        own.expect("the project's window").handle
+    })
+}
+
+/// Move pane `iid` from `window` to one of its own.
+fn to_a_popout(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    window: AnyWindowHandle,
+    iid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.pop_out_instance(iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| app.popouts[&iid].window.into())
+}
+
+/// Go on in `iid`, as a click on it does.
+fn click_on(cx: &mut TestAppContext, app: &Entity<MuxelApp>, window: AnyWindowHandle, iid: Uuid) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Type a key in `window`. How long its shell's echo is here before the screen has it.
+fn echo_waits(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    session: &TerminalSession,
+) -> Duration {
+    let on_screen = |text: &str| !session.search_match_lines(text).is_empty();
+    let stop = Instant::now() + Duration::from_secs(20);
+    while !on_screen(">") {
+        assert!(Instant::now() < stop, "the shell didn't get to its prompt");
+        std::thread::sleep(Duration::from_millis(1));
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+    cx.simulate_input(window, "=");
+    let step = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    loop {
+        cx.run_until_parked();
+        if on_screen("=") {
+            return waited;
+        }
+        assert!(Instant::now() < stop, "the shell didn't echo the key");
+        if session.output_unparsed() {
+            cx.executor().advance_clock(step);
+            waited += step;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Only what goes by in a pane you aren't in may wait. All of these were started from
+/// the main window.
+#[test]
+fn what_you_type_shows_at_once_in_every_window() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, there] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        let [docked, popped] = two_in_one_project(cx, &app, main, here);
+        let [beside, clicked] = two_in_one_project(cx, &app, main, there);
+
+        to_front(cx, main);
+        click_on(cx, &app, main, docked.0);
+        let in_main = echo_waits(cx, main, &docked.1);
+
+        let own = to_its_own_window(cx, &app, main, there);
+        click_on(cx, &app, own, beside.0);
+        to_front(cx, main);
+        to_front(cx, own);
+        click_on(cx, &app, own, clicked.0);
+        let in_its_own = echo_waits(cx, own, &clicked.1);
+
+        let popout = to_a_popout(cx, &app, main, popped.0);
+        to_front(cx, popout);
+        let in_a_popout = echo_waits(cx, popout, &popped.1);
+
+        let waits = [in_main, in_its_own, in_a_popout];
+        assert!(
+            waits.iter().all(|wait| *wait < Duration::from_millis(100)),
+            "in the main window, in the project's own, popped out: {waits:?}"
+        );
+    });
+}
+
+/// Agents only call for you while you're elsewhere, and draw their cursor by it.
+#[test]
+fn a_popped_out_agent_is_told_when_it_has_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let pid = app.update(cx, |app, _| add_project(app, main, "repo"));
+        let [_, (iid, agent)] = two_in_one_project(cx, &app, main, pid);
+        to_front(cx, main);
+        click_on(cx, &app, main, iid);
+        assert!(agent.is_focused());
+        let popout = to_a_popout(cx, &app, main, iid);
+        let told = [popout, main, popout].map(|window| {
+            to_front(cx, window);
+            agent.is_focused()
+        });
+        assert_eq!(told, [true, false, true]);
+
+        // It goes back to where you can't see it.
+        app.update(cx, |app, _| app.main_view = MainView::Dashboard);
+        cx.update_window(popout, |_, window, cx| {
+            app.update(cx, |app, cx| app.redock_popout(iid, cx));
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!agent.is_focused());
+    });
+}
+
+#[test]
+fn an_agent_you_click_in_its_projects_own_window_is_told_it_has_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, there] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        // Started before the project got its own window.
+        let agents = two_in_one_project(cx, &app, main, there);
+        let own = to_its_own_window(cx, &app, main, there);
+        to_front(cx, own);
+        let told = agents.each_ref().map(|(iid, _)| {
+            click_on(cx, &app, own, *iid);
+            agents.each_ref().map(|(_, agent)| agent.is_focused())
+        });
+        assert_eq!(told, [[true, false], [false, true]]);
+    });
+}
+
 #[test]
 fn clear_terminal_stays_in_its_window_after_a_click_on_the_toolbar() {
     with_app_drawing(true, |cx, main| {
