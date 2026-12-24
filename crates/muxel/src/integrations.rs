@@ -2386,7 +2386,16 @@ pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
         git_write_output(loc, &["merge", "--no-edit", &name]).context("running `git merge`")?;
     if !out.status.success() {
         let _ = git_write_output(loc, &["merge", "--abort"]);
-        bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
+        // Git names the files in conflict on stdout, and says nothing on stderr then.
+        let said = String::from_utf8_lossy(&out.stdout);
+        let conflicts: Vec<_> = said.lines().filter(|l| l.starts_with("CONFLICT")).collect();
+        let why = [
+            conflicts.join("\n"),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            said.trim().to_string(),
+        ];
+        let why = why.into_iter().find(|why| !why.is_empty());
+        bail!("git merge: {}", why.unwrap_or_default());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }

@@ -872,6 +872,12 @@ feature is added or changed, update the matching entry here in the same change**
   needs a branch checked out in the worktree, to hold the commit. Neither commits
   a conflict that isn't marked resolved. A worktree with submodules is kept, since
   they can hold commits of their own, and so is one whose drive is away.
+- **Git works in the background** — the commit, the merge and the removal leave the
+  window usable, however long a hook takes. The worktree's row says **committing…**,
+  **merging…** or **removing…**. Until that's done, muxel doesn't touch the worktree
+  otherwise, and its project can't be removed. **Quit** waits for a merge or a removal,
+  and offers **Quit now** for one that hangs. It doesn't wait for a commit, and
+  keeps that worktree. A restart for an update asks to be tried again later.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch

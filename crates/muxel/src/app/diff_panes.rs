@@ -316,6 +316,10 @@ impl MuxelApp {
 
     /// Start every refresh that's due, and wake again when the next one is.
     pub(super) fn pump_diffs(&mut self, cx: &mut Context<Self>) {
+        // On Windows a folder git is reading in can't go. They start once it has.
+        if self.removing_a_worktree() {
+            return;
+        }
         let now = cx.background_executor().now();
         let mut due = self.diff_panes.schedule.take_due(now);
         due.retain(|id| {
