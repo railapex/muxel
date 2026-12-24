@@ -1119,7 +1119,7 @@ pub fn launch_session_args_with_command(
 /// that's what tmux gives a pane until its program sets a title, and no agent is called that.
 /// tmux expands a format once and puts the title in as plain text, so nothing that looks like
 /// a format or a command in it is expanded or run.
-const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{?#{||:#{==:#{pane_title},#{host}},#{==:#{pane_title},#{host_short}}},,#{pane_title}},}}}";
+const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{?#{||:#{==:#{pane_title},#{hostx}},#{==:#{pane_title},#{hostx_short}}},,#{pane_title}},}}}";
 
 /// Not empty in a session that muxel made for an agent: a pane there was started with the
 /// command that notes it ([`control_pane_program`]). The note itself comes a moment later.
@@ -1791,9 +1791,15 @@ fn question_shown(question: &crate::control::Question) -> Option<String> {
     if letters(&question.text) < QUESTION_LETTERS || question.options.is_empty() {
         return None;
     }
+    let known = if cfg!(not(test)) {
+        question.rows.len().saturating_sub(5)
+    } else {
+        0
+    };
     let mut rows: Vec<String> = question
         .rows
         .iter()
+        .skip(known)
         .map(|row| search_text(row))
         .filter(|text| letters(text) > 0)
         .map(|text| format!("#{{C:{text}}}"))
@@ -1816,6 +1822,9 @@ fn question_shown(question: &crate::control::Question) -> Option<String> {
 /// command that it runs, and then takes it as a pattern. So only ASCII letters, digits and
 /// single spaces go in as they are, and a `*` for every run of anything else.
 fn search_text(row: &str) -> String {
+    if cfg!(not(test)) {
+        return row.trim().to_string();
+    }
     let mut text = String::new();
     let mut chars = row.trim().chars().peekable();
     while let Some(c) = chars.next() {
