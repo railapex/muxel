@@ -71,7 +71,8 @@ feature is added or changed, update the matching entry here in the same change**
   starting its program — locally and on a remote host. Before, the program started
   in the home folder instead. A local folder that can't be created stops the
   launch with the reason. A remote Windows pane using cmd still needs its folder
-  to exist.
+  to exist. A worktree that is gone from a Unix host isn't replaced by an empty folder:
+  nothing starts, and Restart looks again.
 - **Responsive cold project restore** — opening a project whose agents have not
   started yet paints the selected pane first and admits the remaining terminal
   processes in bounded waves. On Windows the next pair starts only after every
@@ -854,7 +855,11 @@ feature is added or changed, update the matching entry here in the same change**
 ## Git worktrees
 
 - **First-class worktrees** — named, color-coded git worktrees shared by one or
-  more panes; toggle "create a git worktree" when spawning.
+  more panes; toggle "create a git worktree" when spawning. In a remote (SSH) project
+  the worktree is made on the host, in `~/.local/share/muxel/worktrees`, where the iOS
+  app makes its own. The pane opens once it is there. When it can't be made, no agent
+  starts and the feed says why; a Windows host can't have one yet. In a folder that
+  isn't a git repository the agent starts without a worktree.
 - **Read-only git displays** — background polling, change counts, branch labels,
   and diffs disable optional git locks locally and over SSH. Reading a pane's
   repository does not refresh its index or contend with an agent staging files.

@@ -38,6 +38,7 @@ use muxel_core::refresh_gate::RefreshGate;
 use muxel_core::sound_alert::{AlertGate, AlertSound};
 use muxel_core::tmux::{SessionTarget, Socket};
 use muxel_core::winshell::WindowsShell;
+use muxel_core::worktree::{NewWorktree, NoWorktree};
 use muxel_core::{
     ACCOMPLISHMENTS_FILE, AgentActivity, AgentActivityState, AgentPreset, FocusDir, Identity,
     InjectionMode, Instance, InstanceKind, Loop, LoopSchedule, MEMORY_DIR, MEMORY_FILE, PaneNode,
@@ -89,6 +90,8 @@ mod editor_save_tests;
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod host_worktree_tests;
 mod hotbar;
 #[cfg(test)]
 mod issue_palette_tests;
@@ -6306,6 +6309,32 @@ struct DragPane {
     anchor: Uuid,
 }
 
+/// A new pane whose worktree is being made on its project's host, and where it goes.
+struct WaitingPane {
+    pid: Uuid,
+    instance: Instance,
+    placement: PlacementMode,
+    target: Option<Uuid>,
+    focus: bool,
+    /// From when it was asked for: the project's folder, the active pane, the maximized
+    /// one, and what has the keyboard once the palette is closed.
+    folder: Option<HostFolder>,
+    from: Option<Uuid>,
+    maximized: Option<Uuid>,
+    keyboard: Option<FocusHandle>,
+}
+
+/// A folder on a host, and how ssh reaches that.
+#[derive(PartialEq)]
+struct HostFolder {
+    user: String,
+    hostname: String,
+    port: Option<u16>,
+    jump_host: Option<String>,
+    options: Vec<String>,
+    path: String,
+}
+
 /// How a freshly-spawned agent joins the active project's layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementMode {
@@ -7048,6 +7077,8 @@ pub struct MuxelApp {
     /// A git action ran from muxel: recount worktree changes on the next tick
     /// instead of waiting out `WORKTREE_CHANGES_EVERY`.
     worktree_changes_stale: bool,
+    /// Panes that will open once their worktree is made on their project's host.
+    waiting_panes: HashSet<Uuid>,
     /// Parent-owned Codex thread names, keyed by the session UUID captured from
     /// that pane. Refreshed from Codex's append-only session index.
     codex_session_names: HashMap<String, String>,
@@ -8607,6 +8638,38 @@ enum NotifKind {
     Error,
 }
 
+/// Why a new pane has no worktree to start in, and what to do about it.
+fn no_worktree_note(why: &NoWorktree) -> String {
+    match why {
+        NoWorktree::NoCommit => t(
+            "A worktree starts from a commit, and this repository has none yet. Make the first commit, or turn off “Create a git worktree” in the toolbar, and start the agent again.",
+        )
+        .into(),
+        NoWorktree::WindowsHost => t(
+            "muxel can't make a worktree on a Windows host yet. To work in the project's folder, turn off “Create a git worktree” in the toolbar and start the agent again.",
+        )
+        .into(),
+        NoWorktree::Unanswered { branch, error } => tf(
+            "The connection was lost while git was making the worktree. It may be on the host now, on the branch {branch}. {error}",
+            &[("branch", branch), ("error", &last_lines(error))],
+        ),
+        NoWorktree::Failed(error) => tf(
+            "To work in the project's folder, turn off “Create a git worktree” in the toolbar and start the agent again. The worktree couldn't be made: {error}",
+            &[("error", &last_lines(error))],
+        ),
+    }
+}
+
+/// The end of what git or ssh printed. Why it failed comes last.
+fn last_lines(said: &str) -> String {
+    let lines: Vec<_> = said
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(2)..].join("\n")
+}
+
 /// Why the worktree `name` was kept: it holds work that `target` doesn't.
 fn worktree_work_note(name: &str, target: &str, files: usize, commits: usize) -> String {
     tf(
@@ -10105,6 +10168,7 @@ impl MuxelApp {
             alert_sound_error: None,
             status_polls: StatusPolls::default(),
             worktree_changes_stale: false,
+            waiting_panes: HashSet::new(),
             codex_session_names: HashMap::new(),
             codex_name_index: Default::default(),
             worktree_changes: HashMap::new(),
@@ -10894,12 +10958,14 @@ impl MuxelApp {
             .filter(|i| self.reconnecting.contains_key(&i.id))
             .and_then(|i| self.workspace.project(i.project_id)?.remote.as_ref())
             .map(|r| integrations::remote_layout_abs(&r.remote_root));
-        let ssh_argv = match (inst, &layout) {
-            (Some(i), Some(layout)) => muxel_core::ssh::ssh_reattach_args(
-                &spec,
-                &muxel_core::ssh::PaneListing { layout, pane: i.id },
-            ),
-            _ => muxel_core::ssh::ssh_args(&spec),
+        let listing = inst
+            .zip(layout.as_deref())
+            .map(|(i, layout)| muxel_core::ssh::PaneListing { layout, pane: i.id });
+        let in_worktree = inst.is_some_and(|i| i.launch_dir.is_none() && i.worktree_path.is_some());
+        let ssh_argv = match &listing {
+            listing if in_worktree => muxel_core::ssh::ssh_worktree_args(&spec, listing.as_ref()),
+            Some(listing) => muxel_core::ssh::ssh_reattach_args(&spec, listing),
+            None => muxel_core::ssh::ssh_args(&spec),
         };
         // sshpass -e reads the password from $SSHPASS (kept off the command line /
         // process list). Without a password, never use `sshpass -e` (it would
@@ -17403,6 +17469,9 @@ impl MuxelApp {
         let mut to_read_aloud: Vec<Uuid> = Vec::new();
         // (instance, title, signal name) — panes to reattach to a live tmux session.
         let mut to_reattach: Vec<(Uuid, String, SessionTarget)> = Vec::new();
+        // (instance, title, worktree) — panes whose host says that is gone. Restart looks
+        // again.
+        let mut to_refuse: Vec<(Uuid, String, PathBuf)> = Vec::new();
         // Only re-render when something visible actually changed. Re-rendering
         // every second (rebuilding every button) is what strands gpui-component
         // tooltips: a repaint landing as the cursor leaves a button drops the
@@ -17438,6 +17507,14 @@ impl MuxelApp {
             binding_rev,
         } in snapshot
         {
+            // Nothing ran, so nothing is done, and another try would find the same.
+            if exited
+                && exit_code == Some(muxel_core::ssh::PANE_WORKTREE_GONE_EXIT)
+                && let Some(worktree) = self.worktree_on_host(iid)
+            {
+                to_refuse.push((iid, title, worktree));
+                continue;
+            }
             // A completion that happens in the pane the user is actively watching
             // is already attended. Record that at the same transition timestamp so
             // it cannot reappear as unseen after restart.
@@ -17725,6 +17802,19 @@ impl MuxelApp {
             && sound.enabled(&self.settings)
         {
             self.ring_alert(sound);
+        }
+        for (iid, title, worktree) in to_refuse {
+            let focused = (self.terminals.get(&iid))
+                .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
+            let why = tf(
+                "This worktree isn't on the host any more: {path}",
+                &[("path", &worktree.to_string_lossy())],
+            );
+            self.refuse_terminal_launch(iid, why.clone(), cx);
+            if focused {
+                window.focus(&self.focus_handle, cx);
+            }
+            self.say_not_started(&title, why, cx);
         }
         // Read at most once per tick, and only when a remote pane wants back in.
         let mut lid_shut = None;
@@ -19105,6 +19195,25 @@ impl MuxelApp {
                 _ if self.use_worktree => WorktreeChoice::New,
                 _ => WorktreeChoice::None,
             });
+            if matches!(choice, WorktreeChoice::New)
+                && self
+                    .workspace
+                    .project(pid)
+                    .is_some_and(|project| project.is_remote())
+            {
+                let pane = WaitingPane {
+                    pid,
+                    instance,
+                    placement,
+                    target,
+                    focus,
+                    folder: self.host_folder(pid),
+                    from: self.active_instance,
+                    maximized: self.maximized,
+                    keyboard: None,
+                };
+                return self.make_worktree_on_host(pane, cx);
+            }
             self.apply_worktree_choice(pid, &mut instance, choice);
 
             if instance.use_tmux && !adopted {
@@ -19166,6 +19275,166 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Make a worktree on the project's host, then open `pane` in it. The window doesn't
+    /// wait for that, so the feed says what is going on.
+    fn make_worktree_on_host(&mut self, mut pane: WaitingPane, cx: &mut Context<Self>) {
+        let (pid, iid) = (pane.pid, pane.instance.id);
+        let title = pane.instance.title.clone();
+        let project = self.workspace.project(pid);
+        let dir = project.map(|p| muxel_core::worktree::dir_name(&p.name, iid));
+        let (Some(dir), Some(integrations::RepoLoc::Remote(host))) = (dir, self.repo_loc(pid))
+        else {
+            let why = t("The remote host for this project is not configured.");
+            return self.say_not_started(&title, why, cx);
+        };
+        self.waiting_panes.insert(iid);
+        self.put_event(
+            iid,
+            NotifKind::Success,
+            tf("Making a worktree on {host}…", &[("host", &host.host.name)]),
+            tf("{title} starts once it's there.", &[("title", &title)]),
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let keyboard =
+                |_: &mut Self, window: &mut Window, cx: &mut Context<Self>| window.focused(cx);
+            pane.keyboard = Self::in_project_or_main(&this, Some(pid), cx, keyboard).flatten();
+            let branch = muxel_core::worktree::branch_name(iid);
+            let made = cx
+                .background_executor()
+                .spawn(async move { integrations::create_worktree_on_host(&host, &dir, &branch) })
+                .await;
+            Self::in_project_or_main(&this, Some(pid), cx, |this, window, cx| {
+                this.open_waiting_pane(pane, made, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// The worktree that pane `iid` runs in on a Unix host.
+    fn worktree_on_host(&self, iid: Uuid) -> Option<PathBuf> {
+        self.remote_host_for_instance(iid)
+            .filter(|host| !host.os.is_windows())?;
+        let instance = self.workspace.instance(iid)?;
+        let worktree = instance.worktree_path.clone();
+        worktree.filter(|_| instance.launch_dir.is_none())
+    }
+
+    /// Where project `pid` is on its host.
+    fn host_folder(&self, pid: Uuid) -> Option<HostFolder> {
+        let host = self.remote_host_for_project(pid)?;
+        let remote = self.workspace.project(pid)?.remote.as_ref()?;
+        Some(HostFolder {
+            user: host.user,
+            hostname: host.hostname,
+            port: host.port,
+            jump_host: host.jump_host,
+            options: host.extra_options,
+            path: remote.remote_root.clone(),
+        })
+    }
+
+    /// Open `pane` now that its host has answered.
+    fn open_waiting_pane(
+        &mut self,
+        pane: WaitingPane,
+        made: Result<Option<NewWorktree>, NoWorktree>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (pid, iid) = (pane.pid, pane.instance.id);
+        self.waiting_panes.remove(&iid);
+        self.notifications.retain(|event| event.id != iid);
+        cx.notify();
+        let title = pane.instance.title.clone();
+        let moved = self.host_folder(pid) != pane.folder;
+        let Some(project) = self.workspace.project(pid).filter(|_| !moved) else {
+            let why = match made {
+                Ok(Some(made)) => tf(
+                    "Its project was closed or moved before its worktree was made: {path}",
+                    &[("path", &made.path.to_string_lossy())],
+                ),
+                Ok(None) => t("Its project was closed or moved.").into(),
+                Err(why) => no_worktree_note(&why),
+            };
+            return self.say_not_started(&title, why, cx);
+        };
+        // The pane it was to join can be gone by now.
+        let target = pane
+            .target
+            .filter(|target| project.instances().contains(target))
+            .or_else(|| project.preferred_instance());
+        let Some(choice) = self.settle_new_worktree(pid, &title, made, cx) else {
+            return;
+        };
+        // Whoever went on to another project or pane, or to a field, keeps typing there.
+        let stayed = self.window_showing(pid).is_some()
+            && self.active_instance == pane.from
+            && self.maximized == pane.maximized
+            && window.focused(cx) == pane.keyboard;
+        let focus = pane.focus && stayed;
+        self.place_and_spawn_with_focus(
+            pid,
+            pane.instance,
+            pane.placement,
+            target,
+            Some(choice),
+            focus,
+            window,
+            cx,
+        );
+        self.take_started_task(iid, cx);
+    }
+
+    /// List the worktree that was asked for the new pane `title` of project `pid`. A
+    /// folder without a repository gets none, and the pane may start there. `None`: it
+    /// couldn't be made, which the feed says, and the pane may not start.
+    fn settle_new_worktree(
+        &mut self,
+        pid: Uuid,
+        title: &str,
+        made: Result<Option<NewWorktree>, NoWorktree>,
+        cx: &mut Context<Self>,
+    ) -> Option<WorktreeChoice> {
+        match made {
+            Ok(Some(made)) => Some(WorktreeChoice::Resume(self.list_new_worktree(pid, made))),
+            Ok(None) => Some(WorktreeChoice::None),
+            Err(why) => {
+                let said = match &why {
+                    NoWorktree::Failed(error) | NoWorktree::Unanswered { error, .. } => error,
+                    NoWorktree::NoCommit | NoWorktree::WindowsHost => "",
+                };
+                if !self.handle_ssh_error(said, None, SshRetry::None, cx) {
+                    self.say_not_started(title, no_worktree_note(&why), cx);
+                }
+                None
+            }
+        }
+    }
+
+    fn say_not_started(&mut self, title: &str, why: impl Into<String>, cx: &mut Context<Self>) {
+        let title = tf("{title} wasn't started", &[("title", title)]);
+        self.add_event(NotifKind::Error, title, why);
+        cx.notify();
+    }
+
+    /// Give a new worktree of project `pid` its name and color, and return its id.
+    fn list_new_worktree(&mut self, pid: Uuid, made: NewWorktree) -> Uuid {
+        let id = Uuid::new_v4();
+        let color = self.workspace.next_worktree_color(pid);
+        self.workspace.add_worktree(Worktree {
+            id,
+            project_id: pid,
+            name: muxel_core::worktree::random_name(),
+            path: made.path,
+            branch: made.branch,
+            color,
+            detached: false,
+            base: made.base,
+        });
+        id
+    }
+
     /// Set `instance`'s worktree fields per `choice` (and create/register a new
     /// worktree when needed).
     fn apply_worktree_choice(
@@ -19211,19 +19480,12 @@ impl MuxelApp {
         // Sets path/branch, or clears use_worktree.
         let made_from = self.setup_worktree(pid, instance);
         if instance.use_worktree {
-            let id = Uuid::new_v4();
-            let color = self.workspace.next_worktree_color(pid);
-            self.workspace.add_worktree(Worktree {
-                id,
-                project_id: pid,
-                name: muxel_core::worktree::random_name(),
+            let made = NewWorktree {
                 path: instance.worktree_path.clone().unwrap_or_default(),
                 branch: instance.worktree_branch.clone().unwrap_or_default(),
-                color,
-                detached: false,
                 base: made_from,
-            });
-            instance.worktree_id = Some(id);
+            };
+            instance.worktree_id = Some(self.list_new_worktree(pid, made));
         }
     }
 
@@ -34018,6 +34280,9 @@ impl MuxelApp {
         // Preset split-button: the body opens the current preset as a tab in
         // the focused pane; the caret picks the active preset / sets the default.
         let current = self.current_agent_preset();
+        let windows_host = pid
+            .and_then(|pid| self.remote_host_for_project(pid))
+            .is_some_and(|host| host.os.is_windows());
         let current_name = current.name.clone();
         let current_icon = preset_icon_obj(&current);
         let current_id = current.id;
@@ -34134,7 +34399,11 @@ impl MuxelApp {
                     .ghost()
                     .icon(Icon::empty().path("icons/git-branch.svg"))
                     .selected(self.use_worktree)
-                    .tooltip(t("Create a git worktree"))
+                    .tooltip(if windows_host {
+                        t("Create a git worktree (not yet on a Windows host)")
+                    } else {
+                        t("Create a git worktree")
+                    })
                     .on_click(cx.listener(|this, _ev, _window, cx| this.toggle_worktree(cx))),
             )
             .child(
