@@ -1119,7 +1119,7 @@ pub fn launch_session_args_with_command(
 /// that's what tmux gives a pane until its program sets a title, and no agent is called that.
 /// tmux expands a format once and puts the title in as plain text, so nothing that looks like
 /// a format or a command in it is expanded or run.
-const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{?#{||:#{==:#{pane_title},#{host}},#{==:#{pane_title},#{host_short}}},,#{pane_title}},}}}";
+const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{?#{||:#{==:#{pane_title},#{hostx}},#{==:#{pane_title},#{hostx_short}}},,#{pane_title}},}}}";
 
 /// Not empty in a session that muxel made for an agent: a pane there was started with the
 /// command that notes it ([`control_pane_program`]). The note itself comes a moment later.

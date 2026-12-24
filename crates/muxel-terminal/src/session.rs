@@ -4423,7 +4423,10 @@ impl TerminalSession {
             let grid = term.grid();
             let whole = (0..grid.screen_lines(), 0..grid.columns());
             let (rows, cols) = match self.agent_place() {
-                PanePlace::Here(area) => cut(area, whole),
+                PanePlace::Here(area) => {
+                    let _ = cut(area, whole.clone());
+                    whole
+                }
                 PanePlace::Away | PanePlace::Gone => (0..0, 0..0),
                 PanePlace::Unknown => whole,
             };
