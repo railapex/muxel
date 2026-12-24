@@ -3118,8 +3118,8 @@ trait QuietStartupTarget {
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
     fn output_unparsed(&self) -> bool;
-    /// How often something was typed, and whether text of it hasn't been sent.
-    fn typed(&self) -> (u64, bool);
+    /// How often text was typed or pasted that hasn't been sent.
+    fn unsent_text(&self) -> u64;
     /// The question `provider` has up, for a person to answer.
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
     /// Have the app say that the task was given up.
@@ -3148,8 +3148,8 @@ impl QuietStartupTarget for TerminalSession {
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
     }
-    fn typed(&self) -> (u64, bool) {
-        (self.prompt_input_rev(), self.input_snapshot().1)
+    fn unsent_text(&self) -> u64 {
+        TerminalSession::unsent_text(self)
     }
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
         startup_question(provider, &self.startup_screen())
@@ -3170,8 +3170,8 @@ struct QuietStartup {
 
 /// Whether startup automation may send its next key. Not while the agent has a
 /// question up: its answer is for a person, and the task is given up. The same for
-/// text that a person hasn't sent, which an Enter would send. `own` is
-/// [`QuietStartupTarget::typed`]'s count after automation's last key.
+/// text that a person hasn't sent, which an Enter would send. `own` is how much of
+/// the unsent text is automation's.
 ///
 /// After the first Shift+Tab (`switching_mode`) only the folder-trust question
 /// counts. That key can open Claude's question about auto mode, which the Enter
@@ -3180,7 +3180,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     target: &T,
     plan: &QuietStartup,
     switching_mode: bool,
-    own: Option<u64>,
+    own: u64,
     timer: &mut impl FnMut(u64) -> F,
     can_write: &impl Fn() -> bool,
 ) -> bool {
@@ -3199,8 +3199,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
         .then(|| target.question(plan.provider))
         .flatten()
         .filter(|question| !switching_mode || *question == StartupQuestion::FolderTrust);
-    let (typed, unsent) = target.typed();
-    let draft = (unsent && own != Some(typed)).then_some(StartupQuestion::Draft);
+    let draft = (target.unsent_text() > own).then_some(StartupQuestion::Draft);
     let question = question.or(draft);
     // A reopened runner only switches modes. It has no task to run again.
     if let Some(question) = question
@@ -3305,22 +3304,19 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         }
     }
     event("automation-settled", 0);
-    let mut own = None;
     for press in 0..plan.auto_mode_presses {
-        if !may_type(target, &plan, press > 0, own, &mut timer, &can_write).await {
+        if !may_type(target, &plan, press > 0, 0, &mut timer, &can_write).await {
             return;
         }
         target.write_input(SHIFT_TAB);
-        own = Some(target.typed().0);
         timer(STARTUP_KEY_GAP_MS).await;
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
-        if !may_type(target, &plan, true, own, &mut timer, &can_write).await {
+        if !may_type(target, &plan, true, 0, &mut timer, &can_write).await {
             return;
         }
         target.write_input(b"\r");
-        own = Some(target.typed().0);
         if plan.input.is_some() {
             timer(STARTUP_KEY_GAP_MS).await;
             if !can_write() {
@@ -3330,7 +3326,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     if let Some(input) = &plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !may_type(target, &plan, false, own, &mut timer, &can_write).await {
+        if !may_type(target, &plan, false, 0, &mut timer, &can_write).await {
             return;
         }
         if let Err(error) = target.paste(input) {
@@ -3338,7 +3334,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
             event("automation-paste-refused", 0);
             return;
         }
-        own = Some(target.typed().0);
+        let own = target.unsent_text();
         event("automation-pasted", input.len());
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
@@ -6185,12 +6181,18 @@ mod startup_readiness_tests {
         fn output_unparsed(&self) -> bool {
             false
         }
-        fn typed(&self) -> (u64, bool) {
-            let own = self.writes.borrow().len() as u64;
-            match self.person {
-                Some((at, sent)) if self.clock.get() >= at => (own + 1, !sent),
-                _ => (own, own > 0),
-            }
+        fn unsent_text(&self) -> u64 {
+            let pasted = |(_, keys): &(u64, Vec<u8>)| keys.len() > 1 && keys[0] != 0x1b;
+            let own = self
+                .writes
+                .borrow()
+                .iter()
+                .filter(|write| pasted(write))
+                .count();
+            let person = self
+                .person
+                .is_some_and(|(at, sent)| !sent && self.clock.get() >= at);
+            own as u64 + u64::from(person)
         }
         fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
             let (question, at) = self.asked?;
@@ -6464,8 +6466,8 @@ mod startup_readiness_tests {
             fn output_unparsed(&self) -> bool {
                 false
             }
-            fn typed(&self) -> (u64, bool) {
-                (0, false)
+            fn unsent_text(&self) -> u64 {
+                0
             }
             fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
                 None
