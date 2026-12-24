@@ -6,8 +6,8 @@
 use super::hotbar::MainView;
 use super::workflows_host::WorkflowResult;
 use super::{
-    ConfirmAction, GitDiffTab, GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin,
-    SecondaryWindow, WorkspaceWindow,
+    GitDiffTab, GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin, SecondaryWindow,
+    WorkspaceWindow,
 };
 use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
@@ -943,6 +943,20 @@ fn a_covered_worktrees_tab_isnt_read_until_its_shown() {
     });
 }
 
+/// Type `message` and choose **Commit all**.
+fn commit_all(cx: &mut TestAppContext, main: &Main, message: &str) {
+    main.update(cx, |app, window, cx| {
+        app.git_diff_commit_input.update(cx, |input, cx| {
+            input.set_value(message.to_string(), window, cx)
+        });
+        app.git_diff_panel_commit_all(window, cx);
+    });
+}
+
+fn last_commit(repo: &TestRepo) -> String {
+    repo.git(&["log", "-1", "--format=%s"]).trim().to_string()
+}
+
 /// Commit all takes in every changed file, so it waits for a list that began to
 /// be read after the panel was shown. Frames are drawn between the steps, and git
 /// runs only when a step lets it.
@@ -956,15 +970,8 @@ fn commit_all_waits_for_a_list_read_since_the_panel_was_shown() {
         let show = |cx: &mut TestAppContext, view: MainView| {
             main.update(cx, |app, window, cx| app.set_main_view(view, window, cx));
         };
-        let commit = |cx: &mut TestAppContext, message: &str| {
-            main.update(cx, |app, window, cx| {
-                app.git_diff_commit_input.update(cx, |input, cx| {
-                    input.set_value(message.to_string(), window, cx)
-                });
-                app.git_diff_panel_commit_all(window, cx);
-            });
-        };
-        let last_commit = || fx.a.git(&["log", "-1", "--format=%s"]).trim().to_string();
+        let commit = |cx: &mut TestAppContext, message: &str| commit_all(cx, main, message);
+        let last_commit = || last_commit(&fx.a);
         dock_changes(cx, main);
         show(cx, MainView::Dashboard);
         cx.run_until_parked();
@@ -1093,8 +1100,46 @@ fn merge_and_close_refreshes_the_worktrees_tab() {
     });
 }
 
-/// Delete removes a worktree by force, and Discard takes what is at its row's path
-/// by then. On a list from before the panel was shown, neither does anything.
+/// As **Discard changes** on `path`'s row does.
+fn ask_discard(cx: &mut TestAppContext, main: &Main, src: GitSource, path: &str) {
+    main.update(cx, |app, _, cx| app.ask_discard_file(src, path, cx));
+}
+
+/// As **Delete worktree** on `wid`'s row does.
+fn ask_delete(cx: &mut TestAppContext, main: &Main, wid: Uuid) {
+    main.update(cx, |app, window, cx| {
+        app.ask_delete_worktree(wid, window, cx)
+    });
+}
+
+fn answer(cx: &mut TestAppContext, main: &Main) {
+    main.update(cx, |app, window, cx| app.run_confirm(window, cx));
+    cx.run_until_parked();
+}
+
+/// The title of the newest entry in the feed.
+fn last_event(cx: &mut TestAppContext, main: &Main) -> Option<String> {
+    main.update(cx, |app, _, _| {
+        app.notifications.last().map(|event| event.title.clone())
+    })
+}
+
+fn show_tab(cx: &mut TestAppContext, main: &Main, tab: GitDiffTab) {
+    main.update(cx, |app, _, cx| app.set_git_diff_tab(tab, cx));
+    cx.run_until_parked();
+}
+
+/// The files and commits that the sidebar's question about a worktree counts, once it
+/// is asked, taking the question away.
+fn asked_about_work(cx: &mut TestAppContext, main: &Main) -> Option<(usize, usize)> {
+    main.update(cx, |app, _, _| {
+        let question = app.pending_worktree_dispose.pop_front()?;
+        Some((question.changed, question.unmerged))
+    })
+}
+
+/// Discard takes what is at its row's path by then, and Delete asks about a row. On a
+/// list from before the panel was shown, neither does anything.
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -1103,16 +1148,13 @@ fn merge_and_close_refreshes_the_worktrees_tab() {
 fn delete_and_discard_wait_for_a_list_read_since_the_panel_was_shown() {
     with_app(|cx, main, fx| {
         let wt = worktree_of_a(cx, main, fx, Some("main"));
-        let choose = |cx: &mut TestAppContext, action: &ConfirmAction| {
-            main.update(cx, |app, window, cx| {
-                app.request_confirm("", "", "", action.clone(), cx);
-                app.run_confirm(window, cx);
-            });
-            cx.run_until_parked();
+        let discard = |cx: &mut TestAppContext| {
+            ask_discard(cx, main, GitSource::Project(fx.pid), "notes.txt");
+            answer(cx, main);
         };
-        let tab = |cx: &mut TestAppContext, tab: GitDiffTab| {
-            main.update(cx, |app, _, cx| app.set_git_diff_tab(tab, cx));
-            cx.run_until_parked();
+        let delete = |cx: &mut TestAppContext| {
+            ask_delete(cx, main, wt.wid);
+            asked_about_work(cx, main)
         };
         // Written while the panel is covered. It's drawn again, and git hasn't run.
         let unseen = |cx: &mut TestAppContext, file: &Path| {
@@ -1125,33 +1167,159 @@ fn delete_and_discard_wait_for_a_list_read_since_the_panel_was_shown() {
                 app.set_main_view(MainView::Panes, window, cx)
             });
         };
-        let discard = ConfirmAction::DiscardFilePath {
-            src: GitSource::Project(fx.pid),
-            path: "notes.txt".into(),
-        };
-        let delete = ConfirmAction::DeleteWorktreeFromPanel { wid: wt.wid };
         let (notes, draft) = (fx.a.path().join("notes.txt"), wt.path.join("draft.txt"));
         let edited = || std::fs::read_to_string(&notes).unwrap() == "unseen\n";
 
         dock_changes(cx, main);
         unseen(cx, &notes);
-        choose(cx, &discard);
-        let kept = edited();
-        tab(cx, GitDiffTab::Worktrees);
+        discard(cx);
+        assert!(edited(), "it acted on a list from before it was shown");
+        show_tab(cx, main, GitDiffTab::Worktrees);
         unseen(cx, &draft);
-        choose(cx, &delete);
-        assert_eq!(
-            [kept, draft.exists()],
-            [true; 2],
-            "it took work nobody had seen"
-        );
+        assert_eq!(delete(cx), None);
 
         // By now the new lists are there.
-        choose(cx, &delete);
-        assert!(!wt.path.exists());
-        tab(cx, GitDiffTab::Files);
-        choose(cx, &discard);
+        cx.run_until_parked();
+        assert_eq!(delete(cx), Some((1, 1)));
+        show_tab(cx, main, GitDiffTab::Files);
+        discard(cx);
         assert!(!edited());
+    });
+}
+
+/// Git goes by force when it can't tell what is in a worktree, so the row says so and
+/// the question says why. Once git can tell, it's asked about like any other.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_worktree_git_couldnt_read_isnt_called_clean() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let draft = wt.path.join("draft.txt");
+        std::fs::write(&draft, "draft\n").unwrap();
+        let git_out = crate::test_support::git_out;
+        let index = wt
+            .path
+            .join(git_out(&wt.path, &["rev-parse", "--git-path", "index"]));
+        let good = std::fs::read(&index).unwrap();
+        let fail = || std::fs::write(&index, "not an index").unwrap();
+
+        fail();
+        dock_changes(cx, main);
+        show_tab(cx, main, GitDiffTab::Worktrees);
+        assert!(draws(cx, main.window, "worktree-unread"));
+        ask_delete(cx, main, wt.wid);
+        let question = main.update(cx, |app, _, _| app.confirm.clone().unwrap().message);
+        assert!(question.contains("git status:"), "{question}");
+        std::fs::write(&index, good).unwrap();
+        answer(cx, main);
+        assert!(draft.exists(), "a draft nobody was told about is gone");
+        assert_eq!(asked_about_work(cx, main), Some((1, 1)));
+        seconds_pass(cx, main, 2);
+        assert!(!draws(cx, main.window, "worktree-unread"));
+
+        // It may be broken for good, so it can still go.
+        fail();
+        ask_delete(cx, main, wt.wid);
+        answer(cx, main);
+        assert!(!wt.path.exists());
+        main.update(cx, |app, _, _| {
+            assert!(app.workspace.worktree(wt.wid).is_none())
+        });
+    });
+}
+
+/// A worktree's commits can't be listed once the branch it was made from is gone.
+/// What it hasn't committed still is.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_worktree_whose_base_is_gone_isnt_called_clean() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("gone"));
+        dock_changes(cx, main);
+        show_tab(cx, main, GitDiffTab::Worktrees);
+        assert!(draws(cx, main.window, "worktree-unread"), "it has a commit");
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        seconds_pass(cx, main, 2);
+        let listed = main.update(cx, |app, _, _| {
+            app.git_diff_worktree_files[&wt.wid].uncommitted.len()
+        });
+        assert_eq!(listed, 1);
+        assert!(draws(cx, main.window, "worktree-unread"));
+    });
+}
+
+/// The question stays up while the panel moves on, to another project or to a list
+/// where the row reads differently.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_discard_is_only_done_to_the_row_it_was_asked_on() {
+    with_app(|cx, main, fx| {
+        let b = project_on_b(cx, main, fx);
+        let notes = fx.a.path().join("notes.txt");
+        let text = || std::fs::read_to_string(&notes).unwrap();
+        dock_changes(cx, main);
+        add_line(&fx.a);
+        seconds_pass(cx, main, 2);
+        ask_discard(cx, main, GitSource::Project(fx.pid), "notes.txt");
+        main.update(cx, |app, window, cx| app.select_project(b, window, cx));
+        seconds_pass(cx, main, 2);
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()), "B's list");
+        std::fs::write(&notes, "first\nsecond\nthird\n").unwrap();
+        answer(cx, main);
+        assert!(text().contains("third"), "it took work nobody had seen");
+        assert_eq!(
+            last_event(cx, main).as_deref(),
+            Some("Nothing was discarded")
+        );
+
+        main.update(cx, |app, window, cx| app.select_project(fx.pid, window, cx));
+        seconds_pass(cx, main, 2);
+        ask_discard(cx, main, GitSource::Project(fx.pid), "notes.txt");
+        fx.a.git(&["add", "notes.txt"]);
+        seconds_pass(cx, main, 2);
+        answer(cx, main);
+        assert!(text().contains("third"), "it's staged by now");
+    });
+}
+
+/// A read that fails takes the list off the panel, and Commit all goes with it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_waits_for_a_list_after_a_failed_read() {
+    with_app(|cx, main, fx| {
+        dock_changes(cx, main);
+        let index = fx.a.path().join(".git").join("index");
+        let good = std::fs::read(&index).unwrap();
+        break_index(&fx.a);
+        seconds_pass(cx, main, 2);
+        assert_eq!(changes_shown(cx, main), None);
+        // Git works again, and hasn't been asked yet.
+        std::fs::write(&index, good).unwrap();
+        std::fs::write(fx.a.path().join("unseen.txt"), "new\n").unwrap();
+        commit_all(cx, main, "too early");
+        cx.run_until_parked();
+        assert_eq!(last_commit(&fx.a), "seed", "it committed without a list");
+
+        seconds_pass(cx, main, 2);
+        assert_eq!(
+            changes_shown(cx, main),
+            Some(vec!["unseen.txt".to_string()])
+        );
+        commit_all(cx, main, "seen");
+        cx.run_until_parked();
+        assert_eq!(last_commit(&fx.a), "seen");
     });
 }
 

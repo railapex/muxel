@@ -2,10 +2,12 @@
 //! when git says nothing in it, or on its branch, would be lost.
 use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_of_a};
 use super::merge_into_tests::set_up_submodule;
-use super::{WorktreeDispose, WorktreeDisposeAction};
+use super::{MuxelApp, WorktreeDispose, WorktreeDisposeAction};
 use crate::test_support::git_out;
 use gpui::TestAppContext;
-use muxel_core::Instance;
+use muxel_core::tmux::SessionTarget;
+use muxel_core::{Instance, RemoteHost, RemoteRef};
+use uuid::Uuid;
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
 fn there(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> [bool; 3] {
@@ -43,6 +45,27 @@ fn review(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| app.review_worktree(wt.wid, cx));
 }
 
+/// Choose **Delete** on the worktree's row in the Changes panel. Returns what its own
+/// question says, when it asks that one.
+fn delete(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) -> Option<String> {
+    main.update(cx, |app, window, cx| {
+        app.ask_delete_worktree(wt.wid, window, cx);
+        Some(app.confirm.as_ref()?.message.to_string())
+    })
+}
+
+/// Confirm the question that [`delete`] returned.
+fn confirm(cx: &mut TestAppContext, main: &Main) {
+    main.update(cx, |app, window, cx| app.run_confirm(window, cx));
+    cx.run_until_parked();
+}
+
+fn delete_and_confirm(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
+    if delete(cx, main, wt).is_some() {
+        confirm(cx, main);
+    }
+}
+
 fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
     main.update(cx, |app, _, cx| {
         let question: WorktreeDispose = app.pending_worktree_dispose.pop_front().unwrap();
@@ -56,9 +79,9 @@ fn commit_and_close(cx: &mut TestAppContext, main: &Main) {
 }
 
 type Step = fn(&mut TestAppContext, &Main, &WorktreeOfA);
-/// The two ways a worktree is looked at: its last pane closed, and **Review** in
-/// the sidebar.
-const LOOKS: [Step; 2] = [last_pane_closed, review];
+/// The ways a worktree is looked at: its last pane closed, **Review** in the sidebar,
+/// and **Delete** in the Changes panel.
+const LOOKS: [Step; 3] = [last_pane_closed, review, delete_and_confirm];
 
 #[test]
 fn a_landed_worktree_goes_by_itself() {
@@ -135,7 +158,7 @@ fn a_worktree_with_its_folder_and_branch_gone_is_forgotten() {
 /// Git failing isn't git finding nothing.
 #[test]
 fn a_worktree_git_cannot_read_is_kept() {
-    for look in LOOKS {
+    for look in [last_pane_closed, review] {
         with_app(|cx, main, fx| {
             let wt = worktree_of_a(cx, main, fx, Some("main"));
             let link = wt.path.join(".git");
@@ -158,13 +181,101 @@ fn a_worktree_git_cannot_read_is_kept() {
 
 #[test]
 fn new_files_that_the_config_hides_are_asked_about() {
+    for look in LOOKS {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            fx.a.git(&["config", "status.showUntrackedFiles", "no"]);
+            std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+            look(cx, main, &wt);
+            assert_eq!(asked(cx, main), Some((1, 0)));
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        });
+    }
+}
+
+/// A worktree whose branch the project already has all of.
+fn landed(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> WorktreeOfA {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+    wt
+}
+
+/// An agent somewhere else can still write there.
+#[test]
+fn a_file_written_while_delete_is_asking_is_asked_about() {
     with_app(|cx, main, fx| {
-        let wt = worktree_of_a(cx, main, fx, Some("main"));
-        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
-        fx.a.git(&["config", "status.showUntrackedFiles", "no"]);
+        let wt = landed(cx, main, fx);
+        assert!(delete(cx, main, &wt).is_some());
         std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
-        last_pane_closed(cx, main, &wt);
+        confirm(cx, main);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
         assert_eq!(asked(cx, main), Some((1, 0)));
+    });
+}
+
+/// Git won't remove a locked one, and then it has to stay in the list.
+#[test]
+fn a_locked_worktree_stays_listed_after_delete() {
+    with_app(|cx, main, fx| {
+        let wt = landed(cx, main, fx);
+        let path = wt.path.to_string_lossy().into_owned();
+        fx.a.git(&["worktree", "lock", &path]);
+        delete_and_confirm(cx, main, &wt);
+        let found = there(cx, main, fx, &wt);
+        // Before a check can fail: the fixture couldn't clean up a locked one.
+        fx.a.git(&["worktree", "unlock", &path]);
+        assert_eq!(found, [true; 3]);
+    });
+}
+
+/// Make project `pid` remote, on a host where nothing listens.
+fn on_a_host(app: &mut MuxelApp, pid: Uuid) {
+    let mut host = RemoteHost::new("fixture", "127.0.0.1");
+    host.port = Some(1);
+    app.workspace.project_mut(pid).unwrap().remote = Some(RemoteRef {
+        host_id: host.id,
+        remote_root: "/srv/fixture".into(),
+    });
+    app.remotes.push(host);
+}
+
+/// The terminal closed in it may still be running, on this computer or on the host.
+#[test]
+fn delete_waits_for_a_close_that_is_not_confirmed() {
+    for remote in [false, true] {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            if remote {
+                main.update(cx, |app, _, _| on_a_host(app, fx.pid));
+            }
+            assert!(delete(cx, main, &wt).is_some());
+            main.update(cx, |app, _, _| {
+                let closing = SessionTarget::new("closing", None);
+                let project = app.workspace.project_mut(fx.pid).unwrap();
+                project.remember_closed_session(closing, Uuid::new_v4());
+            });
+            confirm(cx, main);
+            let notice = last_notice(cx, main);
+            assert!(notice.starts_with("Worktree kept: "), "{notice}");
+            assert_eq!(delete(cx, main, &wt), None, "remote: {remote}");
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        });
+    }
+}
+
+/// muxel doesn't look on a host, so Delete always asks, and the worktree stays listed
+/// until the host has answered. A folder here at the same path isn't touched.
+#[test]
+fn a_worktree_on_a_host_stays_listed_when_the_host_does_not_answer() {
+    with_app(|cx, main, fx| {
+        let wt = landed(cx, main, fx);
+        main.update(cx, |app, _, _| on_a_host(app, fx.pid));
+        let question = delete(cx, main, &wt).unwrap();
+        assert!(question.contains("doesn't look there"), "{question}");
+        confirm(cx, main);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let notice = last_notice(cx, main);
+        assert!(notice.starts_with("Delete worktree failed: "), "{notice}");
     });
 }
 
