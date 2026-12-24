@@ -955,7 +955,7 @@ impl MuxelApp {
             {
                 self.workspace.active_project = Some(pid);
             }
-            self.focus_instance(iid, window, cx);
+            self.focus_instance_with_attendance(iid, true, window, cx);
         }
         for (iid, held) in restored {
             let view = match self.terminal_view(iid) {
@@ -969,7 +969,7 @@ impl MuxelApp {
                 UndoLaunch::Launch(reason) => {
                     self.spawn_terminal_for(iid, reason, window, cx);
                     if focus == Some(iid) {
-                        self.focus_instance(iid, window, cx);
+                        self.focus_instance_with_attendance(iid, true, window, cx);
                     }
                 }
                 UndoLaunch::Restart => self.restart_agent(iid, window, cx),
