@@ -8160,13 +8160,14 @@ impl KeyboardPane {
 struct KeyboardPlace {
     front: Option<WindowId>,
     focus: HashMap<WindowId, Option<FocusHandle>>,
+    in_a_box: bool,
 }
 
 impl KeyboardPlace {
-    /// Whether the person went somewhere else since it was `self`. In another app
-    /// they still come back to it.
-    fn left_for(&self, now: &Self) -> bool {
-        self.focus != now.focus || (now.front.is_some() && self.front != now.front)
+    /// Whether the person types somewhere: in a text box when it was `self`, or
+    /// wherever they went since. In another app they still come back to it.
+    fn is_taken(&self, now: &Self) -> bool {
+        self.in_a_box || self.focus != now.focus || (now.front.is_some() && self.front != now.front)
     }
 }
 
@@ -25623,13 +25624,15 @@ impl MuxelApp {
         Some(if title.is_empty() { t("Agent") } else { title })
     }
 
-    /// Where the keyboard is: the main or project window in front, and what has it
-    /// in each window.
+    /// Where the keyboard is: the main or project window in front, what has it in
+    /// each window, and whether that is a text box in `window`.
     fn keyboard_place(&self, window: &Window, cx: &mut App) -> KeyboardPlace {
         let focus = window_focus(window, cx).into_iter();
+        let mut within = window.context_stack().into_iter();
         KeyboardPlace {
             front: self.window_in_front().map(|front| front.window_id()),
             focus: focus.map(|(w, focus)| (w.window_id(), focus)).collect(),
+            in_a_box: within.any(|context| context.contains("Input")),
         }
     }
 
@@ -26184,11 +26187,11 @@ impl MuxelApp {
                 this.toggle_broadcast(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleSpeechToText, window, cx| {
-                this.activate_main_window(window, cx);
+                this.show_dictation(window, cx);
                 this.toggle_speech(window, cx)
             }))
             .on_action(cx.listener(|this, _: &HoldSpeechToText, window, cx| {
-                this.activate_main_window(window, cx);
+                this.show_dictation(window, cx);
                 this.start_hold(cx)
             }))
             .on_action(cx.listener(|this, _: &ReadAloud, _window, cx| this.toggle_read_aloud(cx)))
@@ -28088,6 +28091,14 @@ impl MuxelApp {
             .is_some_and(|iid| self.terminals.contains_key(&iid) && self.unpicked_in(iid).is_none())
     }
 
+    /// The main window shows the recording, so a shortcut that starts one brings it
+    /// to the front. When you stop, you stay where you are.
+    fn show_dictation(&self, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.stt_state, SttState::Recording | SttState::Busy(_)) {
+            self.activate_main_window(window, cx);
+        }
+    }
+
     /// Mic button / `ToggleSpeechToText`: start recording, or stop + transcribe
     /// if already recording. Ignored while a transcription is in flight.
     fn toggle_speech(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -28281,8 +28292,8 @@ impl MuxelApp {
                         {
                             this.wake_all_panes(wake_targets, workspace, window, cx);
                         } else if let Some(target) = target.filter(|t| this.reads_words(t, cx)) {
-                            // You went on somewhere else, and so does what you type.
-                            if keyboard.left_for(&this.keyboard_place(window, cx)) {
+                            // You type somewhere else, and go on there.
+                            if keyboard.is_taken(&this.keyboard_place(window, cx)) {
                                 this.paste_transcript(&target, &text, autosubmit, cx);
                             } else {
                                 this.insert_transcript(Some(target), &text, autosubmit, window, cx);

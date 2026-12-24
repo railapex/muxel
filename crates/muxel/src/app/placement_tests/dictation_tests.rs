@@ -4,11 +4,24 @@
 
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{OpenFocus, ResourceOrigin};
-use super::{MuxelApp, OnTerminal, SttState, focused, pop_out, side_by_side, text_file, to_front};
+use super::{
+    MuxelApp, OnTerminal, SttState, focused, pop_out, side_by_side, text_file, to_front,
+    two_terminals,
+};
 use gpui::{AnyWindowHandle, ClipboardItem, Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::time::{Duration, Instant};
 
 const SAID: &str = "pick up some milk";
+
+/// Start recording [`SAID`], without the microphone.
+fn record(cx: &mut TestAppContext, app: &Entity<MuxelApp>) {
+    app.update(cx, |app, _| {
+        let kind = super::super::pending_input::PendingKind::Dictation;
+        let pending = app.pending_inputs.begin(kind, None).unwrap();
+        app.stt_recording = Some((crate::stt::Recording::saying(SAID), pending));
+        app.stt_state = SttState::Recording;
+    });
+}
 
 /// Dictate [`SAID`] in `window`. `speaking` happens before you stop, and
 /// `transcribing` before the words are there.
@@ -19,12 +32,7 @@ fn dictate(
     speaking: impl FnOnce(&mut TestAppContext),
     transcribing: impl FnOnce(&mut TestAppContext),
 ) {
-    app.update(cx, |app, _| {
-        let kind = super::super::pending_input::PendingKind::Dictation;
-        let pending = app.pending_inputs.begin(kind, None).unwrap();
-        app.stt_recording = Some((crate::stt::Recording::saying(SAID), pending));
-        app.stt_state = SttState::Recording;
-    });
+    record(cx, app);
     speaking(cx);
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
@@ -210,12 +218,12 @@ fn what_you_say_while_no_agent_is_active_waits_in_the_feed() {
     });
 }
 
-/// You went on somewhere else while the words were on their way, and type there:
-/// in a search, or in the agent beside it.
+/// You type somewhere else by the time the words come: in a search, which you may
+/// have opened before you stopped, or in the agent beside it.
 #[test]
-fn what_you_say_leaves_the_keyboard_where_you_went_meanwhile() {
+fn what_you_say_leaves_the_keyboard_where_you_type() {
     let mut took = Vec::new();
-    for place in ["a search", "another agent"] {
+    for place in ["a search you stopped in", "a search", "another agent"] {
         with_visual_app(|app, cx| {
             let main = cx.update(|window, _| window.window_handle());
             let cx: &mut TestAppContext = cx;
@@ -223,16 +231,20 @@ fn what_you_say_leaves_the_keyboard_where_you_went_meanwhile() {
             let received = || [&other, &yours].map(|on| on.session.input_rev());
             let before = received();
             let go = |cx: &mut TestAppContext| {
-                if place == "a search" {
-                    cx.simulate_keystrokes(main, "ctrl-shift-f");
-                } else {
+                if place == "another agent" {
                     cx.update_window(main, |_, window, cx| {
                         app.update(cx, |app, cx| app.focus_instance(other.iid, window, cx))
                     })
                     .unwrap();
+                } else {
+                    cx.simulate_keystrokes(main, "ctrl-shift-f");
                 }
             };
-            dictate(cx, &app, main, |_| {}, go);
+            if place == "a search you stopped in" {
+                dictate(cx, &app, main, go, |_| {});
+            } else {
+                dictate(cx, &app, main, |_| {}, go);
+            }
             let words = received();
             assert_eq!(words[0], before[0], "another agent got the words");
             assert_ne!(words[1], before[1], "the words went nowhere");
@@ -243,4 +255,22 @@ fn what_you_say_leaves_the_keyboard_where_you_went_meanwhile() {
         });
     }
     assert!(took.is_empty(), "the agent got what was typed in {took:?}");
+}
+
+/// Its project has a window of its own, and you stop there with the shortcut. Only
+/// starting a dictation brings the main window to the front.
+#[test]
+fn stopping_in_the_agents_own_window_leaves_you_there() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, yours] = two_terminals(cx, &app, main);
+        let before = yours.session.input_rev();
+        record(cx, &app);
+        cx.simulate_keystrokes(yours.window, "ctrl-shift-m");
+        assert_ne!(yours.session.input_rev(), before, "the words went nowhere");
+        let front = app.read_with(cx, |app, _| app.window_in_front());
+        assert!(front == Some(yours.window), "another window came forward");
+        assert_eq!(focused(cx, yours.window), Some(yours.keyboard));
+    });
 }
