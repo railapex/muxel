@@ -73,6 +73,7 @@ struct MuxelApp {
     launches: usize,
     control_turns: std::collections::HashMap<Uuid, ControlTurn>,
     reject_placement: bool,
+    git_busy: Option<String>,
 }
 
 impl MuxelApp {
@@ -113,7 +114,12 @@ impl MuxelApp {
             launches: 0,
             control_turns: Default::default(),
             reject_placement: false,
+            git_busy: None,
         }
+    }
+
+    fn git_busy_at(&self, _: &Path) -> Option<String> {
+        self.git_busy.clone()
     }
 
     fn select_project(&mut self, pid: Uuid, _: &mut Window, _: &mut Context<Self>) {
@@ -276,6 +282,14 @@ fn control_new_parameters_validate_before_mutation_and_preserve_allow_policy() {
         json!(["--model", "sonnet", "--effort", "high"])
     );
     assert_eq!(app.launches, 1);
+}
+
+#[test]
+fn control_new_refuses_a_folder_git_is_at_work_on() {
+    let mut app = MuxelApp::fixture();
+    app.settings.control_allow_shells = true;
+    app.git_busy = Some("Removing ivy. Try again once that's done.".into());
+    app.refuses_without_mutation(ctl::NewOptions::default(), "Removing ivy");
 }
 
 const COMMAND_SETTING: &str = "Also allow typing into shell panes";
