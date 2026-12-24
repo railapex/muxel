@@ -23280,6 +23280,7 @@ impl MuxelApp {
             WorktreeDisposeAction::Commit(message) => Self::commit_disposed_worktree(&d, message),
             WorktreeDisposeAction::Merge(message) => {
                 let root = integrations::RepoLoc::Local(d.root.clone());
+                let _turn = integrations::merge_turn(&root);
                 // On no branch, nothing would hold the merge once this one goes.
                 integrations::checked_out_branch(&root)
                     .ok_or_else(|| {

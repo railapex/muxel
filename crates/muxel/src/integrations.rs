@@ -17,12 +17,12 @@ use muxel_core::{
     ACCOMPLISHMENTS_FILE, MEMORY_DIR, MEMORY_FILE, REMINDERS_FILE, RemoteHost, RemoteOs, SshAuth,
     accomplishments_header, memory_header, reminders_header, remote_ops, ssh,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 /// `std::process::Command` for `program`, with the console window suppressed on
@@ -2350,8 +2350,31 @@ fn verified_ref(loc: &RepoLoc, args: &[&str]) -> Result<Option<String>> {
     }
 }
 
+/// The turn to merge at `loc`, until it is dropped. Waits while another merge there
+/// has it. Git refuses a second one while a hook of the first is still running, and
+/// aborting what git refused can end the first as well.
+pub fn merge_turn(loc: &RepoLoc) -> MutexGuard<'static, ()> {
+    static TURNS: Mutex<BTreeMap<String, &'static Mutex<()>>> = Mutex::new(BTreeMap::new());
+    let place = match loc {
+        // A project can be a folder further down in the same repository.
+        RepoLoc::Local(path) => {
+            let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            git_name(loc, &common).unwrap_or_else(|| path.to_string_lossy().into_owned())
+        }
+        RepoLoc::Remote(c) => format!("{} {}", c.host.id, c.remote_path),
+    };
+    // One for each place muxel ever merges at, so they can stay.
+    let turn: &'static Mutex<()> = TURNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(place)
+        .or_insert_with(|| Box::leak(Box::default()));
+    turn.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Merge local branch `branch` into whatever is checked out at `loc` (the base).
-/// Aborts a failed merge, so the repo isn't left mid-merge.
+/// Aborts a failed merge, so the repo isn't left mid-merge. That needs the
+/// [`merge_turn`].
 pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
     refuse_mid_merge(loc)?;
     // Git's own spelling: `heads/<branch>` where a tag shares the name, since
@@ -2400,6 +2423,7 @@ pub fn merge_into(
     target: &str,
     worktree: Option<&Path>,
 ) -> Result<MergedInto> {
+    let _turn = merge_turn(loc);
     checkout_branch(loc, target)?;
     let tip = || git_line_loc(loc, &["rev-parse", &branch_ref(target)]);
     let before = tip();
@@ -7040,6 +7064,56 @@ mod tests {
             checkout_branch(&loc, listed).unwrap();
             let refs = repo.git(&["for-each-ref", "--format=%(HEAD)%(refname)|", "refs/heads"]);
             assert!(refs.contains(&format!("*{head}|")), "{listed:?}: {refs}");
+        }
+    }
+
+    /// The second starts while a hook of the first is still running, from a project that
+    /// is a folder further down.
+    #[test]
+    fn two_merges_at_once_in_one_repository_both_land() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("base.txt", "base\n")], "base");
+        for (branch, file) in [("one", "one.txt"), ("two", "two.txt")] {
+            repo.git(&["switch", "-q", "-c", branch, "main"]);
+            repo.commit(&[(file, "work\n")], branch);
+        }
+        repo.git(&["switch", "-q", "main"]);
+        // So that neither merge is a fast-forward, which runs no hook.
+        repo.commit(&[("docs/main.txt", "main\n")], "main");
+        let git_dir = repo.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        repo.git(&["config", "core.hooksPath", ".git/hooks"]);
+        let hook = git_dir.join("hooks").join("commit-msg");
+        // It gives up after a while, so that a failure can't hang the test.
+        let wait =
+            "n=0; while [ ! -e .git/go-on ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done";
+        std::fs::write(&hook, format!("#!/bin/sh\n: > .git/in-hook\n{wait}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let merge = |branch: &'static str, folder: &str| {
+            let loc = RepoLoc::Local(repo.path().join(folder));
+            std::thread::spawn(move || merge_into(&loc, branch, "main", None).map(|m| m.moved))
+        };
+        let started = Instant::now();
+        let first = merge("one", "");
+        while !git_dir.join("in-hook").exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "no hook ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = merge("two", "docs");
+        // One that doesn't wait for its turn has long failed by then.
+        let asked = Instant::now();
+        while !second.is_finished() && asked.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(git_dir.join("go-on"), "").unwrap();
+        assert!(first.join().unwrap().unwrap());
+        assert!(second.join().unwrap().unwrap());
+        for file in ["one.txt", "two.txt"] {
+            assert!(repo.path().join(file).exists(), "{file} isn't on main");
         }
     }
 

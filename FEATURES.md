@@ -2226,7 +2226,8 @@ feature is added or changed, update the matching entry here in the same change**
     only), then what it hasn't committed. For one of a remote project, no
     files are listed. Per worktree: **Merge into…** any branch
     (checks it out + merges, then offers to remove a local worktree when all of its
-    work is in that branch and it has no submodules set up), and **Delete** the
+    work is in that branch and it has no submodules set up; a second merge in the
+    same repository waits for the first), and **Delete** the
     worktree + its branch (enabled only when no instance is loaded in it). A row says
     so when git couldn't read its worktree. **Delete** looks for work that isn't in
     the project yet. When there is some, it asks whether to commit, merge, keep or
