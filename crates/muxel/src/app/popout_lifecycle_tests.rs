@@ -709,7 +709,7 @@ fn actual_popout_lifecycle_restart_kills_old_pty_and_installs_one_docked_replace
 
 /// A pane in `project`'s layout that prints `ready` once its shell is up and
 /// then waits on `more`, its terminal made and focused in `window`.
-fn focused_pane(
+pub(super) fn focused_pane(
     app: &Entity<MuxelApp>,
     project: Uuid,
     window: &mut gpui::Window,
