@@ -18094,7 +18094,7 @@ impl MuxelApp {
         {
             return;
         }
-        let typed = session.prompt_input_rev();
+        let (typed, _) = session.typed();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
@@ -18110,9 +18110,10 @@ impl MuxelApp {
 
     /// Press Enter on the auto-continue message typed into `session` — unless
     /// the pane was replaced, exited or is closing, muxel is quitting, or
-    /// anything else was typed into it since (its input revision moved past
+    /// anything else was typed into it since (its count of keys moved past
     /// `typed`). Withholding leaves the text in the agent's input box rather
-    /// than submitting something the user is in the middle of.
+    /// than submitting something the user is in the middle of. A click withholds
+    /// nothing: auto-continue would wait on its own text then.
     fn press_continue_enter(
         &self,
         iid: Uuid,
@@ -18120,7 +18121,7 @@ impl MuxelApp {
         typed: u64,
         cx: &App,
     ) {
-        if self.is_closing(iid) || session.prompt_input_rev() != typed {
+        if self.is_closing(iid) || session.typed().0 != typed {
             return;
         }
         let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
@@ -18255,8 +18256,8 @@ impl MuxelApp {
 
     /// Auto-continue pass, run each `tick`. For every armed pane, feed its current
     /// activity and screen to the pure state machine and act on its verdict:
-    /// resume a stalled-but-unfinished agent, or stand down when it's clearly
-    /// getting nowhere.
+    /// resume a stalled-but-unfinished agent, wait for text of the user's in its
+    /// prompt, or stand down when it's clearly getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
@@ -18273,6 +18274,7 @@ impl MuxelApp {
                 let activity = match v.status() {
                     AgentStatus::Working => PaneActivity::Working,
                     AgentStatus::Blocked => PaneActivity::Blocked,
+                    _ if v.prompt_has_draft() => PaneActivity::Drafted,
                     AgentStatus::Idle | AgentStatus::Done => PaneActivity::Paused,
                 };
                 Some((*iid, activity, v.visible_text()))
@@ -18288,6 +18290,16 @@ impl MuxelApp {
             match action {
                 AutoAction::None => {}
                 AutoAction::Continue => self.send_continue(iid, cx),
+                AutoAction::Waiting => {
+                    let title = self.instance_title(iid, cx).to_string();
+                    self.add_event(
+                        NotifKind::Blocked,
+                        tf("Auto-continue is waiting for {title}", &[("title", &title)]),
+                        t("There's text in its prompt that wasn't sent. Send it or delete it, and auto-continue goes on. If the prompt is empty, press Enter there.")
+                            .to_string(),
+                    );
+                    cx.notify();
+                }
                 // Both stops already disabled the state machine; drop the entry so
                 // the toolbar button reflects "off".
                 AutoAction::StopStalled => {
