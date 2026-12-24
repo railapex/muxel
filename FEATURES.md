@@ -153,7 +153,8 @@ feature is added or changed, update the matching entry here in the same change**
   at the same URL (a native webview belongs to the window that built it). There it
   works as a docked one does: its URL follows its navigation, its new-window links
   open as tabs in its project's window, and a click into the page takes the focus
-  from its address bar.
+  from its address bar. What you type in a terminal there shows as promptly as in a
+  docked one, and its agent is told when you're in it and when you leave.
 - **Independent refresh** — popouts follow their own pane's title, status and
   content, theme changes, and their own close state. Unrelated app updates,
   including sidebar and other panes' activity, do not request a popout render.

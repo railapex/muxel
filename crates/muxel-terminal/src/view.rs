@@ -2515,7 +2515,7 @@ pub struct TerminalView {
     session: Arc<TerminalSession>,
     startup_turn: Option<muxel_core::control::StartupTurn>,
     focus_handle: FocusHandle,
-    ime_window: Option<ImeWindowBinding>,
+    window: Option<WindowBinding>,
     palette: TerminalPalette,
     font_family: SharedString,
     font_size: f32,
@@ -2548,7 +2548,7 @@ pub struct TerminalView {
     /// State is fixed-size per pane and no terminal content is retained.
     profile_notify_generation: std::cell::Cell<u64>,
     profile_last_notify_cause: std::cell::Cell<Option<TerminalNotifyCause>>,
-    profile_focus: bool,
+    focus_observer: Option<TerminalFocusObserver>,
     /// A throttled batch must still paint if output stops before the next batch.
     /// The generation invalidates an older, later timer when interactive output
     /// brings the deadline forward.
@@ -2566,11 +2566,11 @@ pub struct TerminalView {
     _runtime_events: Task<()>,
 }
 
-struct ImeWindowBinding {
+/// The window that draws a terminal, and what the terminal listens to there.
+struct WindowBinding {
     id: WindowId,
     lifetime: Rc<()>,
-    _blur: Subscription,
-    _activation: Subscription,
+    _listeners: [Subscription; 4],
 }
 
 /// Optional app-owned diagnostic invoked at the existing GPUI terminal focus
@@ -3719,7 +3719,7 @@ impl TerminalView {
                 self.paint_timer_generation
                     .set(self.paint_timer_generation.get().wrapping_add(1));
                 self.last_paint_notify.set(now);
-                if self.profile_focus {
+                if self.focus_observer.is_some() {
                     self.profile_notify_generation
                         .set(self.profile_notify_generation.get().wrapping_add(1));
                     self.profile_last_notify_cause
@@ -3751,7 +3751,7 @@ impl TerminalView {
                 view.pending_paint_deadline.set(None);
                 view.paint_hold_until.set(None);
                 view.last_paint_notify.set(Instant::now());
-                if view.profile_focus {
+                if view.focus_observer.is_some() {
                     view.profile_notify_generation
                         .set(view.profile_notify_generation.get().wrapping_add(1));
                     view.profile_last_notify_cause
@@ -3788,7 +3788,7 @@ impl TerminalView {
         instance_id: Uuid,
         startup_started: Instant,
         focus_observer: Option<TerminalFocusObserver>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let TerminalLaunch {
@@ -3823,36 +3823,6 @@ impl TerminalView {
             .and_then(|cwd| muxel_core::muse::cwd_label(std::path::Path::new(cwd)))
             .map(str::to_string);
         let focus_handle = cx.focus_handle();
-
-        // Forward focus in/out to the PTY (DECSET 1004) so agents like Claude
-        // know when their pane is the one the user is looking at — and only
-        // notify when it isn't.
-        //
-        // These MUST be the `Context` (entity-scoped) subscriptions, never
-        // `window.on_focus_in(…).detach()`. A window-scoped focus listener lives
-        // as long as the *window*, and a closure capturing `session.clone()`
-        // therefore pins the `TerminalSession` — and its PTY master fd, its
-        // writer-thread fd dup, and that parked thread — for the rest of the
-        // process. Remote panes respawn on every dropped SSH connection, so that
-        // leaked ~2 fds per reconnect until the whole app hit EMFILE ("Too many
-        // open files") and could no longer spawn anything. The entity-scoped
-        // form holds only a `WeakEntity` and prunes itself once the view is gone.
-        cx.on_focus_in(&focus_handle, window, move |view, window, cx| {
-            profile::focus_changed(instance_id, true);
-            if let Some(observer) = focus_observer {
-                observer(instance_id, true, window, cx);
-            }
-            view.session.report_focus(true);
-        })
-        .detach();
-        cx.on_focus_out(&focus_handle, window, move |view, _ev, window, cx| {
-            profile::focus_changed(instance_id, false);
-            if let Some(observer) = focus_observer {
-                observer(instance_id, false, window, cx);
-            }
-            view.session.report_focus(false);
-        })
-        .detach();
 
         // Startup automation (runners + type-in injection): once the agent is
         // ready, optionally send Shift+Tab a few times to reach auto-accept mode,
@@ -4251,7 +4221,9 @@ impl TerminalView {
                     };
                     if let Some(d) = wait {
                         transport.session.hold_output();
-                        cx.background_executor().timer(d).await;
+                        // What you type next would wait along with it.
+                        let focused = transport.session.focus_gained().recv();
+                        let _ = focused.with_timeout(d, cx.background_executor()).await;
                         coalesce_pending(&transport.rx, instance_id, &mut output, &mut exit);
                     }
                 }
@@ -4368,7 +4340,7 @@ impl TerminalView {
             session,
             startup_turn,
             focus_handle,
-            ime_window: None,
+            window: None,
             palette: TerminalPalette::default(),
             font_family: SharedString::default(),
             font_size: 14.0,
@@ -4390,7 +4362,7 @@ impl TerminalView {
             last_paint_notify: std::cell::Cell::new(std::time::Instant::now()),
             profile_notify_generation: std::cell::Cell::new(0),
             profile_last_notify_cause: std::cell::Cell::new(None),
-            profile_focus: focus_observer.is_some(),
+            focus_observer,
             pending_paint_deadline: std::cell::Cell::new(None),
             paint_timer_generation: std::cell::Cell::new(0),
             paint_hold_until: std::cell::Cell::new(None),
@@ -5106,43 +5078,87 @@ impl TerminalView {
     }
 
     pub(crate) fn ime_window_lifetime(&self) -> Weak<()> {
-        self.ime_window
+        self.window
             .as_ref()
             .map_or_else(Weak::new, |binding| Rc::downgrade(&binding.lifetime))
     }
 
-    fn bind_ime_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Listen to the window that draws this view. Pop-out, dock and a project's own
+    /// window move it to another one, and a window only reports its own focus.
+    ///
+    /// These MUST be the `Context` (entity-scoped) subscriptions, never
+    /// `window.on_focus_in(…).detach()`. A window-scoped focus listener lives
+    /// as long as the *window*, and a closure capturing `session.clone()`
+    /// therefore pins the `TerminalSession` — and its PTY master fd, its
+    /// writer-thread fd dup, and that parked thread — for the rest of the
+    /// process. Remote panes respawn on every dropped SSH connection, so that
+    /// leaked ~2 fds per reconnect until the whole app hit EMFILE ("Too many
+    /// open files") and could no longer spawn anything. The entity-scoped
+    /// form holds only a `WeakEntity` and prunes itself once the view is gone.
+    fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = window.window_handle().window_id();
-        if self
-            .ime_window
-            .as_ref()
-            .is_some_and(|binding| binding.id == id)
-        {
+        if self.window.as_ref().is_some_and(|binding| binding.id == id) {
             return;
         }
-        // Pop-out and dock move this view. The previous window can keep its
-        // focus ID and its painted input handler until its next frame.
+        // The previous window can keep its focus ID and its painted input
+        // handler until its next frame.
         self.session.clear_ime_preedit();
-        let blur = cx.on_focus_out(&self.focus_handle, window, |view, _, _, cx| {
-            view.clear_ime_preedit(cx);
+        let focus_in = cx.on_focus_in(&self.focus_handle, window, |view, window, cx| {
+            view.keyboard_changed(true, window, cx);
         });
+        let focus_out = cx.on_focus_out(&self.focus_handle, window, |view, _, window, cx| {
+            view.clear_ime_preedit(cx);
+            view.keyboard_changed(false, window, cx);
+        });
+        // A minimized window draws no frame, and only a frame reports focus.
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 view.clear_ime_preedit(cx);
+                view.keyboard_changed(false, window, cx);
             }
         });
-        self.ime_window = Some(ImeWindowBinding {
+        // Neither does one that closes.
+        let view = cx.weak_entity();
+        let closed = cx.on_window_closed(move |cx, closed| {
+            let _ = view.update(cx, |view, _| {
+                if closed == id && view.session.is_focused() {
+                    view.session.report_focus(false);
+                }
+            });
+        });
+        self.window = Some(WindowBinding {
             id,
             lifetime: Rc::new(()),
-            _blur: blur,
-            _activation: activation,
+            _listeners: [focus_in, focus_out, activation, closed],
         });
+        // This frame isn't reported to them yet.
+        let focused = window.is_window_active() && self.focus_handle.is_focused(window);
+        self.keyboard_changed(focused, window, cx);
+    }
+
+    /// Tell the PTY (DECSET 1004) whether its pane has the keyboard, so agents like
+    /// Claude know when it's the one the user is looking at — and only notify when it
+    /// isn't. Its output is held back while it doesn't.
+    fn keyboard_changed(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_focused() == focused {
+            return;
+        }
+        profile::focus_changed(self.instance_id, focused);
+        if let Some(observer) = self.focus_observer {
+            observer(self.instance_id, focused, window, cx);
+        }
+        self.session.report_focus(focused);
     }
 }
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.bind_ime_window(window, cx);
+        self.bind_window(window, cx);
+        // gpui compares frames, and a window can be away and back without one, as
+        // when it was minimized.
+        if window.is_window_active() && self.focus_handle.is_focused(window) {
+            self.keyboard_changed(true, window, cx);
+        }
         div()
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
