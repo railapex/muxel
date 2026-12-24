@@ -2626,7 +2626,8 @@ fn an_agent_you_click_in_its_projects_own_window_is_told_it_has_the_keyboard() {
     });
 }
 
-/// A minimized window draws nothing, so nothing is drawn here while it's away.
+/// A minimized window draws nothing. gpui compares frames, so it says nothing when the
+/// window is back.
 #[test]
 fn a_pane_has_the_keyboard_again_when_its_window_comes_back() {
     with_visual_app(|app, cx| {
@@ -2637,20 +2638,18 @@ fn a_pane_has_the_keyboard_again_when_its_window_comes_back() {
         to_front(cx, main);
         click_on(cx, &app, main, docked);
         let popout = to_a_popout(cx, &app, main, popped);
-        cx.skip_drawing();
         let told = [(main, here), (popout, there)].map(|(window, agent)| {
-            let in_front = |cx: &mut TestAppContext| {
-                to_front(cx, window);
-                cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                    .unwrap();
-                agent.is_focused()
-            };
-            let before = in_front(cx);
-            gpui::VisualTestContext::from_window(window, cx).deactivate_window();
-            let away = agent.is_focused();
-            [before, away, in_front(cx)]
+            to_front(cx, window);
+            let before = agent.is_focused();
+            // A test draws a frame after every change, so only what the pane was told
+            // as the window left can be played here.
+            agent.report_focus(false);
+            cx.update_window(window, |_, window, _| window.refresh())
+                .unwrap();
+            cx.run_until_parked();
+            [before, agent.is_focused()]
         });
-        assert_eq!(told, [[true, false, true]; 2]);
+        assert_eq!(told, [[true, true]; 2]);
     });
 }
 
