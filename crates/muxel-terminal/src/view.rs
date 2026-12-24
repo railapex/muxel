@@ -4857,6 +4857,15 @@ impl TerminalView {
             .unwrap_or_else(|| self.session.typed().1)
     }
 
+    /// Whether Claude or Codex draws its prompt with the cursor in it, also when a shell or
+    /// a host started it. A choice takes its place, or at least the cursor.
+    pub fn draws_prompt(&self) -> bool {
+        let screen = self.session.startup_screen();
+        [TitleProvider::Claude, TitleProvider::Codex]
+            .into_iter()
+            .any(|provider| drawn_prompt_text(provider, &screen).is_some())
+    }
+
     /// The current visible grid as text (rows joined by newlines). Used by the
     /// app's auto-continue to scan an agent's todo list.
     pub fn visible_text(&self) -> String {
