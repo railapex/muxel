@@ -6,7 +6,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
 use std::hash::{Hash as _, Hasher as _};
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -1080,6 +1080,97 @@ pub(crate) fn hook_instance_from_args(
 pub(crate) fn run_claude_session_hook(instance_id: Uuid) -> Result<()> {
     let data_dir = muxel_store::data_dir().context("could not determine muxel data directory")?;
     write_claude_binding_from_reader(&data_dir, instance_id, std::io::stdin().lock())
+}
+
+/// The short id `claude attach` takes for the background session that has the
+/// conversation `session`, while Claude lists it. It names the session's folder,
+/// and the conversation's id begins with it. The folder goes when someone
+/// deletes the session. One that has merely stopped keeps it, and attaching
+/// starts that one again.
+pub(crate) fn claude_background_session(home: &Path, session: &str) -> Option<String> {
+    let id = session.get(..8)?;
+    home.join(".claude/jobs")
+        .join(id)
+        .is_dir()
+        .then(|| id.to_owned())
+}
+
+/// Where Claude went on with a conversation it moved to the background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeContinued {
+    pub session_id: String,
+    pub path: PathBuf,
+    pub at: SystemTime,
+}
+
+/// Where the conversation in `transcript` goes on, if Claude moved it to the
+/// background. It gets a new id there, and a `continued-in` line in the old
+/// transcript names it. Claude doesn't document that line. Without it, or if it
+/// changes, a pane stays where it was.
+///
+/// Only as the transcript's last word. Someone can go back to the old
+/// conversation later, and a message after the line says they did.
+pub(crate) fn claude_continued_in(transcript: &Path) -> std::io::Result<Option<ClaudeContinued>> {
+    let mut file = std::fs::File::open(transcript)?;
+    let len = file.metadata()?.len();
+    // Transcripts grow to hundreds of megabytes. The line is at the end, and
+    // so, mostly, is a message that settles it.
+    for tail in [64 * 1024, 1024 * 1024] {
+        file.seek(SeekFrom::Start(len.saturating_sub(tail)))?;
+        let mut bytes = Vec::new();
+        (&mut file).take(tail).read_to_end(&mut bytes)?;
+        for line in bytes.split(|byte| *byte == b'\n').rev() {
+            // The first line can be cut off, and the last still being written.
+            let Ok(line) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            match line.get("type").and_then(Value::as_str) {
+                Some("user" | "assistant") => return Ok(None),
+                Some("continued-in") => return Ok(claude_continuation(&line, transcript)),
+                _ => {}
+            }
+        }
+        if len <= tail {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn claude_continuation(line: &Value, transcript: &Path) -> Option<ClaudeContinued> {
+    let session_id = line.get("continuedInSessionId")?.as_str()?;
+    Uuid::parse_str(session_id).ok()?;
+    let at = line.get("timestamp")?.as_str()?;
+    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    // A copied transcript could carry its original's line.
+    if transcript.file_stem()?.to_str()? != line.get("sessionId")?.as_str()? {
+        return None;
+    }
+    Some(ClaudeContinued {
+        session_id: session_id.to_owned(),
+        path: transcript.with_file_name(format!("{session_id}.jsonl")),
+        at: at.into(),
+    })
+}
+
+/// The conversation to resume for one last seen in `transcript`: where it goes
+/// on, however often it moved. A new conversation without a transcript can't be
+/// resumed, and the old one still has everything up to there.
+pub(crate) fn claude_latest_continuation(transcript: &Path) -> Option<ClaudeContinued> {
+    let mut latest: Option<ClaudeContinued> = None;
+    // Two conversations that name each other can't hold a launch up.
+    for _ in 0..16 {
+        let from = latest.as_ref().map_or(transcript, |latest| &latest.path);
+        match claude_continued_in(from) {
+            Ok(Some(next)) if next.path.is_file() => latest = Some(next),
+            Ok(_) => break,
+            Err(error) => {
+                log::debug!("could not read whether a Claude conversation moved: {error}");
+                break;
+            }
+        }
+    }
+    latest
 }
 
 pub(crate) fn claude_hook_settings() -> Option<String> {
@@ -2202,6 +2293,50 @@ mod tests {
         assert!(claim_claude_binding(&pending.data, pending.instance_id).is_none());
         std::fs::write(&shared, b"not json").unwrap();
         pending.drain();
+    }
+
+    /// The line Claude Code ends a transcript with as it moves the conversation
+    /// to the background, and what can follow it.
+    #[test]
+    fn a_conversation_goes_on_where_the_end_of_its_transcript_says() {
+        let root = temp_dir();
+        let [a, b, c] = [(); 3].map(|_| Uuid::new_v4().to_string());
+        let at = |id: &str| root.join(format!("{id}.jsonl"));
+        let moved = |from: &str, to: &str| {
+            json!({"type": "continued-in", "timestamp": "2026-12-24T10:00:00.000Z",
+                "sessionId": from, "continuedInSessionId": to})
+            .to_string()
+        };
+        let message = json!({"type": "user", "message": {"content": "hello"}}).to_string();
+        let state = json!({"type": "last-prompt", "sessionId": a}).to_string();
+        let to_b = moved(&a, &b);
+        let read = |lines: &[&String]| {
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(at(&a), text).unwrap();
+            claude_continued_in(&at(&a))
+                .unwrap()
+                .map(|next| next.session_id)
+        };
+        assert_eq!(read(&[&message, &state]), None);
+        assert_eq!(read(&[&message, &to_b, &state]), Some(b.clone()));
+        // Someone went back to the old conversation.
+        assert_eq!(read(&[&message, &to_b, &state, &message, &state]), None);
+        // A copy of another conversation's transcript.
+        assert_eq!(read(&[&message, &moved(&c, &b)]), None);
+        // More after it than the first look at the end takes in.
+        let long = json!({"type": "attachment", "text": "x".repeat(200_000)}).to_string();
+        assert_eq!(read(&[&message, &to_b, &long]), Some(b.clone()));
+
+        // It moved again. That one counts once it has a transcript.
+        std::fs::write(at(&b), moved(&b, &c)).unwrap();
+        let latest = || claude_latest_continuation(&at(&a)).unwrap().session_id;
+        assert_eq!(latest(), b);
+        std::fs::write(at(&c), &message).unwrap();
+        assert_eq!(latest(), c);
+        // Two that name each other don't hold the launch up.
+        std::fs::write(at(&b), moved(&b, &a)).unwrap();
+        latest();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

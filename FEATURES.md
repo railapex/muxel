@@ -431,7 +431,17 @@ feature is added or changed, update the matching entry here in the same change**
   that reached into another project is still found and still resumes; it has to sit
   directly inside that store, which is what stops a stray path from rebinding a pane,
   and `/clear` or a fork may announce its new UUID before Claude has written the first
-  record. A Codex pane stays tied to its own directory. Remote Claude panes keep their
+  record. When Claude Code moves a conversation to a background session
+  (`/background`, or the left arrow on an empty prompt), it goes on there under a
+  new UUID, and the pane follows it: within thirty seconds while muxel runs, or at
+  the next launch. The pane reads that from the end of the old transcript, so a
+  Claude version that stops noting it there leaves the pane where it was. A pane
+  whose conversation is in a background session opens it with `claude attach`,
+  with the flags the session already has. If that fails, the pane says so and
+  Restart resumes the conversation in the pane instead. Closing the pane leaves
+  the session running; `claude agents` lists it. A `/clear` or `/resume` inside a
+  background session isn't followed reliably.
+  A Codex pane stays tied to its own directory. Remote Claude panes keep their
   starter binding. Claude bindings save the exact transcript path. Launch checks that
   path once and reads its current working directory on a worker; a pending hook's
   validated cwd still takes precedence for that launch. Legacy or moved

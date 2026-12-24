@@ -203,3 +203,33 @@ fn pr108_worker_missing_store_does_not_refuse_an_unrelated_fresh_batch_job() {
     assert_eq!(fresh.id, None);
     assert!(matches!(fresh.probe, Probe::Unknown));
 }
+
+/// Claude moved the saved conversation to the background with no muxel there to
+/// see it. The pane resumes it where it goes on, unless another pane has it.
+#[test]
+fn a_conversation_moved_to_the_background_resumes_where_it_goes_on() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request();
+    let [old, next] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let at = |id: &str| muxel_core::claude_session_path(&fixture.home, &fixture.cwd, id);
+    std::fs::create_dir_all(at(&old).parent().unwrap()).unwrap();
+    let line = serde_json::json!({"type": "continued-in",
+        "timestamp": "2026-12-24T10:00:00.000Z",
+        "sessionId": old, "continuedInSessionId": next});
+    std::fs::write(at(&old), line.to_string()).unwrap();
+    let message = serde_json::json!({"type": "user", "cwd": fixture.cwd});
+    std::fs::write(at(&next), message.to_string()).unwrap();
+    request.key.id = Some(old.clone());
+    request.key.started = true;
+
+    let moved = resolve(request.clone());
+    assert!(!moved.hook);
+    assert_eq!(moved.id.as_deref(), Some(next.as_str()));
+    let Probe::Found(session) = moved.probe else {
+        panic!("the new conversation wasn't found");
+    };
+    assert_eq!(session.path, at(&next));
+
+    request.siblings.insert(next);
+    assert_eq!(resolve(request).id, Some(old));
+}

@@ -2357,6 +2357,48 @@ fn held_panes_skip_tick_attention_and_restart() {
     });
 }
 
+/// Claude couldn't open a conversation that it has in a background session, and
+/// the pane says so. Under tmux the client ends cleanly, which would close it.
+#[test]
+fn a_pane_whose_background_conversation_didnt_open_stays() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (direct, direct_view, direct_child) = terminal(cx, window, pid);
+        let (tmux, tmux_view, tmux_child) = terminal(cx, window, pid);
+        let (quit, quit_view, quit_child) = terminal(cx, window, pid);
+        window
+            .update(cx, |app, _, _| {
+                app.settings.close_on_exit = true;
+                app.notifications_enabled = false;
+                app._status_timer = gpui::Task::ready(());
+                app.workspace.instance_mut(tmux).unwrap().tmux_session = Some("fixture".into());
+                for iid in [direct, tmux, quit] {
+                    app.claude_background
+                        .insert(iid, super::ClaudeBackgroundLaunch::after(None));
+                }
+            })
+            .unwrap();
+        direct_child.terminate(1);
+        tmux_child.terminate(0);
+        quit_child.terminate(0);
+        for view in [&direct_view, &tmux_view, &quit_view] {
+            wait_for_view(cx, window, view, TerminalView::exited);
+        }
+        window
+            .update(cx, |app, window, cx| {
+                app.terminal_launches.insert(tmux, (Instant::now(), true));
+                app.tick(window, cx);
+                for iid in [direct, tmux] {
+                    assert!(app.workspace.instance(iid).is_some());
+                    assert!(app.claude_background[&iid].advice().is_some());
+                }
+                assert!(app.workspace.instance(quit).is_none(), "left on purpose");
+                assert!(!app.claude_background.contains_key(&quit));
+            })
+            .unwrap();
+    });
+}
+
 /// The owned command emits real Codex OSC-title protocol bytes through its PTY.
 /// No provider binary, injected runtime status or fake title-source callback is used.
 fn title_terminal(
