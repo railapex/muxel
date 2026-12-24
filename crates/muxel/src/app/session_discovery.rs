@@ -3328,6 +3328,52 @@ mod w8lm_tests {
         assert!(bounded_command(missing, Duration::from_secs(5)).is_none());
     }
 
+    /// Against a real tmux. A split takes the focus, and has a title of its own.
+    #[cfg(unix)]
+    #[test]
+    fn both_looks_read_the_title_of_the_pane_the_agent_was_started_in() {
+        use crate::integrations::{pane_title_tests::Server, tmux_pane_title};
+        if Command::new("tmux").arg("-V").output().is_err() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = Server(format!("mxltest-{}", Uuid::new_v4().simple()));
+        let socket = Socket::Named(server.0.clone());
+        let titled = |title: &str| format!(r"printf '\033]2;{title}\033\\'; sleep 60");
+        let run = |args: &[&str]| {
+            let out = server.tmux().args(args).output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "tmux {args:?}: {error}");
+            String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        };
+        let agent = ["-c".to_string(), titled("agent | Ready")];
+        let noted = muxel_core::tmux::control_pane_program("sh", &agent);
+        let unnoted = vec!["sh".to_string(), agent[0].clone(), agent[1].clone()];
+        for (session, program, title) in [
+            ("muxel_noted", noted, "agent | Ready"),
+            // From a muxel that didn't note the pane yet.
+            ("muxel_unnoted", unnoted, "split | Ready"),
+        ] {
+            let mut create = vec!["new-session", "-d", "-s", session, "--"];
+            create.extend(program.iter().map(String::as_str));
+            run(&create);
+            let target = format!("={session}:");
+            run(&["split-window", "-t", &target, &titled("split | Ready")]);
+            let titles = || run(&["list-panes", "-t", &target, "-F", "#{pane_title}"]);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while titles() != "agent | Ready\nsplit | Ready" {
+                assert!(Instant::now() < deadline, "{session}: {:?}", titles());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let looks = [
+                super::tmux_title_on(session, socket.clone()),
+                tmux_pane_title(&socket, session),
+            ];
+            assert_eq!(looks, [Some(title.to_string()), Some(title.to_string())]);
+        }
+        assert_eq!(super::tmux_title_on("muxel_note", socket), None);
+    }
+
     fn key(root: &std::path::Path) -> SessionDiscoveryKey {
         SessionDiscoveryKey {
             pane: Uuid::new_v4(),

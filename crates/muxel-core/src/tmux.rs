@@ -3209,40 +3209,49 @@ mod tests {
     #[test]
     fn pane_title_is_read_from_the_exact_session_without_capturing_it() {
         let args = pane_title_args("muxel_p_1");
-        assert_eq!(
-            args,
-            [
-                "display-message",
-                "-p",
-                "-t",
-                "=muxel_p_1:",
-                "#{session_name}:#{pane_title}"
-            ]
-        );
+        assert_eq!(args[..4], ["list-panes", "-s", "-t", "=muxel_p_1:"]);
         assert!(!args.iter().any(|arg| arg.contains("capture")));
-        assert_eq!(
-            parse_pane_title("muxel_p_1", "muxel_p_1:scratch | Ready\n").as_deref(),
-            Some("scratch | Ready")
-        );
         // A title may itself contain the separator or be empty.
-        assert_eq!(
-            parse_pane_title("muxel_p_1", "muxel_p_1:a: b\n").as_deref(),
-            Some("a: b")
-        );
-        assert_eq!(
-            parse_pane_title("muxel_p_1", "muxel_p_1:\n").as_deref(),
-            Some("")
-        );
-        // A missing target formats with no session; another session is not ours.
+        for title in ["scratch | Ready", "a: b", ""] {
+            assert_eq!(
+                parse_pane_title("muxel_p_1", &format!("muxel_p_1:%0:%0:11:{title}\n")).as_deref(),
+                Some(title)
+            );
+        }
+        // No session, or another one.
         for out in [
             "\n",
             ":\n",
             "",
-            "muxel_p_12:scratch | Ready\n",
-            "other:muxel_p_1:x\n",
+            "muxel_p_12:%0:%0:11:scratch | Ready\n",
+            "other:muxel_p_1:%0:%0:11:x\n",
         ] {
             assert_eq!(parse_pane_title("muxel_p_1", out), None, "{out:?}");
         }
+    }
+
+    #[test]
+    fn a_split_never_gives_its_title_for_the_agents() {
+        let title = |panes: &[&str]| {
+            let out: String = panes.iter().map(|pane| format!("p:{pane}\n")).collect();
+            parse_pane_title("p", &out)
+        };
+        // The split is the active pane, here and in a window of its own.
+        assert_eq!(
+            title(&["%3:%3:10:agent", "%4:%3:11:split"]).as_deref(),
+            Some("agent")
+        );
+        assert_eq!(
+            title(&["%4:%3:11:split", "%3:%3:01:agent"]).as_deref(),
+            Some("agent")
+        );
+        // The agent's pane has gone.
+        assert_eq!(title(&["%4:%3:11:split"]), None);
+        // It isn't noted, or not yet.
+        assert_eq!(
+            title(&["%1::01:other window", "%3::10:agent", "%4::11:split"]).as_deref(),
+            Some("split")
+        );
     }
 
     #[test]
