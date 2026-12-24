@@ -1454,10 +1454,12 @@ impl MuxelApp {
             loop {
                 let Ok(ready) = this.update(cx, |app, _| {
                     app.close_tmux_kills.retain(|task| !task.is_ready());
-                    if !app.close_tmux_kills.is_empty()
-                        || (matches!(app.close_departure, Some(CloseDeparture::Quit))
-                            && app.pending_inputs.writing_replies())
-                    {
+                    let waits = match app.close_departure {
+                        Some(CloseDeparture::Quit) => app.pending_inputs.writing_replies(),
+                        Some(CloseDeparture::Workspace(_)) => app.removing_a_worktree(),
+                        None => false,
+                    };
+                    if waits || !app.close_tmux_kills.is_empty() {
                         return None;
                     }
                     if let Some(task) = app.close_departure_task.take() {
