@@ -7534,6 +7534,8 @@ pub struct MuxelApp {
     stt_state: SttState,
     /// The in-flight microphone capture, held while `stt_state == Recording`.
     stt_recording: Option<(crate::stt::Recording, pending_input::PendingInput)>,
+    /// The agent it is spoken to, with its title, which has to outlive it.
+    stt_agent: Option<(Uuid, SharedString)>,
     /// True while a push-to-hold dictation is active (started on the hold chord's
     /// key-down, stopped on the next key-up).
     stt_hold: bool,
@@ -8142,32 +8144,21 @@ struct KeyboardPane {
     /// What in it had the keyboard: the pane's own, or a box in it, such as a
     /// page's address bar. None if the pane was only picked so far.
     focus: Option<WeakFocusHandle>,
-    /// The title it had when it went by itself.
-    ended: Option<SharedString>,
-}
-
-impl KeyboardPane {
-    fn new(iid: Uuid, focus: Option<WeakFocusHandle>) -> Self {
-        Self {
-            iid,
-            focus,
-            ended: None,
-        }
-    }
 }
 
 /// See [`MuxelApp::keyboard_place`].
 struct KeyboardPlace {
     front: Option<WindowId>,
     focus: HashMap<WindowId, Option<FocusHandle>>,
-    in_a_box: bool,
+    /// In a text box, or in a pane with no agent, such as a file or a page.
+    stays: bool,
 }
 
 impl KeyboardPlace {
-    /// Whether the person types somewhere: in a text box when it was `self`, or
-    /// wherever they went since. In another app they still come back to it.
+    /// Whether the person goes on where they are: it was `self` and stays there, or
+    /// they went somewhere since. In another app they still come back to it.
     fn is_taken(&self, now: &Self) -> bool {
-        self.in_a_box || self.focus != now.focus || (now.front.is_some() && self.front != now.front)
+        self.stays || self.focus != now.focus || (now.front.is_some() && self.front != now.front)
     }
 }
 
@@ -10295,6 +10286,7 @@ impl MuxelApp {
             broadcast_input,
             stt_state: SttState::Idle,
             stt_recording: None,
+            stt_agent: None,
             stt_hold: false,
             readings: Readings::default(),
             read_aloud_speech: None,
@@ -15289,7 +15281,7 @@ impl MuxelApp {
         let here = window.window_handle().window_id();
         self.keyboard_waits.remove(&here);
         self.keyboard_panes
-            .insert(here, KeyboardPane::new(iid, None));
+            .insert(here, KeyboardPane { iid, focus: None });
         cx.notify();
     }
 
@@ -17508,8 +17500,8 @@ impl MuxelApp {
             let owning_window_active = self.instance_window_active(iid);
             // It isn't being watched if it's only the active one because the pane
             // you were in went by itself.
-            let unpicked = self.unpicked_in(iid).is_some();
-            let attended = owning_window_active && pane_active && !unpicked;
+            let left_over = self.is_left_over(iid);
+            let attended = owning_window_active && pane_active && !left_over;
             let (preserve_restored, keep_restore_guard) =
                 restored_activity_sample(restoring, submitted_turn, raw_status);
             if !keep_restore_guard {
@@ -18688,10 +18680,14 @@ impl MuxelApp {
             words: None,
         });
         const MAX: usize = 50;
-        let len = self.notifications.len();
-        if len > MAX {
-            self.notifications.drain(0..len - MAX);
-        }
+        // Dictated words are nowhere else, so they stay until you dismiss them.
+        let others = self.notifications.iter().filter(|n| n.words.is_none());
+        let mut over = others.count().saturating_sub(MAX);
+        self.notifications.retain(|n| {
+            let drop = over > 0 && n.words.is_none();
+            over -= usize::from(drop);
+            !drop
+        });
     }
 
     /// Route a failed local save to the feed + dev console, **once per cause**:
@@ -22577,12 +22573,6 @@ impl MuxelApp {
                 inst.display_name()
             ));
         }
-        let title = self.instance_title(iid, cx);
-        for last in self.keyboard_panes.values_mut() {
-            if last.iid == iid {
-                last.ended = Some(title.clone());
-            }
-        }
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         // If `iid` is one of several tabs in its pane, which tab survives as
         // active (so we can re-target focus there instead of jumping panes).
@@ -25603,36 +25593,35 @@ impl MuxelApp {
         last.is_some_and(|iid| self.is_closing(iid) || self.workspace.instance(iid).is_none())
     }
 
-    /// The window in which pane `iid` can only be the active one because the one
-    /// last typed in there went by itself: [`Self::is_picked`] asked from any
-    /// window.
-    fn unpicked_in(&self, iid: Uuid) -> Option<WindowId> {
-        // A popped-out one isn't in that window.
+    /// The window that shows pane `iid` in its layout. A popped-out one isn't there.
+    fn layout_window(&self, iid: Uuid) -> Option<WindowId> {
         if self.popouts.contains_key(&iid) {
             return None;
         }
         let pid = self.workspace.instance(iid)?.project_id;
-        let window = self.window_showing(pid)?.window_id();
-        self.typing_has_no_pane(window).then_some(window)
+        Some(self.window_showing(pid)?.window_id())
     }
 
-    /// The title of the pane last typed in in `window`, also after it went.
-    fn last_pane_title(&self, window: WindowId, cx: &App) -> Option<SharedString> {
-        let last = self.keyboard_panes.get(&window)?;
-        let title = last.ended.clone();
-        let title = title.unwrap_or_else(|| self.instance_title(last.iid, cx));
-        Some(if title.is_empty() { t("Agent") } else { title })
+    /// Whether pane `iid` can only be the active one because the one last typed in
+    /// in its window went by itself: the opposite of [`Self::is_picked`], asked from
+    /// any window.
+    fn is_left_over(&self, iid: Uuid) -> bool {
+        self.layout_window(iid)
+            .is_some_and(|window| self.typing_has_no_pane(window))
     }
 
     /// Where the keyboard is: the main or project window in front, what has it in
-    /// each window, and whether that is a text box in `window`.
+    /// each window, and whether it stays there in `window`, whose pane is active.
     fn keyboard_place(&self, window: &Window, cx: &mut App) -> KeyboardPlace {
         let focus = window_focus(window, cx).into_iter();
         let mut within = window.context_stack().into_iter();
+        let pane = self.active_instance;
+        let pane = pane.and_then(|iid| self.workspace.instance(iid));
         KeyboardPlace {
             front: self.window_in_front().map(|front| front.window_id()),
             focus: focus.map(|(w, focus)| (w.window_id(), focus)).collect(),
-            in_a_box: within.any(|context| context.contains("Input")),
+            stays: within.any(|context| context.contains("Input"))
+                || pane.is_some_and(|pane| pane.kind != InstanceKind::Terminal),
         }
     }
 
@@ -25737,7 +25726,7 @@ impl MuxelApp {
         let focus = window.focused(cx).map(|focus| focus.downgrade());
         self.keyboard_panes.insert(
             window.window_handle().window_id(),
-            KeyboardPane::new(iid, focus),
+            KeyboardPane { iid, focus },
         );
     }
 
@@ -25994,7 +25983,7 @@ impl MuxelApp {
             self.keyboard_panes.remove(&here);
             if let Some(iid) = self.active_instance {
                 self.keyboard_panes
-                    .insert(here, KeyboardPane::new(iid, None));
+                    .insert(here, KeyboardPane { iid, focus: None });
                 self.keyboard_waits.insert(here);
             }
             let app = cx.weak_entity();
@@ -28088,7 +28077,7 @@ impl MuxelApp {
     /// Whether there is a focused terminal/agent pane to dictate into.
     fn has_dictation_target(&self) -> bool {
         self.active_instance
-            .is_some_and(|iid| self.terminals.contains_key(&iid) && self.unpicked_in(iid).is_none())
+            .is_some_and(|iid| self.terminals.contains_key(&iid) && !self.is_left_over(iid))
     }
 
     /// The main window shows the recording, so a shortcut that starts one brings it
@@ -28165,39 +28154,56 @@ impl MuxelApp {
             return;
         };
         match crate::stt::start_capture() {
-            Ok(rec) => {
-                self.stt_recording = Some((rec, pending));
-                self.stt_state = SttState::Recording;
-            }
+            Ok(rec) => self.keep_recording(rec, pending, cx),
             Err(e) => self.stt_state = SttState::error(&e),
         }
         cx.notify();
     }
 
+    /// `recording` has begun, for the active agent.
+    fn keep_recording(
+        &mut self,
+        recording: crate::stt::Recording,
+        pending: pending_input::PendingInput,
+        cx: &App,
+    ) {
+        let agent = self.active_instance;
+        let agent = agent.filter(|iid| self.agent_runs(*iid, cx) && !self.is_left_over(*iid));
+        self.stt_agent = agent.map(|iid| (iid, self.instance_title(iid, cx)));
+        self.stt_recording = Some((recording, pending));
+        self.stt_state = SttState::Recording;
+    }
+
+    /// The active agent, if it's the one last typed in in its window, or picked for
+    /// that. What became of another pane can make one active too.
+    fn picked_agent(&self, cx: &App) -> Option<Uuid> {
+        let iid = self
+            .active_instance
+            .filter(|iid| self.agent_runs(*iid, cx))?;
+        let Some(window) = self.layout_window(iid) else {
+            return Some(iid);
+        };
+        let last = self.keyboard_panes.get(&window)?;
+        (last.iid == iid).then_some(iid)
+    }
+
     /// Stop capture, transcribe off the UI thread (local whisper.cpp or the
-    /// provider), then paste the transcript into the focused pane.
+    /// provider), then paste the transcript into the agent's pane.
     fn stop_and_transcribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((rec, pending)) = self.stt_recording.take() else {
             self.stt_state = SttState::Idle;
             cx.notify();
             return;
         };
-        // The words are for the active agent, as you may have picked another one
-        // while you spoke. Not if it's only the active one because yours ended.
-        let active = self.active_instance;
-        let ended = match active {
-            Some(iid) => self.unpicked_in(iid),
-            None => std::iter::once(window.window_handle().window_id())
-                .chain(self.keyboard_panes.keys().copied())
-                .find(|window| self.typing_has_no_pane(*window)),
-        };
-        let target = active.filter(|_| ended.is_none());
-        // Its title. None if no agent was active, as while you're in a file.
-        let agent = match ended {
-            Some(window) => self.last_pane_title(window, cx),
-            None => target
-                .filter(|iid| self.terminal_view(*iid).is_some())
-                .map(|iid| self.instance_title(iid, cx)),
+        // The words are for the agent you spoke to, or for another one you picked
+        // since. A file isn't one. But a sentence begun for an agent that has ended
+        // is for no other.
+        let (target, agent) = match self.stt_agent.take() {
+            Some((iid, title)) if !self.agent_runs(iid, cx) => (None, Some(title)),
+            agent => {
+                let target = self.picked_agent(cx).or(agent.map(|(iid, _)| iid));
+                (target, target.map(|iid| self.instance_title(iid, cx)))
+            }
         };
         let target = target.and_then(|iid| self.terminal_input_admission(iid, cx));
         let wake_targets = self.wake_targets(cx);
@@ -28283,6 +28289,8 @@ impl MuxelApp {
                 if pending.interrupted() {
                     return;
                 }
+                // You type somewhere else, and go on there.
+                let taken = keyboard.is_taken(&this.keyboard_place(window, cx));
                 match result {
                     Ok(text) if !text.is_empty() => {
                         this.stt_state = SttState::Idle;
@@ -28292,8 +28300,7 @@ impl MuxelApp {
                         {
                             this.wake_all_panes(wake_targets, workspace, window, cx);
                         } else if let Some(target) = target.filter(|t| this.reads_words(t, cx)) {
-                            // You type somewhere else, and go on there.
-                            if keyboard.is_taken(&this.keyboard_place(window, cx)) {
+                            if taken {
                                 this.paste_transcript(&target, &text, autosubmit, cx);
                             } else {
                                 this.insert_transcript(Some(target), &text, autosubmit, window, cx);
@@ -28310,7 +28317,13 @@ impl MuxelApp {
                         }
                     }
                     Ok(_) => this.stt_state = SttState::Idle,
-                    Err(e) => this.stt_state = SttState::error(&e),
+                    Err(e) => {
+                        this.stt_state = SttState::error(&e);
+                        // Only the main window says so.
+                        if !taken {
+                            this.activate_main_window(window, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -28939,12 +28952,16 @@ impl MuxelApp {
             .then_some(original)
     }
 
-    /// Whether the agent a dictation was for is still there. Its pane can outlive
-    /// it, and takes text then that nobody reads.
+    /// Whether the agent a dictation was for is still there.
     fn reads_words(&self, target: &TerminalInputAdmission, cx: &App) -> bool {
-        let view = self.terminal_view(target.iid);
-        self.admitted_terminal(target, cx).is_some()
-            && view.is_some_and(|view| !view.read(cx).exited())
+        self.admitted_terminal(target, cx).is_some() && self.agent_runs(target.iid, cx)
+    }
+
+    /// Whether pane `iid` has a program that runs. The pane can outlive it, and
+    /// takes text then that nobody reads.
+    fn agent_runs(&self, iid: Uuid, cx: &App) -> bool {
+        self.terminal_view(iid)
+            .is_some_and(|view| !view.read(cx).exited())
     }
 
     /// Keep dictated `words` that no agent got in the feed, to be copied from
@@ -34662,13 +34679,21 @@ impl MuxelApp {
                     ),
             )
             .child(
-                Button::new("speech-to-text")
-                    .ghost()
-                    .icon(Icon::empty().path("icons/mic.svg"))
-                    .selected(self.stt_state == SttState::Recording)
-                    .disabled(matches!(self.stt_state, SttState::Busy(_)))
-                    .tooltip(t("Dictate to the focused agent"))
-                    .on_click(cx.listener(|this, _ev, window, cx| this.toggle_speech(window, cx))),
+                div()
+                    .debug_selector(|| "toolbar-dictate".into())
+                    // You go on typing where you are, as in a search.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("speech-to-text")
+                            .ghost()
+                            .icon(Icon::empty().path("icons/mic.svg"))
+                            .selected(self.stt_state == SttState::Recording)
+                            .disabled(matches!(self.stt_state, SttState::Busy(_)))
+                            .tooltip(t("Dictate to the focused agent"))
+                            .on_click(
+                                cx.listener(|this, _ev, window, cx| this.toggle_speech(window, cx)),
+                            ),
+                    ),
             )
             // Read-aloud for the focused pane: its speaker, then pause / resume,
             // start over and stop once it has a reading.
@@ -38809,10 +38834,13 @@ impl MuxelApp {
                     .border_1()
                     .border_color(accent)
                     .shadow_lg()
+                    // A click here must not pick the pane below.
+                    .occlude()
                     .child(div().size(px(8.0)).rounded_full().bg(accent))
                     .child(div().text_sm().child(label))
                     .children(recording.then(|| {
                         Button::new("stt-stop")
+                            .debug_selector(|| "dictation-stop".into())
                             .primary()
                             .xsmall()
                             .label(t("Stop"))

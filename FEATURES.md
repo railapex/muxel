@@ -514,10 +514,11 @@ feature is added or changed, update the matching entry here in the same change**
   used you're told as soon as you press the button, rather than after speaking: no
   input device says so plainly, and a *blocked* mic (which macOS otherwise reports
   only as silence) comes with an **Open Settings** button that opens the OS
-  microphone privacy screen. If you type somewhere else by the time the words
-  are there, the agent still gets them, and the keyboard stays with you. Words
-  that can't get there, as the agent has ended or none was active, go to no other
-  one: they wait in Notifications, with a **Copy** button, until you dismiss them.
+  microphone privacy screen. The words go to the agent you spoke to, or to
+  another one you pick before you stop. If you are somewhere else by the time they
+  are there, as in a search or a file, the keyboard stays with you. If your agent
+  has ended, no other one gets them: they wait in Notifications, with a **Copy**
+  button, until you dismiss them.
   Dictation settings disable **Local** when the build omits the default
   `local-whisper` Cargo feature or runs on Windows ARM64. Choose **Provider**
   explicitly to dictate in those builds.
