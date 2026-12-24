@@ -672,7 +672,9 @@ impl Screen {
             .is_some_and(|row| row.len() >= 8 && "Folder access".starts_with(row))
             // One that is only quoted has the composer under it.
             && rows.all(|row| {
-                !row.starts_with('›') || row.starts_with("› 1.") || row.starts_with("› 2.")
+                !row.starts_with(CODEX_MARKERS)
+                    || row.starts_with("› 1.")
+                    || row.starts_with("› 2.")
             })
     }
 
@@ -799,7 +801,7 @@ impl Screen {
         let rows: Vec<_> = self.text.lines().collect();
         let bottom = rows.iter().rposition(|row| codex_footer(row))?;
         let top = rows[..bottom].iter().rposition(|row| {
-            row.strip_prefix('›')
+            row.strip_prefix(CODEX_MARKERS)
                 .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
         })?;
         if !rows[top + 1..bottom]
@@ -899,7 +901,8 @@ impl Screen {
         }
         let prompt = rows[region.start];
         let indent = prompt.bytes().take_while(|byte| *byte == b' ').count();
-        let content = prompt[indent..].strip_prefix("› ")?.trim_end_matches(' ');
+        let content = prompt[indent..].strip_prefix(CODEX_MARKERS)?;
+        let content = content.strip_prefix(' ')?.trim_end_matches(' ');
         if !matches!(content, "" | "Ask Codex to do anything") {
             return None;
         }
@@ -985,7 +988,8 @@ impl Screen {
         }
         let top = rows[region.start];
         let indent = top.bytes().take_while(|byte| *byte == b' ').count();
-        let first = top[indent..].strip_prefix("› ")?;
+        let first = top[indent..].strip_prefix(CODEX_MARKERS)?;
+        let first = first.strip_prefix(' ')?;
         let prefix = indent + 2;
         let mut pieces = vec![first.trim_end_matches(' ')];
         let mut last = region.start;
@@ -1062,7 +1066,7 @@ impl Screen {
         // borrow an earlier editor's footer or cursor position.
         let top = rows.iter().rposition(|row| {
             row.trim_start()
-                .strip_prefix('›')
+                .strip_prefix(CODEX_MARKERS)
                 .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
         })?;
         if top >= bottom || cursor < top || cursor >= bottom {
@@ -1091,10 +1095,15 @@ impl Screen {
         if cursor < top || cursor >= rows.len() {
             return false;
         }
-        let text = std::iter::once(rows[top].trim_start().trim_start_matches('›').trim())
-            .chain(rows[top + 1..=cursor].iter().map(|row| row.trim()))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = std::iter::once(
+            rows[top]
+                .trim_start()
+                .trim_start_matches(CODEX_MARKERS)
+                .trim(),
+        )
+        .chain(rows[top + 1..=cursor].iter().map(|row| row.trim()))
+        .collect::<Vec<_>>()
+        .join(" ");
         normalized(&text) == normalized(input)
     }
 
@@ -1196,6 +1205,34 @@ impl Screen {
         self.composer_rows_inner(Some(empty))
     }
 
+    /// Whether `text` stands right behind a prompt's marker, with the cursor after it and
+    /// nothing else in the row. A menu of commands can take the rows below that tell the prompt
+    /// otherwise.
+    pub(crate) fn prompt_ends_in(&self, text: &str) -> bool {
+        let row = usize::try_from(self.cursor_row).ok();
+        let Some(row) = row.and_then(|row| self.text.lines().nth(row)) else {
+            return false;
+        };
+        let typed: String = row.chars().take(self.cursor_column).collect();
+        let typed = typed.trim().strip_prefix(['❯', '›', '»']);
+        self.cursor_visible
+            && row
+                .chars()
+                .skip(self.cursor_column)
+                .all(char::is_whitespace)
+            && typed.is_some_and(|typed| typed.trim() == text.trim())
+    }
+
+    /// The rows of the prompt that Claude or Codex draws, while the cursor is at its start.
+    pub(crate) fn prompt_rows_from_the_start(&self) -> Option<std::ops::Range<usize>> {
+        self.composer_rows(true).or_else(|| {
+            let rows: Vec<_> = self.text.lines().collect();
+            let editor = self.codex_composer_rows(&rows, true)?;
+            let footer = Self::codex_ctl_footer(&rows, editor.end)?;
+            Some(editor.start..footer.max(editor.start + 1))
+        })
+    }
+
     /// `empty` is the startup-input test, which needs the visible cursor inside
     /// the box. `None` finds the box for status alone and never grants input.
     fn composer_rows_inner(&self, empty: Option<bool>) -> Option<std::ops::Range<usize>> {
@@ -1279,7 +1316,12 @@ fn claude_box_top(rows: &[&str], bottom: usize) -> Option<usize> {
 
 /// Codex's reasoning efforts, which its status line prints after the model;
 /// `default` shows while a fresh session hasn't settled on one.
-const CODEX_EFFORTS: &[&str] = &["default", "minimal", "low", "medium", "high", "xhigh"];
+const CODEX_EFFORTS: &[&str] = &[
+    "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+/// The marker of Codex's prompt. It's the second one at its highest effort.
+pub(crate) const CODEX_MARKERS: [char; 2] = ['›', '»'];
 
 /// The hint Codex 0.167 adds to the end of its status line while the box is
 /// empty.
@@ -1361,7 +1403,7 @@ pub(crate) fn normalized(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Guard, Screen, Stop};
+    use super::{CODEX_MARKERS, Guard, Screen, Stop};
     use std::{cell::Cell, io, time::Duration};
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -1921,6 +1963,7 @@ mod tests {
         for footer in [
             "  Daybreak Blue low · scratch",
             "  Daybreak Blue xhigh fast · scratch",
+            "  Daybreak Blue ultra · scratch",
             "  Daybreak Blue default · Context 100% left · C:\\work\\app",
             "  GPT-6.1-Sol high · Context 100% left · C:\\src\\scratch · scratch · main",
             "  GPT-6.1-Sol low · Context 100% left · C:\\work\\app · ← for agents",
@@ -1939,9 +1982,12 @@ mod tests {
             );
             assert!(empty.codex_composer_context(true).is_some(), "{footer}");
             assert!(empty.codex_composer_context(false).is_none(), "{footer}");
-            let draft = screen(&format!("OpenAI Codex\n› run the tests\n\n{footer}"), 1, 15);
-            assert!(draft.codex_draft_matches("run the tests"), "{footer}");
-            assert!(draft.codex_exact_retry_draft("run the tests"), "{footer}");
+            for marker in CODEX_MARKERS {
+                let text = format!("OpenAI Codex\n{marker} run the tests\n\n{footer}");
+                let draft = screen(&text, 1, 15);
+                assert!(draft.codex_draft_matches("run the tests"), "{text}");
+                assert!(draft.codex_exact_retry_draft("run the tests"), "{text}");
+            }
         }
         // A project folder named like a key word is still a status line.
         for footer in [

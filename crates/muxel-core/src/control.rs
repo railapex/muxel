@@ -1152,6 +1152,34 @@ pub fn pending_question(screen: &str) -> Option<Question> {
     })
 }
 
+/// Whether the screen ends in a card that waits for one of its numbered choices: the cursor
+/// is on one, and Esc is a way out. A list, or a message that starts with a number, has no
+/// such way.
+pub fn asks_for_a_choice(screen: &str) -> bool {
+    let rows = screen.lines().rev().filter(|row| !row.trim().is_empty());
+    let mut words = rows
+        .take(6)
+        .flat_map(|row| row.split(|c: char| !c.is_alphanumeric()));
+    words.any(|word| word.eq_ignore_ascii_case("esc"))
+        && pending_question(screen).is_some_and(|q| q.options.iter().any(|o| o.selected))
+}
+
+/// Whether the cursor of Claude or Codex is on a numbered choice near the end of the screen,
+/// however the other choices are wrapped and whatever the way out is. A message of a person's
+/// that starts with a number looks the same, so this is only for a screen without a prompt.
+pub fn cursor_on_a_choice(screen: &str) -> bool {
+    let rows = screen.lines().rev().filter(|row| !row.trim().is_empty());
+    rows.take(16).any(|row| {
+        let chosen = unbox(row).strip_prefix(['❯', '›']);
+        chosen.is_some_and(|row| {
+            let row = row.trim_start();
+            let after = row.trim_start_matches(|c: char| c.is_ascii_digit());
+            let text = after.strip_prefix('.').filter(|_| after.len() < row.len());
+            text.is_some_and(|text| text.is_empty() || text.starts_with(char::is_whitespace))
+        })
+    })
+}
+
 // --- The last prompt -----------------------------------------------------------------
 
 /// The last prompt the user sent in a Claude session transcript
@@ -2517,9 +2545,10 @@ or a writer failure can also withhold Enter and return an error without a code.
 mod tests {
     use super::{
         AgentEntry, AgentInfo, AgentState, CliCommand, Command, Error, ErrorCode, PaneNode,
-        Request, Response, WaitOutcome, awaiting_reply, describe_layout, flag_value, key_bytes,
-        option_line, parse_cli, pending_question, prompt_from_claude_transcript, resolve_agent,
-        resolve_project, short_id, skill, wait_outcome,
+        Request, Response, WaitOutcome, asks_for_a_choice, awaiting_reply, cursor_on_a_choice,
+        describe_layout, flag_value, key_bytes, option_line, parse_cli, pending_question,
+        prompt_from_claude_transcript, resolve_agent, resolve_project, short_id, skill,
+        wait_outcome,
     };
     use crate::{AgentActivity, SplitDirection};
     use uuid::Uuid;
@@ -3496,6 +3525,55 @@ mod tests {
             shown,
             serde_json::json!({"key": "1", "label": "Yes", "selected": true})
         );
+    }
+
+    #[test]
+    fn the_cursor_on_a_choice_is_enough_however_the_others_wrap() {
+        for card in [
+            " ❯ 1. Yes\n   2. Yes, and switch to\n      accept edits\n      (auto-approve file edits\n      \
+             and common file commands)\n      for this session\n      (shift+tab)\n   3. No\n",
+            "   1. Yes, and auto-accept edits\n ❯ 2. Yes, and manually approve edits\n",
+            "│ › 1. Alpha │\n",
+        ] {
+            assert!(cursor_on_a_choice(card), "{card}");
+        }
+        let old = format!("❯ 1. Yes\n{}", "● Done.\n".repeat(16));
+        for text in [
+            "  1. Build\n  2. Test\n",
+            "> 1. Build it\n",
+            "❯ 1.5 times\n",
+            "❯ . or 1.\n",
+            old.as_str(),
+        ] {
+            assert!(!cursor_on_a_choice(text), "{text}");
+        }
+    }
+
+    /// The cards as Claude 2.1.322 and Codex 0.164.0 drew them.
+    #[test]
+    fn a_card_that_waits_for_a_choice_is_told_from_a_list() {
+        for card in [
+            " Do you want to create note.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits\n   \
+             3. No\n\n Esc to cancel · Tab to amend\n",
+            "Which one?\n\n  1. Alpha\n     Do Alpha.\n❯ 2. Beta\n     Do Beta.\n  3. Type \
+             something.\n────────\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc \
+             to cancel\n",
+            "  Run it?\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently \
+             (esc)\n\n  Press enter to confirm or esc to cancel\n",
+            "  Which one?\n\n  › 1. Alpha  Do Alpha.\n    2. Beta   Do Beta.\n\n  tab to add notes | \
+             enter to submit answer | esc to interrupt\n",
+        ] {
+            assert!(asks_for_a_choice(card), "{card}");
+        }
+        for text in [
+            "● Next:\n  1. Build\n  2. Test\n\nPress Esc to leave.\n",
+            "❯ 1. Build\n  2. Test\n\n● Both are done, as described.\n",
+            "> 1. Build it\n\n✦ Done. The description is in README.md.\n",
+            "● Done.\n\n  esc to interrupt\n",
+            "",
+        ] {
+            assert!(!asks_for_a_choice(text), "{text}");
+        }
     }
 
     #[test]
