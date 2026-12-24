@@ -391,8 +391,8 @@ feature is added or changed, update the matching entry here in the same change**
     muxel launches with `--session-id` the first time and `--resume` on restart.
   - **Agent-minted** (Codex): only `resume_flag` (`resume`) — first launch is bare;
     muxel captures the UUID Codex publishes for that pane and stores its rollout path.
-    Local tmux panes read their own `pane_title` from the recorded tmux socket on a
-    background worker because tmux does not forward that title to the terminal view.
+    Until tmux has passed that title on, local tmux panes read their own `pane_title`
+    from the recorded tmux socket on a background worker.
     Before relaunch, muxel checks a saved rollout path and uses `codex resume <id>`.
     A restored pane that needs history gets one background lookup before its
     launch, never on the UI thread and never twice per pane in a run: a saved
@@ -423,7 +423,7 @@ feature is added or changed, update the matching entry here in the same change**
   pane (`/resume`, `/clear`, a fork) without restarting the PTY, and muxel rebinds the
   pane to what's actually on screen instead of the conversation it launched. Local
   Claude panes learn the switch from a process-local `SessionStart` hook keyed to the
-  pane; directly launched Codex panes learn it from a later OSC title. Both are accepted only after the
+  pane; local Codex panes learn it from a later OSC title, also in tmux. Both are accepted only after the
   new UUID's own on-disk session proves it real and no sibling pane already owns it —
   terminal titles carry no sender identity, so an unverified one cannot rebind a pane.
   A Claude conversation is matched by UUID across Claude's whole store rather than only
@@ -782,7 +782,11 @@ feature is added or changed, update the matching entry here in the same change**
   (shells, and agents whose titles can't be read) ignore a tmux status bar's
   repaints, so its clock turning over doesn't flash an idle shell to **working**.
   Ambiguous waiting rows do not claim
-  active work. Local Codex `/rename` values are read
+  active work. Codex tells its state in its title, which tmux keeps to itself. So
+  muxel turns `set-titles` on for a Codex pane's own tmux session, locally and on a
+  host, and **working**, **blocked** and **done** show there as they do without tmux.
+  It's always the title of the pane Codex runs in, also while a split has the focus.
+  No other session's options change. Local Codex `/rename` values are read
   from its session index by the pane's captured session UUID. The index is checked
   for changes and reread in full when it changes; truncating it rebuilds the names. Child commands
   such as `npm` cannot replace the session name or forge a title-derived state
@@ -999,9 +1003,8 @@ feature is added or changed, update the matching entry here in the same change**
   digit and no effort after it isn't recognised without one of the other two)
   and Ready title, or
   Grok's semantic idle state after its configured startup delay. In a tmux
-  pane, which forwards no program titles unless tmux's own `set-titles` is on,
-  muxel reads the provider's title through tmux (`#{pane_title}`) while that
-  task waits; it never changes tmux options. Codex folder-trust menus receive no
+  pane muxel reads the provider's title through tmux (`#{pane_title}`) while that
+  task waits. Codex folder-trust menus receive no
   task input; readiness failure leaves the provider running and reports
   `startup_error` through `ctl status` and `show`. For a slash command or `!`
   typed into a Codex that muxel started directly, it adds that a word in front

@@ -973,8 +973,8 @@ pub enum LaunchBinding {
 }
 
 /// Reads a pane's title from outside its PTY. A tmux client forwards none of
-/// the titles its pane's program sets unless `set-titles` is on, which muxel
-/// leaves to the user, so a tmux-wrapped pane's title is read through tmux.
+/// the titles its pane's program sets unless `set-titles` is on, which muxel turns
+/// on for Codex alone, so a tmux-wrapped pane's title is read through tmux.
 #[derive(Clone)]
 pub struct TitleSource(Arc<dyn Fn() -> Option<String> + Send + Sync>);
 
