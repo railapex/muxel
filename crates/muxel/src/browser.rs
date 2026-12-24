@@ -1060,9 +1060,9 @@ mod imp {
                         .on_click(cx.listener(|this, _e, _w, cx| this.open_external(cx))),
                 )
                 .child(
-                    // gpui-wry returns focus to the native page for clicks outside
-                    // its bounds. Claim this press after Input handles it so the
-                    // window-level webview handler cannot steal focus back.
+                    // The bar has the keyboard now. The toolbar and the pane would
+                    // take it back, so the press ends here. The pane became the
+                    // active one before the bar got it.
                     div()
                         .flex_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -31492,6 +31492,18 @@ impl MuxelApp {
                             .relative()
                             .flex_1()
                             .min_h_0()
+                            // A page's address bar keeps a left press to itself.
+                            // So the pane takes it first, and then the bar takes
+                            // the keyboard.
+                            .when(self.browsers.contains_key(&iid), |body| {
+                                body.capture_any_mouse_down(cx.listener(
+                                    move |this, ev: &MouseDownEvent, window, cx| {
+                                        if ev.button == MouseButton::Left {
+                                            this.focus_instance_from_pointer(iid, window, cx);
+                                        }
+                                    },
+                                ))
+                            })
                             .on_any_mouse_down(cx.listener(
                                 move |this, ev: &MouseDownEvent, window, cx| {
                                     if ev.button == MouseButton::Left {
