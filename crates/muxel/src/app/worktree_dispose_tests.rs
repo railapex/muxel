@@ -5,7 +5,7 @@ use super::merge_into_tests::set_up_submodule;
 use super::{WorktreeDispose, WorktreeDisposeAction};
 use crate::test_support::git_out;
 use gpui::TestAppContext;
-use muxel_core::Instance;
+use muxel_core::{Instance, RemoteHost, RemoteRef};
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
 fn there(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> [bool; 3] {
@@ -41,6 +41,20 @@ fn last_pane_closed(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
 
 fn review(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| app.review_worktree(wt.wid, cx));
+}
+
+/// Choose **Delete worktree** on its row in the Changes panel and confirm it. Returns
+/// what the question said.
+fn delete(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) -> String {
+    let question = main.update(cx, |app, window, cx| {
+        app.ask_delete_worktree(wt.wid, cx);
+        let question = app.confirm.as_ref().expect("Delete asks first");
+        let question = question.message.to_string();
+        app.run_confirm(window, cx);
+        question
+    });
+    cx.run_until_parked();
+    question
 }
 
 fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
@@ -402,5 +416,146 @@ fn a_run_keeps_a_worktree_that_is_locked() {
         fx.a.git(&["worktree", "unlock", &path]);
         assert!(!gone);
         assert_eq!(found, [true; 3]);
+    });
+}
+
+/// The row lists the files of what is checked out there, and Delete goes by force.
+#[test]
+fn delete_says_what_only_the_worktree_has() {
+    type Ready = fn(&Fixture, &WorktreeOfA);
+    let cases: [(Ready, &str); 5] = [
+        (|_, _| (), "Files not committed: 0. Commits: 1."),
+        // The commit stays behind on the worktree's own branch.
+        (
+            |_, wt| {
+                git_out(&wt.path, &["switch", "-q", "-c", "other", "main"]);
+            },
+            "Files not committed: 0. Commits: 1.",
+        ),
+        (
+            |fx, wt| {
+                fx.a.git(&["config", "status.showUntrackedFiles", "no"]);
+                std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+            },
+            "Files not committed: 1. Commits: 1.",
+        ),
+        (
+            |fx, wt| {
+                set_up_submodule(fx, wt);
+                fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+            },
+            "has submodules",
+        ),
+        (
+            |fx, _| {
+                fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+            },
+            "This removes the worktree and its branch. No instance",
+        ),
+    ];
+    for (ready, says) in cases {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            ready(fx, &wt);
+            let question = delete(cx, main, &wt);
+            assert!(question.contains(says), "not {says:?}: {question}");
+            assert!(question.contains("Files git ignores"), "{question}");
+            assert_eq!(there(cx, main, fx, &wt), [false; 3], "{says}");
+        });
+    }
+}
+
+/// Its commits can't be listed then, which isn't the same as having none.
+#[test]
+fn a_worktree_whose_base_is_gone_is_not_called_clean() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("gone"));
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        main.update(cx, |app, _, cx| app.refresh_git_diff_worktrees(cx));
+        cx.run_until_parked();
+        let (listed, error) = main.update(cx, |app, _, _| {
+            let changes = &app.git_diff_worktree_files[&wt.wid];
+            (changes.file_count(), changes.error.clone())
+        });
+        assert_eq!(listed, 1, "what it can list stays");
+        let error = error.expect("the row says why");
+        assert!(error.contains("gone"), "{error}");
+    });
+}
+
+/// Git removes no locked one, and nothing else in muxel shows that it's there.
+#[test]
+fn a_locked_worktree_stays_listed_after_delete() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let path = wt.path.to_string_lossy().into_owned();
+        fx.a.git(&["worktree", "lock", &path]);
+        delete(cx, main, &wt);
+        let found = there(cx, main, fx, &wt);
+        let notice = last_notice(cx, main);
+        // Before a check can fail: the fixture couldn't clean up a locked one.
+        fx.a.git(&["worktree", "unlock", &path]);
+        assert_eq!(found, [true; 3]);
+        assert!(notice.starts_with("Worktree not removed: "), "{notice}");
+    });
+}
+
+/// Git refuses this one too, but it's no use to anybody. The feed says where it is.
+#[test]
+fn delete_takes_a_worktree_git_cannot_read_off_the_list() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let link = wt.path.join(".git");
+        let was = std::fs::read(&link).unwrap();
+        std::fs::write(&link, "gitdir: nowhere\n").unwrap();
+        let question = delete(cx, main, &wt);
+        let found = there(cx, main, fx, &wt);
+        let notice = last_notice(cx, main);
+        std::fs::write(&link, was).unwrap();
+        assert!(question.contains("couldn't check"), "{question}");
+        assert_eq!(found, [true, true, false]);
+        assert!(notice.starts_with("Worktree not removed: "), "{notice}");
+    });
+}
+
+/// As when a program was still using its folder the first time.
+#[test]
+fn delete_finishes_one_that_git_has_dropped_already() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let path = wt.path.to_string_lossy().into_owned();
+        fx.a.git(&["worktree", "remove", "--force", &path]);
+        std::fs::create_dir_all(&wt.path).unwrap();
+        delete(cx, main, &wt);
+        let found = there(cx, main, fx, &wt);
+        let notice = last_notice(cx, main);
+        // The fixture would ask git to remove it.
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        assert_eq!(found, [true, false, false]);
+        let told = notice.starts_with("Worktree folder left on disk: ");
+        assert!(told, "{notice}");
+    });
+}
+
+/// Nothing listens on that host, so nobody has removed anything there.
+#[test]
+fn a_worktree_on_a_host_stays_listed_when_the_host_does_not_answer() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        main.update(cx, |app, _, _| {
+            let mut host = RemoteHost::new("fixture", "127.0.0.1");
+            host.port = Some(1);
+            app.workspace.project_mut(fx.pid).unwrap().remote = Some(RemoteRef {
+                host_id: host.id,
+                remote_root: "/srv/fixture".into(),
+            });
+            app.remotes.push(host);
+        });
+        let question = delete(cx, main, &wt);
+        assert!(question.contains("on the project's host"), "{question}");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let notice = last_notice(cx, main);
+        let told = notice.starts_with("Worktree removal not confirmed: ");
+        assert!(told, "{notice}");
     });
 }

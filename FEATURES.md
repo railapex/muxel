@@ -2248,11 +2248,15 @@ feature is added or changed, update the matching entry here in the same change**
   - **Worktrees** — every worktree of the active project, expandable to its changed
     files (same rows + diff windows): what it committed since leaving the branch it
     was made from (its diffs run from where the two meet; View diff and Open file
-    only), then what it hasn't committed. For one of a remote project, no
-    files are listed. Per worktree: **Merge into…** any branch
+    only), then what it hasn't committed, or what git said when it couldn't list
+    either. For one of a remote project, no files are listed. Per worktree:
+    **Merge into…** any branch
     (checks it out + merges, then offers to remove a local worktree when all of its
     work is in that branch and it has no submodules set up), and **Delete** the
-    worktree + its branch (enabled only when no instance is loaded in it).
+    worktree + its branch (enabled only when no instance is loaded in it). The
+    question says how many commits and uncommitted files aren't in the project yet,
+    also when another branch is checked out in the worktree, or that muxel couldn't
+    check, as on a host. The worktree stays in the list until git has removed it.
   Works for local and remote (SSH) projects; panel width persists per workspace.
   While the panel is on screen, docked or as the **Changes** view, its list
   refreshes 1.5 s after the last read, and as soon as it can after a git action in

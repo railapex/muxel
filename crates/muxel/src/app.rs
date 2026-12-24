@@ -9471,7 +9471,7 @@ struct WorktreeChanges {
     /// What it hasn't committed, as `git status` lists it: the files Stage,
     /// Unstage and Discard act on.
     uncommitted: Vec<integrations::GitChange>,
-    /// What git said when it couldn't list those.
+    /// What git said when it couldn't list those, or those of its commits.
     error: Option<SharedString>,
 }
 
@@ -15941,18 +15941,17 @@ impl MuxelApp {
                         .filter(|_| !on_host)
                         .map(|(wid, path, base)| {
                             let loc = integrations::RepoLoc::Local(path);
-                            let committed = base
-                                .as_deref()
-                                .map(|base| integrations::git_committed_files(&loc, base))
-                                .unwrap_or_default();
-                            let (uncommitted, error) = match integrations::git_status(&loc) {
-                                Ok(files) => (files, None),
-                                Err(why) => (Vec::new(), Some(git_read_error(&why))),
-                            };
+                            let committed = base.as_deref().map_or_else(
+                                || Ok(Vec::new()),
+                                |base| integrations::git_committed_files(&loc, base),
+                            );
+                            let uncommitted = integrations::git_status(&loc);
+                            let failed = uncommitted.as_ref().err().or(committed.as_ref().err());
+                            let error = failed.map(git_read_error);
                             let changes = WorktreeChanges {
                                 base,
-                                committed,
-                                uncommitted,
+                                committed: committed.unwrap_or_default(),
+                                uncommitted: uncommitted.unwrap_or_default(),
                                 error,
                             };
                             (wid, changes)
@@ -16061,44 +16060,98 @@ impl MuxelApp {
         .detach();
     }
 
+    /// As **Delete worktree** on `wid`'s row does. The row lists files, and only of
+    /// what is checked out there, so the question says what the project doesn't have.
+    fn ask_delete_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if !self.changes_current() {
+            return;
+        }
+        let Some(w) = self.workspace.worktree(wid).cloned() else {
+            return;
+        };
+        let found = match self.worktree_question(&w) {
+            Ok((question, work)) if !work.is_none() => {
+                let target = &question.base_label;
+                worktree_work_note(&w.name, target, work.files, work.commits)
+            }
+            Ok((_, work)) if work.submodules => tf(
+                "{name} has submodules, which can hold commits of their own.",
+                &[("name", &w.name)],
+            ),
+            Ok(_) => String::new(),
+            Err(why) => {
+                let target = self.project_branches.get(&w.project_id).cloned().flatten();
+                worktree_unchecked_note(&w.name, target.as_deref().unwrap_or("base"), &why)
+            }
+        };
+        let warning = if found.is_empty() {
+            t(
+                "This removes the worktree and its branch. No instance is loaded in it. Files git ignores go too.",
+            )
+        } else {
+            let goes = t(
+                "This removes the worktree and its branch, and any changes with them. Files git ignores go too.",
+            );
+            format!("{found}\n\n{goes}").into()
+        };
+        self.request_confirm(
+            tf("Delete {name}?", &[("name", &w.name)]),
+            warning,
+            t("Delete"),
+            ConfirmAction::DeleteWorktreeFromPanel { wid },
+            cx,
+        );
+    }
+
     /// Delete worktree `wid` — only when no instance is loaded in it. Removes the
-    /// worktree dir + its branch (local or remote) and drops the registry entry.
-    fn worktree_delete(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    /// worktree dir + its branch (local or remote), whatever they hold. It stays
+    /// listed until git has done that.
+    fn worktree_delete(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         // It goes by force: a list from before can call it clean.
         if !self.changes_current() {
             return;
         }
-        let Some(w) = self.workspace.worktree(wid) else {
+        let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
         if !self.workspace.instances_using(wid).is_empty() {
             return;
         }
-        let pid = w.project_id;
-        let path = w.path.to_string_lossy().into_owned();
-        let branch = w.branch.clone();
-        let name = w.name.clone();
-        self.run_project_git(
-            pid,
-            tf("Deleted worktree {name}", &[("name", &name)]),
-            t("Delete worktree failed").into(),
-            move |loc| {
-                let out = integrations::remove_worktree_loc(loc, &path)?;
-                match integrations::delete_branch_loc(loc, &branch) {
-                    Ok(_) => Ok(out),
-                    // The worktree removal succeeded; say the branch survived
-                    // instead of silently leaving it dangling.
-                    Err(e) => Ok(format!("branch {branch} not deleted: {e}\n{out}")),
+        let Some(loc) = self.repo_loc(w.project_id) else {
+            let why = t("The remote host for this project is not configured.");
+            self.add_event(NotifKind::Error, t("Delete worktree failed"), why);
+            return cx.notify();
+        };
+        cx.spawn(async move |this, cx| {
+            let delete = async move {
+                let (left, branch_gone) = integrations::delete_worktree(&loc, &w.path, &w.branch);
+                // Git won't remove one it can't read, and this is the way to be rid of it.
+                let broken = left.is_err()
+                    && matches!(loc, integrations::RepoLoc::Local(_))
+                    && integrations::git_status(&integrations::RepoLoc::Local(w.path.clone()))
+                        .is_err();
+                (w, left, branch_gone, broken)
+            };
+            let (w, left, branch_gone, broken) = cx.background_executor().spawn(delete).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(left) = &left
+                    && this.handle_ssh_error(&left.error, None, SshRetry::None, cx)
+                {
+                    return;
                 }
-            },
-            window,
-            cx,
-        );
-        self.workspace.worktrees.retain(|w| w.id != wid);
-        self.git_diff_worktree_files.remove(&wid);
-        self.git_diff_worktrees_expanded.remove(&wid);
-        self.persist();
-        cx.notify();
+                if left.is_ok() && branch_gone {
+                    let done = tf("Deleted worktree {name}", &[("name", &w.name)]);
+                    this.add_event(NotifKind::Success, done, "");
+                }
+                let branch = Some((w.branch.as_str(), branch_gone));
+                this.finish_worktree_removal(wid, &w.path, left, branch, cx);
+                if broken {
+                    this.workspace.remove_worktree_meta(wid);
+                    this.persist();
+                }
+            });
+        })
+        .detach();
     }
 
     fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
@@ -26958,7 +27011,7 @@ impl MuxelApp {
                     cx,
                 );
             }
-            ConfirmAction::DeleteWorktreeFromPanel { wid } => self.worktree_delete(wid, window, cx),
+            ConfirmAction::DeleteWorktreeFromPanel { wid } => self.worktree_delete(wid, cx),
             ConfirmAction::TrustHostKey { entry, file, retry } => {
                 self.trust_host_key(entry, file, retry, window, cx)
             }
@@ -33223,7 +33276,6 @@ impl MuxelApp {
         let on_host = self.local_root(w.project_id).is_err();
         let changes = self.git_diff_worktree_files.get(&wid).filter(|_| !on_host);
         let count = changes.map(WorktreeChanges::file_count).unwrap_or(0);
-        let unread = changes.is_some_and(|changes| changes.error.is_some());
         let hover_bg = cx.theme().sidebar_accent;
         let branches = self.shown_git_diff_branches().to_vec();
         let old = !self.changes_current();
@@ -33253,7 +33305,7 @@ impl MuxelApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(name.clone()),
+                    .child(name),
             )
             .child(
                 div()
@@ -33269,7 +33321,6 @@ impl MuxelApp {
             }))
             .context_menu(move |menu, window, cx| {
                 let bs = branches.clone();
-                let nm = name.clone();
                 let entity_sub = entity.clone();
                 let entity_del = entity.clone();
                 let menu = menu.submenu_with_icon(
@@ -33294,26 +33345,11 @@ impl MuxelApp {
                 if loaded || old {
                     delete_item = delete_item.disabled(true);
                 }
-                menu.separator().item(delete_item.on_click(window.listener_for(
-                    &entity_del,
-                    move |this, _, _w, cx| {
-                        if !this.changes_current() {
-                            return;
-                        }
-                        let warning = if unread {
-                            t("Git couldn't list its uncommitted changes. This removes the worktree and its branch, and any changes with them.")
-                        } else {
-                            t("This removes the worktree and its branch. No instance is loaded in it.")
-                        };
-                        this.request_confirm(
-                            tf("Delete {name}?", &[("name", &nm)]),
-                            warning,
-                            t("Delete"),
-                            ConfirmAction::DeleteWorktreeFromPanel { wid },
-                            cx,
-                        );
-                    },
-                )))
+                menu.separator().item(delete_item.on_click(
+                    window.listener_for(&entity_del, move |this, _, _w, cx| {
+                        this.ask_delete_worktree(wid, cx)
+                    }),
+                ))
             });
 
         let mut col = div().flex().flex_col().child(header);

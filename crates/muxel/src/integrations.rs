@@ -2204,12 +2204,10 @@ fn base_rev(base: &str) -> Option<String> {
 /// [`muxel_core::Worktree::base`]), renames found, with paths from the
 /// repository's root as [`git_status_files`] lists them and each status a
 /// letter padded to that list's two columns (`"M "`, `"R "`). Its uncommitted
-/// edits are [`git_status_files`]'s. Empty when nothing was committed since,
-/// or git can't find `base` or where HEAD left it.
-pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
-    let Some(range) = since_base(base) else {
-        return Vec::new();
-    };
+/// edits are [`git_status`]'s. Empty when nothing was committed since; an error
+/// when git can't find `base` or where HEAD left it.
+pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Result<Vec<GitChange>> {
+    let range = since_base(base).with_context(|| format!("{base} isn't a branch"))?;
     let args = [
         "-c",
         "diff.relative=false",
@@ -2220,11 +2218,11 @@ pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
         &range,
         "--",
     ];
-    git_output(loc, &args)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_name_status_z(&o.stdout))
-        .unwrap_or_default()
+    let out = git_output(loc, &args)?;
+    if !out.status.success() {
+        bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(parse_name_status_z(&out.stdout))
 }
 
 /// Parse `git diff --name-status -z`: a status field (`M`, `A`, `D`, `T`, or
@@ -2484,14 +2482,39 @@ fn branch_ref(branch: &str) -> String {
 pub fn remove_worktree_loc(loc: &RepoLoc, worktree_path: &str) -> Result<String> {
     let out = git_write_output(loc, &["worktree", "remove", "--force", worktree_path])
         .context("running `git worktree remove`")?;
-    if !out.status.success() {
-        bail!(
-            "git worktree remove: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let error = String::from_utf8_lossy(&out.stderr);
+    // With no worktree there, git has dropped it already.
+    if !out.status.success() && !error.contains("is not a working tree") {
+        bail!("git worktree remove: {}", error.trim());
     }
     let _ = git_write_output(loc, &["worktree", "prune"]);
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Remove the worktree at `path` and its `branch`, whatever they hold. Returns what is
+/// left of the worktree and whether the branch is gone, which stays with a worktree
+/// that git keeps. A host isn't asked what it still lists after an error.
+pub fn delete_worktree(
+    loc: &RepoLoc,
+    path: &Path,
+    branch: &str,
+) -> (Result<(), WorktreeLeft>, bool) {
+    if let RepoLoc::Local(repo) = loc {
+        let left = remove_worktree(repo, path);
+        let branch_gone = !removal_refused(&left) && delete_branch(repo, branch);
+        return (left, branch_gone);
+    }
+    if let Err(why) = remove_worktree_loc(loc, &path.to_string_lossy()) {
+        let left = WorktreeLeft {
+            registered: None,
+            forced: true,
+            error: format!("{why:#}"),
+        };
+        return (Err(left), false);
+    }
+    let deleted = delete_branch_loc(loc, branch);
+    let gone = deleted.map_or_else(|why| why.to_string().contains("not found"), |_| true);
+    (Ok(()), gone)
 }
 
 /// Delete `branch` (force, `git branch -D`) at `loc`. `RepoLoc` (local + remote)
@@ -8513,7 +8536,7 @@ mod tests {
             path: path.into(),
             orig: orig.map(str::to_string),
         };
-        let mut files = files;
+        let mut files = files.unwrap();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
             files,
@@ -8527,9 +8550,11 @@ mod tests {
         assert!(notes.contains("+committed"), "{notes}");
         assert!(!notes.contains("uncommitted"), "{notes}");
         assert!(moved.contains("rename from old.txt"), "{moved}");
-        assert!(gone.is_empty(), "{gone:?}");
+        let gone = gone.unwrap_err().to_string();
+        assert!(gone.contains("no-such-branch"), "{gone}");
         assert!(gone_diff.contains("Can't compare with no-such-branch"));
-        assert!(option.is_empty(), "a leading `-` never reaches git");
+        // A leading `-` never reaches git.
+        assert_eq!(option.unwrap_err().to_string(), "--output=x isn't a branch");
     }
 
     #[test]
