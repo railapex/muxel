@@ -7147,8 +7147,26 @@ mod tests {
             let said = String::from_utf8_lossy(&out.stdout).into_owned();
             ssh::parse_session_listings_for_migration_on(&said, &Socket::BOTH)
         };
+        // What a pane that starts in tmux ends with. Only its own code stops the retries.
+        let start = |first: &str| {
+            let spec = ssh::SshSpec {
+                host: &muxel_core::RemoteHost::new("fixture", "unused.invalid"),
+                control_path: "/unused",
+                remote_cwd: None,
+                program: None,
+                args: &[],
+                use_tmux: true,
+                tmux_session: Some(&session.name),
+                tmux_socket: session.socket.clone(),
+                tmux_client_tag: None,
+            };
+            ask(first, ssh::ssh_args(&spec).pop().unwrap())
+                .status
+                .code()
+        };
         assert_eq!(end(""), Ok(()));
         assert_eq!(list(""), Some(Vec::new()));
+        assert_eq!(start(""), Some(ssh::PANE_NO_TMUX_EXIT));
 
         // A server still runs, or did, though its tmux is gone.
         let left = run(&format!(
@@ -7157,6 +7175,7 @@ mod tests {
         assert!(left.status.success());
         assert!(end("").unwrap_err().contains("can't tell"));
         assert_eq!(list(""), None);
+        assert_eq!(start(""), Some(127), "a session there is never tried again");
 
         // With tmux there, an alias for it in the login shell leaves all of this readable.
         // zsh takes one from .zshenv.
@@ -7168,6 +7187,7 @@ mod tests {
         let alias = "shopt -s expand_aliases 2>/dev/null; alias tmux='tmux -2'\n";
         assert_eq!(end(alias), Ok(()));
         assert_eq!(list(alias), Some(Vec::new()));
+        assert_eq!(start(alias), Some(1), "tmux itself wasn't started");
         let _ = std::fs::remove_dir_all(&root);
     }
 
