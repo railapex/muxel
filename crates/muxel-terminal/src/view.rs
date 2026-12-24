@@ -524,6 +524,16 @@ impl RuntimeStatusState {
             self.prev_raw = None;
         }
 
+        // tmux passes on the title of the moment, so a turn can be the first thing muxel sees
+        // of a Codex, with no Ready before it. Every Working is one, except while Codex starts.
+        let in_a_turn = |title: Option<&str>| {
+            title_provider == TitleProvider::Codex
+                && session.titles_are_marked()
+                && title_status(title_provider, title, None) == Some(AgentStatus::Working)
+                && !starting(title)
+        };
+        self.completion_armed |= title_events.iter().any(|title| in_a_turn(title.as_deref()));
+
         let mut working_to_nonworking = false;
         let mut title_completions = 0_u64;
         if !title_overflowed {
@@ -13848,6 +13858,34 @@ mod provider_switch_tests {
         }
     }
 
+    /// muxel can attach in the middle of a turn, after a restart or a lost connection. The
+    /// first title is Working then, and nobody has submitted anything here.
+    #[test]
+    fn a_codex_in_tmux_finishes_the_turn_muxel_found_it_in() {
+        let [ready, working, starting] = ["Ready", "Working ⠼", "Starting ⠼"]
+            .map(|s| format!("\x1b]0;codex:00000000-0000-4000-8000-000000000001 | {s}\x07"));
+        let (done, idle) = ((AgentStatus::Done, 1), (AgentStatus::Idle, 0));
+        for (batches, end) in [
+            (vec![working.clone(), ready.clone()], done),
+            (vec![working.clone() + &ready], done),
+            (vec![ready.clone() + &working, ready.clone()], done),
+            (vec![starting.clone(), working.clone(), ready.clone()], done),
+            // It only started.
+            (vec![starting.clone(), ready.clone()], idle),
+        ] {
+            let (session, _receiver) = fixture_in_tmux();
+            let mut viewer = Viewer::new(TitleProvider::Codex);
+            let mut last = AgentStatus::Idle;
+            for batch in &batches {
+                session.process_output(batch.as_bytes());
+                last = viewer.sample(&session).0;
+            }
+            let finished = viewer.runtime.launch_completion_revision;
+            assert_eq!((last, finished), end, "{batches:?}");
+            session.kill();
+        }
+    }
+
     /// Starting drops a turn that is still open, and none that had finished before it.
     #[test]
     fn a_codex_that_starts_again_has_not_finished_the_turn_it_left_open() {
@@ -13866,9 +13904,6 @@ mod provider_switch_tests {
             .chain([titles.to_vec()]);
         for batches in cuts {
             let (session, _receiver) = fixture_in_tmux();
-            // A turn begins with a prompt. Without one, Working in the same read as the
-            // first Ready is no turn.
-            session.try_submit_input(b"\r").unwrap();
             let mut viewer = Viewer::new(TitleProvider::Codex);
             let mut last = AgentStatus::Idle;
             for batch in &batches {
