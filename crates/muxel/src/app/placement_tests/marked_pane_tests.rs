@@ -3,11 +3,12 @@
 
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, LaunchTicket, OpenFocus, PaneView, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, focused, live_terminal, pop_out, text_file, to_front,
 };
+use crate::workflow_engine::Host;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
     Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
@@ -326,6 +327,130 @@ fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
         cx.simulate_keystrokes(main, DASHBOARD);
         assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
     });
+}
+
+/// As a workflow does it when the step in pane `name` is done.
+fn its_work_is_done(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes, name: &str) {
+    let iid = panes.get(name).iid;
+    let closed = cx.update_window(main, |_, window, cx| {
+        panes.app.update(cx, |app, cx| {
+            app.with_workflow_engine(window, cx, |_, host, _| host.close_pane(iid))
+        })
+    });
+    closed.unwrap().expect("no workflows here");
+    cx.run_until_parked();
+}
+
+/// It has a window of its own, and the main one comes to the front as that closes.
+#[test]
+fn a_popped_out_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let popout = pop_out(cx, &panes.app, main, panes.get("two").iid);
+        cx.simulate_input(popout, "half a sen");
+        its_work_is_done(cx, main, panes, "two");
+        to_front(cx, main);
+        let once = panes.look(cx, main);
+        pick(cx, panes, "one");
+        assert_eq!(
+            [once, panes.look(cx, main)],
+            [
+                "active: one, typed in: none, closed: two",
+                "active: one, typed in: one, closed: two"
+            ]
+        );
+    });
+}
+
+/// The next window is another pane's own. Once you come back to that, it's for that
+/// pane.
+#[test]
+fn a_popped_out_pane_that_goes_by_itself_leaves_its_typing_to_no_other_popped_out_one() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        let [other, yours] =
+            ["one", "two"].map(|name| pop_out(cx, &panes.app, main, panes.get(name).iid));
+        cx.simulate_input(yours, "half a sen");
+        its_work_is_done(cx, main, panes, "two");
+        let session = &panes.get("one").session;
+        let typed = |cx: &mut TestAppContext| {
+            let before = session.input_rev();
+            cx.simulate_input(other, "y");
+            session.input_rev() != before
+        };
+        to_front(cx, other);
+        let once = typed(cx);
+        to_front(cx, main);
+        to_front(cx, other);
+        assert_eq!([once, typed(cx)], [false, true]);
+    });
+}
+
+/// As in the main window: a page's address bar or a file's find bar gets the rest.
+#[test]
+fn a_popped_out_pane_that_goes_by_itself_leaves_a_text_box_its_keyboard() {
+    for in_a_page in [true, false] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let two = panes.get("two");
+            let app = panes.app.clone();
+            let beside = cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (pid, near) = (two.pid, ResourceOrigin::Pane(two.iid));
+                    let focus = OpenFocus::Focus;
+                    if in_a_page {
+                        let url = "https://example.test/first".to_string();
+                        app.open_browser_in_project(pid, url, near, None, focus, window, cx)
+                    } else {
+                        let path = Some(text_file(app, pid, "notes.txt"));
+                        app.open_editor_at(pid, path, near, focus, window, cx)
+                    }
+                })
+            });
+            let beside = beside.unwrap().unwrap();
+            cx.run_until_parked();
+            let yours = pop_out(cx, &app, main, two.iid);
+            let other = pop_out(cx, &app, main, beside);
+            let of_the_pane = focused(cx, other);
+            let view = app.read_with(cx, |app, _| app.popouts[&beside].view.clone());
+            if let PaneView::Browser(page) = view {
+                cx.update_window(other, |_, window, cx| {
+                    page.update(cx, |page, cx| page.focus_address_for_test(window, cx))
+                })
+                .unwrap();
+            } else {
+                cx.simulate_keystrokes(other, "ctrl-f");
+            }
+            cx.run_until_parked();
+            let bar = focused(cx, other);
+            assert_ne!(bar, of_the_pane, "no bar was opened");
+            to_front(cx, yours);
+            its_work_is_done(cx, main, panes, "two");
+            to_front(cx, other);
+            assert_eq!(focused(cx, other), bar, "in a page: {in_a_page}");
+        });
+    }
+}
+
+/// You were in another window, or went to another app and come back later.
+#[test]
+fn a_popped_out_pane_you_left_goes_and_you_type_on_as_usual() {
+    for in_another_window in [true, false] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            pop_out(cx, &panes.app, main, panes.get("two").iid);
+            if in_another_window {
+                to_front(cx, main);
+            }
+            its_work_is_done(cx, main, panes, "two");
+            if !in_another_window {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+                to_front(cx, main);
+            }
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: one, closed: two",
+                "in another window: {in_another_window}"
+            );
+        });
+    }
 }
 
 #[test]
