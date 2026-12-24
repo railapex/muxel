@@ -295,6 +295,8 @@ struct RuntimeStatusState {
     working_marker: bool,
     blocked_marker: bool,
     provider_screen: Option<AgentStatus>,
+    /// Only its choices tell that `provider_screen` is Blocked.
+    choice_card: bool,
     provider_background: Option<BackgroundWork>,
     background_hold: BackgroundHold,
     background: Option<BackgroundWork>,
@@ -361,6 +363,7 @@ impl RuntimeStatusState {
             working_marker: false,
             blocked_marker: false,
             provider_screen: None,
+            choice_card: false,
             provider_background: None,
             background_hold: BackgroundHold::default(),
             background: None,
@@ -643,8 +646,8 @@ impl RuntimeStatusState {
         if title_provider == TitleProvider::Antigravity && program_status.reported {
             self.provider_screen = None;
         }
-        // Codex's own title covers its turns. Only its folder-trust question is
-        // read from the screen, and none can be up while a turn runs.
+        // Codex's own title covers its turns. Its questions are read from the
+        // screen too, and none can be up under a title that says Working.
         let needs_provider_screen_scan = antigravity_cards
             || matches!(title_provider, TitleProvider::Claude | TitleProvider::Grok)
             || (title_provider == TitleProvider::Codex && title != Some(AgentStatus::Working));
@@ -660,6 +663,7 @@ impl RuntimeStatusState {
             if self.semantic_title_status != title_before {
                 (self.working_marker, self.blocked_marker) = (false, false);
                 (self.provider_screen, self.provider_background) = (None, None);
+                self.choice_card = false;
             }
         }
         let plan = if away || gone {
@@ -691,6 +695,21 @@ impl RuntimeStatusState {
                     TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
                 ) && folder_trust_card(title_provider, &captured)
                 {
+                    self.provider_screen = Some(AgentStatus::Blocked);
+                }
+                // A card with choices is told by the agent's report or its title, and tmux
+                // passes on neither of those by itself. Where a prompt was left out of the
+                // screen, such a card is only quoted.
+                self.choice_card =
+                    matches!(title_provider, TitleProvider::Claude | TitleProvider::Codex)
+                        && !self.blocked_marker
+                        && self.provider_screen != Some(AgentStatus::Blocked)
+                        && matches!(screen, Cow::Borrowed(_))
+                        && muxel_core::control::asks_for_a_choice(
+                            &screen,
+                            session.shows_only_the_agent(),
+                        );
+                if self.choice_card {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
                 if antigravity_cards {
@@ -1128,7 +1147,14 @@ impl RuntimeStatusState {
         let by_title = session.titles_are_passed_on()
             && reason == TerminalStatusReason::ProviderTitle
             && !blocked_marker;
-        self.asks_out_of_sight = status == AgentStatus::Blocked && (away || by_title);
+        // Without the place, a card on the screen of tmux can be a split's. In the agent's own
+        // pane it's the agent's, whatever the title says.
+        let by_card = session.delivers_through_tmux()
+            && reason == TerminalStatusReason::ProviderScreen
+            && self.choice_card;
+        let own_card = self.choice_card && matches!(session.agent_place(), PanePlace::Here(_));
+        self.asks_out_of_sight =
+            status == AgentStatus::Blocked && (away || ((by_title || by_card) && !own_card));
         self.coverage = coverage;
         self.attributable = attributable;
         self.binding_rev = binding_rev;
@@ -4822,9 +4848,15 @@ impl TerminalView {
         self.runtime.ended_mid_turn
     }
 
+    /// The question on the part of the screen that is the agent's.
+    pub fn pending_question(&self) -> Option<muxel_core::control::Question> {
+        let own = self.session.shows_only_the_agent();
+        muxel_core::control::question_on(&self.visible_text(), own)
+    }
+
     /// Whether this reads Blocked and muxel can't tell which question it is: something else
-    /// covers the agent in tmux, or only the title says that it asks, and then what is on the
-    /// screen can be another program's.
+    /// covers the agent in tmux, or only the title says that it asks, or a card that can be a
+    /// split's, as tmux didn't tell where the agent's pane is.
     pub fn asks_out_of_sight(&self) -> bool {
         self.runtime.asks_out_of_sight
     }
@@ -9708,13 +9740,20 @@ mod provider_switch_tests {
 
     /// The same, as a client of tmux, whose own titles start with `$1:codex:`.
     fn fixture_in_tmux() -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
+        fixture_in_tmux_sized(80, 24)
+    }
+
+    fn fixture_in_tmux_sized(
+        columns: u16,
+        rows: u16,
+    ) -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
         let route = crate::TmuxInputRoute::new("codex", true, |_: &[String], _: Option<&[u8]>| {
             Err(std::io::Error::other("nothing is typed here"))
         });
         let spec = fixture_spec()
             .with_titles_of(Some("codex".into()))
             .with_tmux_input(route);
-        TerminalSession::spawn(spec, 80, 24).expect("spawn fixture")
+        TerminalSession::spawn(spec, columns, rows).expect("spawn fixture")
     }
 
     #[test]
@@ -9962,6 +10001,28 @@ mod provider_switch_tests {
         TitleProvider::from_program(name.split('_').next().unwrap())
     }
 
+    /// Whether a pane of `rows` rows reads blocked at `card`, at the same over tmux's bar in a
+    /// session that muxel didn't make, and once either is answered.
+    fn blocked_at(provider: TitleProvider, card: &str, markers: &[String], rows: u16) -> [bool; 3] {
+        let coverage = super::status_coverage(provider, &[], markers);
+        let read = |(session, _receiver): (Arc<TerminalSession>, _), card: &str| {
+            let mut runtime = RuntimeStatusState::new(coverage);
+            let blocked = [card, "Ready"].map(|screen| {
+                super::paint_antigravity_card(&session, screen);
+                // Past the pause between two screen reads.
+                std::thread::sleep(Duration::from_millis(60));
+                runtime.reconcile(&session, provider, &[], markers, false, Instant::now());
+                runtime.snapshot(&session).status == AgentStatus::Blocked
+            });
+            session.kill();
+            blocked
+        };
+        let under_tmux = format!("{card}\x1b[{rows};1H{TMUX_BAR}");
+        let [plain, answered] = read(fixture_sized(120, rows), card);
+        let [tmux, answered_there] = read(fixture_in_tmux_sized(120, rows), &under_tmux);
+        [plain, tmux, answered || answered_there]
+    }
+
     /// Codex and Grok report nothing at their question. Antigravity's reports
     /// don't cross tmux, and a custom status line sits under its card there.
     #[test]
@@ -9979,27 +10040,52 @@ mod provider_switch_tests {
             "claude_2_1_356_repository_40_columns",
             "antigravity",
         ];
+        // The question draws at the top, far above tmux's bar. Grok's fills the screen, so
+        // its pane has one more row for the bar.
         let blocked = recorded.map(|name| {
-            let question = trust_question(name);
-            // The question draws at the top, far above tmux's bar. Grok's fills the
-            // screen, so its pane has one more row for the bar.
-            let rows = 40.max(question.lines().count() as u16 + 1);
-            let (session, _receiver) = fixture_sized(120, rows);
-            let provider = asking(name);
-            let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
-            // The question, the same over tmux's bar, and the screen once answered.
-            let under_tmux = format!("{question}\x1b[{rows};1H{TMUX_BAR}");
-            let statuses = [question, under_tmux, "Ready".to_owned()].map(|screen| {
-                super::paint_antigravity_card(&session, &screen);
-                // Past the pause between two screen reads.
-                std::thread::sleep(Duration::from_millis(60));
-                runtime.reconcile(&session, provider, &[], &[], false, Instant::now());
-                runtime.snapshot(&session).status == AgentStatus::Blocked
-            });
-            session.kill();
-            (name, statuses)
+            let card = trust_question(name);
+            let rows = 40.max(card.lines().count() as u16 + 1);
+            (name, blocked_at(asking(name), &card, &[], rows))
         });
         assert_eq!(blocked, recorded.map(|name| (name, [true, true, false])));
+    }
+
+    /// Codex 0.164 asks to run a command.
+    const CODEX_APPROVAL: &str = "• Running cargo test\n\n\n  Would you like to run the following command?\n\n  Environment: local\n\n  Reason: May I run the tests?\n\n  $ cargo test\n\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel";
+
+    /// Its question, right below what it was sent.
+    const CODEX_QUESTION: &str = "› Ask me which one comes first.\n\n\n\n  Question 1/1 (1 unanswered)\n  Which one comes first?\n\n  › 1. Alpha (Recommended)  Do Alpha.\n    2. Beta                 Do Beta.\n    3. None of the above    Optionally, add details in notes (tab)\n\n  tab to add notes | enter to submit answer | esc to interrupt";
+
+    /// Claude 2.1.322 asks to write a file.
+    const CLAUDE_PERMISSION: &str = "● Write(note.txt)\n\n────────────────────────────────────────\n Create file\n note.txt\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n  1 hi\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to create note.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits\n   3. No\n\n Esc to cancel · Tab to amend";
+
+    /// In a tmux session that muxel didn't make, neither the agent's report nor its title gets
+    /// here.
+    #[test]
+    fn a_card_with_choices_reads_blocked_without_a_report() {
+        // What the app looks for in a Claude pane, and a preset's own in place of it.
+        let builtin = ["❯ 1.", "Do you want to proceed"].map(String::from);
+        let own = ["Shall I go on?"].map(String::from);
+        let second = CLAUDE_PERMISSION.replace(" ❯ 1. Yes\n   2.", "   1. Yes\n ❯ 2.");
+        // Wrapped by hand, as a pane of 30 columns would.
+        let narrow = second.replace(
+            "2. Yes, and switch to accept edits",
+            "2. Yes, and allow\n      Claude to edit its own\n      settings for this\n      session (shift+tab)",
+        );
+        let (codex, claude) = (TitleProvider::Codex, TitleProvider::Claude);
+        let cards: [(&str, _, &str, &[String], bool); 5] = [
+            ("approval", codex, CODEX_APPROVAL, &[], true),
+            ("question", codex, CODEX_QUESTION, &[], true),
+            ("second choice", claude, &second, &builtin, true),
+            // A tmux split's rows could be beside it there, so no choice is read past two rows.
+            ("narrow", claude, &narrow, &builtin, false),
+            ("own markers", claude, CLAUDE_PERMISSION, &own, true),
+        ];
+        for (name, provider, card, markers, under_tmux) in cards {
+            let rows = card.lines().count() as u16 + 2;
+            let blocked = blocked_at(provider, card, markers, rows);
+            assert_eq!(blocked, [true, under_tmux, false], "{name}");
+        }
     }
 
     fn drawn(text: String) -> crate::startup::Screen {
@@ -11524,6 +11610,30 @@ mod provider_switch_tests {
                 );
                 assert_eq!(
                     codex_sample_with(&draft, 3, shown, &[], &asking),
+                    AgentStatus::Idle,
+                    "shown: {shown}"
+                );
+            }
+        }
+
+        /// Codex has no markers of its own. Claude's built-in `❯ 1.` counts in a reply too
+        /// (`markers_match_as_written_outside_the_input_box`), a card's choices don't.
+        #[test]
+        fn a_card_quoted_above_a_prompt_is_not_live() {
+            use super::{CLAUDE_PERMISSION, CODEX_APPROVAL};
+            let edge = "─".repeat(40);
+            let claude = format!("{CLAUDE_PERMISSION}\n\n{edge}\n❯ \n{edge}\n? for shortcuts");
+            let row = CLAUDE_PERMISSION.lines().count() + 2;
+            let own = markers(&["Shall I go on?"]);
+            assert_eq!(
+                claude_sample_with(&claude, (row, 2), &[], &own),
+                AgentStatus::Idle
+            );
+            let codex = format!("{CODEX_APPROVAL}\n\n› \n\n  gpt-5.4 high · scratch");
+            let row = CODEX_APPROVAL.lines().count() + 1;
+            for shown in [true, false] {
+                assert_eq!(
+                    codex_sample_with(&codex, row, shown, &[], &[]),
                     AgentStatus::Idle,
                     "shown: {shown}"
                 );
