@@ -392,7 +392,8 @@ feature is added or changed, update the matching entry here in the same change**
   - **Agent-minted** (Codex): only `resume_flag` (`resume`) — first launch is bare;
     muxel captures the UUID Codex publishes for that pane and stores its rollout path.
     Local tmux panes read their own `pane_title` from the recorded tmux socket on a
-    background worker because tmux does not forward that title to the terminal view.
+    background worker. A title that tmux passes on doesn't count for this, as a tmux
+    client can show another session.
     Before relaunch, muxel checks a saved rollout path and uses `codex resume <id>`.
     A restored pane that needs history gets one background lookup before its
     launch, never on the UI thread and never twice per pane in a run: a saved
