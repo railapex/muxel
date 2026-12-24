@@ -384,6 +384,8 @@ enum Input {
     Keys {
         presses: Vec<(Vec<ctl::Key>, bool)>,
         app_cursor: bool,
+        /// What the first press answers.
+        question: Option<ctl::Question>,
     },
 }
 
@@ -1735,7 +1737,7 @@ impl MuxelApp {
             .terminal_view(iid)
             .map(|view| view.read(cx))
             // The question there could be another program's.
-            .filter(|view| !view.asks_by_title())
+            .filter(|view| !view.asks_out_of_sight())
             .map(|view| view.visible_text())
             .unwrap_or_default();
         let scope = if full {
@@ -1778,14 +1780,17 @@ impl MuxelApp {
         let lines = lines
             .unwrap_or(ctl::SCREEN_LINES)
             .clamp(1, ctl::SCREEN_LINES_MAX);
-        let Some(source) = self.reply_source(iid, cx) else {
+        // In tmux everything the pane shows, also what is beside the agent.
+        let Some(text) = self
+            .terminal_view(iid)
+            .map(|view| view.read(cx).client_text(ctl::SCREEN_LINES_MAX))
+        else {
             return Answer::Now(Err(
                 "that pane isn't a running terminal, so it has no screen".into(),
             ));
         };
         let id = ctl::short_id(iid);
         Answer::Later(Box::new(move || {
-            let text = source.screen;
             let kept: Vec<&str> = text.trim_end().lines().collect();
             let tail = kept[kept.len().saturating_sub(lines)..].join("\n");
             Ok(json!({ "agent": id, "text": tail }))
@@ -2059,7 +2064,7 @@ impl MuxelApp {
             .into());
         }
         let view = self.terminal_view(iid).map(|view| view.read(cx));
-        if view.is_some_and(TerminalView::asks_by_title) {
+        if view.is_some_and(TerminalView::question_is_uncertain) {
             return Err(
                 "the agent asks something, but in tmux muxel can't tell whether the question on \
                  the screen is the agent's: bring the agent's own pane to the front in tmux and \
@@ -2097,6 +2102,7 @@ impl MuxelApp {
         let input = Input::Keys {
             presses: vec![(key.chars().map(ctl::Key::Char).collect(), false)],
             app_cursor: false,
+            question: Some(question),
         };
         self.control_typing(iid, input, Some(turn), false, reply, cx)
     }
@@ -2150,6 +2156,7 @@ impl MuxelApp {
         let input = Input::Keys {
             presses,
             app_cursor,
+            question: None,
         };
         self.control_typing(iid, input, turn, false, reply, cx)
     }
@@ -2403,6 +2410,7 @@ impl MuxelApp {
             Input::Keys {
                 presses,
                 app_cursor,
+                mut question,
             } => {
                 debug_assert!(deferred.is_none(), "only forced prompts can defer a claim");
                 let total = presses.len();
@@ -2441,6 +2449,8 @@ impl MuxelApp {
                                 let input = if submit {
                                     debug_assert!(keys == [ctl::Key::Enter]);
                                     ControlInput::SubmitKey
+                                } else if let Some(question) = question.take() {
+                                    ControlInput::Answer { keys, question }
                                 } else {
                                     ControlInput::Keys { keys, app_cursor }
                                 };
@@ -2923,6 +2933,7 @@ fn paste_failed(error: ControlWriteError) -> ctl::Error {
             format!("{why}. Nothing was typed"),
         ),
         ControlWriteError::InMode(why) => ctl::Error::new(ErrorCode::TmuxPaneInMode, why),
+        ControlWriteError::NotAsked => error.to_string().into(),
         ControlWriteError::Refused(_) => ctl::Error::new(
             ErrorCode::TmuxRefused,
             format!("couldn't paste the prompt through tmux: {error}"),
@@ -2947,6 +2958,7 @@ fn enter_failed(error: ControlWriteError) -> ctl::Error {
         ControlWriteError::Unresolved(why) | ControlWriteError::Refused(why) | ControlWriteError::InMode(why) => {
             format!("the prompt was pasted but tmux didn't press Enter ({why}): check its `screen`")
         }
+        ControlWriteError::NotAsked => error.to_string(),
         ControlWriteError::Unknown(why) | ControlWriteError::Partial(why) => format!(
             "the prompt was pasted but tmux didn't answer whether it pressed Enter ({why}): check its `screen` before sending again"
         ),
@@ -3001,6 +3013,7 @@ fn keys_failed(error: ControlWriteError, pressed_before: usize) -> ctl::Error {
             | ControlWriteError::InMode(why) => {
                 format!("tmux refused the next ({why})")
             }
+            ControlWriteError::NotAsked => error.to_string(),
             ControlWriteError::Unknown(why) => format!(
                 "tmux didn't answer for the next ({why}), so it may or may not have been pressed"
             ),
@@ -3019,6 +3032,7 @@ fn keys_failed(error: ControlWriteError, pressed_before: usize) -> ctl::Error {
                 ctl::Error::new(ErrorCode::TmuxPaneUnresolved, why)
             }
             ControlWriteError::InMode(why) => ctl::Error::new(ErrorCode::TmuxPaneInMode, why),
+            ControlWriteError::NotAsked => error.to_string().into(),
             ControlWriteError::Refused(_) => ctl::Error::new(
                 ErrorCode::TmuxRefused,
                 format!("couldn't press a key through tmux: {error}"),

@@ -1064,6 +1064,10 @@ pub struct QuestionOption {
 pub struct Question {
     pub text: String,
     pub options: Vec<QuestionOption>,
+    /// The rows it was read from, without a frame: `text`, and the options with whatever
+    /// wraps or stands under them. Empty with no numbered options.
+    #[serde(skip)]
+    pub rows: Vec<String>,
 }
 
 /// Glyphs a prompt puts in front of the option its cursor is on.
@@ -1219,9 +1223,19 @@ pub fn pending_question(screen: &str) -> Option<Question> {
     if text.is_empty() && options.is_empty() {
         return None;
     }
+    let choices = first.zip(last).map(|(first, last)| &lines[first..=last]);
+    let rows = choices.map_or_else(Vec::new, |choices| {
+        let choices = choices.iter().map(|line| unbox(line));
+        text.iter()
+            .copied()
+            .chain(choices)
+            .map(String::from)
+            .collect()
+    });
     Some(Question {
         text: text.join("\n"),
         options,
+        rows,
     })
 }
 
@@ -2431,11 +2445,13 @@ Newly created agents record their pane id before the program starts. That
 record survives pane moves and splits; reattaches preserve it. Older or adopted
 sessions use the lowest-pane lookup. Copy mode refuses input with
 `tmux_pane_in_mode`, leaving the user's scroll position intact. Leave copy mode
-before retrying. When only the title tmux passes on says that a Codex asks, `show`
-has no `question` and `answer` is refused: the question on the screen can be another
-split's, and `keys` would go to the agent's. Bring the agent's own pane to the front in
-tmux and answer it there.
-If the prompt was already pasted before Enter was refused,
+before retrying. In tmux `show` reads the agent's own pane. While another window, a
+zoomed split or copy mode covers it, `show` has no `question` and `answer` is refused.
+tmux presses the key of an `answer` only while the agent's pane shows that question,
+which needs eight letters or digits of it above the options. tmux 3.3a isn't asked, as
+one build of it can crash there. When `answer` is refused, bring the agent's own pane to
+the front in tmux and answer it there: `screen` shows what is in front, and `keys` go to
+the agent's pane. If the prompt was already pasted before Enter was refused,
 the failure has `pasted: true`: inspect `screen` before resending. An unanswered
 Enter also guards the turn as just submitted, because it may have landed.
 Servers reporting version 2.4+ check mode and write in one tmux command queue.
