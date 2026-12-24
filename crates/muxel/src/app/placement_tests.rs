@@ -2530,6 +2530,221 @@ fn a_pane_with_another_docked_over_it_gives_up_the_keyboard_too() {
     });
 }
 
+/// Two live terminals side by side in the main window, the second used last.
+fn side_by_side(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+) -> [OnTerminal; 2] {
+    let pid = app.update(cx, |app, _| add_project(app, main, "main window"));
+    let made = cx
+        .update_window(main, |_, window, cx| {
+            window.activate_window();
+            app.update(cx, |app, cx| {
+                app.settings.confirm_close_terminal = false;
+                let made = [(); 2].map(|()| live_terminal(app, pid, window, cx));
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                *layout = Some(PaneNode::leaf(made[0].0));
+                let beside = SplitDirection::Horizontal;
+                assert!(split(layout, made[0].0, beside, made[1].0));
+                app.focus_instance(made[1].0, window, cx);
+                made
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    made.map(|(iid, view)| {
+        let (keyboard, session) = view.read_with(cx, |view, cx| {
+            (view.focus_handle(cx), view.session().clone())
+        });
+        OnTerminal {
+            window: main,
+            pid,
+            iid,
+            keyboard,
+            session,
+        }
+    })
+}
+
+/// Pop `iid` out of the main window, as the button on the pane does. Its own
+/// window comes to the front.
+fn pop_out(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+    iid: Uuid,
+) -> AnyWindowHandle {
+    cx.update_window(main, |_, window, cx| {
+        app.update(cx, |app, cx| app.pop_out_instance(iid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let popout = app.read_with(cx, |app, _| app.popouts[&iid].window.into());
+    to_front(cx, popout);
+    popout
+}
+
+/// Dock `iid` as the button in its window does. That window closes, and the
+/// main one comes to the front.
+fn dock(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+    popout: AnyWindowHandle,
+    iid: Uuid,
+) {
+    cx.update_window(popout, |_, window, cx| {
+        app.update(cx, |app, cx| app.redock_popout(iid, cx));
+        window.remove_window();
+    })
+    .unwrap();
+    to_front(cx, main);
+}
+
+/// Type in the main window: which of the two terminals gets it.
+fn typed_in_main(cx: &mut TestAppContext, panes: &[OnTerminal; 2]) -> [bool; 2] {
+    let received = || panes.each_ref().map(|on| on.session.input_rev());
+    let before = received();
+    cx.simulate_input(panes[0].window, "y");
+    let after = received();
+    [0, 1].map(|i| after[i] != before[i])
+}
+
+/// Back in the main window without a click in a pane, as after Alt+Tab, what is
+/// typed is for the pane that is shown as the active one.
+#[test]
+fn a_pane_that_pops_out_leaves_the_keyboard_to_the_one_active_now() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = side_by_side(cx, &app, main);
+        assert_eq!(typed_in_main(cx, &panes), [false, true]);
+        pop_out(cx, &app, main, panes[1].iid);
+        to_front(cx, main);
+        assert_eq!(typed_in_main(cx, &panes), [true, false]);
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(panes[0].iid));
+    });
+}
+
+/// Also when the main window has had its keyboard on another pane since.
+#[test]
+fn a_terminal_that_docks_is_the_one_typed_in_and_closed() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = side_by_side(cx, &app, main);
+        let popout = pop_out(cx, &app, main, panes[1].iid);
+        to_front(cx, main);
+        to_front(cx, popout);
+        dock(cx, &app, main, popout, panes[1].iid);
+        assert_eq!(typed_in_main(cx, &panes), [false, true]);
+        cx.simulate_keystrokes(main, "ctrl-shift-w");
+        let closing = app.read_with(cx, |app, _| {
+            panes.each_ref().map(|on| app.is_closing(on.iid))
+        });
+        assert_eq!(closing, [false, true]);
+    });
+}
+
+/// Both are built again for the main window, at its next frame.
+#[test]
+fn a_file_or_a_page_that_docks_has_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = side_by_side(cx, &app, main);
+        let (pid, near) = (panes[1].pid, ResourceOrigin::Pane(panes[1].iid));
+        let opened = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let path = Some(text_file(app, pid, "notes.txt"));
+                    let focus = OpenFocus::Focus;
+                    let file = app.open_editor_at(pid, path, near, focus, window, cx);
+                    let url = "https://example.test/first".to_string();
+                    let page = app.open_browser_in_project(pid, url, near, None, focus, window, cx);
+                    [file.unwrap(), page.unwrap()]
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for iid in opened {
+            let popout = pop_out(cx, &app, main, iid);
+            dock(cx, &app, main, popout, iid);
+            let keyboard = cx
+                .update_window(main, |_, window, cx| {
+                    app.read(cx).pane_with_keyboard(window, cx)
+                })
+                .unwrap();
+            let active = app.read_with(cx, |app, _| app.active_instance);
+            assert_eq!([keyboard, active], [Some(iid); 2]);
+        }
+    });
+}
+
+#[test]
+fn a_pane_that_docks_leaves_a_box_its_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = side_by_side(cx, &app, main);
+        let popout = pop_out(cx, &app, main, panes[1].iid);
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-shift-i");
+        cx.simulate_input(main, "hel");
+        to_front(cx, popout);
+        dock(cx, &app, main, popout, panes[1].iid);
+        cx.simulate_input(main, "lo");
+        let typed = app.read_with(cx, |app, cx| {
+            let input = app.broadcast_input.read(cx);
+            input.value().to_string()
+        });
+        assert_eq!(typed, "hello");
+    });
+}
+
+/// The main window is in front already, so nothing follows its keyboard.
+#[test]
+fn a_popped_out_terminal_restarted_from_the_main_window_is_the_one_typed_in_and_closed() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [left, right] = side_by_side(cx, &app, main);
+        pop_out(cx, &app, main, right.iid);
+        to_front(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.restart_agent(right.iid, window, cx))
+        })
+        .unwrap();
+        // Until it prints something its pane says it's starting, and takes no keys.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let session = loop {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            let started = app.read_with(cx, |app, cx| {
+                let view = app.terminals.get(&right.iid)?.read(cx);
+                view.has_visible_content().then(|| view.session().clone())
+            });
+            if let Some(session) = started {
+                break session;
+            }
+            assert!(Instant::now() < deadline, "it didn't start again");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let received = || [left.session.input_rev(), session.input_rev()];
+        let before = received();
+        cx.simulate_input(main, "y");
+        let after = received();
+        assert_eq!([0, 1].map(|i| after[i] != before[i]), [false, true]);
+        cx.simulate_keystrokes(main, "ctrl-shift-w");
+        let closing = app.read_with(cx, |app, _| {
+            [left.iid, right.iid].map(|iid| app.is_closing(iid))
+        });
+        assert_eq!(closing, [false, true]);
+    });
+}
+
 #[test]
 fn a_palette_command_leaves_the_pane_of_the_window_in_front_active() {
     with_visual_app(|app, cx| {
