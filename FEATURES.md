@@ -949,7 +949,8 @@ feature is added or changed, update the matching entry here in the same change**
   wasn't started. Answer it, close that pane, then run the task again. A loop
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
-  closes panes after a run. Any
+  closes panes after a run. Text of yours in the pane that you haven't sent
+  stops the task or rules the same way. Any
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.

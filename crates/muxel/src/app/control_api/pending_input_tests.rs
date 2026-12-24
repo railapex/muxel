@@ -944,6 +944,46 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
     });
 }
 
+/// How many of the app's notifications have `what` in their title.
+fn told(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, what: &str) -> usize {
+    window
+        .update(cx, |app, window, cx| {
+            app.tick(window, cx);
+            app.tick(window, cx);
+            let titles = app.notifications.iter().map(|n| &n.title);
+            titles.filter(|title| title.contains(what)).count()
+        })
+        .unwrap()
+}
+
+/// Its Enter would send the draft. A click and an arrow key leave nothing to send.
+#[test]
+fn a_startup_task_stays_out_of_a_persons_draft() {
+    for draft in [true, false] {
+        with_app_drawing(true, |cx, window| {
+            let args = ["/D", "/Q", "/K"].map(String::from).to_vec();
+            let spec = CommandSpec::program("cmd.exe", args).with_startup_input("echo submitted");
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, ">");
+            if draft {
+                session.write_input(b"half a prompt");
+            } else {
+                session.report_mouse_button(0, 0, 0, true, false, false, false);
+                session.report_mouse_button(0, 0, 0, false, false, false, false);
+                session.write_input(b"\x1b[B");
+            }
+            // Longer than startup waits for quiet, and all its pauses after that.
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(session.has_submitted_turn(), !draft, "draft: {draft}");
+            let told = told(cx, window, "startup input wasn't sent");
+            assert_eq!(told, usize::from(draft), "draft: {draft}");
+        });
+    }
+}
+
 #[test]
 fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out() {
     for popped_out in [false, true] {
@@ -966,16 +1006,7 @@ fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out(
             }
             assert_eq!(session.prompt_input_rev(), before, "startup answered it");
             assert!(!session.has_submitted_turn());
-            let told = window
-                .update(cx, |app, window, cx| {
-                    app.tick(window, cx);
-                    app.tick(window, cx);
-                    let titles = app.notifications.iter().map(|n| &n.title);
-                    titles
-                        .filter(|title| title.contains("wasn't started"))
-                        .count()
-                })
-                .unwrap();
+            let told = told(cx, window, "task wasn't started");
             assert_eq!(told, 1, "popped out: {popped_out}");
         });
     }
