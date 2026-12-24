@@ -22,6 +22,10 @@ fn report_source(
         TerminalStatusReason::ProgramStatus(_) => CloseEvidence::Program,
         TerminalStatusReason::ProgramStatusError => CloseEvidence::ProviderError,
         TerminalStatusReason::ProviderHook => CloseEvidence::Hook,
+        // The client can show another session, and then the last title gets old.
+        TerminalStatusReason::ProviderTitle if session.delivers_through_tmux() => {
+            CloseEvidence::Quiet
+        }
         TerminalStatusReason::ProviderTitle => CloseEvidence::Title,
         TerminalStatusReason::ProviderScreen => CloseEvidence::Screen,
         TerminalStatusReason::BackgroundWork => CloseEvidence::Background,
@@ -95,7 +99,11 @@ impl MuxelApp {
             attributable: runtime.is_attributable_to(session.binding_revision()),
             background: runtime.background.is_some(),
             startup_working: known_agent
-                && super::unprompted_working(view, self.in_startup_window(id)),
+                && super::unprompted_report_working(
+                    &runtime,
+                    session.has_submitted_turn(),
+                    self.in_startup_window(id),
+                ),
         };
         if known_agent {
             return PaneFacts::Agent(report());

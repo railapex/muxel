@@ -1070,20 +1070,12 @@ fn add_codex_in_tmux(
         ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
     )
     .with_status_program(Some("codex".into()))
+    .with_title_mark(Some("own:".into()))
     .with_tmux_input(route);
-    let (pane, session) = add_terminal(cx, window, spec);
-    // The console has a title of its own, which tmux wouldn't pass on. Let it come first.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut settled = 0;
-    while settled < 20 && Instant::now() < deadline {
-        cx.executor().advance_clock(Duration::from_millis(250));
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-        settled += usize::from(session.title().is_some());
-    }
-    (pane, session)
+    add_terminal(cx, window, spec)
 }
 
+/// The titles of its own session start with `own:`.
 fn show_title(cx: &mut TestAppContext, session: &TerminalSession, title: &str) {
     session.process_probe_output(format!("\x1b]0;{title}\x07").as_bytes());
     cx.run_until_parked();
@@ -1094,8 +1086,8 @@ fn show_title(cx: &mut TestAppContext, session: &TerminalSession, title: &str) {
 fn a_codex_that_ends_beside_a_tmux_split_mid_turn_has_not_finished_it() {
     use ctl::WaitOutcome::{Exited, Finished};
     let id = "00000000-0000-4000-8000-000000000001";
-    let (ready, working) = (format!("{id} | Ready"), format!("{id} | Working ⠋"));
-    let asking = format!("[ ! ] Action Required | {id}");
+    let (ready, working) = (format!("own:{id} | Ready"), format!("own:{id} | Working ⠋"));
+    let asking = format!("own:[ ! ] Action Required | {id}");
     for (last, outcome) in [
         (working.as_str(), Exited),
         (asking.as_str(), Exited),
@@ -1105,17 +1097,66 @@ fn a_codex_that_ends_beside_a_tmux_split_mid_turn_has_not_finished_it() {
             let (pane, session) = add_codex_in_tmux(cx, window);
             show_title(cx, &session, &ready);
             session.mark_prompt_submitted();
-            for title in [working.as_str(), last, ""] {
+            for title in [working.as_str(), last, "own:"] {
                 show_title(cx, &session, title);
             }
-            let state = window
-                .read_with(cx, |app, cx| {
-                    app.control_state(app.workspace.instance(pane).unwrap(), cx)
-                })
+            let info = window
+                .read_with(cx, |app, cx| app.control_info_of(pane, 0, cx).unwrap())
                 .unwrap();
-            assert_eq!(ctl::wait_outcome(state, false), Some(outcome), "{last}");
+            assert_eq!(
+                ctl::wait_outcome(info.status, false),
+                Some(outcome),
+                "{last}"
+            );
+            if outcome == Finished {
+                return;
+            }
+            // Everything ctl says of the pane agrees, and nothing is typed into it.
+            assert_eq!(info.launch_id, None);
+            let before = session.input_rev();
+            for command in [
+                send_command(pane),
+                Command::Keys {
+                    agent: pane.to_string(),
+                    keys: vec!["x".into()],
+                    force: true,
+                },
+            ] {
+                let refused = ask(cx, window, command).try_recv();
+                let code = refused.ok().and_then(|response| response.code);
+                assert_eq!(code, Some(ErrorCode::Exited), "{last}");
+            }
+            assert_eq!(session.input_rev(), before);
         });
     }
+}
+
+/// Closing the pane ends its session. The client may be showing another one, so a title
+/// never says that nothing would be lost.
+#[test]
+fn closing_a_codex_in_tmux_asks_whatever_its_title_says() {
+    use muxel_core::recoverable_close::{CloseDecision, decide};
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_codex_in_tmux(cx, window);
+        let id = "00000000-0000-4000-8000-000000000001";
+        for (title, state) in [
+            (format!("own:{id} | Ready"), ctl::AgentState::Idle),
+            (format!("own:{id} | Working"), ctl::AgentState::Working),
+            // Somebody has switched the client to an idle Codex.
+            (format!("other:{id} | Ready"), ctl::AgentState::Working),
+            (format!("{id} | Ready"), ctl::AgentState::Working),
+            (format!("own:{id} | Ready"), ctl::AgentState::Done),
+        ] {
+            show_title(cx, &session, &title);
+            window
+                .read_with(cx, |app, cx| {
+                    let facts = app.close_facts(pane, cx);
+                    assert_eq!(facts.status, state, "{title}");
+                    assert_eq!(decide(facts, true), CloseDecision::Ask, "{title}");
+                })
+                .unwrap();
+        }
+    });
 }
 
 /// Resumed by a restart, Codex says Ready, Starting and Ready, and has done nothing.
@@ -1132,7 +1173,7 @@ fn a_codex_restored_in_tmux_keeps_the_turn_it_finished_before() {
             })
             .unwrap();
         for state in ["Ready", "Starting ⠼", "Ready"] {
-            let title = format!("00000000-0000-4000-8000-000000000001 | {state}");
+            let title = format!("own:00000000-0000-4000-8000-000000000001 | {state}");
             show_title(cx, &session, &title);
             window
                 .update(cx, |app, window, cx| {

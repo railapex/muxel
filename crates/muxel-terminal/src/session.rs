@@ -1039,6 +1039,9 @@ pub struct CommandSpec {
     /// to its tmux pane through tmux, never through the client. See
     /// [`crate::control_input`].
     pub tmux_input: Option<crate::TmuxInputRoute>,
+    /// What a title of this client's own tmux session starts with
+    /// ([`muxel_core::tmux::agent_title_mark`]). Any other title is dropped then.
+    pub title_mark: Option<String>,
     /// Shift+Tab presses to send at startup before typing (runner auto mode).
     pub auto_mode_presses: u8,
     /// The pane may have run before. An agent that its tmux session still runs has had
@@ -1098,6 +1101,7 @@ impl CommandSpec {
             startup_turn: None,
             title_source: None,
             tmux_input: None,
+            title_mark: None,
             submit: true,
             working_markers: Vec::new(),
             blocked_markers: Vec::new(),
@@ -1131,6 +1135,7 @@ impl CommandSpec {
             startup_turn: None,
             title_source: None,
             tmux_input: None,
+            title_mark: None,
             submit: true,
             working_markers: Vec::new(),
             blocked_markers: Vec::new(),
@@ -1341,6 +1346,11 @@ impl CommandSpec {
 
     pub fn with_tmux_input(mut self, route: crate::TmuxInputRoute) -> Self {
         self.tmux_input = Some(route);
+        self
+    }
+
+    pub fn with_title_mark(mut self, mark: Option<String>) -> Self {
+        self.title_mark = mark;
         self
     }
 
@@ -2717,6 +2727,7 @@ impl TerminalSession {
             clipboard_store: clipboard_store.clone(),
             suppress_title_events: suppress_title_events.clone(),
             through_tmux: spec.tmux_input.is_some(),
+            title_mark: spec.title_mark.clone(),
         };
 
         let term = Term::new(
@@ -4468,8 +4479,8 @@ impl TerminalSession {
     }
 
     /// [`Self::title_snapshot`] as proof of what the agent did, and nothing for a title
-    /// that came through tmux. Its client can show another session and sends that one's
-    /// title then, so there a title only tells what to show as the status.
+    /// that came through tmux. Its client can show another session, and then the last title
+    /// of this one gets old, so there a title only tells what to show as the status.
     pub(crate) fn title_as_proof(&self) -> (u64, Option<String>) {
         if self.delivers_through_tmux() {
             return (0, None);

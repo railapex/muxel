@@ -2495,7 +2495,7 @@ mod tests {
                     };
                     assert!(attach.contains("new-session -A -s s "));
                     *on == "set -q -t '=s:' set-titles on"
-                        && format.starts_with("set -q -t '=s:' set-titles-string '#{W:")
+                        && format.starts_with("set -q -t '=s:' set-titles-string 's:#{W:")
                 })
                 .collect();
             assert_eq!(passed, vec![expected; attaches], "{program} {tag:?}");

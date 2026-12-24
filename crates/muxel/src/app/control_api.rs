@@ -1469,18 +1469,15 @@ impl MuxelApp {
     /// takes text typed that early but can drop the Enter after it.
     pub(super) fn control_state(&self, inst: &Instance, cx: &App) -> Option<AgentState> {
         let state = self.control_program_state(inst, cx)?;
-        let view = self.terminal_view(inst.id);
-        // Its turn will have no reply, so nobody waiting for one may be told it finished.
-        if state == AgentState::Idle && view.is_some_and(|view| view.read(cx).ended_mid_turn()) {
-            return Some(AgentState::Exited);
-        }
         let undrawn = matches!(
             state,
             AgentState::Working | AgentState::Idle | AgentState::Blocked | AgentState::Done
         ) && self
             .launch_elapsed(inst.id)
             .is_some_and(|elapsed| elapsed <= STARTUP_WINDOW)
-            && view.is_some_and(|view| !view.read(cx).has_visible_content());
+            && self
+                .terminal_view(inst.id)
+                .is_some_and(|view| !view.read(cx).has_visible_content());
         Some(if undrawn { AgentState::Starting } else { state })
     }
 
@@ -1496,7 +1493,9 @@ impl MuxelApp {
             let view = view.read(cx);
             if self.reconnecting.contains_key(&id) {
                 AgentState::Starting
-            } else if view.exited() {
+            } else if view.exited() || view.ended_mid_turn() {
+                // A turn cut off beside a tmux split will have no reply, so nobody
+                // waiting for one may be told it finished.
                 AgentState::Exited
             } else {
                 runtime_control_state(view.runtime_snapshot(), view.session().binding_revision())

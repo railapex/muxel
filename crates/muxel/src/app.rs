@@ -11534,13 +11534,18 @@ impl MuxelApp {
                 && let Some(integrations::RepoLoc::Remote(conn)) = self.repo_loc(i.project_id)
             {
                 let session = integrations::profile_tmux_target(&i.tmux_target(&host.name));
-                spec = spec.with_tmux_input(muxel_terminal::TmuxInputRoute::new(
-                    session.name.clone(),
-                    resolved.program.is_some(),
-                    move |args: &[String], stdin: Option<&[u8]>| {
-                        integrations::run_remote_tmux_input(&conn, &session, args, stdin)
-                    },
-                ));
+                spec = spec
+                    .with_title_mark(muxel_core::tmux::agent_title_mark(
+                        &session.name,
+                        resolved.program.as_deref(),
+                    ))
+                    .with_tmux_input(muxel_terminal::TmuxInputRoute::new(
+                        session.name.clone(),
+                        resolved.program.is_some(),
+                        move |args: &[String], stdin: Option<&[u8]>| {
+                            integrations::run_remote_tmux_input(&conn, &session, args, stdin)
+                        },
+                    ));
             }
             (spec, None, env)
         } else {
@@ -11617,6 +11622,10 @@ impl MuxelApp {
                         &session.name,
                         resolved.program.as_deref(),
                     ));
+                    let title_mark = muxel_core::tmux::agent_title_mark(
+                        &session.name,
+                        resolved.program.as_deref(),
+                    );
                     // Fork the tmux server off a command line that names no project
                     // *before* this client creates its session — otherwise the shared
                     // server inherits this argv and a stray `pkill -f <project>` kills
@@ -11650,6 +11659,7 @@ impl MuxelApp {
                     (
                         CommandSpec::program("tmux", launch.args)
                             .with_title_source(title)
+                            .with_title_mark(title_mark)
                             .with_tmux_input(input),
                         launch.env,
                     )
