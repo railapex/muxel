@@ -2472,7 +2472,13 @@ fn at_its_prompt(cx: &mut TestAppContext, session: &TerminalSession) {
     }
 }
 
-/// How long output is here before `session` has `text` on its screen.
+/// Whether `session` keeps output from its screen. The reader has to have it: output
+/// still in the queue can meet a pane that has the keyboard by then.
+fn is_held(session: &TerminalSession) -> bool {
+    session.output_unparsed() && session.output_queue_stats().queued_chunks == 0
+}
+
+/// How long `session` holds output back before `text` is on its screen.
 fn held_back(cx: &mut TestAppContext, session: &TerminalSession, text: &str) -> Duration {
     let stop = Instant::now() + Duration::from_secs(20);
     let step = Duration::from_millis(10);
@@ -2483,7 +2489,7 @@ fn held_back(cx: &mut TestAppContext, session: &TerminalSession, text: &str) -> 
             return waited;
         }
         assert!(Instant::now() < stop, "the shell never printed {text:?}");
-        if session.output_unparsed() {
+        if is_held(session) {
             cx.executor().advance_clock(step);
             waited += step;
         } else {
@@ -2492,7 +2498,7 @@ fn held_back(cx: &mut TestAppContext, session: &TerminalSession, text: &str) -> 
     }
 }
 
-/// Type a key in `window`. How long its shell's echo is here before the screen has it.
+/// Type a key in `window`. How long its shell's echo is held back.
 fn echo_waits(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -2559,13 +2565,12 @@ fn what_you_type_after_a_click_waits_for_nothing() {
 
         session.write_input(b"#");
         let stop = Instant::now() + Duration::from_secs(20);
-        while !session.output_unparsed() {
-            assert!(Instant::now() < stop, "the shell didn't echo it");
+        while !is_held(&session) {
+            assert!(Instant::now() < stop, "its echo isn't held back");
             std::thread::sleep(Duration::from_millis(1));
+            cx.run_until_parked();
         }
-        cx.run_until_parked();
-        assert!(session.output_unparsed(), "it isn't held back");
-        assert!(!on_screen(&session, "#"), "it isn't held back");
+        assert!(!on_screen(&session, "#"), "its echo isn't held back");
 
         click_on(cx, &app, main, iid);
         cx.simulate_input(main, "=");
