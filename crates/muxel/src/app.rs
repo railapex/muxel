@@ -1696,6 +1696,14 @@ fn unprompted_report_working(
         && !submitted_turn
 }
 
+/// [`unprompted_report_working`], or the same told by Codex's title alone, which is all
+/// of it that tmux passes on.
+fn unprompted_working(view: &TerminalView, starting: bool) -> bool {
+    let submitted_turn = view.session().has_submitted_turn();
+    (view.only_starting() && !submitted_turn)
+        || unprompted_report_working(&view.runtime_snapshot(), submitted_turn, starting)
+}
+
 /// What a terminal pane shows: its live status, with durable Done kept while
 /// it restores (`restoring`) and through a report's Working before any turn
 /// while it boots (`starting`).
@@ -1705,10 +1713,8 @@ fn shown_terminal_status(
     restoring: bool,
     starting: bool,
 ) -> AgentStatus {
-    let runtime = view.runtime_snapshot();
-    let unprompted =
-        unprompted_report_working(&runtime, view.session().has_submitted_turn(), starting);
-    persisted_status(runtime.status, instance, restoring || unprompted)
+    let unprompted = unprompted_working(view, starting);
+    persisted_status(view.status(), instance, restoring || unprompted)
 }
 
 /// The chime for an agent notification (Done/Blocked); other kinds have none.
@@ -28604,8 +28610,7 @@ impl MuxelApp {
             self.launch_elapsed(iid),
             self.startup_delay_ms(instance),
         );
-        let unprompted =
-            unprompted_report_working(&runtime, submitted_turn, self.in_startup_window(iid));
+        let unprompted = unprompted_working(terminal, self.in_startup_window(iid));
         TerminalActivitySample {
             status: persisted_status(raw_status, instance, restoring || unprompted),
             raw_status,

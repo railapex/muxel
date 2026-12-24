@@ -399,8 +399,8 @@ feature is added or changed, update the matching entry here in the same change**
     muxel launches with `--session-id` the first time and `--resume` on restart.
   - **Agent-minted** (Codex): only `resume_flag` (`resume`) — first launch is bare;
     muxel captures the UUID Codex publishes for that pane and stores its rollout path.
-    Until tmux has passed that title on, local tmux panes read their own `pane_title`
-    from the recorded tmux socket on a background worker.
+    Local tmux panes read their own `pane_title` from the recorded tmux socket on a
+    background worker because tmux does not forward that title to the terminal view.
     Before relaunch, muxel checks a saved rollout path and uses `codex resume <id>`.
     A restored pane that needs history gets one background lookup before its
     launch, never on the UI thread and never twice per pane in a run: a saved
@@ -431,7 +431,7 @@ feature is added or changed, update the matching entry here in the same change**
   pane (`/resume`, `/clear`, a fork) without restarting the PTY, and muxel rebinds the
   pane to what's actually on screen instead of the conversation it launched. Local
   Claude panes learn the switch from a process-local `SessionStart` hook keyed to the
-  pane; local Codex panes learn it from a later OSC title, also in tmux. Both are accepted only after the
+  pane; directly launched Codex panes learn it from a later OSC title. Both are accepted only after the
   new UUID's own on-disk session proves it real and no sibling pane already owns it —
   terminal titles carry no sender identity, so an unverified one cannot rebind a pane.
   A Claude conversation is matched by UUID across Claude's whole store rather than only
@@ -794,7 +794,10 @@ feature is added or changed, update the matching entry here in the same change**
   muxel turns `set-titles` on for a Codex pane's own tmux session, locally and on a
   host, and **working**, **blocked** and **done** show there as they do without tmux.
   It's always the title of the pane Codex runs in, also while a split has the focus.
-  No other session's options change. Local Codex `/rename` values are read
+  No other session's options change. Such a title only sets what you see: it doesn't
+  confirm a `ctl send`, and muxel doesn't take the conversation from it. If Codex ends
+  beside a split in the middle of a turn, the pane reads **idle** and `ctl wait` ends
+  with `exited`. Local Codex `/rename` values are read
   from its session index by the pane's captured session UUID. The index is checked
   for changes and reread in full when it changes; truncating it rebuilds the names. Child commands
   such as `npm` cannot replace the session name or forge a title-derived state

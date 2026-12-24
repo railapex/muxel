@@ -95,11 +95,7 @@ impl MuxelApp {
             attributable: runtime.is_attributable_to(session.binding_revision()),
             background: runtime.background.is_some(),
             startup_working: known_agent
-                && super::unprompted_report_working(
-                    &runtime,
-                    session.has_submitted_turn(),
-                    self.in_startup_window(id),
-                ),
+                && super::unprompted_working(view, self.in_startup_window(id)),
         };
         if known_agent {
             return PaneFacts::Agent(report());

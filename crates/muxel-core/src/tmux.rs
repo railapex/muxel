@@ -1114,10 +1114,10 @@ pub fn launch_session_args_with_command(
 }
 
 /// The title of the pane the agent was started in, wherever the focus is: a split would
-/// pass on its own, and another agent's title names another conversation. Empty once that
-/// pane has ended, also while `remain-on-exit` keeps it, and in a session from before
-/// muxel noted the pane. tmux expands a format once and puts the title in as plain text,
-/// so nothing that looks like a format or a command in it is expanded or run.
+/// pass on its own. Empty once that pane has ended, also while `remain-on-exit` keeps it,
+/// and in a session from before muxel noted the pane. tmux expands a format once and puts
+/// the title in as plain text, so nothing that looks like a format or a command in it is
+/// expanded or run.
 const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{pane_title},}}}";
 
 /// Commands to put last behind `new-session`, so that tmux passes `program`'s titles on
