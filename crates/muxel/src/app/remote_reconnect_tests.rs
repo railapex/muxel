@@ -119,7 +119,7 @@ pub(super) fn run_to_its_end(
 }
 
 /// Run `cmd.exe` with `args` in `pane` until it is `there`.
-fn run_until(
+pub(super) fn run_until(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     pane: Uuid,

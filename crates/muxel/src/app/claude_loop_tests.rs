@@ -5,10 +5,11 @@
 //! turn falls between two loop heartbeats.
 
 use super::codex_capture_tests::with_app;
+use super::remote_reconnect_tests::{run_to_its_end, run_until};
 use super::{MAX_LOOP_RUNTIME, MuxelApp, SessionLeft, claude_test_home, unix_now};
 use gpui::{Task, TestAppContext, WindowHandle};
 use muxel_core::{AgentPreset, InjectionMode, Loop, PostRunAction, Project};
-use muxel_terminal::{AgentStatus, TerminalSession, TerminalStatusReason};
+use muxel_terminal::{AgentStatus, TerminalSession, TerminalStatusReason, TerminalView};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -323,6 +324,64 @@ fn an_exit_loop_leaves_a_detached_agent_running() {
             assert!(!tracked(cx, window, pane), "the loop can't run again");
             assert_eq!(panes(cx, window, pid), 1);
         }
+    });
+}
+
+/// So does one whose connection was lost.
+#[test]
+fn an_exit_loop_leaves_an_agent_running_whose_connection_was_lost() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        run_turn(cx, window, pane, &session, |cx| heartbeat(cx, window));
+        session.kill();
+        wait_for(cx, window, "the client to end", |app, cx| {
+            app.terminals[&pane].read(cx).exited().then_some(())
+        });
+        window
+            .update(cx, |app, _, _| app.reconnecting.insert(pane, 1))
+            .unwrap();
+        heartbeat(cx, window);
+        assert_eq!(
+            panes(cx, window, pid),
+            1,
+            "closing the pane ends its session"
+        );
+        assert!(tracked(cx, window, pane), "it would run a second time");
+    });
+}
+
+#[test]
+fn a_run_goes_on_once_its_connection_is_back() {
+    with_app(|cx, window| {
+        let (pid, idx, pane) = fire_cmd_loop(cx, window);
+        let _kill = Kill(installed(cx, window, pane));
+        // ssh's own failure, which nothing has recorded yet. In a window of its own a pane
+        // never gets that far.
+        run_to_its_end(cx, window, pane, 255, true);
+        next_due_tick(cx, window, idx);
+        assert!(tracked(cx, window, pane), "the run ended with its client");
+        assert_eq!(panes(cx, window, pid), 1);
+
+        window
+            .update(cx, |app, _, _| app.reconnecting.insert(pane, 1))
+            .unwrap();
+        let there = TerminalView::has_visible_content;
+        run_until(cx, window, pane, "/k echo attached", true, there);
+        heartbeat(cx, window);
+        assert!(tracked(cx, window, pane), "it's still connecting");
+        window
+            .update(cx, |app, _, _| {
+                let launch = app.terminal_launches.get_mut(&pane).unwrap();
+                launch.0 = Instant::now() - Duration::from_secs(5);
+            })
+            .unwrap();
+        status_tick(cx, window);
+        next_due_tick(cx, window, idx);
+        assert_eq!(panes(cx, window, pid), 1, "a second agent started");
+        assert!(tracked(cx, window, pane));
     });
 }
 

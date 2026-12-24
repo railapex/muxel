@@ -5562,7 +5562,7 @@ impl LoopRun {
         self.post_run = PostRunAction::Leave;
     }
 
-    /// Its agent goes on in `terminal`, a new client of the session it was detached from.
+    /// Its agent goes on in `terminal`, a new client of the session that lost its last one.
     /// What happens there is the person's from here, as in [`Self::give_up`]. The run
     /// only holds the schedule, so that no second agent starts beside this one.
     fn attached_again(&mut self, terminal: Uuid) {
@@ -17726,6 +17726,9 @@ impl MuxelApp {
                     .is_some_and(|&(at, _)| at.elapsed().as_secs() >= RECONNECT_SETTLE_SECS)
             {
                 self.reconnecting.remove(&iid);
+                if let Some(run) = self.running_loops.get_mut(&iid) {
+                    run.attached_again(runtime.launch_id);
+                }
                 match self.host_outages.reconnected(iid, Instant::now()) {
                     Some(update) => self.show_outage(update),
                     None => self.add_event(
@@ -18498,13 +18501,13 @@ impl MuxelApp {
     /// Watch in-flight loop runs using current evidence from their owned launch
     /// and submitted conversation. A replacement is untracked, never closed.
     fn process_running_loops(&mut self, cx: &mut Context<Self>) {
-        // A detached client looks like a finished turn. Its agent was left running, so its
-        // loop still has a run, up to the cap.
-        let detached = self.running_loops.iter().filter(|(iid, run)| {
-            run.started.elapsed() < MAX_LOOP_RUNTIME && self.may_be_detached(**iid, cx)
+        // A client that has ended looks like a finished turn. Its agent may well go on, so
+        // its loop still has a run, up to the cap.
+        let alone = self.running_loops.iter().filter(|(iid, run)| {
+            run.started.elapsed() < MAX_LOOP_RUNTIME && self.may_run_without_client(**iid, cx)
         });
-        let detached: Vec<_> = detached.map(|(iid, _)| *iid).collect();
-        let held = self.closing.keys().copied().chain(detached);
+        let alone: Vec<_> = alone.map(|(iid, _)| *iid).collect();
+        let held = self.closing.keys().copied().chain(alone);
         let held: Vec<_> = held
             .filter_map(|iid| self.running_loops.remove(&iid).map(|run| (iid, run)))
             .collect();
@@ -18530,7 +18533,7 @@ impl MuxelApp {
         self.running_loops.extend(held);
         for iid in close {
             // At the cap. Closing the pane would end the agent.
-            if !self.may_be_detached(iid, cx) {
+            if !self.may_run_without_client(iid, cx) {
                 self.close_instance_inner(iid, "loop post-run", cx);
             }
         }
@@ -28840,6 +28843,19 @@ impl MuxelApp {
                 let view = view.read(cx);
                 view.exited()
                     && view.exit_code() == Some(0)
+                    && view.session().delivers_through_tmux()
+            })
+    }
+
+    /// Whether `iid`'s program may go on in tmux without a client here: somebody detached
+    /// it, or its connection was lost.
+    fn may_run_without_client(&self, iid: Uuid, cx: &App) -> bool {
+        self.may_be_detached(iid, cx)
+            || self.reconnecting.contains_key(&iid)
+            || self.terminal_view(iid).is_some_and(|view| {
+                let view = view.read(cx);
+                view.exited()
+                    && view.exit_code() != Some(0)
                     && view.session().delivers_through_tmux()
             })
     }
