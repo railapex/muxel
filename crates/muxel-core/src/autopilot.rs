@@ -143,6 +143,8 @@ pub struct AutoContinue {
     no_progress: u32,
     /// Whether the user knows that it waits for the text in the prompt.
     told_waiting: bool,
+    /// How many keys had gone into the pane last tick (see [`Self::note_keys`]).
+    keys: u64,
 }
 
 impl AutoContinue {
@@ -171,6 +173,16 @@ impl AutoContinue {
     pub fn rebaseline(&mut self) {
         if self.enabled {
             self.enable();
+        }
+    }
+
+    /// Say how many keys have gone into the pane so far, before each [`Self::step`]. A
+    /// new one starts the stillness over, as a repaint does: what it did may not be on
+    /// the screen yet. It's no progress of the agent's.
+    pub fn note_keys(&mut self, keys: u64) {
+        if self.keys != keys {
+            self.keys = keys;
+            self.last_screen = None;
         }
     }
 
@@ -214,6 +226,16 @@ impl AutoContinue {
         if !paused || self.stable_ticks < STABLE_TICKS_REQUIRED {
             return AutoAction::None;
         }
+        // Nothing is typed over a draft, so it's no nudge and no stall either. And the
+        // screen doesn't tell that the agent has finished: the draft is on it as well.
+        if activity == PaneActivity::Drafted {
+            let waited = self.stable_ticks >= WAITING_TICKS && should_continue(screen);
+            if self.told_waiting || !waited {
+                return AutoAction::None;
+            }
+            self.told_waiting = true;
+            return AutoAction::Waiting;
+        }
         // The agent explicitly says it's out of work it can do — stop, rather than
         // nudge a "there's nothing further I can do" reply into producing another,
         // reworded, forever. Only after we've actually been nudging (so enabling Auto
@@ -227,14 +249,6 @@ impl AutoContinue {
         }
         if !should_continue(screen) {
             return AutoAction::None; // the plan looks done and it isn't asking
-        }
-        // Nothing is typed over a draft, so it's no nudge and no stall either.
-        if activity == PaneActivity::Drafted {
-            if self.told_waiting || self.stable_ticks < WAITING_TICKS {
-                return AutoAction::None;
-            }
-            self.told_waiting = true;
-            return AutoAction::Waiting;
         }
 
         // Progress = the settled screen differs from the one we last nudged at, i.e.
@@ -715,6 +729,8 @@ Wrapped up.
                     other => panic!("{other:?} over a draft"),
                 }
             }
+            // The next one is a wait of its own.
+            a.step(PaneActivity::Working, MID_PLAN);
             told
         };
         let mut a = AutoContinue::default();
@@ -724,15 +740,40 @@ Wrapped up.
         for _ in 0..2 * super::MAX_NO_PROGRESS_CONTINUES {
             let screen = |_: u32| format!("{MID_PLAN}\n> half a prompt");
             assert_eq!(waited(&mut a, &screen), [super::WAITING_TICKS]);
-            assert_eq!(a.step(PaneActivity::Working, MID_PLAN), AutoAction::None);
         }
         // Sent or deleted, it goes on.
         assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
+        // What the draft says isn't the agent's word that it has finished.
+        let finished = |_: u32| format!("{MID_PLAN}\n> there's no work left in phase 1");
+        assert_eq!(waited(&mut a, &finished), [super::WAITING_TICKS]);
         // Somebody who's still writing isn't told, nor is a finished plan.
         let writing = |tick: u32| format!("{MID_PLAN}\n> {}", "x".repeat(tick as usize / 30));
         assert!(waited(&mut a, &writing).is_empty());
         assert!(waited(&mut a, &|_: u32| ALL_DONE.to_string()).is_empty());
         assert!(a.enabled);
+    }
+
+    #[test]
+    fn a_key_starts_the_stillness_over_and_is_no_progress() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        for keys in 1..20 {
+            a.note_keys(keys);
+            assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::None);
+        }
+        assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
+        // Its own message and Enter are keys, too. The stall is still noticed.
+        for nudge in 1..=super::MAX_NO_PROGRESS_CONTINUES {
+            a.note_keys(100 + u64::from(nudge));
+            for _ in 0..super::COOLDOWN_TICKS - 1 {
+                assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::None);
+            }
+            assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
+        }
+        for _ in 0..super::COOLDOWN_TICKS {
+            a.step(PaneActivity::Paused, MID_PLAN);
+        }
+        assert!(!a.enabled);
     }
 
     #[test]

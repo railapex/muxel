@@ -3,9 +3,11 @@ use super::{
     ConfirmAction, MuxelApp, Quit, WorkspaceMeta, pending_input::PendingKind, register_actions,
 };
 use gpui::{AppContext as _, Context, Entity, VisualTestContext};
-use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity};
+use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity, STABLE_TICKS_REQUIRED};
 use muxel_core::{Instance, PaneNode, Project};
-use muxel_terminal::{AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
+use muxel_terminal::{
+    AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -261,6 +263,15 @@ fn armed_auto_pane(
     cx: &mut gpui::TestAppContext,
     window: gpui::WindowHandle<super::MuxelApp>,
 ) -> Arc<TerminalSession> {
+    armed_auto_pane_in(cx, window, false)
+}
+
+/// [`armed_auto_pane`], as a client of tmux or not.
+fn armed_auto_pane_in(
+    cx: &mut gpui::TestAppContext,
+    window: gpui::WindowHandle<super::MuxelApp>,
+    tmux: bool,
+) -> Arc<TerminalSession> {
     let (pane, view, session) = window
         .update(cx, |app, window, cx| {
             app._status_timer = gpui::Task::ready(());
@@ -270,6 +281,12 @@ fn armed_auto_pane(
                 ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
             )
             .with_status_program(Some("claude".into()));
+            let spec = if tmux {
+                let route = |_: &[String], _: Option<&[u8]>| Err(std::io::Error::other("no tmux"));
+                spec.with_tmux_input(TmuxInputRoute::new("muxel_fixture", true, route))
+            } else {
+                spec
+            };
             let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
             let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
             let session = view.read(cx).session().clone();
@@ -352,22 +369,26 @@ fn auto_continue_withholds_enter_when_the_user_types_first() {
     });
 }
 
-/// Else its text would stay in the prompt, and it would wait for that.
+/// Its text would stay in the prompt, and it would wait for that. In tmux the click
+/// may have moved the focus to another split, which would get the Enter.
 #[test]
-fn a_click_does_not_withhold_auto_continues_enter() {
-    with_app_drawing(false, |cx, window| {
-        let session = armed_auto_pane(cx, window);
-        session.process_probe_output(b"\x1b[?1000h\x1b[?1006h");
-        window
-            .update(cx, |app, _, cx| app.tick_auto_continue(cx))
-            .unwrap();
-        session.report_mouse_button(0, 0, 0, true, false, false, false);
-        session.report_mouse_button(0, 0, 0, false, false, false, false);
-        cx.executor()
-            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
-        assert!(session.has_submitted_turn());
-    });
+fn a_click_withholds_auto_continues_enter_only_in_tmux() {
+    for tmux in [false, true] {
+        with_app_drawing(false, |cx, window| {
+            let session = armed_auto_pane_in(cx, window, tmux);
+            session.process_probe_output(b"\x1b[?1000h\x1b[?1006h");
+            window
+                .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+                .unwrap();
+            assert_eq!(session.typed(), (1, true));
+            session.report_mouse_button(0, 0, 0, true, false, false, false);
+            session.report_mouse_button(0, 0, 0, false, false, false, false);
+            cx.executor()
+                .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+            cx.run_until_parked();
+            assert_eq!(session.has_submitted_turn(), !tmux, "tmux: {tmux}");
+        });
+    }
 }
 
 /// Draw Claude's prompt with `text` in it, and the cursor `column` characters in.
@@ -422,6 +443,27 @@ fn auto_continue_waits_for_a_persons_draft() {
         let session = armed_auto_pane(cx, window);
         draw_prompt(&session, "from another tmux client", 24);
         assert_eq!(run_auto(cx, window, &session), (1, false));
+    });
+}
+
+/// The agent may not have drawn it yet.
+#[test]
+fn a_key_right_before_the_tick_holds_auto_continue() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        draw_prompt(&session, "", 0);
+        window
+            .update(cx, |app, _, cx| {
+                for _ in 0..STABLE_TICKS_REQUIRED {
+                    app.tick_auto_continue(cx);
+                }
+                session.write_input(b"h");
+                app.tick_auto_continue(cx);
+            })
+            .unwrap();
+        assert_eq!(session.typed().0, 1);
+        // It has left nothing there.
+        assert_eq!(run_auto(cx, window, &session), (0, true));
     });
 }
 
