@@ -386,9 +386,20 @@ fn restart_attaches_a_detached_pane_again() {
                 .update(cx, |app, window, cx| {
                     app.tick(window, cx);
                     app.restart_agent(iid, window, cx);
+                    assert!(!app.terminals.contains_key(&iid), "a real ssh started");
                     app.terminal_restarts.contains(iid)
                 })
                 .unwrap()
+        };
+        // With the session's owner on record, a launch asks nobody and starts its program.
+        let set_owner = |cx: &mut TestAppContext, known: bool| {
+            window
+                .update(cx, |app, _, _| {
+                    app.terminal_launching.clear();
+                    let instance = app.workspace.instance_mut(iid).unwrap();
+                    instance.tmux_socket = known.then(crate::integrations::profile_tmux_socket);
+                })
+                .unwrap();
         };
         assert!(!ends_the_session(cx));
         cx.run_until_parked();
@@ -396,30 +407,23 @@ fn restart_attaches_a_detached_pane_again() {
         probes.fail(0, "no answer");
         cx.run_until_parked();
         assert!(!ends_the_session(cx), "the host didn't answer");
-        window
-            .update(cx, |app, _, _| {
-                app.terminal_launching.clear();
-                let instance = app.workspace.instance_mut(iid).unwrap();
-                instance.tmux_socket = Some(crate::integrations::profile_tmux_socket());
-            })
-            .unwrap();
+        set_owner(cx, true);
         run_to_its_end(cx, window, iid, 255, true);
+        set_owner(cx, false);
         assert!(!ends_the_session(cx), "ssh came up, and then failed");
 
         // A client that is there, first for a moment and then for a while.
-        window
-            .update(cx, |app, _, _| app.terminal_launching.clear())
-            .unwrap();
+        set_owner(cx, true);
         let there = TerminalView::has_visible_content;
         run_until(cx, window, iid, "/k echo attached", true, there);
         window
             .update(cx, |app, window, cx| {
-                app.tick(window, cx);
-                assert!(app.may_be_detached(iid, cx));
-                let launch = app.terminal_launches.get_mut(&iid).unwrap();
-                launch.0 = Instant::now() - Duration::from_secs(5);
-                app.tick(window, cx);
-                assert!(!app.may_be_detached(iid, cx), "Restart never starts over");
+                for (secs, detached) in [(0, true), (5, false)] {
+                    let launch = app.terminal_launches.get_mut(&iid).unwrap();
+                    launch.0 = Instant::now() - Duration::from_secs(secs);
+                    app.tick(window, cx);
+                    assert_eq!(app.may_be_detached(iid, cx), detached, "after {secs} s");
+                }
             })
             .unwrap();
     });
