@@ -17544,10 +17544,14 @@ impl MuxelApp {
             if effect.completed && self.auto_read_wanted(iid, pane_active) {
                 to_read_aloud.push(iid);
             }
+            // The pane you're looking at has no alert, but set to always, its
+            // finish chimes.
+            let seen = attended && effect.completed && self.settings.done_chime_always();
+            let alert = effect.notify.or(seen.then_some(NotifKind::Done));
             // A workflow run's own panes finish a turn at every step, and the
             // workflow reports once when it ends: their Done alerts are dropped.
             // Their Blocked alerts go through as for any other pane.
-            let alert = effect.notify.filter(|kind| {
+            let alert = alert.filter(|kind| {
                 *kind != NotifKind::Done
                     || !self
                         .workflow_engine
@@ -17577,7 +17581,7 @@ impl MuxelApp {
                 }
                 alert_states.insert(iid, status_alert_sound(status));
             }
-            if let Some(kind) = alert {
+            if let Some(kind) = alert.filter(|_| !attended) {
                 // Collect the in-app entry regardless of the desktop toggle;
                 // only the OS popup respects `notifications_enabled`.
                 self.add_notification(iid, kind, &title, &project);

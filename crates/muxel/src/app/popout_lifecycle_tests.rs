@@ -444,6 +444,66 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
     });
 }
 
+/// Settings, "Chime for". A question in the pane you're looking at never chimes, and
+/// neither of them has a card there.
+#[test]
+fn the_done_chime_for_every_pane_rings_in_the_pane_you_look_at() {
+    use muxel_core::muse::{MuseMetadata, MuseState};
+    use muxel_core::sound_alert::AlertSound;
+    use muxel_core::{DONE_CHIME_ALWAYS, DONE_CHIME_BACKGROUND};
+    with_app(|cx, main| {
+        let (pane, view, _child) = popout_fixture_with_status(cx, main, Some("muse"));
+        main.update(cx, |app, window, cx| {
+            app._status_timer = gpui::Task::ready(());
+            app.notifications_enabled = false;
+            app.settings.sound_volume = 0;
+            // Not a shell, so it chimes.
+            app.workspace.instance_mut(pane).unwrap().program = Some("agent".into());
+            app.redock_popout(pane, cx);
+            window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        main.update(cx, |app, window, cx| app.focus_instance(pane, window, cx))
+            .unwrap();
+        let done = (MuseState::Done, AlertSound::Done);
+        for (when, (state, sound), rings) in [
+            (
+                DONE_CHIME_ALWAYS,
+                (MuseState::Blocked, AlertSound::Blocked),
+                false,
+            ),
+            (DONE_CHIME_BACKGROUND, done, false),
+            (DONE_CHIME_ALWAYS, done, true),
+        ] {
+            for state in [MuseState::Working, state] {
+                view.update(cx, |view, cx| {
+                    // Working is what the output says, more than the hook.
+                    view.session().process_probe_output(b"\x1b]0;Agent\x07");
+                    let metadata = MuseMetadata {
+                        state,
+                        ..Default::default()
+                    };
+                    view.set_muse_hook_state(&metadata, cx);
+                });
+                cx.run_until_parked();
+                main.update(cx, |app, window, cx| {
+                    assert!(app.window_active);
+                    app.settings.sound_done_when = when.to_string();
+                    app.tick(window, cx);
+                    assert!(app.notifications.iter().all(|n| n.instance != Some(pane)));
+                })
+                .unwrap();
+            }
+            let settled = Instant::now() + Duration::from_secs(1);
+            let chime = main
+                .update(cx, |app, _, _| app.alert_gate.due(|_| Some(sound), settled))
+                .unwrap();
+            assert_eq!(chime, rings.then_some(sound), "{when} {state:?}");
+        }
+    });
+}
+
 fn secondary_fixture(
     cx: &mut TestAppContext,
     window: impl MainWindow,
