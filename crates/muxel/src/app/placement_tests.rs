@@ -2532,6 +2532,33 @@ fn a_menu_opened_in_another_pane_leaves_the_active_one_as_it_is() {
     });
 }
 
+/// A page in a pane of its own beside `panes`, the first of which is active.
+fn page_beside(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+    panes: &[OnTerminal; 2],
+) -> Uuid {
+    let page = cx
+        .update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let url = "https://example.test/first".to_string();
+                let near = ResourceOrigin::Pane(panes[1].iid);
+                // Beside a terminal in the same pane it would be hidden behind it.
+                let beside = Some(super::PlacementMode::Split(SplitDirection::Horizontal));
+                let focus = OpenFocus::Focus;
+                let page = app
+                    .open_browser_in_project(panes[1].pid, url, near, beside, focus, window, cx)
+                    .unwrap();
+                app.focus_instance(panes[0].iid, window, cx);
+                page
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    page
+}
+
 /// Where its Paste belongs.
 #[test]
 fn a_page_right_clicked_in_its_address_bar_is_active_and_leaves_the_bar_the_keyboard() {
@@ -2539,23 +2566,7 @@ fn a_page_right_clicked_in_its_address_bar_is_active_and_leaves_the_bar_the_keyb
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
         let panes = beside_each_other(cx, &app, main);
-        let page = cx
-            .update_window(main, |_, window, cx| {
-                app.update(cx, |app, cx| {
-                    let url = "https://example.test/first".to_string();
-                    let near = ResourceOrigin::Pane(panes[1].iid);
-                    // Beside a terminal in the same pane it would be hidden behind it.
-                    let beside = Some(super::PlacementMode::Split(SplitDirection::Horizontal));
-                    let focus = OpenFocus::Focus;
-                    let page = app
-                        .open_browser_in_project(panes[1].pid, url, near, beside, focus, window, cx)
-                        .unwrap();
-                    app.focus_instance(panes[0].iid, window, cx);
-                    page
-                })
-            })
-            .unwrap();
-        cx.run_until_parked();
+        let page = page_beside(cx, &app, main, &panes);
         press_in(cx, main, page, 20., gpui::MouseButton::Right);
         let in_the_bar = cx
             .update_window(main, |_, window, cx| {
@@ -2565,6 +2576,33 @@ fn a_page_right_clicked_in_its_address_bar_is_active_and_leaves_the_bar_the_keyb
             .unwrap();
         let active = app.read_with(cx, |app, _| app.active_instance);
         assert_eq!((in_the_bar, active), (true, Some(page)));
+    });
+}
+
+/// And not the terminal beside it, which had the keyboard before.
+#[test]
+fn close_pane_closes_the_page_whose_address_bar_was_clicked() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = beside_each_other(cx, &app, main);
+        let page = page_beside(cx, &app, main, &panes);
+        press_in(cx, main, page, 20., gpui::MouseButton::Left);
+        cx.run_until_parked();
+        cx.simulate_input(main, "y");
+        let typed = app.read_with(cx, |app, cx| {
+            app.browsers[&page].read(cx).address_for_test(cx)
+        });
+        cx.simulate_keystrokes(main, "ctrl-shift-w");
+        let open = app.read_with(cx, |app, _| {
+            [page, panes[0].iid, panes[1].iid]
+                .map(|iid| app.workspace.instance(iid).is_some() && !app.is_closing(iid))
+        });
+        assert_eq!(
+            (typed.contains('y'), open),
+            (true, [false, true, true]),
+            "typed into the bar: {typed}"
+        );
     });
 }
 
