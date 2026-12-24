@@ -455,6 +455,7 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| this.dismiss_settings(window, cx)),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                 if let Some((start, base)) = this.settings_resize {
                     let w = (f32::from(base.width) + f32::from(ev.position.x - start.x)).max(560.0);

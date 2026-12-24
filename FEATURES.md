@@ -2772,6 +2772,11 @@ feature is added or changed, update the matching entry here in the same change**
   The shortcut list keeps the main window's keys the same way, and Esc or its own
   shortcut closes it. If you opened it in that window, the keyboard is back where
   it was.
+  Docked Settings, the update dialog, Import, New remote project, Run task, the
+  question for a shared task and the tmux installer open without taking the
+  keyboard. The pane behind them gets no keys then, muxel's shortcuts still work,
+  and Esc closes the one on top, as its close button does. If you were typing in
+  it, the pane has the keyboard again. Ctrl+C copies what is selected in them.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take

@@ -1195,7 +1195,7 @@ impl MuxelApp {
         cx.notify();
     }
 
-    fn close_library_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_library_dialog(&mut self, cx: &mut Context<Self>) {
         self.library_dialog = None;
         cx.notify();
     }
@@ -1442,6 +1442,7 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| this.close_library_dialog(cx)),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .child(
                 div()
                     .w(px(520.0))
@@ -1608,6 +1609,7 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| this.close_library_dialog(cx)),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .child(
                 div()
                     .w(px(520.0))
@@ -2329,6 +2331,7 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| this.close_library_dialog(cx)),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .child(
                 div()
                     .w(px(640.0))
