@@ -1085,6 +1085,13 @@ fn unbox(line: &str) -> &str {
         .trim()
 }
 
+/// How far in a row's text begins, behind a frame's side and the cursor.
+fn indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| c.is_whitespace() || is_box_char(*c) || SELECT_GLYPHS.contains(c))
+        .count()
+}
+
 /// A horizontal rule or a frame's top or bottom edge (`────`, `╭──╮`) — not an
 /// empty line inside a frame (`│    │`), which is only its sides.
 fn is_rule(line: &str) -> bool {
@@ -1153,6 +1160,8 @@ pub fn pending_question(screen: &str) -> Option<Question> {
         // Rule and blank lines crossed since the last option.
         let mut divider = (0, 0);
         let mut expect: Option<u32> = None;
+        // Where the labels begin.
+        let mut column = 0;
         for i in (reach..=last).rev() {
             let line = lines[i];
             let blank = line.trim().is_empty();
@@ -1163,6 +1172,7 @@ pub fn pending_question(screen: &str) -> Option<Question> {
                     if expect.is_some_and(|e| n != e) {
                         break;
                     }
+                    column = indent(line) + opt.key.len() + 2;
                     options.push(opt);
                     first = Some(i);
                     (gap, divider) = (0, (0, 0));
@@ -1171,8 +1181,10 @@ pub fn pending_question(screen: &str) -> Option<Question> {
                     }
                     expect = Some(n - 1);
                 }
-                // A label wrapped onto the next line, or a hint under an option.
-                None if gap < 2 && !blank && !is_rule(line) => gap += 1,
+                // A label wrapped onto the next lines, or a hint under an option.
+                None if !blank && !is_rule(line) && (gap < 2 || indent(line) >= column) => {
+                    gap += 1;
+                }
                 // Claude's question card draws a rule between its choices and
                 // `Chat about this`. One rule, with a blank beside it, doesn't
                 // end the options: the next one up must still carry on the
@@ -1223,6 +1235,34 @@ pub fn pending_question(screen: &str) -> Option<Question> {
         text: text.join("\n"),
         options,
     })
+}
+
+/// What a card says below its choices about the key that takes one, in Claude or Codex.
+const CHOICE_KEYS: [&str; 4] = [
+    "esc to cancel",
+    "enter to confirm",
+    "enter to select",
+    "enter to submit",
+];
+
+/// Whether the screen ends in a card that waits for one of its numbered choices: the cursor
+/// is on one of several, and right below them stands which key takes it. A list, or a message
+/// that starts with a number, has no such keys.
+pub fn asks_for_a_choice(screen: &str) -> bool {
+    let mut below: Vec<&str> = screen
+        .lines()
+        .rev()
+        .take_while(|row| option_line(row).is_none())
+        .map(unbox)
+        .filter(|row| !row.is_empty())
+        .collect();
+    // A narrow pane wraps the last choice and the keys.
+    below.reverse();
+    let keys = below.join(" ").to_lowercase();
+    below.len() <= 8
+        && CHOICE_KEYS.iter().any(|key| keys.contains(key))
+        && pending_question(screen)
+            .is_some_and(|q| q.options.len() > 1 && q.options.iter().any(|o| o.selected))
 }
 
 // --- The last prompt -----------------------------------------------------------------
@@ -2656,9 +2696,10 @@ or a writer failure can also withhold Enter and return an error without a code.
 mod tests {
     use super::{
         AgentEntry, AgentInfo, AgentState, CliCommand, Command, Error, ErrorCode, PaneNode,
-        Request, Response, WaitOutcome, awaiting_reply, describe_layout, flag_value, key_bytes,
-        option_line, parse_cli, pending_question, prompt_from_claude_transcript, resolve_agent,
-        resolve_project, short_id, skill, wait_outcome,
+        Request, Response, WaitOutcome, asks_for_a_choice, awaiting_reply, describe_layout,
+        flag_value, key_bytes, option_line, parse_cli, pending_question,
+        prompt_from_claude_transcript, resolve_agent, resolve_project, short_id, skill,
+        wait_outcome,
     };
     use crate::{AgentActivity, SplitDirection};
     use uuid::Uuid;
@@ -3697,6 +3738,62 @@ mod tests {
             shown,
             serde_json::json!({"key": "1", "label": "Yes", "selected": true})
         );
+    }
+
+    /// Claude's form, wrapped by hand as a pane of 30 columns would.
+    const NARROW_CARD: &str = " Do you want to create\n note.txt?\n   1. Yes\n ❯ 2. Yes, and allow\n      Claude to edit its own\n      settings for this\n      session (shift+tab)\n   3. No\n\n Esc to cancel · Tab to\n amend\n";
+
+    /// The cards as Claude 2.1.322 and Codex 0.164.0 drew them.
+    #[test]
+    fn a_card_that_waits_for_a_choice_is_told_from_a_list() {
+        for card in [
+            " Do you want to create note.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits\n   \
+             3. No\n\n Esc to cancel · Tab to amend\n",
+            "Which one?\n\n  1. Alpha\n     Do Alpha.\n❯ 2. Beta\n     Do Beta.\n  3. Type \
+             something.\n────────\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc \
+             to cancel\n",
+            "  Run it?\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently \
+             (esc)\n\n  Press enter to confirm or esc to cancel\n",
+            "  Which one?\n\n  › 1. Alpha  Do Alpha.\n    2. Beta   Do Beta.\n\n  tab to add notes | \
+             enter to submit answer | esc to interrupt\n",
+            NARROW_CARD,
+        ] {
+            assert!(asks_for_a_choice(card), "{card}");
+        }
+        for text in [
+            "● Next:\n  1. Build\n  2. Test\n\nPress Esc to leave.\n",
+            "❯ 1. Build\n  2. Test\n\n● Both are done, as described.\n",
+            "> 1. Build it\n\n✦ Done. The description is in README.md.\n",
+            "● Done.\n\n  esc to interrupt\n",
+            // Codex after one Esc: what you sent, and no prompt until the next key.
+            "› 1. Explain the failure\n\n• The file was missing.\n\n  esc again to edit previous \
+             message\n",
+            "› 1. Explain the failure\n  2. Fix it\n\n• Done.\n\n  esc again to edit previous \
+             message\n",
+            "› 1. Which key is it?\n\n• Press enter to confirm.\n",
+            "",
+        ] {
+            assert!(!asks_for_a_choice(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_choice_that_wraps_over_many_rows_keeps_the_ones_above() {
+        let question = pending_question(NARROW_CARD).unwrap();
+        let options: Vec<_> = question
+            .options
+            .iter()
+            .map(|o| (o.key.as_str(), o.label.as_str(), o.selected))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("1", "Yes", false),
+                ("2", "Yes, and allow", true),
+                ("3", "No", false)
+            ]
+        );
+        assert_eq!(question.text, "Do you want to create\nnote.txt?");
     }
 
     #[test]
