@@ -4,6 +4,7 @@ use super::super::{
     MuxelApp, Quit,
     popout_lifecycle_tests::{in_order, with_app_drawing, with_app_drawing_in},
     register_actions,
+    session_discovery::inject_codex_tmux_title_reader,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
@@ -1330,6 +1331,55 @@ fn a_question_that_only_a_tmux_title_tells_of_is_not_answered() {
             assert_eq!(response.unwrap().code, code, "marker: {marked}");
         });
     }
+}
+
+/// After `/resume` the title names another conversation. Restart would open the old one, so
+/// muxel asks the agent's pane, and doesn't take the title's word.
+#[test]
+fn another_conversation_in_a_tmux_title_has_the_pane_asked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let [saved, resumed] = [1, 2].map(|n| format!("00000000-0000-4000-8000-00000000000{n}"));
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_codex_in_tmux(cx, window);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let _reader = inject_codex_tmux_title_reader(Arc::new(move |session, _| {
+            assert_eq!(session, "own");
+            count.fetch_add(1, Ordering::Relaxed);
+            None
+        }));
+        window
+            .update(cx, |app, _, _| {
+                app.terminal_launches.insert(pane, (Instant::now(), true));
+                let instance = app.workspace.instance_mut(pane).unwrap();
+                instance.preset = muxel_core::AgentPreset::codex().name;
+                instance.use_tmux = true;
+                instance.session_started = true;
+                instance.session_id = Some(saved.clone());
+                instance.tmux_session = Some("own".into());
+                instance.tmux_socket = Some(muxel_core::tmux::Socket::Private);
+            })
+            .unwrap();
+        for (title, times) in [
+            (format!("$1:own:{saved} | Ready"), 0),
+            // The client shows another session.
+            (format!("$2:other:{resumed} | Ready"), 0),
+            (format!("$1:own:{resumed} | Ready"), 1),
+        ] {
+            show_title(cx, &session, &title);
+            window
+                .update(cx, |app, _, cx| app.sync_provider_session_ids(cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(asked.load(Ordering::Relaxed), times, "{title}");
+        }
+        window
+            .read_with(cx, |app, _| {
+                let instance = app.workspace.instance(pane).unwrap();
+                assert_eq!(instance.session_id.as_ref(), Some(&saved));
+            })
+            .unwrap();
+    });
 }
 
 #[test]
