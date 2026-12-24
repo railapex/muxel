@@ -9,7 +9,8 @@ use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle};
 use muxel_core::control::{self as ctl, Command, Endpoint, ErrorCode, Request, Response};
 use muxel_core::{Instance, PaneNode, Project};
 use muxel_terminal::{
-    CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute,
+    AgentStatus, CommandSpec, ControlInput, TerminalLaunch, TerminalSession, TerminalView,
+    TmuxInputRoute,
 };
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -1078,6 +1079,8 @@ fn add_codex_in_tmux(
 /// The titles of its own session start with `own:`.
 fn show_title(cx: &mut TestAppContext, session: &TerminalSession, title: &str) {
     session.process_probe_output(format!("\x1b]0;{title}\x07").as_bytes());
+    // Have the view read it.
+    session.clear_bell();
     cx.run_until_parked();
 }
 
@@ -1172,11 +1175,16 @@ fn a_codex_restored_in_tmux_keeps_the_turn_it_finished_before() {
                 activity.observe(Some(Working), Done, 200);
             })
             .unwrap();
-        for state in ["Ready", "Starting ⠼", "Ready"] {
+        for (state, shown) in [
+            ("Ready", AgentStatus::Idle),
+            ("Starting ⠼", AgentStatus::Working),
+            ("Ready", AgentStatus::Idle),
+        ] {
             let title = format!("own:00000000-0000-4000-8000-000000000001 | {state}");
             show_title(cx, &session, &title);
             window
                 .update(cx, |app, window, cx| {
+                    assert_eq!(app.terminals[&pane].read(cx).status(), shown, "{state}");
                     app.tick(window, cx);
                     let activity = &app.workspace.instance(pane).unwrap().activity;
                     assert_eq!(
