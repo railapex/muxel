@@ -8263,6 +8263,19 @@ impl Render for WorkspaceWindow {
     }
 }
 
+/// A dialog of the main window that doesn't take the keyboard when it opens, so
+/// the pane behind it still has it.
+#[derive(Clone, Copy)]
+enum PlainDialog {
+    Library,
+    RunTask,
+    Import,
+    RemoteProject,
+    TmuxInstall,
+    Update,
+    Settings,
+}
+
 /// A destructive action awaiting user confirmation.
 #[derive(Clone)]
 enum ConfirmAction {
@@ -9673,6 +9686,7 @@ impl MuxelApp {
                 .update(cx, |app, cx| {
                     app.dialog_keystroke(event, window, cx)
                         || app.record_keystroke(&event.keystroke, cx)
+                        || app.covered_pane_keystroke(event, window, cx)
                 })
                 .unwrap_or(false)
             {
@@ -24589,6 +24603,7 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| this.close_remote_project_modal(cx)),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .child(card)
             .into_any_element()
     }
@@ -24869,6 +24884,12 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| this.close_password_prompt(window, cx)),
             )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    this.close_password_prompt(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
                     .w(px(420.0))
@@ -25775,7 +25796,7 @@ impl MuxelApp {
             // replays a timed-out multi-key prefix without calling
             // interceptors, and this keeps such a key from the panes.
             .capture_key_down(cx.listener(|this, _: &KeyDownEvent, window, cx| {
-                if this.dialog_shown_in(window, cx) {
+                if this.dialog_shown_in(window, cx) || this.pane_keyboard_covered(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -26704,6 +26725,127 @@ impl MuxelApp {
         !bindings.first().is_some_and(|binding| {
             let action = binding.action();
             action.partial_eq(&Quit) || (list && action.partial_eq(&ShowKeys))
+        })
+    }
+
+    /// The dialog that `window` draws over its panes without giving it the
+    /// keyboard, the one on top if there are several.
+    fn plain_dialog_in(&self, window: &Window) -> Option<PlainDialog> {
+        if !self.is_main_window(window) || self.show_terms || self.show_workspace_selector {
+            return None;
+        }
+        let run_task = self.show_run_dialog && self.run_dialog_content().is_some();
+        let settings = self.show_settings && !self.settings.settings_floating;
+        [
+            (self.library_dialog.is_some(), PlainDialog::Library),
+            (run_task, PlainDialog::RunTask),
+            (self.import.is_some(), PlainDialog::Import),
+            (self.show_new_remote, PlainDialog::RemoteProject),
+            (self.tmux_install_shown(), PlainDialog::TmuxInstall),
+            (self.show_update_modal, PlainDialog::Update),
+            (settings, PlainDialog::Settings),
+        ]
+        .into_iter()
+        .find_map(|(shown, dialog)| shown.then_some(dialog))
+    }
+
+    /// Close `dialog`, as a click beside it does. If the keyboard was in one of
+    /// its boxes, the pane behind has it then.
+    fn close_plain_dialog(
+        &mut self,
+        dialog: PlainDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match dialog {
+            PlainDialog::Library => self.close_library_dialog(cx),
+            PlainDialog::RunTask => {
+                self.show_run_dialog = false;
+                self.active_runner = None;
+            }
+            PlainDialog::Import => self.import = None,
+            PlainDialog::RemoteProject => self.close_remote_project_modal(cx),
+            PlainDialog::TmuxInstall => self.close_tmux_install(cx),
+            PlainDialog::Update if self.restart_in_progress() => return,
+            PlainDialog::Update => self.show_update_modal = false,
+            PlainDialog::Settings => self.dismiss_settings(window, cx),
+        }
+        if self.pane_with_keyboard(window, cx).is_none() {
+            let pane = (!self.main_panes_covered())
+                .then(|| self.project_pane(self.workspace.active_project))
+                .flatten();
+            match pane {
+                Some(iid) => self.focus_instance_with_attendance(iid, false, window, cx),
+                None => window.focus(&self.focus_handle, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Close the [`PlainDialog`] on top when Escape is pressed in something inside
+    /// one, unless that took the key, as an open list does.
+    fn escape_in_dialog(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.modified()
+            && let Some(dialog) = self.plain_dialog_in(window)
+        {
+            self.close_plain_dialog(dialog, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Whether the pane with the keyboard in `window` is behind a [`PlainDialog`].
+    fn pane_keyboard_covered(&self, window: &Window, cx: &App) -> bool {
+        self.plain_dialog_in(window).is_some() && self.pane_with_keyboard(window, cx).is_some()
+    }
+
+    /// Handle a key-down event while a [`PlainDialog`] shows, unless something in
+    /// front of the panes has the keyboard. Escape closes the dialog on top and
+    /// muxel's shortcuts work. Return true to consume Escape and every key that
+    /// would go to the pane behind the dialog.
+    fn covered_pane_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dialog) = self.plain_dialog_in(window) else {
+            return false;
+        };
+        let covered = self.pane_with_keyboard(window, cx).is_some();
+        // Otherwise the keyboard is in a dialog, or in what draws above one, unless
+        // nothing on screen has it.
+        let root = &self.focus_handle;
+        if !covered && root.contains_focused(window, cx) && !root.is_focused(window) {
+            return false;
+        }
+        let keystroke = &event.keystroke;
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.close_plain_dialog(dialog, window, cx);
+            return true;
+        }
+        if !covered {
+            return false;
+        }
+        let contexts = &event.context_stack;
+        let (bindings, _) = cx
+            .key_bindings()
+            .borrow()
+            .bindings_for_input(std::slice::from_ref(keystroke), contexts);
+        // One bound inside the pane, such as Tab in a terminal or Enter in an
+        // editor, is a key for that pane.
+        let root = contexts
+            .iter()
+            .position(|context| context.contains("muxel"));
+        let outside = &contexts[..root.map_or(0, |root| root + 1)];
+        !bindings.first().is_some_and(|binding| {
+            let predicate = binding.predicate();
+            predicate.is_none_or(|predicate| predicate.eval(outside))
         })
     }
 
@@ -37550,6 +37692,7 @@ impl MuxelApp {
                     cx.notify();
                 }),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .p_4()
             .child(
                 // A fixed width overflows a window narrower than it, taking the
@@ -38597,11 +38740,15 @@ impl MuxelApp {
                     // The full release notes as scrollable markdown, growing to
                     // fill the (resizable) card.
                     body = body.child(
-                        div().flex_1().min_h_0().child(
-                            gpui_component::text::markdown(notes.to_string())
-                                .selectable(true)
-                                .scrollable(true),
-                        ),
+                        div()
+                            .debug_selector(|| "release-notes".into())
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                gpui_component::text::markdown(notes.to_string())
+                                    .selectable(true)
+                                    .scrollable(true),
+                            ),
                     );
                 }
                 if !self_updatable && let Some(hint) = self.install_kind.upgrade_hint() {
@@ -38725,6 +38872,7 @@ impl MuxelApp {
                     }
                 }),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                 if let Some((start, base)) = this.update_resize {
                     let w = (f32::from(base.width) + f32::from(ev.position.x - start.x)).max(420.0);

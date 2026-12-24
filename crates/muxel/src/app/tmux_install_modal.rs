@@ -101,7 +101,7 @@ impl MuxelApp {
     }
 
     /// Close the dialog: an install under way carries on, hidden.
-    fn close_tmux_install(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_tmux_install(&mut self, cx: &mut Context<Self>) {
         self.mark_tmux_offered();
         match &mut self.tmux_install {
             Some(m) if matches!(m.stage, Stage::Running) => m.hidden = true,
@@ -455,6 +455,7 @@ impl MuxelApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| this.close_tmux_install(cx)),
             )
+            .on_key_down(cx.listener(Self::escape_in_dialog))
             .child(
                 div()
                     .w(px(480.0))
