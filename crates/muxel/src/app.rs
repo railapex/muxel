@@ -11855,13 +11855,14 @@ impl MuxelApp {
             cx.notify();
             return;
         }
-        let (spec, task_launch_hash) = match self.command_for(instance_id, None) {
+        let (mut spec, task_launch_hash) = match self.command_for(instance_id, None) {
             Ok(spec) => spec,
             Err(error) => {
                 self.refuse_terminal_launch(instance_id, error.to_string(), cx);
                 return;
             }
         };
+        spec.relaunched = reason.is_relaunch();
         // Capture program + cwd before `spec` moves into the launch, so a failed
         // launch can be reported with the path it tried.
         let prog = spec.program.clone();
@@ -12319,13 +12320,14 @@ impl MuxelApp {
         // Owner discovery retains a ticket without owning the first task. Claim
         // it only after preparation succeeds, without re-reserving the launch.
         self.claim_reserved_control_startup(instance_id, token);
-        let (spec, task_launch_hash) = match self.command_for(instance_id, resume_cwd) {
+        let (mut spec, task_launch_hash) = match self.command_for(instance_id, resume_cwd) {
             Ok(spec) => spec,
             Err(error) => {
                 self.refuse_terminal_launch(instance_id, error.to_string(), cx);
                 return None;
             }
         };
+        spec.relaunched = reason.is_relaunch();
         let ticket = self.terminal_launching.get_mut(&instance_id)?;
         ticket.pending_startup = Some(
             spec.startup_input.is_some()
@@ -18496,8 +18498,8 @@ impl MuxelApp {
             }
         }
         self.workspace.add_instance(instance);
-        // `spawn_terminal` does NOT focus (focus is a separate step we skip here).
-        self.spawn_terminal(iid, window, cx);
+        // This does NOT focus (focus is a separate step we skip here).
+        self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
         cx.notify();
         Some(iid)
@@ -19192,6 +19194,8 @@ impl MuxelApp {
         let empty = self.workspace.project(pid).is_some_and(|p| p.is_empty());
         let placed_target = if empty { None } else { target };
 
+        // A pane for a session that runs already, whose agent isn't new.
+        let joins = !instance.literal_argv && instance.tmux_session.is_some();
         // tmux sessions and worktrees are terminal-only concerns — a browser pane
         // gets neither.
         if kind == InstanceKind::Terminal {
@@ -19274,12 +19278,14 @@ impl MuxelApp {
                 let view = cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
                 self.browsers.insert(iid, view);
             }
-            _ => self.spawn_terminal_deferred(
-                iid,
-                muxel_core::TerminalLaunchReason::NewPane,
-                window,
-                cx,
-            ),
+            _ => {
+                let reason = if joins {
+                    muxel_core::TerminalLaunchReason::Restore
+                } else {
+                    muxel_core::TerminalLaunchReason::NewPane
+                };
+                self.spawn_terminal_deferred(iid, reason, window, cx)
+            }
         }
         if focus {
             self.focus_instance(iid, window, cx);
@@ -27675,6 +27681,12 @@ impl MuxelApp {
             inst.tmux_socket = Some(integrations::profile_tmux_socket());
         }
         let new_iid = inst.id;
+        // The copy of a literal command waits for Run again.
+        let reason = if inst.literal_argv {
+            muxel_core::TerminalLaunchReason::Recovery
+        } else {
+            muxel_core::TerminalLaunchReason::NewPane
+        };
         // Insert the copy as a tab right after the original.
         let after = self
             .workspace
@@ -27695,7 +27707,7 @@ impl MuxelApp {
         self.workspace.add_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
-        self.spawn_terminal(new_iid, window, cx);
+        self.spawn_terminal_for(new_iid, reason, window, cx);
         self.focus_instance(new_iid, window, cx);
         self.persist();
         cx.notify();
