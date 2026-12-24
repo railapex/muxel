@@ -379,7 +379,7 @@ feature is added or changed, update the matching entry here in the same change**
   Restart retries) and the error lands in the NOTIFICATIONS feed.
   Outside-created panes show the requested program's launch failure directly;
   their approved command is never replaced with a shell. Neither is a pane on a
-  host: when `ssh` or `sshpass` is missing, the pane says what to install.
+  host: when `ssh` or `sshpass` is missing, the pane says what to do about it.
 - **Pane identity for Codex tools** — eligible local Codex launches pass the
   pane ID and any required isolated profile route to tool processes under
   restricted inheritance. The profile paths appear in launch arguments, as

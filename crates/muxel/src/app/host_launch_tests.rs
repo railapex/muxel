@@ -3,6 +3,7 @@
 
 use super::remote_reconnect_tests::with_app;
 use super::{MuxelApp, program_on_path, unix_now};
+use crate::integrations::NO_SSHPASS_ON_WINDOWS;
 use gpui::Task;
 use muxel_core::{AgentPreset, Instance, Loop, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
 use uuid::Uuid;
@@ -52,10 +53,7 @@ fn a_host_pane_whose_ssh_cant_start_opens_no_shell_here() {
                     "a shell on this computer opened in the host's pane"
                 );
                 let error = &app.failed_launches[&iid];
-                assert!(
-                    error.starts_with("`sshpass` not found") && error.contains("Install it"),
-                    "the pane doesn't say what to do: {error}"
-                );
+                assert_eq!(error, NO_SSHPASS_ON_WINDOWS);
             })
             .unwrap();
     });
@@ -97,6 +95,20 @@ fn a_loop_that_cant_start_on_its_host_opens_one_pane() {
             window
                 .update(cx, |app, window, cx| {
                     assert_eq!(app.failed_launches.len(), 1);
+                    let saved = app.current_workspace.unwrap();
+                    let saved = muxel_store::workspace_doc_path(saved).unwrap();
+                    let saved = muxel_store::load_workspace_from(&saved).unwrap();
+                    let unsent = saved.instances.iter().filter(|pane| pane.auto_submit);
+                    let mut feed = app.notifications.iter();
+                    let started = feed.any(|event| event.title.contains("started"));
+                    // With tmux the look for the session is still on when the loop
+                    // fires, so the feed can't know better.
+                    assert_eq!(
+                        (unsent.count(), started),
+                        (0, use_tmux),
+                        "prompts sent when the workspace is opened again, and whether \
+                         the feed says it started (tmux on the host: {use_tmux})"
+                    );
                     app.loops[idx].last_run = Some(1);
                     app.tick_loops(window, cx);
                     assert_eq!(

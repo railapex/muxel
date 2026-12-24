@@ -1302,8 +1302,14 @@ impl MuxelApp {
             return;
         };
         if let Some(iid) = self.spawn_loop_agent(&fire.to_runtime_loop(), &preset, window, cx) {
-            if let Some(launch) = self.loop_launch(iid, cx) {
+            let launch = self.loop_launch(iid, cx);
+            if let Some(launch) = launch {
                 self.running_loops.insert(iid, loop_run_for(&fire, launch));
+            }
+            // The feed already says why it didn't start.
+            if launch == Some(LoopLaunch::Failed) {
+                cx.notify();
+                return;
             }
             let project = self
                 .workspace

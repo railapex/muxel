@@ -943,7 +943,7 @@ impl MuxelApp {
                 // ssh-agent there).
                 let warn = (!self.sshpass_available).then(|| {
                     SharedString::from(if cfg!(target_os = "windows") {
-                        "Password auth needs `sshpass`, which isn't available on Windows. Use a key file or ssh-agent instead."
+                        crate::integrations::NO_SSHPASS_ON_WINDOWS
                     } else {
                         "`sshpass` not found on PATH — install it for password auth, or use a key file / ssh-agent. (Windows can't use password auth.)"
                     })

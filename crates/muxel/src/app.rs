@@ -11704,7 +11704,20 @@ impl MuxelApp {
         self.terminals.remove(&iid);
         self.terminal_launches.remove(&iid);
         self.failed_launches.insert(iid, error);
+        self.spend_runner_prompt(iid);
         cx.notify();
+    }
+
+    /// The launch of pane `iid` failed, and a runner or a loop has had its run
+    /// with that: its prompt is typed again later, but not sent. A task from
+    /// `ctl new` stays for Restart, because spending that one erases it.
+    fn spend_runner_prompt(&mut self, iid: Uuid) {
+        if let Some(instance) = self.workspace.instance_mut(iid)
+            && !instance.control_prompt
+            && instance.consume_runner_prompt()
+        {
+            self.persist();
+        }
     }
 
     /// Reset the per-instance runtime state that's tied to a terminal's live
@@ -12022,6 +12035,7 @@ impl MuxelApp {
             self.fail_loop_launch(iid, ticket.token);
         }
         self.failed_launches.insert(iid, message.clone());
+        self.spend_runner_prompt(iid);
         self.add_event(NotifKind::Error, t("Launch failed"), message);
     }
 
@@ -12515,6 +12529,7 @@ impl MuxelApp {
                 }
                 self.failed_launches
                     .insert(instance_id, format!("{error:#}"));
+                self.spend_runner_prompt(instance_id);
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
@@ -18374,9 +18389,15 @@ impl MuxelApp {
         }
         self.persist_settings();
         if let Some(iid) = self.spawn_loop_agent(&lp, &preset, window, cx) {
-            if let Some(launch) = self.loop_launch(iid, cx) {
+            let launch = self.loop_launch(iid, cx);
+            if let Some(launch) = launch {
                 self.running_loops
                     .insert(iid, LoopRun::new(lp.id, launch, lp.post_run));
+            }
+            // The feed already says why it didn't start.
+            if launch == Some(LoopLaunch::Failed) {
+                cx.notify();
+                return;
             }
             let project = self
                 .workspace
