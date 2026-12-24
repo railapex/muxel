@@ -657,9 +657,11 @@ pub(super) fn shared_loop_keys(hub: &LibraryHub) -> Vec<LibItemKey> {
 }
 
 /// Loop ids with a run in flight (a shared loop's is its `run_id`). One whose task
-/// was given up doesn't count when a person asks for a run (`by_hand`).
+/// was given up, or whose launch failed, doesn't count when a person asks for a
+/// run (`by_hand`).
 pub(super) fn active_loop_ids(running: &HashMap<Uuid, LoopRun>, by_hand: bool) -> HashSet<Uuid> {
-    let runs = running.values().filter(|run| !(by_hand && run.given_up));
+    let stopped = |run: &LoopRun| run.given_up || run.launch == LoopLaunch::Failed;
+    let runs = running.values().filter(|run| !(by_hand && stopped(run)));
     runs.map(|run| run.loop_id).collect()
 }
 

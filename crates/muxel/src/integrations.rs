@@ -1247,20 +1247,29 @@ pub fn scan_remote_projects(
     Ok(roots)
 }
 
-/// Map an ssh/sshpass spawn failure to an actionable message: a missing
-/// `sshpass` (saved-password auth, Unix-only) or a missing `ssh`.
+/// Map an ssh/sshpass spawn failure to an actionable message.
 fn ssh_spawn_error(auth: SshAuth, e: std::io::Error) -> anyhow::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
-        if auth == SshAuth::Password {
-            anyhow::anyhow!(
-                "`sshpass` not found — it's required for saved-password auth and is \
-                 Linux/macOS only. Install it, or use a key file / ssh-agent instead."
-            )
+        ssh_client_missing(if auth == SshAuth::Password {
+            "sshpass"
         } else {
-            anyhow::anyhow!("`ssh` not found on PATH")
-        }
+            "ssh"
+        })
     } else {
         anyhow::Error::new(e).context("running ssh")
+    }
+}
+
+/// What to do about a missing `sshpass` (saved-password auth, Unix-only) or a
+/// missing `ssh`.
+pub fn ssh_client_missing(client: &str) -> anyhow::Error {
+    if client == "sshpass" {
+        anyhow::anyhow!(
+            "`sshpass` not found — it's required for saved-password auth and is \
+             Linux/macOS only. Install it, or use a key file / ssh-agent instead."
+        )
+    } else {
+        anyhow::anyhow!("`ssh` not found on PATH. Install the OpenSSH client.")
     }
 }
 

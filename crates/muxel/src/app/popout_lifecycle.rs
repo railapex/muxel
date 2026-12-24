@@ -4,21 +4,21 @@ use super::{LoopCleanup, LoopLaunch, LoopRun, PostRunAction, terminal_view_in};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-/// `launching(pane, token)` says whether the deferred launch holding `token`
-/// is still the pane's pending launch. A run waiting on one keeps waiting
-/// while it is, up to the loop runtime cap.
+/// `stands(pane, launch)` says whether a launch without a terminal still stands:
+/// a deferred one is the pane's pending launch, a failed one has its error in the
+/// pane. Its run keeps the schedule while it does, up to the loop runtime cap.
 pub(super) fn loop_heartbeat<'a, T, P>(
     runs: &mut HashMap<Uuid, LoopRun>,
     docked: &'a HashMap<Uuid, T>,
     popouts: &'a HashMap<Uuid, P>,
     terminal: impl Fn(&'a P) -> Option<&'a T>,
-    launching: impl Fn(Uuid, u64) -> bool,
+    stands: impl Fn(Uuid, LoopLaunch) -> bool,
     cleanup: impl Fn(&T, &mut LoopRun) -> LoopCleanup,
 ) -> Vec<Uuid> {
     let mut close = Vec::new();
     runs.retain(|iid, run| {
-        if let LoopLaunch::Deferred(token) = run.launch {
-            return LoopRun::keeps_waiting(launching(*iid, token), run.started.elapsed());
+        if !matches!(run.launch, LoopLaunch::Installed(_)) {
+            return LoopRun::keeps_waiting(stands(*iid, run.launch), run.started.elapsed());
         }
         let Some(view) = terminal_view_in(*iid, docked, popouts, &terminal) else {
             return false;
