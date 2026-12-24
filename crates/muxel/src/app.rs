@@ -18498,6 +18498,9 @@ impl MuxelApp {
                     muxel_terminal::StartupQuestion::Other => t(
                         "The agent is asking a question. Answer it, close this pane, then run the task again.",
                     ),
+                    muxel_terminal::StartupQuestion::Draft => t(
+                        "You were writing in this pane, so muxel left it to you. Close it, then run the task again.",
+                    ),
                 };
                 self.add_event(
                     NotifKind::Error,

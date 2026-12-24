@@ -36,13 +36,15 @@ impl InputState {
     }
 }
 
-/// What the agent asked when startup automation gave up on its task.
+/// What was in the way when startup automation gave up on its task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupQuestion {
-    /// Whether to trust the folder.
+    /// The agent asked whether to trust the folder.
     FolderTrust,
-    /// Something muxel can't name.
+    /// It asked something muxel can't name.
     Other,
+    /// It asked nothing: a person has text there that they haven't sent.
+    Draft,
 }
 
 /// Owned by the automation while it can still write.
