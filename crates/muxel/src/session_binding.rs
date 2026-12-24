@@ -855,6 +855,8 @@ const MAX_HOOK_INPUT_BYTES: u64 = 64 * 1024;
 /// The field the hook adds to Claude's event: see [`ClaudeHookStamp`].
 const HOOK_STAMP_FIELD: &str = "muxel_hook";
 pub(crate) const MUXEL_INSTANCE_ID_ENV: &str = muxel_core::control::INSTANCE_ID_ENV;
+/// Claude Code sets it in every background session, to that session's folder.
+const CLAUDE_JOB_DIR_ENV: &str = "CLAUDE_JOB_DIR";
 
 /// The process muxel starts for a pane, for [`pane_env`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1079,7 +1081,27 @@ pub(crate) fn hook_instance_from_args(
 
 pub(crate) fn run_claude_session_hook(instance_id: Uuid) -> Result<()> {
     let data_dir = muxel_store::data_dir().context("could not determine muxel data directory")?;
-    write_claude_binding_from_reader(&data_dir, instance_id, std::io::stdin().lock())
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_HOOK_INPUT_BYTES + 1)
+        .read_to_end(&mut input)
+        .context("reading Claude SessionStart input")?;
+    let background = std::env::var_os(CLAUDE_JOB_DIR_ENV).is_some_and(|dir| !dir.is_empty());
+    if background && is_claude_fork(&input) {
+        return Ok(());
+    }
+    write_claude_binding_from_reader(&data_dir, instance_id, input.as_slice())
+}
+
+/// Whether `event` reports a forked conversation. In a background session that
+/// is a `/fork` copy, while the person stays in the original, or a conversation
+/// Claude moved there. Both read the same, and the pane id in that session's
+/// environment can be another pane's. The old conversation's transcript says
+/// which it was (see [`claude_continued_in`]).
+fn is_claude_fork(event: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(event)
+        .is_ok_and(|event| event.get("source").and_then(Value::as_str) == Some("fork"))
 }
 
 /// The short id `claude attach` takes for the background session that has the
