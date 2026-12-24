@@ -4645,15 +4645,15 @@ fn pane_title_from(mut tmux: Command, session: &str) -> Option<String> {
 /// Against a real tmux on a throwaway socket that no muxel profile uses.
 /// Skipped where tmux isn't installed.
 #[cfg(all(test, unix))]
-mod pane_title_tests {
+pub(crate) mod pane_title_tests {
     use super::pane_title_from;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    struct Server(String);
+    pub(crate) struct Server(pub(crate) String);
 
     impl Server {
-        fn tmux(&self) -> Command {
+        pub(crate) fn tmux(&self) -> Command {
             let mut tmux = Command::new("tmux");
             tmux.args(["-L", &self.0, "-f", "/dev/null"])
                 .env_remove("TMUX");
