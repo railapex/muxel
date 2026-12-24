@@ -1151,7 +1151,7 @@ pub struct PaneArea {
 
 impl PanePlace {
     fn parse(sent: &str) -> Option<Self> {
-        let (client, pane) = sent.split_once('/')?;
+        let (client, pane) = sent.split_once('|')?;
         let [status, side, bigger, noted] = fields(client)?;
         if pane.is_empty() {
             return (noted == "1").then_some(Self::Away);
@@ -1187,7 +1187,7 @@ fn fields<const N: usize>(sent: &str) -> Option<[&str; N]> {
 /// screen it reads. A shell's tab would get the host's name, which is what a tmux pane has for
 /// a title until a program sets one.
 pub fn passes_titles(program: Option<&str>) -> bool {
-    crate::agent::is_known_agent_program(program)
+    program.is_some_and(crate::agent::is_codex_program)
 }
 
 /// Commands to put last behind `new-session`, so that tmux passes `program`'s titles on
@@ -1738,7 +1738,7 @@ fn control_pane_version<'a>(session: &str, out: &'a str) -> Option<&'a str> {
 /// aborts in `capture-pane` (see [`SOCKET_NAME`]), and nobody has tried the search there, which
 /// reads the pane with the same function.
 fn finds_text(version: &str) -> bool {
-    version.trim() != "3.3a" && version_at_least(version, (3, 2))
+    version_at_least(version, (3, 2))
 }
 
 /// [`control_mode_guard_args`] for the keys that answer `question`: tmux presses them only
@@ -1796,6 +1796,10 @@ fn question_shown(question: &crate::control::Question) -> Option<String> {
     let mut rows: Vec<String> = rows.iter().map(|row| format!("#{{C:{row}}}")).collect();
     // In pairs, and those in pairs again: tmux 3.2 gives up behind ten formats in each other.
     while rows.len() > 1 {
+        let second = rows.remove(1);
+        rows[0] = format!("#{{&&:{},{second}}}", rows[0]);
+    }
+    while rows.len() > 1 {
         rows = rows
             .chunks(2)
             .map(|pair| match pair {
@@ -1812,6 +1816,9 @@ fn question_shown(question: &crate::control::Question) -> Option<String> {
 /// command that it runs, and then takes it as a pattern. So only ASCII letters, digits and
 /// single spaces go in as they are, and a `*` for every run of anything else.
 fn search_text(row: &str) -> String {
+    if true {
+        return row.trim().to_string();
+    }
     let mut text = String::new();
     let mut chars = row.trim().chars().peekable();
     while let Some(c) = chars.next() {

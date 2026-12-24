@@ -4489,7 +4489,7 @@ impl TerminalSession {
         self.with_term(|term| {
             let grid = term.grid();
             last_rows_text(grid, grid.screen_lines()).trim().is_empty()
-        })
+        }) || self.visible_text().trim().is_empty()
     }
 
     /// Mutate the terminal (e.g. to update the text selection).
