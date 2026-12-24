@@ -7964,8 +7964,8 @@ struct PopoutView {
 struct PopoutAppState {
     present: bool,
     held: bool,
-    /// A terminal's Auto switch, and what auto-continue types there.
-    auto: Option<(bool, String)>,
+    /// A terminal's Auto switch, what its button reads and what auto-continue types there.
+    auto: Option<(bool, SharedString, String)>,
     confirm: Option<PopoutConfirmState>,
 }
 
@@ -7999,7 +7999,10 @@ impl PopoutAppState {
                 .popouts
                 .get(&iid)
                 .and_then(PopOut::terminal_view)
-                .map(|_| (app.auto_continue_on(iid), app.continue_message_for(iid))),
+                .map(|_| {
+                    let (on, message) = (app.auto_continue_on(iid), app.continue_message_for(iid));
+                    (on, app.auto_label(iid), message)
+                }),
             confirm,
         }
     }
@@ -8933,12 +8936,12 @@ impl Render for PopoutView {
                                                 this.save(window, cx)
                                             }))
                                     }))
-                                    .children(auto.map(|(on, message)| {
+                                    .children(auto.map(|(on, label, message)| {
                                         Button::new("auto")
                                             .ghost()
                                             .xsmall()
                                             .selected(on)
-                                            .label(t("Auto"))
+                                            .label(label)
                                             .tooltip(if on {
                                                 tf(
                                                     "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off.",
@@ -17926,6 +17929,22 @@ impl MuxelApp {
                 ui_profile::status_dirty_root_notify(generation, status_transition_count);
             }
             cx.notify();
+        }
+    }
+
+    /// What pane `iid`'s Auto button reads. "Auto*": on, and typing this pane's own
+    /// message rather than the default from Settings.
+    fn auto_label(&self, iid: Uuid) -> SharedString {
+        let own_message = autopilot::has_own_auto_continue_message(
+            self.workspace
+                .instance(iid)
+                .and_then(|inst| inst.auto_continue_message.as_deref()),
+            &self.settings.auto_continue_message,
+        );
+        if own_message && self.auto_continue_on(iid) {
+            SharedString::from(format!("{}*", t("Auto")))
+        } else {
+            t("Auto")
         }
     }
 
@@ -30795,24 +30814,11 @@ impl MuxelApp {
                     .children((kind == InstanceKind::Terminal).then(|| {
                         let on = self.auto_continue_on(iid);
                         let message = self.continue_message_for(iid);
-                        // "Auto*": on, and typing this pane's own message rather
-                        // than the default from Settings.
-                        let own_message = autopilot::has_own_auto_continue_message(
-                            self.workspace
-                                .instance(iid)
-                                .and_then(|inst| inst.auto_continue_message.as_deref()),
-                            &self.settings.auto_continue_message,
-                        );
-                        let label = if on && own_message {
-                            SharedString::from(format!("{}*", t("Auto")))
-                        } else {
-                            t("Auto")
-                        };
                         Button::new(SharedString::from(format!("auto-{sid}")))
                             .ghost()
                             .xsmall()
                             .selected(on)
-                            .label(label)
+                            .label(self.auto_label(iid))
                             .tooltip(if on {
                                 tf(
                                     "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off; right-click to change the message for this pane.",
