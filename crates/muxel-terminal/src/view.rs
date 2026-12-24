@@ -4240,7 +4240,11 @@ impl TerminalView {
 
                 // Coalesce before taking the UI lock: bg agents always; focused
                 // stream bursts too (interaction priority is decided after parsing).
-                let focused_hint = transport.session.is_focused();
+                // A pane that was just resized is read like a focused one: Windows'
+                // console tells the program of the size once muxel has answered it,
+                // and not at all if the size is gone by then.
+                let focused_hint =
+                    transport.session.is_focused() || transport.session.just_resized();
                 if exit.is_none() && output.len() < MAX_BYTES_PER_TURN {
                     let wait = if !focused_hint {
                         Some(BACKGROUND_PAINT_INTERVAL)
@@ -4251,7 +4255,8 @@ impl TerminalView {
                     };
                     if let Some(d) = wait {
                         transport.session.hold_output();
-                        cx.background_executor().timer(d).await;
+                        let resized = transport.session.resized().recv();
+                        let _ = resized.with_timeout(d, cx.background_executor()).await;
                         coalesce_pending(&transport.rx, instance_id, &mut output, &mut exit);
                     }
                 }
@@ -5581,6 +5586,45 @@ sleep 30
             true
         ));
         drop(probe);
+        session.kill();
+    }
+}
+
+#[cfg(test)]
+mod resize_read_tests {
+    use super::{TerminalLaunch, TerminalView};
+    use crate::session::CommandSpec;
+    use gpui::TestAppContext;
+    use std::time::{Duration, Instant};
+
+    /// The clock stands still here, so whatever waits out a background pane's
+    /// delay is never read.
+    #[test]
+    fn a_new_size_makes_a_pane_without_focus_read_at_once() {
+        #[cfg(windows)]
+        let spec = CommandSpec::program("cmd.exe", vec!["/d".into(), "/q".into(), "/k".into()]);
+        #[cfg(unix)]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn echo fixture");
+        let session = launch.session.clone();
+        let mut cx = TestAppContext::single();
+        cx.skip_drawing();
+        let _window = cx.add_window(|window, cx| {
+            TerminalView::new(launch, uuid::Uuid::new_v4(), Instant::now(), window, cx)
+        });
+        session.write_input(b"echoed");
+        let mut cols = 80;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !session.visible_text().contains("echoed") {
+            assert!(
+                Instant::now() < deadline,
+                "the pane left its output unread after a new size"
+            );
+            cols = if cols == 80 { 81 } else { 80 };
+            session.apply_test_resize(cols, 24);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
         session.kill();
     }
 }
