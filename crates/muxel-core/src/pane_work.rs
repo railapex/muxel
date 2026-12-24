@@ -184,6 +184,34 @@ pub fn non_agent_facts(
     }
 }
 
+/// Whether a shell waits for a command in the pane, so that it would get what is typed and
+/// no program would. `false` as well where that can't be told.
+///
+/// `at_prompt` is what the shell's own prompt says, where muxel marks it. Any other shell
+/// waits when it has started nothing that has the terminal, which `child` looks up. On
+/// Windows a job in the background counts as well.
+pub fn shell_waits(
+    launch: LaunchWork,
+    at_prompt: Option<bool>,
+    child: impl FnOnce() -> Option<bool>,
+) -> bool {
+    use LaunchWork::{DefaultShell, JobUntilPrompt, Shell};
+    // Behind tmux, ssh and wsl there's a shell that muxel doesn't see.
+    matches!(launch, Shell | DefaultShell | JobUntilPrompt)
+        && at_prompt.unwrap_or_else(|| child() == Some(false))
+}
+
+/// Whether what the shell `program` runs is found below it. On Windows bash and its like
+/// start a script in a process that ends at once, and an agent that the script runs, as
+/// npm installs one, has no parent then.
+pub fn shell_keeps_its_children(program: &str) -> bool {
+    !cfg!(windows)
+        || matches!(
+            crate::agent::program_stem(program).as_deref(),
+            Some("cmd" | "powershell" | "pwsh" | "nu" | "elvish" | "xonsh")
+        )
+}
+
 impl LaunchWork {
     pub fn for_command(program: Option<&str>, args: &[String]) -> Self {
         use LaunchWork::{Agent, Client, Job, JobUntilPrompt, Shell};
@@ -419,13 +447,36 @@ fn sh_runs_a_command(args: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchWork, PaneFacts, Report, ShellFacts, close_reading, non_agent_facts};
+    use super::{
+        LaunchWork, PaneFacts, Report, ShellFacts, close_reading, non_agent_facts, shell_waits,
+    };
     use crate::AgentActivityState;
     use crate::control::AgentState;
     use crate::recoverable_close::{CloseEvidence, PromptLine, ShellReading};
 
     fn is_direct_job(program: Option<&str>, args: &[String]) -> bool {
         LaunchWork::for_command(program, args) == LaunchWork::Job
+    }
+
+    #[test]
+    fn a_shell_waits_only_where_that_can_be_told() {
+        use LaunchWork::{Agent, Client, DefaultShell, Job, JobUntilPrompt, Shell};
+        for launch in [Shell, DefaultShell, JobUntilPrompt] {
+            for (at_prompt, child, waits) in [
+                (Some(true), Some(true), true),
+                (Some(false), Some(false), false),
+                (None, Some(false), true),
+                (None, Some(true), false),
+                (None, None, false),
+            ] {
+                let found = shell_waits(launch, at_prompt, || child);
+                assert_eq!(found, waits, "{launch:?} {at_prompt:?} {child:?}");
+            }
+        }
+        for launch in [Agent, Job, Client] {
+            let found = shell_waits(launch, Some(true), || Some(false));
+            assert!(!found, "{launch:?}");
+        }
     }
 
     #[test]
