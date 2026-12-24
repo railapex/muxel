@@ -17,12 +17,12 @@ use muxel_core::{
     ACCOMPLISHMENTS_FILE, MEMORY_DIR, MEMORY_FILE, REMINDERS_FILE, RemoteHost, RemoteOs, SshAuth,
     accomplishments_header, memory_header, reminders_header, remote_ops, ssh,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 /// `std::process::Command` for `program`, with the console window suppressed on
@@ -2204,12 +2204,10 @@ fn base_rev(base: &str) -> Option<String> {
 /// [`muxel_core::Worktree::base`]), renames found, with paths from the
 /// repository's root as [`git_status_files`] lists them and each status a
 /// letter padded to that list's two columns (`"M "`, `"R "`). Its uncommitted
-/// edits are [`git_status_files`]'s. Empty when nothing was committed since,
-/// or git can't find `base` or where HEAD left it.
-pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
-    let Some(range) = since_base(base) else {
-        return Vec::new();
-    };
+/// edits are [`git_status`]'s. Empty when nothing was committed since; an error
+/// when git can't find `base` or where HEAD left it.
+pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Result<Vec<GitChange>> {
+    let range = since_base(base).with_context(|| format!("{base} isn't a branch"))?;
     let args = [
         "-c",
         "diff.relative=false",
@@ -2220,11 +2218,11 @@ pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
         &range,
         "--",
     ];
-    git_output(loc, &args)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_name_status_z(&o.stdout))
-        .unwrap_or_default()
+    let out = git_output(loc, &args)?;
+    if !out.status.success() {
+        bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(parse_name_status_z(&out.stdout))
 }
 
 /// Parse `git diff --name-status -z`: a status field (`M`, `A`, `D`, `T`, or
@@ -2352,8 +2350,31 @@ fn verified_ref(loc: &RepoLoc, args: &[&str]) -> Result<Option<String>> {
     }
 }
 
+/// The turn to merge at `loc`, until it is dropped. Waits while another merge there
+/// has it. Git refuses a second one while a hook of the first is still running, and
+/// aborting what git refused can end the first as well.
+pub fn merge_turn(loc: &RepoLoc) -> MutexGuard<'static, ()> {
+    static TURNS: Mutex<BTreeMap<String, &'static Mutex<()>>> = Mutex::new(BTreeMap::new());
+    let place = match loc {
+        // A project can be a folder further down in the same repository.
+        RepoLoc::Local(path) => {
+            let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            git_name(loc, &common).unwrap_or_else(|| path.to_string_lossy().into_owned())
+        }
+        RepoLoc::Remote(c) => format!("{} {}", c.host.id, c.remote_path),
+    };
+    // One for each place muxel ever merges at, so they can stay.
+    let turn: &'static Mutex<()> = TURNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(place)
+        .or_insert_with(|| Box::leak(Box::default()));
+    turn.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Merge local branch `branch` into whatever is checked out at `loc` (the base).
-/// Aborts a failed merge, so the repo isn't left mid-merge.
+/// Aborts a failed merge, so the repo isn't left mid-merge. That needs the
+/// [`merge_turn`].
 pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
     refuse_mid_merge(loc)?;
     // Git's own spelling: `heads/<branch>` where a tag shares the name, since
@@ -2365,7 +2386,16 @@ pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
         git_write_output(loc, &["merge", "--no-edit", &name]).context("running `git merge`")?;
     if !out.status.success() {
         let _ = git_write_output(loc, &["merge", "--abort"]);
-        bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
+        // Git names the files in conflict on stdout, and says nothing on stderr then.
+        let said = String::from_utf8_lossy(&out.stdout);
+        let conflicts: Vec<_> = said.lines().filter(|l| l.starts_with("CONFLICT")).collect();
+        let why = [
+            conflicts.join("\n"),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            said.trim().to_string(),
+        ];
+        let why = why.into_iter().find(|why| !why.is_empty());
+        bail!("git merge: {}", why.unwrap_or_default());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -2402,6 +2432,7 @@ pub fn merge_into(
     target: &str,
     worktree: Option<&Path>,
 ) -> Result<MergedInto> {
+    let _turn = merge_turn(loc);
     checkout_branch(loc, target)?;
     let tip = || git_line_loc(loc, &["rev-parse", &branch_ref(target)]);
     let before = tip();
@@ -2484,11 +2515,10 @@ fn branch_ref(branch: &str) -> String {
 pub fn remove_worktree_loc(loc: &RepoLoc, worktree_path: &str) -> Result<String> {
     let out = git_write_output(loc, &["worktree", "remove", "--force", worktree_path])
         .context("running `git worktree remove`")?;
-    if !out.status.success() {
-        bail!(
-            "git worktree remove: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let error = String::from_utf8_lossy(&out.stderr);
+    // Without a worktree there, someone has removed it already.
+    if !out.status.success() && !error.contains("is not a working tree") {
+        bail!("git worktree remove: {}", error.trim());
     }
     let _ = git_write_output(loc, &["worktree", "prune"]);
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -2742,15 +2772,70 @@ fn same_folder(
 ) -> bool {
     match (a_resolved, b_resolved) {
         (Some(a), Some(b)) => a == b,
-        _ if cfg!(windows) => {
-            let folded = |path: &Path| {
-                path.components()
-                    .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
-                    .collect::<Vec<_>>()
-            };
-            folded(a) == folded(b)
-        }
+        _ if cfg!(windows) => folded(a) == folded(b),
         _ => a == b,
+    }
+}
+
+/// `path` as written, without what is the same to Windows: case, and `/` or `\`.
+fn folded(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+/// A folder as written and as the disk resolves it, to compare with others: a link, a short
+/// name, a slash or, on Windows, case hides nothing.
+pub struct Place {
+    written: PathBuf,
+    resolved: std::io::Result<PathBuf>,
+}
+
+impl Place {
+    /// Looks on the disk.
+    pub fn of(path: &Path) -> Self {
+        Self {
+            written: path.to_path_buf(),
+            resolved: resolved_so_far(path),
+        }
+    }
+
+    /// Whether this is `folder` or anything below it. Where the disk can't resolve one,
+    /// both are compared as written, as in [`same_folder`]: on some RAM disks Windows
+    /// resolves no path at all. An error means that it can't tell.
+    pub fn is_in(&self, folder: &Self) -> std::io::Result<bool> {
+        // "Not found" means that a path ends in "..", from something that is gone.
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        match (&self.resolved, &folder.resolved) {
+            (Ok(path), Ok(folder)) => Ok(path.starts_with(folder)),
+            (Err(error), _) | (_, Err(error))
+                if matches!(error.kind(), NotFound | PermissionDenied) =>
+            {
+                Err(std::io::Error::new(error.kind(), error.to_string()))
+            }
+            _ if cfg!(windows) => Ok(folded(&self.written).starts_with(&folded(&folder.written))),
+            _ => Ok(self.written.starts_with(&folder.written)),
+        }
+    }
+}
+
+/// [`Place::is_in`] for one pair of paths.
+pub fn is_inside(path: &Path, folder: &Path) -> std::io::Result<bool> {
+    Place::of(path).is_in(&Place::of(folder))
+}
+
+/// `path` as the disk resolves it. What is gone from it is taken as written.
+fn resolved_so_far(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(resolved_so_far(parent)?.join(name)),
+                // It ends in "..", from something that is gone.
+                (Some(_), None) => Err(error),
+                (None, _) => Ok(path.to_path_buf()),
+            }
+        }
+        resolved => resolved,
     }
 }
 
@@ -7119,6 +7204,56 @@ mod tests {
         }
     }
 
+    /// The second starts while a hook of the first is still running, from a project that
+    /// is a folder further down.
+    #[test]
+    fn two_merges_at_once_in_one_repository_both_land() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("base.txt", "base\n")], "base");
+        for (branch, file) in [("one", "one.txt"), ("two", "two.txt")] {
+            repo.git(&["switch", "-q", "-c", branch, "main"]);
+            repo.commit(&[(file, "work\n")], branch);
+        }
+        repo.git(&["switch", "-q", "main"]);
+        // So that neither merge is a fast-forward, which runs no hook.
+        repo.commit(&[("docs/main.txt", "main\n")], "main");
+        let git_dir = repo.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        repo.git(&["config", "core.hooksPath", ".git/hooks"]);
+        let hook = git_dir.join("hooks").join("commit-msg");
+        // It gives up after a while, so that a failure can't hang the test.
+        let wait =
+            "n=0; while [ ! -e .git/go-on ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done";
+        std::fs::write(&hook, format!("#!/bin/sh\n: > .git/in-hook\n{wait}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let merge = |branch: &'static str, folder: &str| {
+            let loc = RepoLoc::Local(repo.path().join(folder));
+            std::thread::spawn(move || merge_into(&loc, branch, "main", None).map(|m| m.moved))
+        };
+        let started = Instant::now();
+        let first = merge("one", "");
+        while !git_dir.join("in-hook").exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "no hook ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = merge("two", "docs");
+        // One that doesn't wait for its turn has long failed by then.
+        let asked = Instant::now();
+        while !second.is_finished() && asked.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(git_dir.join("go-on"), "").unwrap();
+        assert!(first.join().unwrap().unwrap());
+        assert!(second.join().unwrap().unwrap());
+        for file in ["one.txt", "two.txt"] {
+            assert!(repo.path().join(file).exists(), "{file} isn't on main");
+        }
+    }
+
     /// Git failing isn't a missing branch: over ssh it can be the host's changed
     /// key, which is recognized by the message.
     #[test]
@@ -8218,6 +8353,30 @@ mod tests {
         ));
     }
 
+    /// On some RAM disks Windows resolves no path. A worktree there must still go when
+    /// nobody works in it, and stay when somebody does.
+    #[test]
+    fn a_folder_is_compared_as_written_where_the_disk_resolves_nothing() {
+        let place = |path: &str, resolved| Place {
+            written: path.into(),
+            resolved,
+        };
+        let unresolved =
+            |path: &str| place(path, Err(std::io::Error::other("Incorrect function.")));
+        let below_wt = |path: &str| unresolved(path).is_in(&unresolved("/ram/wt")).unwrap();
+        assert!(below_wt("/ram/wt"));
+        assert!(below_wt("/ram/wt/src"));
+        assert!(!below_wt("/ram"));
+        assert!(!below_wt("/ram/wt2"));
+        assert_eq!(below_wt("/RAM/WT/src"), cfg!(windows));
+
+        // Another disk resolves, or doesn't let muxel look.
+        let wt = place("/disk/wt", Ok("/disk/wt".into()));
+        assert!(!unresolved("/ram").is_in(&wt).unwrap());
+        let denied = std::io::ErrorKind::PermissionDenied.into();
+        assert!(place("/disk/x", Err(denied)).is_in(&wt).is_err());
+    }
+
     /// Git won't delete a branch a worktree has checked out: `delete_branch`
     /// says it stayed, and says it is gone once deleted, or already gone.
     #[test]
@@ -8495,6 +8654,18 @@ mod tests {
         read_long_diffs(|dir| git_diff(dir, None, None));
     }
 
+    /// Somebody removed it on the host. The list would show it for good otherwise.
+    #[test]
+    fn a_worktree_that_is_gone_already_counts_as_removed() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("notes.txt", "first\n")], "seed");
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        let gone = repo.path().join("gone");
+        remove_worktree_loc(&loc, &gone.to_string_lossy()).unwrap();
+        // Not every refusal is that one.
+        remove_worktree_loc(&loc, &repo.path().to_string_lossy()).unwrap_err();
+    }
+
     /// The window waits out one connection to a host that's gone, not two, and
     /// what it then shows can't read as a file without changes.
     #[test]
@@ -8584,7 +8755,7 @@ mod tests {
             path: path.into(),
             orig: orig.map(str::to_string),
         };
-        let mut files = files;
+        let mut files = files.unwrap();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
             files,
@@ -8598,9 +8769,11 @@ mod tests {
         assert!(notes.contains("+committed"), "{notes}");
         assert!(!notes.contains("uncommitted"), "{notes}");
         assert!(moved.contains("rename from old.txt"), "{moved}");
-        assert!(gone.is_empty(), "{gone:?}");
+        let gone = gone.unwrap_err().to_string();
+        assert!(gone.contains("no-such-branch"), "{gone}");
         assert!(gone_diff.contains("Can't compare with no-such-branch"));
-        assert!(option.is_empty(), "a leading `-` never reaches git");
+        // A leading `-` never reaches git.
+        assert_eq!(option.unwrap_err().to_string(), "--output=x isn't a branch");
     }
 
     #[test]

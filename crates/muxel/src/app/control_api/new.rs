@@ -83,6 +83,9 @@ impl MuxelApp {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err("--cwd must be an existing absolute directory".into());
         }
+        if let Some(busy) = self.git_busy_at(cwd) {
+            return Err(busy.into());
+        }
         Ok(instance)
     }
 

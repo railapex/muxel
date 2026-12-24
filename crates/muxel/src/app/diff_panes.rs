@@ -47,7 +47,8 @@ pub(super) struct DiffPanes {
     changes: Option<(Uuid, (Uuid, PathBuf))>,
     /// Counts the changes of `changes`, so a refresh knows the one it began in.
     pub(super) showing: u64,
-    /// No refresh begun since `changes` last changed has landed.
+    /// No refresh begun since `changes` last changed has landed, or the last one
+    /// brought no list.
     pub(super) unread: bool,
     /// When the timer below wakes; `None` while nothing is due without news.
     armed: Option<Instant>,
@@ -315,6 +316,10 @@ impl MuxelApp {
 
     /// Start every refresh that's due, and wake again when the next one is.
     pub(super) fn pump_diffs(&mut self, cx: &mut Context<Self>) {
+        // On Windows a folder git is reading in can't go. They start once it has.
+        if self.removing_a_worktree() {
+            return;
+        }
         let now = cx.background_executor().now();
         let mut due = self.diff_panes.schedule.take_due(now);
         due.retain(|id| {

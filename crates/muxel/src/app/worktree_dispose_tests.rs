@@ -1,11 +1,25 @@
 //! What becomes of a worktree once its last pane has closed: it goes by itself only
 //! when git says nothing in it, or on its branch, would be lost.
-use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_of_a};
+use super::diff_panes::CHANGES_WORKTREES;
+use super::diff_refresh_tests::{
+    Fixture, Main, WorktreeOfA, dock_changes, with_app, worktree_of_a, worktree_on,
+};
 use super::merge_into_tests::set_up_submodule;
-use super::{WorktreeDispose, WorktreeDisposeAction};
+use super::recoverable_close::CloseAdmission;
+use super::{
+    GitDiffTab, GitSource, MuxelApp, UpdateState, WorktreeDispose, WorktreeDisposeAction,
+    claude_test_home,
+};
 use crate::test_support::git_out;
-use gpui::TestAppContext;
-use muxel_core::Instance;
+use crate::update::RelaunchPlan;
+use gpui::{Context, TestAppContext, VisualTestContext, Window};
+use muxel_core::control::AgentState;
+use muxel_core::recoverable_close::CloseEvidence;
+use muxel_core::tmux::SessionTarget;
+use muxel_core::{AgentPreset, Instance, PaneNode, RemoteHost, RemoteRef};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use uuid::Uuid;
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
 fn there(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> [bool; 3] {
@@ -37,17 +51,46 @@ fn last_pane_closed(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| {
         app.dispose_worktree_if_orphaned(wt.wid, cx)
     });
+    cx.run_until_parked();
 }
 
 fn review(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| app.review_worktree(wt.wid, cx));
+    cx.run_until_parked();
 }
 
-fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
+/// Choose **Delete** on the worktree's row in the Changes panel. Returns what its own
+/// question says, when it asks that one.
+fn delete(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) -> Option<String> {
+    main.update(cx, |app, window, cx| {
+        app.ask_delete_worktree(wt.wid, window, cx);
+        Some(app.confirm.as_ref()?.message.to_string())
+    })
+}
+
+/// Confirm the question that [`delete`] returned.
+fn confirm(cx: &mut TestAppContext, main: &Main) {
+    main.update(cx, |app, window, cx| app.run_confirm(window, cx));
+    cx.run_until_parked();
+}
+
+fn delete_and_confirm(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
+    if delete(cx, main, wt).is_some() {
+        confirm(cx, main);
+    }
+}
+
+/// Answer the question that is showing. Git does nothing of it before this returns.
+fn give(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
     main.update(cx, |app, _, cx| {
         let question: WorktreeDispose = app.pending_worktree_dispose.pop_front().unwrap();
         app.execute_worktree_dispose(question, answer, cx);
     });
+}
+
+fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
+    give(cx, main, answer);
+    cx.run_until_parked();
 }
 
 /// Answer the question that is showing with **Commit & close**.
@@ -56,9 +99,9 @@ fn commit_and_close(cx: &mut TestAppContext, main: &Main) {
 }
 
 type Step = fn(&mut TestAppContext, &Main, &WorktreeOfA);
-/// The two ways a worktree is looked at: its last pane closed, and **Review** in
-/// the sidebar.
-const LOOKS: [Step; 2] = [last_pane_closed, review];
+/// The ways a worktree is looked at: its last pane closed, **Review** in the sidebar,
+/// and **Delete** in the Changes panel.
+const LOOKS: [Step; 3] = [last_pane_closed, review, delete_and_confirm];
 
 #[test]
 fn a_landed_worktree_goes_by_itself() {
@@ -135,7 +178,7 @@ fn a_worktree_with_its_folder_and_branch_gone_is_forgotten() {
 /// Git failing isn't git finding nothing.
 #[test]
 fn a_worktree_git_cannot_read_is_kept() {
-    for look in LOOKS {
+    for look in [last_pane_closed, review] {
         with_app(|cx, main, fx| {
             let wt = worktree_of_a(cx, main, fx, Some("main"));
             let link = wt.path.join(".git");
@@ -158,13 +201,101 @@ fn a_worktree_git_cannot_read_is_kept() {
 
 #[test]
 fn new_files_that_the_config_hides_are_asked_about() {
+    for look in LOOKS {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            fx.a.git(&["config", "status.showUntrackedFiles", "no"]);
+            std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+            look(cx, main, &wt);
+            assert_eq!(asked(cx, main), Some((1, 0)));
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        });
+    }
+}
+
+/// A worktree whose branch the project already has all of.
+fn landed(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> WorktreeOfA {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+    wt
+}
+
+/// An agent somewhere else can still write there.
+#[test]
+fn a_file_written_while_delete_is_asking_is_asked_about() {
     with_app(|cx, main, fx| {
-        let wt = worktree_of_a(cx, main, fx, Some("main"));
-        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
-        fx.a.git(&["config", "status.showUntrackedFiles", "no"]);
+        let wt = landed(cx, main, fx);
+        assert!(delete(cx, main, &wt).is_some());
         std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
-        last_pane_closed(cx, main, &wt);
+        confirm(cx, main);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
         assert_eq!(asked(cx, main), Some((1, 0)));
+    });
+}
+
+/// Git won't remove a locked one, and then it has to stay in the list.
+#[test]
+fn a_locked_worktree_stays_listed_after_delete() {
+    with_app(|cx, main, fx| {
+        let wt = landed(cx, main, fx);
+        let path = wt.path.to_string_lossy().into_owned();
+        fx.a.git(&["worktree", "lock", &path]);
+        delete_and_confirm(cx, main, &wt);
+        let found = there(cx, main, fx, &wt);
+        // Before a check can fail: the fixture couldn't clean up a locked one.
+        fx.a.git(&["worktree", "unlock", &path]);
+        assert_eq!(found, [true; 3]);
+    });
+}
+
+/// Make project `pid` remote, on a host where nothing listens.
+fn on_a_host(app: &mut MuxelApp, pid: Uuid) {
+    let mut host = RemoteHost::new("fixture", "127.0.0.1");
+    host.port = Some(1);
+    app.workspace.project_mut(pid).unwrap().remote = Some(RemoteRef {
+        host_id: host.id,
+        remote_root: "/srv/fixture".into(),
+    });
+    app.remotes.push(host);
+}
+
+/// The terminal closed in it may still be running, on this computer or on the host.
+#[test]
+fn delete_waits_for_a_close_that_is_not_confirmed() {
+    for remote in [false, true] {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            if remote {
+                main.update(cx, |app, _, _| on_a_host(app, fx.pid));
+            }
+            assert!(delete(cx, main, &wt).is_some());
+            main.update(cx, |app, _, _| {
+                let closing = SessionTarget::new("closing", None);
+                let project = app.workspace.project_mut(fx.pid).unwrap();
+                project.remember_closed_session(closing, Uuid::new_v4());
+            });
+            confirm(cx, main);
+            let notice = last_notice(cx, main);
+            assert!(notice.starts_with("Worktree kept: "), "{notice}");
+            assert_eq!(delete(cx, main, &wt), None, "remote: {remote}");
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        });
+    }
+}
+
+/// muxel doesn't look on a host, so Delete always asks, and the worktree stays listed
+/// until the host has answered. A folder here at the same path isn't touched.
+#[test]
+fn a_worktree_on_a_host_stays_listed_when_the_host_does_not_answer() {
+    with_app(|cx, main, fx| {
+        let wt = landed(cx, main, fx);
+        main.update(cx, |app, _, _| on_a_host(app, fx.pid));
+        let question = delete(cx, main, &wt).unwrap();
+        assert!(question.contains("doesn't look there"), "{question}");
+        confirm(cx, main);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let notice = last_notice(cx, main);
+        assert!(notice.starts_with("Delete worktree failed: "), "{notice}");
     });
 }
 
@@ -403,4 +534,627 @@ fn a_run_keeps_a_worktree_that_is_locked() {
         assert!(!gone);
         assert_eq!(found, [true; 3]);
     });
+}
+
+/// A worktree with a new file that isn't committed, once it has been asked about.
+fn asked_about_a_draft(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> WorktreeOfA {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+    last_pane_closed(cx, main, &wt);
+    assert_eq!(asked(cx, main), Some((1, 1)));
+    wt
+}
+
+fn commit() -> WorktreeDisposeAction {
+    WorktreeDisposeAction::Commit("saved".into())
+}
+
+fn merge() -> WorktreeDisposeAction {
+    WorktreeDisposeAction::Merge("saved".into())
+}
+
+/// The subject of the newest commit on `branch`.
+fn newest(fx: &Fixture, branch: &str) -> String {
+    fx.a.git(&["log", "-1", "--format=%s", branch])
+}
+
+/// Whether the main window shows the element marked `selector`, with git as far as it is.
+pub(super) fn shows(cx: &TestAppContext, main: &Main, selector: &'static str) -> bool {
+    let mut visual = VisualTestContext::from_window(main.window.into(), cx);
+    visual.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    visual.debug_bounds(selector).is_some()
+}
+
+/// A hook can take as long as it likes, and the window is free meanwhile.
+#[test]
+fn git_does_what_was_answered_after_the_window_is_free_again() {
+    for action in [commit(), merge(), WorktreeDisposeAction::Discard] {
+        with_app(|cx, main, fx| {
+            let wt = asked_about_a_draft(cx, main, fx);
+            give(cx, main, action);
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            let status = git_out(&wt.path, &["status", "--porcelain"]);
+            assert_eq!(status, "?? draft.txt");
+            assert!(
+                shows(cx, main, "worktree-at-work"),
+                "its row doesn't say so"
+            );
+            cx.run_until_parked();
+            assert!(!wt.path.exists());
+            assert!(!shows(cx, main, "worktree-at-work"));
+        });
+    }
+}
+
+#[test]
+fn a_worktree_git_is_at_work_on_is_left_alone() {
+    type Action = fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>);
+    let others: [(&str, Action); 8] = [
+        ("Resolve", |app, wid, _, cx| app.review_worktree(wid, cx)),
+        ("Delete", |app, wid, window, cx| {
+            app.ask_delete_worktree(wid, window, cx)
+        }),
+        ("Discard worktree", |app, wid, _, cx| {
+            app.discard_worktree(wid, cx)
+        }),
+        ("Discard changes", |app, wid, _, cx| {
+            app.discard_worktree_changes(wid, cx)
+        }),
+        ("New agent here", |app, wid, window, cx| {
+            app.spawn_into_worktree(wid, window, cx)
+        }),
+        ("Open terminal here", |app, wid, window, cx| {
+            let dir = app.workspace.worktree(wid).unwrap().path.join("src");
+            let panes = app.workspace.instances.len();
+            app.open_terminal_at(dir, window, cx);
+            assert_eq!(app.workspace.instances.len(), panes);
+        }),
+        ("Review", |app, wid, window, cx| {
+            app.run_runner_in_worktree(0, wid, window, cx)
+        }),
+        ("Stage", |app, wid, window, cx| {
+            let file = GitSource::Worktree(wid);
+            let (ok, err) = (String::new(), String::new());
+            app.run_git_source(file, ok, err, |_| Ok(String::new()), window, cx)
+        }),
+    ];
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        for (name, act) in others {
+            main.update(cx, |app, window, cx| {
+                app.notifications.clear();
+                act(app, wt.wid, window, cx);
+                let said: Vec<_> = app.notifications.iter().map(|n| &*n.title).collect();
+                assert_eq!(said, ["Worktree busy"], "{name}");
+                assert!(app.workspace.instances_using(wt.wid).is_empty(), "{name}");
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [false, true, false]);
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+    });
+}
+
+#[test]
+fn the_next_worktree_is_asked_about_and_committed_meanwhile() {
+    with_app(|cx, main, fx| {
+        let first = asked_about_a_draft(cx, main, fx);
+        let second = worktree_on(cx, main, fx, Some("main"), "muxel/second");
+        give(cx, main, commit());
+        main.update(cx, |app, _, cx| app.review_worktree(second.wid, cx));
+        assert!(first.path.exists(), "git ran before the second question");
+        assert_eq!(asked(cx, main), Some((0, 1)));
+        std::fs::write(second.path.join("draft.txt"), "draft\n").unwrap();
+        answer(cx, main, commit());
+        assert!(!first.path.exists() && !second.path.exists());
+        for branch in ["muxel/wt", "muxel/second"] {
+            assert_eq!(newest(fx, branch), "saved");
+        }
+    });
+}
+
+/// What was checked when the commit began isn't true any more.
+#[test]
+fn a_pane_that_is_there_after_the_commit_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        main.update(cx, |app, _, _| {
+            let mut pane = Instance::shell(fx.pid);
+            pane.worktree_id = Some(wt.wid);
+            app.workspace.add_instance(pane);
+        });
+        cx.run_until_parked();
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+#[test]
+fn a_project_stays_while_git_is_at_work_in_it() {
+    with_app(|cx, main, fx| {
+        let _wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        let mut remove = || {
+            main.update(cx, |app, _, cx| app.delete_project(fx.pid, cx));
+            cx.run_until_parked();
+            main.update(cx, |app, _, _| app.workspace.project(fx.pid).is_none())
+        };
+        assert!(!remove());
+        assert!(remove(), "it can go once git is done");
+    });
+}
+
+/// Choose **Quit** in its question. Returns whether muxel is quitting.
+fn quit(cx: &mut TestAppContext, main: &Main) -> bool {
+    main.update(cx, |app, _, cx| {
+        app.show_quit_confirm = true;
+        app.confirm_quit_dialog(cx);
+        app.confirm_quit
+    })
+}
+
+/// Muxel is what aborts a merge that fails.
+#[test]
+fn quit_waits_for_a_merge_and_can_be_cancelled_meanwhile() {
+    for cancel in [false, true] {
+        with_app(|cx, main, fx| {
+            let wt = asked_about_a_draft(cx, main, fx);
+            give(cx, main, merge());
+            assert!(!quit(cx, main));
+            assert!(
+                shows(cx, main, "quit-git"),
+                "it doesn't say what it waits for"
+            );
+            if cancel {
+                main.update(cx, |app, _, _| app.cancel_quit_dialog());
+            }
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+            let quitting = main.update(cx, |app, _, _| app.confirm_quit);
+            assert_eq!(quitting, !cancel);
+        });
+    }
+}
+
+#[test]
+fn muxel_stays_open_to_say_why_a_merge_failed() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        fx.a.commit(&[("notes.txt", "first\nother\n")], "in its way");
+        give(cx, main, merge());
+        assert!(!quit(cx, main));
+        cx.run_until_parked();
+        let [quitting, asking] =
+            main.update(cx, |app, _, _| [app.confirm_quit, app.show_quit_confirm]);
+        assert!(!quitting && !asking);
+        let notice = last_notice(cx, main);
+        assert!(notice.starts_with("Worktree kept: git merge"), "{notice}");
+        assert!(notice.contains("notes.txt"), "{notice}");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+/// Git finishes a commit by itself. Nothing would take the worktree off the list, so it
+/// isn't removed either.
+#[test]
+fn quit_leaves_a_commit_to_git_and_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        assert!(quit(cx, main));
+        cx.run_until_parked();
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+#[test]
+fn restart_for_an_update_does_not_cut_a_merge_off() {
+    with_app(|cx, main, fx| {
+        let _wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, merge());
+        main.update(cx, |app, _, cx| {
+            app.update_state = UpdateState::Ready {
+                plan: RelaunchPlan::Executable("nowhere".into()),
+                error: None,
+            };
+            app.begin_pending_restart(cx);
+            let UpdateState::Ready { error, .. } = &app.update_state else {
+                panic!("it restarts");
+            };
+            let why = error.as_deref().unwrap_or_default();
+            assert!(why.starts_with("Merging fixture into main"), "{why}");
+        });
+    });
+}
+
+/// Open another workspace, and return what the one before it saved.
+fn change_workspace(cx: &mut TestAppContext, main: &Main) -> muxel_core::Workspace {
+    let next = Uuid::new_v4();
+    let left = main.update(cx, |app, window, cx| {
+        let left = app.current_workspace.unwrap();
+        app.enter_workspace(next, window, cx);
+        left
+    });
+    // It is tried again every 20 ms.
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let now = main.update(cx, |app, _, _| app.current_workspace);
+    assert_eq!(now, Some(next));
+    let document = muxel_store::workspace_doc_path(left).unwrap();
+    muxel_store::load_workspace_from(&document).unwrap()
+}
+
+#[test]
+fn a_worktree_that_goes_as_the_workspace_changes_is_not_listed_later() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, WorktreeDisposeAction::Discard);
+        let saved = change_workspace(cx, main);
+        assert!(!wt.path.exists());
+        assert!(saved.worktree(wt.wid).is_none());
+    });
+}
+
+#[test]
+fn a_worktree_committed_after_the_workspace_changed_is_kept() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        let saved = change_workspace(cx, main);
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert!(wt.path.exists());
+        assert!(saved.worktree(wt.wid).is_some_and(|w| w.detached));
+    });
+}
+
+/// With tray Quit, the window can still be used while muxel's last panes close.
+#[test]
+fn nothing_new_starts_once_muxel_is_quitting() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        main.update(cx, |app, _, _| app.confirm_quit = true);
+        answer(cx, main, merge());
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+/// With the project on no branch, each has its commit on the other's branch as well.
+#[test]
+fn two_worktrees_on_the_same_commit_dont_both_go() {
+    with_app(|cx, main, fx| {
+        let first = worktree_of_a(cx, main, fx, Some("main"));
+        let second = worktree_on(cx, main, fx, Some("main"), "muxel/second");
+        git_out(&second.path, &["reset", "-q", "--hard", "muxel/wt"]);
+        fx.a.git(&["switch", "-q", "--detach"]);
+        main.update(cx, |app, _, cx| {
+            app.dispose_worktree_if_orphaned(first.wid, cx);
+            app.dispose_worktree_if_orphaned(second.wid, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!([first.path.exists(), second.path.exists()], [false, true]);
+        assert_eq!(newest(fx, "muxel/second"), "worktree work");
+    });
+}
+
+/// The project's branch was the right one when the commit began.
+#[test]
+fn a_merge_does_not_go_into_a_branch_the_project_switched_to_meanwhile() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        fx.a.git(&["branch", "other"]);
+        let before = newest(fx, "other");
+        let project = fx.a.path().to_string_lossy().replace('\\', "/");
+        let hooks = format!("{project}/.git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        fx.a.git(&["config", "core.hooksPath", &hooks]);
+        let hook = format!(
+            "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit -C '{project}' switch -q other\n"
+        );
+        let path = format!("{hooks}/pre-commit");
+        std::fs::write(&path, hook).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        answer(cx, main, merge());
+        assert_eq!(newest(fx, "other"), before);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let notice = last_notice(cx, main);
+        assert!(notice.contains("is on other now, not main"), "{notice}");
+    });
+}
+
+/// On Windows a folder can't go while git is reading in it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn the_changes_panel_reads_nothing_while_a_worktree_is_removed() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        dock_changes(cx, main);
+        main.update(cx, |app, _, cx| {
+            app.set_git_diff_tab(GitDiffTab::Worktrees, cx)
+        });
+        cx.run_until_parked();
+        let listed = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                app.git_diff_worktree_files.contains_key(&wt.wid)
+            })
+        };
+        assert!(listed(cx));
+        give(cx, main, WorktreeDisposeAction::Discard);
+        assert!(wt.path.exists());
+        main.update(cx, |app, _, cx| app.request_changes(cx));
+        let reads = main.update(cx, |app, _, _| {
+            app.diff_panes.schedule.running(CHANGES_WORKTREES)
+        });
+        assert!(!reads);
+        cx.run_until_parked();
+        assert!(!wt.path.exists());
+        assert!(!listed(cx), "it goes on once the folder is gone");
+    });
+}
+
+/// Add a terminal that belongs to the worktree `wid`, or to none.
+fn terminal(
+    cx: &mut TestAppContext,
+    main: &Main,
+    wid: Option<Uuid>,
+    dir: Option<&Path>,
+    mut pane: Instance,
+) -> Uuid {
+    pane.custom_name = Some("Helper".into());
+    pane.worktree_id = wid;
+    pane.launch_dir = dir.map(Path::to_path_buf);
+    let iid = pane.id;
+    main.update(cx, |app, _, _| {
+        // Undo would start it otherwise.
+        app.failed_launches.insert(iid, String::new());
+        app.workspace.add_instance(pane)
+    });
+    iid
+}
+
+fn own_pane(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> Uuid {
+    terminal(cx, main, Some(wt.wid), None, Instance::shell(fx.pid))
+}
+
+/// As `ctl new --cwd` opens one in `dir`.
+fn helper_in(cx: &mut TestAppContext, main: &Main, fx: &Fixture, dir: &Path) -> Uuid {
+    terminal(cx, main, None, Some(dir), Instance::shell(fx.pid))
+}
+
+fn gone(cx: &mut TestAppContext, main: &Main, pane: Uuid) {
+    main.update(cx, |app, _, _| app.workspace.remove_instance_meta(pane));
+}
+
+const HELPER_KEEPS_IT: &str = "Worktree kept: Helper is working in fixture.";
+
+#[test]
+fn a_worktree_stays_while_another_agent_works_in_its_folder() {
+    for look in LOOKS {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let helper = helper_in(cx, main, fx, &wt.path);
+            look(cx, main, &wt);
+            assert_eq!(asked(cx, main), None);
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+            gone(cx, main, helper);
+            review(cx, main, &wt);
+            assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+        });
+    }
+}
+
+#[test]
+fn what_would_close_a_worktrees_panes_closes_none_while_another_agent_works_there() {
+    let removals: [Step; 3] = [
+        |cx, main, wt| main.update(cx, |app, _, cx| app.discard_worktree(wt.wid, cx)),
+        |cx, main, wt| {
+            main.update(cx, |app, _, cx| {
+                app.remove_merged_worktree(wt.wid, "main".into(), cx)
+            })
+        },
+        |cx, main, wt| {
+            let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+            assert!(!gone);
+        },
+    ];
+    for remove in removals {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let own = own_pane(cx, main, fx, &wt);
+            helper_in(cx, main, fx, &wt.path);
+            remove(cx, main, &wt);
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+            main.update(cx, |app, _, _| {
+                assert!(app.workspace.instance(own).is_some())
+            });
+        });
+    }
+}
+
+/// Another way to the folder `dir`.
+fn link_to(dir: &Path) -> PathBuf {
+    let link = crate::test_support::short_temp_path();
+    #[cfg(windows)]
+    {
+        let mut junction = std::process::Command::new("cmd");
+        junction.args(["/c", "mklink", "/J"]).arg(&link).arg(dir);
+        assert!(junction.output().unwrap().status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir, &link).unwrap();
+    link
+}
+
+#[test]
+fn the_folder_is_the_same_however_it_is_written() {
+    with_app(|cx, main, fx| {
+        let wt = landed(cx, main, fx);
+        let below = wt.path.join("empty");
+        std::fs::create_dir(&below).unwrap();
+        let link = link_to(&wt.path);
+        let mut ways = vec![below, wt.path.join("deleted"), link.clone()];
+        if cfg!(windows) {
+            let path = wt.path.to_string_lossy().replace('\\', "/");
+            ways.push(path.to_uppercase().into());
+        }
+        for way in ways {
+            let helper = helper_in(cx, main, fx, &way);
+            review(cx, main, &wt);
+            assert!(wt.path.join("notes.txt").exists(), "{way:?}");
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT, "{way:?}");
+            gone(cx, main, helper);
+        }
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+
+        // Neither of these is in it.
+        let beside = PathBuf::from(format!("{}2", wt.path.display()));
+        std::fs::create_dir(&beside).unwrap();
+        helper_in(cx, main, fx, &beside);
+        helper_in(cx, main, fx, Path::new("/nowhere/at/all"));
+        review(cx, main, &wt);
+        std::fs::remove_dir(&beside).unwrap();
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+    });
+}
+
+/// It stays anyway, so what happens to the files in it isn't asked.
+#[test]
+fn closing_the_last_pane_asks_nothing_while_another_agent_works_there() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let own = own_pane(cx, main, fx, &wt);
+        let helper = helper_in(cx, main, fx, &wt.path);
+        let close = |cx: &mut TestAppContext, panes: Vec<Uuid>| {
+            main.update(cx, |app, _, cx| app.preflight_close_worktrees(panes, cx))
+        };
+        assert_eq!(close(cx, vec![own]), Some(vec![own]));
+        assert_eq!(asked(cx, main), None);
+        assert_eq!(close(cx, vec![own, helper]), None, "both go");
+        assert_eq!(asked(cx, main), Some((0, 1)));
+    });
+}
+
+#[test]
+fn an_agent_that_is_there_after_the_commit_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        helper_in(cx, main, fx, &wt.path);
+        cx.run_until_parked();
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+    });
+}
+
+/// It began to close later, so it can still be brought back when the last own pane is gone.
+#[test]
+fn a_worktree_goes_once_the_other_agent_has_closed_as_well() {
+    for (at_once, then) in [
+        (false, "it closes"),
+        (false, "it comes back"),
+        (false, "a peer closes it"),
+        (true, "it closes"),
+        (true, "it comes back"),
+    ] {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let own = own_pane(cx, main, fx, &wt);
+            let helper = helper_in(cx, main, fx, &wt.path);
+            let later = main.update(cx, |app, _, cx| {
+                // With tmux on this machine, a close waits for the shared layout.
+                app.use_tmux = false;
+                app.workspace.project_mut(fx.pid).unwrap().layout = Some(PaneNode::leaf(helper));
+                if at_once {
+                    // The own pane's program has exited, so that one has no Undo.
+                    let all = vec![own, helper];
+                    app.admit_close_with_facts(
+                        all,
+                        CloseAdmission::Confirmed,
+                        cx,
+                        |app, iid, cx| {
+                            let mut facts = app.close_facts(iid, cx);
+                            facts.attributable = true;
+                            (facts.status, facts.evidence) = if iid == own {
+                                (AgentState::Exited, CloseEvidence::Process)
+                            } else {
+                                (AgentState::Working, CloseEvidence::Title)
+                            };
+                            facts
+                        },
+                    );
+                    assert!(app.workspace.instance(own).is_none());
+                    return app.close_groups[0].id;
+                }
+                let [first, later] =
+                    [own, helper].map(|pane| app.hold_closes(vec![(pane, true)], None, cx));
+                app.finalize_close_group(first.unwrap(), cx);
+                later.unwrap()
+            });
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            assert_eq!(last_notice(cx, main), "");
+            main.update(cx, |app, window, cx| match then {
+                "it closes" => app.finalize_close_group(later, cx),
+                "it comes back" => app.undo_close(later, window, cx),
+                _ => {
+                    let mut peer = app.sync_capture(fx.pid, 1).unwrap();
+                    peer.instances.retain(|pane| pane.id != helper);
+                    assert!(muxel_core::remove(&mut peer.layout, helper));
+                    app.adopt_peer_layout(fx.pid, peer, window, cx);
+                }
+            });
+            let brought_back = then == "it comes back";
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [brought_back; 3], "{then}");
+            let said = if brought_back { HELPER_KEEPS_IT } else { "" };
+            assert_eq!(last_notice(cx, main), said);
+        });
+    }
+}
+
+/// Claude moved there by itself, and that is where muxel wakes it. Its transcript moves
+/// along, which muxel may not know yet.
+#[test]
+fn a_sleeping_agent_keeps_the_worktree_its_conversation_is_in() {
+    for known in [true, false] {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let home = crate::test_support::short_temp_path();
+            let _home = claude_test_home(Some(home.clone()));
+            let id = Uuid::new_v4().to_string();
+            let transcript = muxel_core::claude_session_path(&home, &wt.path, &id);
+            let before = muxel_core::claude_session_path(&home, fx.a.path(), &id);
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            let entry = serde_json::json!({ "cwd": wt.path }).to_string();
+            std::fs::write(&transcript, entry + "\n").unwrap();
+            let mut claude = Instance::from_preset(fx.pid, &AgentPreset::claude());
+            claude.session_id = Some(id);
+            claude.session_path = Some(if known { transcript } else { before });
+            terminal(cx, main, None, None, claude);
+            last_pane_closed(cx, main, &wt);
+            std::fs::remove_dir_all(&home).unwrap();
+            assert_eq!(there(cx, main, fx, &wt), [true; 3], "known: {known}");
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+        });
+    }
 }

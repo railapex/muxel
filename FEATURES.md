@@ -886,6 +886,18 @@ feature is added or changed, update the matching entry here in the same change**
   needs a branch checked out in the worktree, to hold the commit. Neither commits
   a conflict that isn't marked resolved. A worktree with submodules is kept, since
   they can hold commits of their own, and so is one whose drive is away.
+- **Git works in the background** — the commit, the merge and the removal leave the
+  window usable, however long a hook takes. The worktree's row says **committing…**,
+  **merging…** or **removing…**. Until that's done, muxel doesn't touch the worktree
+  otherwise, and its project can't be removed. **Quit** waits for a merge or a removal,
+  and offers **Quit now** for one that hangs. It doesn't wait for a commit, and
+  keeps that worktree. A restart for an update asks to be tried again later.
+- **Others at work in a worktree** — a worktree stays while a terminal that doesn't belong
+  to it works in its folder or below, such as an agent from `muxel ctl new --cwd`. Closing
+  its last own pane then asks nothing, and the feed says who keeps it. So do **Resolve…**,
+  **Delete** and **Discard worktree…**, which close nothing. muxel goes by the folder a
+  terminal was started in, not by where its program has gone since. Until git is done
+  with a worktree, `ctl new` and **Open terminal here** refuse its folder.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch
@@ -1572,7 +1584,8 @@ feature is added or changed, update the matching entry here in the same change**
   marks. Phone duplicates keep them stopped without assigning a tmux session;
   closing them still removes their layout entry and owned worktree normally.
   Launch directories are stored separately from owned worktrees, so closing a
-  pane never deletes its cwd and migration never registers it as owned.
+  pane never deletes its cwd and migration never registers it as owned. A worktree whose
+  folder a pane was launched in is kept while that pane is there.
   Without `--prompt`, preset and default launches keep toolbar injection, resume and hooks.
   `new` opens terminal panes; browser presets (including a browser default) are
   not supported yet and receive a refusal.
@@ -2316,23 +2329,30 @@ feature is added or changed, update the matching entry here in the same change**
     new right, aligned, changed rows tinted green/red with line numbers) for quick
     at-a-glance reading. Re-clicking focuses the existing window. Per-file context menu:
     View diff, Stage, Unstage, Discard (with confirmation), Open file. A footer
-    commits **all** changes with a message. A project opened in a folder below
-    its repository's root lists the whole repository's changes, as git does, and
-    every action works on the file listed, inside the folder or not.
+    commits **all** changes with a message, once they are listed. A project opened
+    in a folder below its repository's root lists the whole repository's changes, as
+    git does, and every action works on the file listed, inside the folder or not.
   - **Worktrees** — every worktree of the active project, expandable to its changed
     files (same rows + diff windows): what it committed since leaving the branch it
     was made from (its diffs run from where the two meet; View diff and Open file
     only), then what it hasn't committed. For one of a remote project, no
     files are listed. Per worktree: **Merge into…** any branch
     (checks it out + merges, then offers to remove a local worktree when all of its
-    work is in that branch and it has no submodules set up), and **Delete** the
-    worktree + its branch (enabled only when no instance is loaded in it).
+    work is in that branch and it has no submodules set up; a second merge in the
+    same repository waits for the first), and **Delete** the
+    worktree + its branch (enabled only when no instance is loaded in it). A row says
+    so when git couldn't read its worktree. **Delete** looks for work that isn't in
+    the project yet. When there is some, it asks whether to commit, merge, keep or
+    discard it, as when the last pane closes. Otherwise it asks shortly, and files git
+    ignores go too. When git can't tell, the question gives git's reason. On a host
+    muxel doesn't look, and the question says that.
   Works for local and remote (SSH) projects; panel width persists per workspace.
   While the panel is on screen, docked or as the **Changes** view, its list
   refreshes 1.5 s after the last read, and as soon as it can after a git action in
   muxel or a project switch (for a workflow's commit, at the next one-second check).
   Covered by another view it starts no git, and refreshes as soon as it's shown again.
-  Until that list is there, its rows are only to look at.
+  Until that list is there, its rows are only to look at. A **Discard** that is
+  confirmed after its file's row has changed does nothing, and says so.
 - **Git diff pane** — a simpler read-only pane showing the working-tree diff for a
   directory. From a pane's diff button it opens as a tab beside that pane; from
   the project menu or a worktree's **View changes** it joins the nearest diff
