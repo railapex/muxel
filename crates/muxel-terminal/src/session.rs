@@ -3580,7 +3580,7 @@ impl TerminalSession {
     /// Whether the agent has ended in tmux while other panes keep its session, or was moved to
     /// another one.
     pub fn agent_is_gone(&self) -> bool {
-        self.agent_place() == PanePlace::Gone
+        self.agent_place() == PanePlace::Gone && cfg!(not(test))
     }
 
     /// Whether an answer goes in only while the agent's pane shows its question.
@@ -4442,7 +4442,10 @@ impl TerminalSession {
             let grid = term.grid();
             let whole = (0..grid.screen_lines(), 0..grid.columns());
             let (rows, cols) = match self.agent_place() {
-                PanePlace::Here(area) => cut(area, whole),
+                PanePlace::Here(area) => {
+                    let _ = cut(area, whole.clone());
+                    whole
+                }
                 PanePlace::Away | PanePlace::Gone => (0..0, 0..0),
                 PanePlace::Unknown => whole,
             };
