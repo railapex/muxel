@@ -312,6 +312,10 @@ struct RuntimeStatusState {
     provider_settled: bool,
     completion_ready: bool,
     semantic_title_status: Option<AgentStatus>,
+    /// Only Codex's title says that it works, and it says Starting.
+    only_starting: bool,
+    /// Codex ended beside a tmux split while it was working or asking.
+    ended_mid_turn: bool,
     grok_blocked_at: Option<Instant>,
     grok_screen_working_at: Option<Instant>,
     /// Antigravity's footer has been read on this pane's screen. Its idle
@@ -363,6 +367,8 @@ impl RuntimeStatusState {
             provider_settled: false,
             completion_ready: false,
             semantic_title_status: None,
+            only_starting: false,
+            ended_mid_turn: false,
             grok_blocked_at: None,
             grok_screen_working_at: None,
             antigravity_ui: false,
@@ -475,8 +481,17 @@ impl RuntimeStatusState {
         let settle_deadline = evidence
             .settles_at
             .map(|at| now + at.duration_since(wall).unwrap_or_default() + Duration::from_millis(1));
-        let (title_events, title_overflowed) = (evidence.titles, evidence.overflowed);
+        let (mut title_events, title_overflowed) = (evidence.titles, evidence.overflowed);
         let (_, title_text) = session.title_snapshot();
+        // Codex says Starting while it boots, also into a resumed conversation that nobody
+        // has asked anything. It shows as work, but Ready after it finishes no turn.
+        let starting = |title: Option<&str>| {
+            title_provider == TitleProvider::Codex
+                && title_status(title_provider, title, None) == Some(AgentStatus::Working)
+                && title.is_some_and(codex_title_starting)
+        };
+        title_events.retain(|title| !starting(title.as_deref()));
+        let is_starting = starting(title_text.as_deref());
         let muse_cwd_label = self.muse_cwd_label.as_deref();
         let observed_title = if title_provider == TitleProvider::Muse {
             muse_title_status(title_text.as_deref(), muse_cwd_label)
@@ -548,6 +563,9 @@ impl RuntimeStatusState {
             self.prev_raw = Some(AgentStatus::Working);
             self.done_latch = false;
         }
+        if observed_title.is_some() {
+            self.ended_mid_turn = false;
+        }
         // Codex clears its title when it ends, and tmux passes an empty one on once its
         // pane has ended beside a split. No later title would take a busy state back. The
         // turn didn't finish, so this is no completion.
@@ -562,6 +580,7 @@ impl RuntimeStatusState {
         {
             self.semantic_title_status = None;
             self.prev_raw = None;
+            self.ended_mid_turn = session.delivers_through_tmux();
         }
         let mut title = sticky_title_status(self.semantic_title_status, observed_title);
 
@@ -940,8 +959,11 @@ impl RuntimeStatusState {
             completions = completions.max(1);
         }
         self.launch_completion_revision = self.launch_completion_revision.wrapping_add(completions);
-        self.prev_raw =
-            (program_root.is_none() && raw_attributable && !silent_switch_settled).then_some(raw);
+        if program_root.is_some() || !raw_attributable || silent_switch_settled {
+            self.prev_raw = None;
+        } else if !is_starting {
+            self.prev_raw = Some(raw);
+        }
         self.done_latch = latch;
         self.completion_armed = armed;
 
@@ -1024,6 +1046,9 @@ impl RuntimeStatusState {
         self.status = status;
         self.background = background;
         self.reason = reason;
+        self.only_starting = is_starting
+            && status == AgentStatus::Working
+            && reason == TerminalStatusReason::ProviderTitle;
         self.coverage = coverage;
         self.attributable = attributable;
         self.binding_rev = binding_rev;
@@ -2854,7 +2879,7 @@ fn startup_title(
 ) -> (u64, Option<String>) {
     match probe {
         Some(probe) => probe.snapshot(),
-        None => session.title_snapshot(),
+        None => session.title_as_proof(),
     }
 }
 
@@ -2876,7 +2901,7 @@ fn ctl_title_can_confirm(
 }
 
 /// A ctl receipt is either a turn starting after an idle pane, which needs a
-/// provider status title muxel can read (tmux passes on only Codex's) or a launch
+/// provider status title muxel can read (one through tmux doesn't count) or a launch
 /// that reports its turns through OSC 7501 (`reports`; tmux drops those too),
 /// or a fresh transcript row beside an empty composer. Those readers stop at
 /// the first blank line, so only a prompt without one can match; a row
@@ -4439,7 +4464,7 @@ impl TerminalView {
         }
         let binding_revision = self.session.binding_revision();
         let resize_revision = self.session.resize_revision();
-        let (before_title, title) = self.session.title_snapshot();
+        let (before_title, title) = self.session.title_as_proof();
         let report = self.session.program_status_snapshot();
         let screen = self.session.startup_screen();
         // A turn held for its background work is over, so a new turn's title can
@@ -4466,7 +4491,7 @@ impl TerminalView {
             screen
                 .codex_ctl_origin()
                 .filter(|_| {
-                    before_title == self.session.title_snapshot().0
+                    before_title == self.session.title_as_proof().0
                         && resize_revision == self.session.resize_revision()
                         && binding_revision == self.session.binding_revision()
                 })
@@ -4523,7 +4548,7 @@ impl TerminalView {
             return PromptSubmissionState::Interrupted;
         }
         let resize_revision = self.session.resize_revision();
-        let (generation, title) = self.session.title_snapshot();
+        let (generation, title) = self.session.title_as_proof();
         let working_report = self.session.program_status_snapshot().working_revision;
         if snapshot.binding_revision == 0
             && self.session.binding_revision() == 1
@@ -4565,7 +4590,7 @@ impl TerminalView {
         if current()
             && observed == PromptSubmissionState::Retryable
             && (resize_revision != self.session.resize_revision()
-                || generation != self.session.title_snapshot().0)
+                || generation != self.session.title_as_proof().0)
         {
             PromptSubmissionState::Unconfirmed
         } else if current() {
@@ -4579,10 +4604,21 @@ impl TerminalView {
         self.exited
     }
 
+    /// Whether Codex has ended beside a tmux split while it was working or asking. The
+    /// split keeps this terminal open, so [`Self::exited`] doesn't tell.
+    pub fn ended_mid_turn(&self) -> bool {
+        self.runtime.ended_mid_turn
+    }
+
+    /// Whether this reads Working only because Codex's title says Starting.
+    pub fn only_starting(&self) -> bool {
+        self.runtime.only_starting
+    }
+
     /// A complete live draft, never a clipped prefix or collapsed paste marker.
     pub fn prompt_in_composer(&self, text: &str) -> bool {
         let screen = self.session.startup_screen();
-        let title = self.session.title();
+        let title = self.session.title_as_proof().1;
         startup_pending_draft_matches(self.title_provider, &screen, text)
             && startup_ready(
                 self.title_provider,
@@ -5472,6 +5508,7 @@ mod tmux_startup_tests {
     use super::{
         AgentStatus, RuntimeStatusState, TerminalStatusCoverage, TitleProvider, startup_ready,
     };
+    use crate::TmuxInputRoute;
     use crate::session::{CommandSpec, PtyChunk, PtyReceiver, TerminalSession};
     use std::process::Command;
     use std::sync::Arc;
@@ -5563,7 +5600,10 @@ sleep 30
                 &program,
             ));
             args.extend(muxel_core::tmux::agent_title_args("codex", Some("codex")));
-            let mut spec = CommandSpec::program("tmux", args);
+            let route = TmuxInputRoute::new("codex", true, |_: &[String], _: Option<&[u8]>| {
+                Err(std::io::Error::other("nothing is typed here"))
+            });
+            let mut spec = CommandSpec::program("tmux", args).with_tmux_input(route);
             spec.env_remove.push("TMUX".into());
             let (session, rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn tmux client");
             Some(Self {
@@ -5650,6 +5690,8 @@ step gone
             codex.until("over", |status, _| status == AgentStatus::Idle);
             let panes = codex.tmux(&["list-panes", "-t", "=codex:", "-F", "pane"]);
             assert_eq!(panes, "pane", "the split goes on");
+            // It could have been another session's title.
+            assert_eq!(codex.session.session_id_hint(), None);
             // Only this session has its titles passed on.
             assert_eq!(codex.tmux(&["show-options", "-gv", "set-titles"]), "off");
         }
@@ -6023,6 +6065,68 @@ mod working_report_receipt_tests {
             session.kill();
             std::fs::remove_dir_all(codex_home).unwrap();
         }
+    }
+
+    /// In tmux a Working title can be another session's, or of a turn that somebody else
+    /// began before the Enter. The prompt has a blank line, so no transcript row can match.
+    #[test]
+    fn a_working_title_confirms_no_ctl_prompt_in_tmux() {
+        let title = |state: &str| {
+            format!("\x1b]0;00000000-0000-4000-8000-000000000001 | {state}\x07").into_bytes()
+        };
+        let seen = [false, true].map(|in_tmux| {
+            #[cfg(windows)]
+            let spec = CommandSpec::program(
+                "cmd.exe",
+                vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+            );
+            #[cfg(unix)]
+            let spec = CommandSpec::program("/bin/cat", vec![]);
+            let mut spec = spec.with_status_program(Some("codex".into()));
+            if in_tmux {
+                spec = spec.with_tmux_input(crate::TmuxInputRoute::new(
+                    "codex",
+                    true,
+                    |_: &[String], _: Option<&[u8]>| {
+                        Err(std::io::Error::other("nothing is typed here"))
+                    },
+                ));
+            }
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn fixture");
+            let mut cx = TestAppContext::single();
+            cx.skip_drawing();
+            let window = cx.add_window(|window, cx| {
+                TerminalView::new(launch, uuid::Uuid::new_v4(), Instant::now(), window, cx)
+            });
+            window
+                .update(&mut cx, |view, _, cx| {
+                    let session = view.session().clone();
+                    session.process_output(&title("Ready"));
+                    view.update_runtime(cx);
+                    let mut submission = view
+                        .begin_prompt_submission("first paragraph\n\nsecond paragraph")
+                        .expect("Codex takes ctl prompts");
+                    session.process_output(&title("Working"));
+                    submission.enter_pressed();
+                    view.update_runtime(cx);
+                    let state = view.observe_prompt_submission(&submission);
+                    session.kill();
+                    // It still shows as working.
+                    (submission.observable(), state, view.status())
+                })
+                .unwrap()
+        });
+        assert_eq!(
+            seen,
+            [
+                (true, PromptSubmissionState::Accepted, AgentStatus::Working),
+                (
+                    false,
+                    PromptSubmissionState::Unconfirmed,
+                    AgentStatus::Working
+                ),
+            ]
+        );
     }
 
     /// A Claude that reports its turns through OSC 7501 drops its title's
@@ -8893,14 +8997,25 @@ mod provider_switch_tests {
         columns: u16,
         rows: u16,
     ) -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
-        #[cfg(windows)]
-        let spec = CommandSpec::program(
-            "cmd.exe",
-            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
-        );
-        #[cfg(unix)]
-        let spec = CommandSpec::program("/bin/cat", vec![]);
-        TerminalSession::spawn(spec, columns, rows).expect("spawn fixture")
+        TerminalSession::spawn(fixture_spec(), columns, rows).expect("spawn fixture")
+    }
+
+    fn fixture_spec() -> CommandSpec {
+        if cfg!(windows) {
+            let args = ["/d", "/q", "/c", "more"].map(String::from);
+            CommandSpec::program("cmd.exe", args.to_vec())
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        }
+    }
+
+    /// The same, as a client of tmux.
+    fn fixture_in_tmux() -> (Arc<TerminalSession>, crate::session::PtyReceiver) {
+        let route = crate::TmuxInputRoute::new("codex", true, |_: &[String], _: Option<&[u8]>| {
+            Err(std::io::Error::other("nothing is typed here"))
+        });
+        TerminalSession::spawn(fixture_spec().with_tmux_input(route), 80, 24)
+            .expect("spawn fixture")
     }
 
     #[test]
@@ -13396,6 +13511,61 @@ mod provider_switch_tests {
         ) -> (AgentStatus, Option<AgentStatus>, bool) {
             let (status, _) = self.sample(session);
             (status, self.runtime.prev_raw, self.runtime.completion_armed)
+        }
+    }
+
+    /// A tmux client can be switched to another session, and sends that one's title then.
+    #[test]
+    fn a_title_through_tmux_sets_the_status_and_names_no_conversation() {
+        for (in_tmux, conversations) in [(false, [Some(1), Some(2)]), (true, [None, None])] {
+            let (session, _receiver) = if in_tmux {
+                fixture_in_tmux()
+            } else {
+                fixture()
+            };
+            let mut viewer = Viewer::new(TitleProvider::Codex);
+            for (n, state, status) in [
+                (1, "Ready", AgentStatus::Idle),
+                (2, "Working", AgentStatus::Working),
+            ] {
+                let id = format!("00000000-0000-4000-8000-00000000000{n}");
+                session.process_output(format!("\x1b]0;{id} | {state}\x07").as_bytes());
+                assert_eq!(viewer.sample(&session).0, status, "in tmux: {in_tmux}");
+                let conversation = conversations[n - 1];
+                let hint = session.session_id_hint();
+                assert_eq!(hint.is_some(), conversation.is_some(), "in tmux: {in_tmux}");
+                assert_eq!(session.binding_revision(), conversation.unwrap_or(0));
+            }
+            session.kill();
+        }
+    }
+
+    /// The titles of `codex_resume_reports_working_at_boot_without_a_turn`, without the
+    /// reports, which tmux drops.
+    #[test]
+    fn a_codex_that_only_starts_has_finished_no_turn() {
+        let thread = "019f95d7-db31-7db0-904d-9e08330e0021";
+        let titles = ["Ready", "Starting ⠼", "Ready"].map(|s| format!("\x1b]0;{thread} | {s}\x07"));
+        for (batches, seen) in [
+            (
+                titles.to_vec(),
+                vec![AgentStatus::Idle, AgentStatus::Working, AgentStatus::Idle],
+            ),
+            (vec![titles.concat()], vec![AgentStatus::Idle]),
+        ] {
+            let (session, _receiver) = fixture_in_tmux();
+            let mut viewer = Viewer::new(TitleProvider::Codex);
+            let mut show = |titles: &str| {
+                session.process_output(titles.as_bytes());
+                viewer.sample(&session).0
+            };
+            let statuses: Vec<_> = batches.iter().map(|batch| show(batch)).collect();
+            assert_eq!(statuses, seen);
+            // The first real turn still finishes.
+            show(&format!("\x1b]0;{thread} | Working ⠼\x07"));
+            assert_eq!(show(&titles[0]), AgentStatus::Done);
+            assert_eq!(viewer.runtime.launch_completion_revision, 1);
+            session.kill();
         }
     }
 

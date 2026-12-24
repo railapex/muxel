@@ -2697,6 +2697,7 @@ impl TerminalSession {
             bell: bell.clone(),
             clipboard_store: clipboard_store.clone(),
             suppress_title_events: suppress_title_events.clone(),
+            through_tmux: spec.tmux_input.is_some(),
         };
 
         let term = Term::new(
@@ -2914,7 +2915,8 @@ impl TerminalSession {
             let Some(event) = observer.advance_at(byte, fresh, generation) else {
                 continue;
             };
-            if let ProgramStatusEvent::Title(ref title) = event
+            if !self.delivers_through_tmux()
+                && let ProgramStatusEvent::Title(ref title) = event
                 && let Some(thread) = session_thread_field(title)
                 && let Some(key) = ThreadKey::from_field(thread)
             {
@@ -4386,6 +4388,16 @@ impl TerminalSession {
             self.title_generation.load(Ordering::Relaxed),
             self.title.lock().clone(),
         )
+    }
+
+    /// [`Self::title_snapshot`] as proof of what the agent did, and nothing for a title
+    /// that came through tmux. Its client can show another session and sends that one's
+    /// title then, so there a title only tells what to show as the status.
+    pub(crate) fn title_as_proof(&self) -> (u64, Option<String>) {
+        if self.delivers_through_tmux() {
+            return (0, None);
+        }
+        self.title_snapshot()
     }
 
     /// Age of the latest title event. Title-derived lifecycle claims must expire

@@ -427,6 +427,7 @@ mod tests {
                 bell: Default::default(),
                 clipboard_store: Default::default(),
                 suppress_title_events: Default::default(),
+                through_tmux: false,
             };
             let reader = ImmediateReplies::new(
                 replies,
