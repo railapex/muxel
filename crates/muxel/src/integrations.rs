@@ -1247,20 +1247,39 @@ pub fn scan_remote_projects(
     Ok(roots)
 }
 
-/// Map an ssh/sshpass spawn failure to an actionable message: a missing
-/// `sshpass` (saved-password auth, Unix-only) or a missing `ssh`.
+/// Map an ssh/sshpass spawn failure to an actionable message.
 fn ssh_spawn_error(auth: SshAuth, e: std::io::Error) -> anyhow::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
-        if auth == SshAuth::Password {
-            anyhow::anyhow!(
-                "`sshpass` not found — it's required for saved-password auth and is \
-                 Linux/macOS only. Install it, or use a key file / ssh-agent instead."
-            )
-        } else {
-            anyhow::anyhow!("`ssh` not found on PATH")
-        }
+        ssh_client_missing(ssh_client(auth))
     } else {
         anyhow::Error::new(e).context("running ssh")
+    }
+}
+
+/// The program that connects to a host with `auth`.
+fn ssh_client(auth: SshAuth) -> &'static str {
+    if auth == SshAuth::Password {
+        "sshpass"
+    } else {
+        "ssh"
+    }
+}
+
+/// Settings say this next to a host's password, and a pane in place of its terminal.
+pub const NO_SSHPASS_ON_WINDOWS: &str = "Password auth needs `sshpass`, which isn't available on Windows. Use a key file or ssh-agent instead.";
+
+/// What to do about a missing `sshpass` (saved-password auth, Unix-only) or a
+/// missing `ssh`.
+pub fn ssh_client_missing(client: &str) -> anyhow::Error {
+    if client == "sshpass" && cfg!(windows) {
+        anyhow::anyhow!(NO_SSHPASS_ON_WINDOWS)
+    } else if client == "sshpass" {
+        anyhow::anyhow!(
+            "`sshpass` not found — it's required for saved-password auth and is \
+             Linux/macOS only. Install it, or use a key file / ssh-agent instead."
+        )
+    } else {
+        anyhow::anyhow!("`ssh` not found on PATH. Install the OpenSSH client.")
     }
 }
 
@@ -3996,6 +4015,22 @@ fn run_tmux_output_with(
     })
 }
 
+/// Run `remote_cmd` on `conn`'s host within `deadline`. The only program that can
+/// be missing here is the ssh client, and then the error says what to do.
+fn run_on_host_until(
+    conn: &RemoteConn,
+    remote_cmd: String,
+    deadline: Instant,
+) -> Result<std::process::Output> {
+    run_tmux_output_until(remote_ssh_command(conn, remote_cmd), deadline).map_err(|error| {
+        if tmux_missing(&error) {
+            ssh_client_missing(ssh_client(conn.host.auth))
+        } else {
+            error
+        }
+    })
+}
+
 /// Complete, checked inventory for a Default-owner launch. Partial output or an
 /// inaccessible server cannot authorize migration to another socket.
 pub fn remote_tmux_launch_target(
@@ -4057,7 +4092,7 @@ fn remote_session_names(
         "export LC_ALL=C; {}",
         ssh::list_session_names_command_on(sockets)
     );
-    let out = run_tmux_output_until(remote_ssh_command(conn, command), deadline)?;
+    let out = run_on_host_until(conn, command, deadline)?;
     if !out.status.success() {
         bail!("{}", ssh_error_message(&out));
     }
@@ -5545,8 +5580,7 @@ pub fn restart_remote_tmux<G>(
     guarded_remote_restart(
         begin_command,
         || {
-            let cmd = remote_ssh_command(conn, ssh::kill_and_confirm_command(&session));
-            let out = run_tmux_output_until(cmd, deadline)?;
+            let out = run_on_host_until(conn, ssh::kill_and_confirm_command(&session), deadline)?;
             if !out.status.success() {
                 bail!("{}", ssh_error_message(&out))
             }
@@ -7649,6 +7683,29 @@ mod tests {
             ClaimWrite::Conditional
         );
         assert_eq!(probes.get(), 3);
+    }
+
+    /// Windows never has `sshpass`, so nothing can be asked of this host.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_that_needs_sshpass_says_what_to_do_instead() {
+        let mut host = RemoteHost::new("fixture", "unused.invalid");
+        host.auth = SshAuth::Password;
+        let loc = RepoLoc::remote(host, "/srv".into(), String::new(), Some("fixture".into()));
+        let pane = uuid::Uuid::new_v4();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let look = remote_tmux_launch_target(
+            &loc,
+            &SessionTarget::new("work", Some(Socket::Default)),
+            pane,
+            false,
+            deadline,
+        );
+        let session = SessionTarget::new("work", Some(Socket::Private));
+        let restart = restart_remote_tmux(&loc, &session, pane, deadline, || Some(()));
+        for refused in [look, restart] {
+            assert_eq!(refused.unwrap_err().to_string(), NO_SSHPASS_ON_WINDOWS);
+        }
     }
 
     #[test]

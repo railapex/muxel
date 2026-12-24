@@ -378,7 +378,8 @@ feature is added or changed, update the matching entry here in the same change**
   fallback shell can't start, the pane shows the failure in place (the toolbar
   Restart retries) and the error lands in the NOTIFICATIONS feed.
   Outside-created panes show the requested program's launch failure directly;
-  their approved command is never replaced with a shell.
+  their approved command is never replaced with a shell. Neither is a pane on a
+  host: when `ssh` or `sshpass` is missing, the pane says what to do about it.
 - **Pane identity for Codex tools** — eligible local Codex launches pass the
   pane ID and any required isolated profile route to tool processes under
   restricted inheritance. The profile paths appear in launch arguments, as
@@ -1029,10 +1030,12 @@ feature is added or changed, update the matching entry here in the same change**
   turn (with a max-runtime safety cap). A still-running loop won't stack a second
   copy. A loop whose agent starts through a deferred launch (Claude's launch
   check) is tracked from the moment it fires and adopts only the terminal that
-  launch installs; if the pane is relaunched first or the launch starts
-  nothing, the run ends without closing anything. A launch that fails and
-  leaves a fallback shell showing the error holds the loop until the runtime
-  cap, so a missing program can't open a pane at every fire. A run finishes
+  launch installs; if the pane is relaunched first or the launch is cancelled,
+  the run ends without closing anything. A launch that fails, with a fallback
+  shell or only the error in its pane, holds the loop until the runtime cap, so
+  a loop whose program is missing or whose host can't be reached doesn't open a
+  pane at every fire. Closing or restarting that pane frees the loop, and with
+  only the error in it, Run now works right away. A run finishes
   once the agent has been seen working after the loop's prompt (checked every
   second) and is idle again, so a short turn closes an Exit pane at the next
   loop check and later scheduled runs can fire. Working already under way when

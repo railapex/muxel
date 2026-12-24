@@ -89,6 +89,8 @@ mod editor_save_tests;
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
+#[cfg(all(test, windows))]
+mod host_launch_tests;
 mod hotbar;
 #[cfg(test)]
 mod issue_palette_tests;
@@ -5466,6 +5468,8 @@ enum LoopLaunch {
     /// token (Claude's launch preflight defers a loop's spawn). Only the
     /// terminal that launch installs is adopted.
     Deferred(u64),
+    /// It failed without a terminal, and the pane shows the error.
+    Failed,
 }
 
 /// Runtime state for one in-flight Loop run (its spawned pane).
@@ -5515,12 +5519,12 @@ impl LoopRun {
         self.post_run = PostRunAction::Leave;
     }
 
-    /// Whether a run still waiting for its deferred launch keeps waiting. It
-    /// does while that launch is the pane's pending one (`launch_current`) and
-    /// the run is inside the runtime cap. A cancelled or superseded launch ends
-    /// the run.
-    fn keeps_waiting(launch_current: bool, elapsed: Duration) -> bool {
-        launch_current && elapsed < MAX_LOOP_RUNTIME
+    /// Whether a run without a terminal keeps the schedule. It does while its
+    /// launch stands, still the pane's pending one or failed with its error in
+    /// the pane, and the run is inside the runtime cap. A cancelled or
+    /// superseded launch ends the run.
+    fn keeps_waiting(launch_stands: bool, elapsed: Duration) -> bool {
+        launch_stands && elapsed < MAX_LOOP_RUNTIME
     }
 
     /// The status tick's sample of this run's pane. Working counts only in the
@@ -5735,25 +5739,35 @@ mod loop_cleanup_tests {
         let pane = Uuid::new_v4();
         let docked: HashMap<Uuid, ()> = HashMap::new();
         let popouts: HashMap<Uuid, ()> = HashMap::new();
-        let mut pending = run(Uuid::new_v4());
-        pending.launch = LoopLaunch::Deferred(7);
-        let mut runs = HashMap::from([(pane, pending)]);
-        let beat = |runs: &mut HashMap<Uuid, LoopRun>, pending_token: u64| {
+        let tracked = |launch| {
+            let mut run = run(Uuid::new_v4());
+            run.launch = launch;
+            HashMap::from([(pane, run)])
+        };
+        let mut runs = tracked(LoopLaunch::Deferred(7));
+        let beat = |runs: &mut HashMap<Uuid, LoopRun>, stands: Option<LoopLaunch>| {
             loop_heartbeat(
                 runs,
                 &docked,
                 &popouts,
                 |_| None,
-                |iid, token| iid == pane && token == pending_token,
+                |iid, launch| iid == pane && Some(launch) == stands,
                 |_: &(), _| unreachable!("a run still launching has no terminal to judge"),
             )
         };
         // No terminal yet, but its launch is still the pane's pending one.
-        assert!(beat(&mut runs, 7).is_empty());
+        assert!(beat(&mut runs, Some(LoopLaunch::Deferred(7))).is_empty());
         assert!(runs.contains_key(&pane), "the run was dropped mid-launch");
         // Another launch took the pane over: the run ends and closes nothing.
-        assert!(beat(&mut runs, 8).is_empty());
+        assert!(beat(&mut runs, Some(LoopLaunch::Deferred(8))).is_empty());
         assert!(runs.is_empty(), "the run outlived its superseded launch");
+        // A failed launch holds the schedule while its error is in the pane,
+        // and lets go once the pane is closed or restarted.
+        let mut runs = tracked(LoopLaunch::Failed);
+        assert!(beat(&mut runs, Some(LoopLaunch::Failed)).is_empty());
+        assert!(runs.contains_key(&pane), "a failed launch let the loop go");
+        assert!(beat(&mut runs, None).is_empty());
+        assert!(runs.is_empty(), "the run outlived its failed launch");
         assert!(LoopRun::keeps_waiting(
             true,
             MAX_LOOP_RUNTIME - Duration::from_secs(1)
@@ -11423,6 +11437,8 @@ impl MuxelApp {
             let (program, args, env) =
                 self.remote_program_args(inst, &host, &control_path, &remote_cwd, &resolved);
             let mut spec = CommandSpec::program(program, args);
+            // A shell here would take what's typed for the host.
+            spec.allow_shell_fallback = false;
             // The same gate and session `remote_program_args` launched the
             // client with. Its ctl input runs tmux on that host over the host's
             // commands master, as the shared claim does.
@@ -11682,11 +11698,26 @@ impl MuxelApp {
         // Immediate launches may fail preparation before claiming their task.
         // Settling the signal also covers that unowned Pending interval.
         self.cancel_control_startup(iid);
-        self.terminal_launching.remove(&iid);
+        if let Some(ticket) = self.terminal_launching.remove(&iid) {
+            self.fail_loop_launch(iid, ticket.token);
+        }
         self.terminals.remove(&iid);
         self.terminal_launches.remove(&iid);
         self.failed_launches.insert(iid, error);
+        self.spend_runner_prompt(iid);
         cx.notify();
+    }
+
+    /// The launch of pane `iid` failed, and a runner or a loop has had its run
+    /// with that: its prompt is typed again later, but not sent. A task from
+    /// `ctl new` stays for Restart, because spending that one erases it.
+    fn spend_runner_prompt(&mut self, iid: Uuid) {
+        if let Some(instance) = self.workspace.instance_mut(iid)
+            && !instance.control_prompt
+            && instance.consume_runner_prompt()
+        {
+            self.persist();
+        }
     }
 
     /// Reset the per-instance runtime state that's tied to a terminal's live
@@ -12000,8 +12031,11 @@ impl MuxelApp {
 
     fn fail_tmux_launch(&mut self, iid: Uuid, message: String) {
         self.cancel_control_startup(iid);
-        self.terminal_launching.remove(&iid);
+        if let Some(ticket) = self.terminal_launching.remove(&iid) {
+            self.fail_loop_launch(iid, ticket.token);
+        }
         self.failed_launches.insert(iid, message.clone());
+        self.spend_runner_prompt(iid);
         self.add_event(NotifKind::Error, t("Launch failed"), message);
     }
 
@@ -12338,10 +12372,21 @@ impl MuxelApp {
         self.settle_loop_launch(instance_id, token, launched, cx);
     }
 
+    /// The deferred launch holding `token` failed before it had a command to
+    /// start, and pane `iid` shows why. A loop run waiting on exactly that
+    /// launch keeps the schedule ([`LoopLaunch::Failed`]).
+    fn fail_loop_launch(&mut self, iid: Uuid, token: u64) {
+        if let Some(run) = self.running_loops.get_mut(&iid)
+            && run.launch == LoopLaunch::Deferred(token)
+        {
+            run.launch = LoopLaunch::Failed;
+        }
+    }
+
     /// The deferred launch holding `token` has finished in pane `iid`. A loop
     /// run waiting on exactly that launch adopts the terminal it installed
-    /// (a fallback shell included), or ends if it installed none. No other
-    /// terminal ever becomes the run's.
+    /// (a fallback shell included), keeps the schedule if it failed, or ends if
+    /// it was cancelled. No other terminal ever becomes the run's.
     fn settle_loop_launch(&mut self, iid: Uuid, token: u64, launched: bool, cx: &App) {
         if self.running_loops.get(&iid).map(|run| run.launch) != Some(LoopLaunch::Deferred(token)) {
             return;
@@ -12352,6 +12397,9 @@ impl MuxelApp {
             .map(|view| view.read(cx).session().id);
         match (installed, self.running_loops.get_mut(&iid)) {
             (Some(id), Some(run)) => run.launch = LoopLaunch::Installed(id),
+            (None, Some(run)) if self.failed_launches.contains_key(&iid) => {
+                run.launch = LoopLaunch::Failed;
+            }
             _ => {
                 self.running_loops.remove(&iid);
             }
@@ -12467,6 +12515,12 @@ impl MuxelApp {
         let launch = match result {
             Ok(launch) => launch,
             Err(error) => {
+                // A host's pane without its ssh client says what to install
+                // rather than the whole ssh command line.
+                let error = self
+                    .remote_host_for_instance(instance_id)
+                    .filter(|_| !program_on_path(&program))
+                    .map_or(error, |_| integrations::ssh_client_missing(&program));
                 self.terminals.remove(&instance_id);
                 self.terminal_launches.remove(&instance_id);
                 if self.workspace.set_task_launch_hash(instance_id, None) {
@@ -12475,10 +12529,16 @@ impl MuxelApp {
                 }
                 self.failed_launches
                     .insert(instance_id, format!("{error:#}"));
+                self.spend_runner_prompt(instance_id);
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
-                    format!("tried `{program}` in `{cwd}` — {error:#}"),
+                    // An ssh client has no folder of its own here.
+                    if cwd.is_empty() {
+                        format!("{error:#}")
+                    } else {
+                        format!("tried `{program}` in `{cwd}` — {error:#}")
+                    },
                 );
                 cx.notify();
                 return;
@@ -18213,12 +18273,17 @@ impl MuxelApp {
             .filter_map(|iid| self.running_loops.remove(iid).map(|run| (*iid, run)))
             .collect();
         let launching = &self.terminal_launching;
+        let failed = &self.failed_launches;
         let close = loop_heartbeat(
             &mut self.running_loops,
             &self.terminals,
             &self.popouts,
             PopOut::terminal_view,
-            |iid, token| launch_token_current(launching, iid, token),
+            |iid, launch| match launch {
+                LoopLaunch::Deferred(token) => launch_token_current(launching, iid, token),
+                LoopLaunch::Failed => failed.contains_key(&iid),
+                LoopLaunch::Installed(_) => false,
+            },
             |view, run| {
                 let view = view.read(cx);
                 let session = view.session();
@@ -18258,18 +18323,20 @@ impl MuxelApp {
     }
 
     /// The launch a loop run just started in pane `iid` owns: its installed
-    /// terminal, or the deferred launch still creating it (Claude's launch
-    /// preflight defers the spawn). An installed terminal includes a fallback
-    /// shell showing a launch error, which holds the loop until the cap as
-    /// before, so a missing program can't open a pane at every fire. `None`
-    /// when it owns neither: the spawn was refused or waits on the user.
+    /// terminal, the deferred launch still creating it (Claude's launch
+    /// preflight defers the spawn), or the failure the pane shows. A failed
+    /// launch holds the loop until the cap, with a fallback shell or without
+    /// one, so a missing program can't open a pane at every fire. `None` when
+    /// it owns none of them: the spawn waits on the user.
     fn loop_launch(&self, iid: Uuid, cx: &App) -> Option<LoopLaunch> {
         if let Some(view) = self.terminal_view(iid) {
             Some(LoopLaunch::Installed(view.read(cx).session().id))
+        } else if let Some(ticket) = self.terminal_launching.get(&iid) {
+            Some(LoopLaunch::Deferred(ticket.token))
         } else {
-            self.terminal_launching
-                .get(&iid)
-                .map(|ticket| LoopLaunch::Deferred(ticket.token))
+            self.failed_launches
+                .contains_key(&iid)
+                .then_some(LoopLaunch::Failed)
         }
     }
 
@@ -18322,9 +18389,15 @@ impl MuxelApp {
         }
         self.persist_settings();
         if let Some(iid) = self.spawn_loop_agent(&lp, &preset, window, cx) {
-            if let Some(launch) = self.loop_launch(iid, cx) {
+            let launch = self.loop_launch(iid, cx);
+            if let Some(launch) = launch {
                 self.running_loops
                     .insert(iid, LoopRun::new(lp.id, launch, lp.post_run));
+            }
+            // The feed already says why it didn't start.
+            if launch == Some(LoopLaunch::Failed) {
+                cx.notify();
+                return;
             }
             let project = self
                 .workspace

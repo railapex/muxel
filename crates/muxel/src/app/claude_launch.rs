@@ -432,6 +432,8 @@ impl MuxelApp {
                     &[("error", &error)],
                 ),
             );
+            self.spend_runner_prompt(key.pane);
+            self.fail_loop_launch(key.pane, key.token);
             cx.notify();
             return None;
         }
@@ -505,6 +507,8 @@ impl MuxelApp {
                     key.pane,
                     crate::i18n::t("Could not save this conversation before launch.").to_string(),
                 );
+                self.spend_runner_prompt(key.pane);
+                self.fail_loop_launch(key.pane, key.token);
                 cx.notify();
                 return None;
             }
