@@ -14,7 +14,7 @@
 //!
 //! Every other terminal takes the same input as PTY bytes, as it always has.
 
-use muxel_core::control::Key;
+use muxel_core::control::{Key, Question};
 use muxel_core::tmux;
 use parking_lot::Mutex;
 use std::{
@@ -75,6 +75,9 @@ pub enum ControlInput {
     /// written terminal's arrow bytes are encoded for; tmux encodes keys for its
     /// own pane's modes.
     Keys { keys: Vec<Key>, app_cursor: bool },
+    /// The keys that answer `question`. Through tmux they are pressed only while the agent's
+    /// own pane shows it ([`tmux::control_answer_args`]).
+    Answer { keys: Vec<Key>, question: Question },
     /// The Enter that submits a pasted prompt or task. Its lifecycle facts are
     /// recorded only once the Enter is admitted, as a prompt submission.
     Submit,
@@ -155,6 +158,8 @@ pub enum ControlWriteError {
     Unresolved(String),
     /// A pane mode (such as copy mode) is open. Nothing was typed.
     InMode(String),
+    /// The agent's pane doesn't show the question to answer. Nothing was typed.
+    NotAsked,
     /// tmux refused the command, or it couldn't be started. Nothing was typed.
     Refused(String),
     /// The command started, but no answer came back in time or its connection
@@ -180,6 +185,11 @@ impl std::fmt::Display for ControlWriteError {
             Self::Departing => write!(f, "muxel is quitting or restarting; nothing was typed"),
             Self::Unresolved(why) => write!(f, "{why}"),
             Self::InMode(why) => write!(f, "{why}"),
+            Self::NotAsked => write!(
+                f,
+                "tmux couldn't make sure that the agent's own pane shows that question, so nothing \
+                 was typed: bring that pane to the front in tmux and answer it there"
+            ),
             Self::Refused(why) => write!(f, "tmux refused it ({why}), so nothing was typed"),
             Self::Unknown(why) => write!(
                 f,
@@ -311,6 +321,7 @@ impl ControlWrite {
 struct PinnedPane {
     id: String,
     atomic_mode_guard: bool,
+    finds_text: bool,
 }
 
 struct Shared {
@@ -605,7 +616,7 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Work>) {
             Err(ControlWriteError::Closed("terminal is closing".into()))
         } else {
             pinned_pane(route, shared, Instant::now())
-                .and_then(|pane| deliver(&route.run, &pane.id, &input, pane.atomic_mode_guard))
+                .and_then(|pane| deliver(&route.run, &pane, &input))
         };
         if result.is_ok()
             && let Some((session, at, prompt)) = submit
@@ -665,6 +676,7 @@ fn pinned_pane(
                             &route.session,
                             &panes,
                         ),
+                        finds_text: tmux::control_pane_finds_text(&route.session, &panes),
                     };
                     *shared.pin.lock() = Some(pane.clone());
                     return Ok(pane);
@@ -683,8 +695,9 @@ fn pinned_pane(
 /// Deliver `input` to `pane`. A refusal from a pane that has since gone is
 /// reported as unresolved: the agent's pane is no more, and no other takes its
 /// place.
-fn deliver(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool) -> Delivered {
-    match deliver_once(run, pane, input, atomic) {
+fn deliver(run: &TmuxRunner, pinned: &PinnedPane, input: &ControlInput) -> Delivered {
+    let pane = pinned.id.as_str();
+    match deliver_once(run, pinned, input) {
         Err(ControlWriteError::Refused(why)) if pane_gone(run, pane) => {
             Err(ControlWriteError::Unresolved(format!(
                 "the agent's tmux pane {pane} is gone ({why}); ctl input to a tmux pane never goes through its client"
@@ -713,12 +726,19 @@ fn pane_gone(run: &TmuxRunner, pane: &str) -> bool {
         .is_ok_and(|out| !out.status.success() || tmux_answer(&out.stdout) != pane)
 }
 
-fn deliver_once(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool) -> Delivered {
+fn deliver_once(run: &TmuxRunner, pinned: &PinnedPane, input: &ControlInput) -> Delivered {
+    let (pane, atomic) = (pinned.id.as_str(), pinned.atomic_mode_guard);
     match input {
+        ControlInput::Answer { keys, question } if pinned.finds_text => {
+            let press = tmux::control_keys_args(pane, keys);
+            let args = tmux::control_answer_args(pane, question, &press)
+                .ok_or(ControlWriteError::NotAsked)?;
+            guarded(run, pane, &args, None)
+        }
         ControlInput::Paste(text) => {
             paste(run, pane, &tmux::control_paste_input(text), true, atomic)
         }
-        ControlInput::Keys { keys, .. } => {
+        ControlInput::Keys { keys, .. } | ControlInput::Answer { keys, .. } => {
             for (i, key_step) in tmux::control_key_steps(keys).into_iter().enumerate() {
                 let pressed = match key_step {
                     tmux::KeyStep::Send(keys) => step(
@@ -757,6 +777,7 @@ fn partial(error: ControlWriteError) -> ControlWriteError {
         | ControlWriteError::InMode(why) => {
             format!("tmux refused the rest ({why})")
         }
+        ControlWriteError::NotAsked => error.to_string(),
         ControlWriteError::Unknown(why) => format!("tmux didn't answer for the rest ({why})"),
         ControlWriteError::Closed(why)
         | ControlWriteError::Partial(why)
@@ -810,17 +831,26 @@ fn step(
             }
         }
     }
-    let guarded = atomic.then(|| tmux::control_mode_guard_args(pane, args));
-    match run(guarded.as_deref().unwrap_or(args), stdin) {
-        Ok(out)
-            if out.status.success()
-                && String::from_utf8_lossy(&out.stdout)
-                    .trim_end()
-                    .ends_with("muxel-ctl-pane-in-mode") =>
-        {
-            Err(in_mode(pane))
+    if atomic {
+        guarded(run, pane, &tmux::control_mode_guard_args(pane, args), stdin)
+    } else {
+        guarded(run, pane, args, stdin)
+    }
+}
+
+/// Run `args`, which may say why they typed nothing.
+fn guarded(run: &TmuxRunner, pane: &str, args: &[String], stdin: Option<&[u8]>) -> Delivered {
+    match run(args, stdin) {
+        Ok(out) if out.status.success() => {
+            let said = String::from_utf8_lossy(&out.stdout);
+            if said.trim_end().ends_with("muxel-ctl-pane-in-mode") {
+                Err(in_mode(pane))
+            } else if said.trim_end().ends_with("muxel-ctl-not-asked") {
+                Err(ControlWriteError::NotAsked)
+            } else {
+                Ok(())
+            }
         }
-        Ok(out) if out.status.success() => Ok(()),
         Ok(out) => Err(ControlWriteError::Refused(stderr_line(&out))),
         Err(error)
             if matches!(
@@ -900,7 +930,9 @@ mod tests {
     // exercise the mode guard itself. These input words contain no user text.
     pub(super) fn admitted_args(args: &[String]) -> Vec<String> {
         if args[0] == "if-shell" {
-            args.last()
+            args[5..]
+                .iter()
+                .find(|arg| !arg.starts_with("display-message"))
                 .unwrap()
                 .split_whitespace()
                 .map(String::from)
@@ -953,6 +985,36 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "tmux never answered");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// RHEL 10's tmux 3.3a may not survive a look at a pane's text, so it gets an answer as any
+    /// other key.
+    #[test]
+    fn only_a_tmux_that_can_look_is_asked_for_the_question_first() {
+        for (version, looks) in [("3.4", true), ("3.3a", false), ("3.1c", false)] {
+            let conditions: Arc<Mutex<Vec<String>>> = Arc::default();
+            let seen = conditions.clone();
+            let run = move |args: &[String], _: Option<&[u8]>| {
+                if args[0] == "list-panes" {
+                    return Ok(output(0, &format!("muxel_p_1:%7:1::{version}\n"), ""));
+                }
+                seen.lock().push(args[4].clone());
+                Ok(output(0, "", ""))
+            };
+            let input = TmuxInput::new(TmuxInputRoute::new("muxel_p_1", true, run), Arc::default());
+            let answer = |screen: &str| {
+                let question = muxel_core::control::pending_question(screen).unwrap();
+                let keys = vec![Key::Char('1')];
+                deliver(&input, ControlInput::Answer { keys, question })
+            };
+            answer("Do you want to proceed?\n❯ 1. Yes\n  2. No\n").unwrap();
+            let asked = std::mem::take(&mut *conditions.lock());
+            assert_eq!(asked.len(), 1, "{version}");
+            assert_eq!(asked[0].contains("#{C:"), looks, "{version}: {asked:?}");
+            // Too little to be sure.
+            let little = answer("Go on?\n❯ 1. Yes\n  2. No\n");
+            assert_eq!(little.is_ok(), !looks, "{version}: {little:?}");
         }
     }
 
@@ -1866,7 +1928,10 @@ mod real_tmux_tests {
     use super::tests::finish;
     use super::{ControlInput, ControlWriteError, TmuxInputRoute};
     use crate::session::{CommandSpec, PtyChunk, PtyReceiver, TerminalSession};
-    use muxel_core::{control::Key, tmux};
+    use muxel_core::{
+        control::{Key, pending_question},
+        tmux,
+    };
     use std::{
         io::{self, Write as _},
         path::{Path, PathBuf},
@@ -2194,6 +2259,23 @@ mod real_tmux_tests {
             read(&self.recv)
         }
 
+        /// Have `text` on the active pane's screen, as if its program had printed it.
+        fn print(&self, text: &str) {
+            let mut tty = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.format("#{pane_tty}"))
+                .unwrap();
+            tty.write_all(text.replace('\n', "\r\n").as_bytes())
+                .unwrap();
+        }
+
+        fn answer(&self, screen: &str) -> Result<(), ControlWriteError> {
+            self.write(ControlInput::Answer {
+                keys: vec![Key::Char('1')],
+                question: pending_question(screen).unwrap(),
+            })
+        }
+
         /// Pump the client's output into its terminal, as muxel's does, until
         /// `ready`, or fail the test.
         fn until(&self, what: &str, ready: impl Fn(&Self) -> bool) {
@@ -2287,6 +2369,83 @@ mod real_tmux_tests {
         // The same two bytes typed into the client do open one: the old path.
         agent.session.write_input(b"\x02c");
         agent.until("the client opened a window", |agent| agent.windows() == 2);
+    }
+
+    /// What stands on a screen can come from a file or a web page, and tmux runs `#(…)` in a
+    /// format.
+    #[test]
+    fn an_answer_goes_in_only_where_the_question_is_and_runs_nothing() {
+        let Some(agent) = Agent::start() else {
+            return;
+        };
+        // Short enough for one row.
+        let id = agent.name.strip_prefix("muxel_ctl_").unwrap();
+        let [ran, runs] =
+            ["ran", "runs"].map(|end| PathBuf::from(format!("/tmp/muxel-{id}-{end}")));
+        let run = format!("#(touch {})", ran.display());
+        // In what it asks, in a choice, and beside and under that.
+        let asked = format!(
+            "\nDeploy to production, \"all\" of it; 'now' \\\nRun {run} #{{pane_id}}, }} now?\n  1. Yes {run}  \"{run}\n     and 'it' #{{pane_id}}; {run} \\\n  2. No\n"
+        );
+        agent.print(&asked);
+        let split = agent.open("split-window", "split", Mode::Plain);
+        let others = "\nDelete the whole workspace?\n  1. Yes\n  2. No\n";
+        agent.print(others);
+        agent.tmux(&["resize-pane", "-Z", "-t", &agent.target()]);
+        let [first, choice, under] = [
+            ("production", "staging"),
+            ("Yes", "Yep"),
+            ("and 'it'", "or 'it'"),
+        ]
+        .map(|(shown, other)| asked.replace(shown, other));
+        for screen in [
+            others,
+            "\nGo on?\n  1. Yes\n  2. No\n",
+            &first,
+            &choice,
+            &under,
+        ] {
+            let refused = agent.answer(screen);
+            assert_eq!(refused, Err(ControlWriteError::NotAsked), "{screen}");
+        }
+        assert_eq!(agent.received(), b"");
+        agent.answer(&asked).unwrap();
+        agent.until("the answer was in", |agent| agent.received() == b"1");
+        assert_eq!(read(&split), b"");
+        // tmux ends the commands in a format together with the client that asked, so that one
+        // has to stay for a while.
+        let stay = |args: &[&str]| agent.tmux(&[args, &[";", "run-shell", "sleep 0.5"]].concat());
+        let press = tmux::control_keys_args("%0", &[Key::Char('1')]);
+        let question = pending_question(&asked).unwrap();
+        let args = tmux::control_answer_args("%0", &question, &press).unwrap();
+        stay(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        agent.until("it was in again", |agent| agent.received() == b"11");
+        // Written as it is, it would run.
+        let raw = format!("#{{C:Run #(touch {}) now}}", runs.display());
+        agent.until("tmux ran a command in a format", |_| {
+            stay(&["if-shell", "-F", "-t", "%0", &raw, "display-message -p x"]);
+            runs.exists()
+        });
+        std::fs::remove_file(&runs).unwrap();
+        assert!(!ran.exists(), "tmux ran what the question said");
+    }
+
+    /// Every row of it goes into one condition.
+    #[test]
+    fn a_question_that_fills_the_pane_is_found() {
+        let Some(agent) = Agent::start() else {
+            return;
+        };
+        let text: String = (1..=14)
+            .map(|n| format!("line {n} {}\n", "word ".repeat(14)))
+            .collect();
+        let asked = format!("{text}  1. Yes\n  2. No\n  3. Later\n  4. Never\n");
+        agent.print(&format!("\n{asked}"));
+        agent.until("the question was up", |agent| agent.shows("4. Never"));
+        let refused = agent.answer(&asked.replace("line 1 ", "line x "));
+        assert_eq!(refused, Err(ControlWriteError::NotAsked));
+        agent.answer(&asked).unwrap();
+        agent.until_received(b"1");
     }
 
     #[test]

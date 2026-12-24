@@ -1115,20 +1115,88 @@ pub fn launch_session_args_with_command(
 
 /// The title of the pane the agent was started in, wherever the focus is: a split would
 /// pass on its own. Empty once that pane has ended, also while `remain-on-exit` keeps it,
-/// and in a session from before muxel noted the pane. tmux expands a format once and puts
-/// the title in as plain text, so nothing that looks like a format or a command in it is
-/// expanded or run.
-const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{pane_title},}}}";
+/// and in a session from before muxel noted the pane. Empty, too, while it's the host's name:
+/// that's what tmux gives a pane until its program sets a title, and no agent is called that.
+/// tmux expands a format once and puts the title in as plain text, so nothing that looks like
+/// a format or a command in it is expanded or run.
+const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{?#{||:#{==:#{pane_title},#{host}},#{==:#{pane_title},#{host_short}}},,#{pane_title}},}}}";
 
 /// Not empty in a session that muxel made for an agent: a pane there was started with the
 /// command that notes it ([`control_pane_program`]). The note itself comes a moment later.
 const MADE_FOR_AGENT: &str = "#{W:#{P:#{?#{m:*@muxel_control_pane*,#{pane_start_command}},1,}}}";
 
-/// Whether muxel has tmux pass on the titles of `program`. Only of Codex, which tells in its
-/// title and nowhere else that it works or asks. A shell's tab would get the host's name,
-/// which is what a tmux pane has for a title until a program sets one.
+/// tmux's version, and where the client shows that pane, as [`PanePlace`] reads it: the rows
+/// and side of the status line, whether the window is larger than the client, and whether
+/// muxel noted a pane. Behind the last slash the pane itself, and nothing once it has ended.
+const AGENT_PANE_PLACE: &str = "#{version}/#{status}.#{status-position}.#{window_bigger}.#{?#{@muxel_control_pane},1,}/#{W:#{P:#{?#{==:#{pane_id},#{@muxel_control_pane}},#{pane_left}.#{pane_top}.#{pane_width}.#{pane_height}.#{window_active}.#{window_zoomed_flag}.#{pane_active}.#{pane_in_mode}.#{pane_dead},}}}";
+
+/// Where a tmux client shows the agent's pane.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PanePlace {
+    Here(PaneArea),
+    /// Another window or a zoomed split is in front, or copy mode covers it.
+    Away,
+    /// The agent has ended and other panes keep the session, or it was moved to another one.
+    Gone,
+    /// tmux didn't say, or the window is larger than the client and shows only a part.
+    #[default]
+    Unknown,
+}
+
+/// Rows and columns on the client's screen, from 0.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaneArea {
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
+    /// Whether the client types into this pane, and not into a split beside it.
+    pub focused: bool,
+}
+
+impl PanePlace {
+    fn parse(sent: &str) -> Option<Self> {
+        let (client, pane) = sent.split_once('/')?;
+        let [status, side, bigger, noted] = fields(client)?;
+        if pane.is_empty() {
+            return (noted == "1").then_some(Self::Gone);
+        }
+        let [left, top, width, height, shown, zoomed, active, mode, dead] = fields(pane)?;
+        if dead == "1" {
+            return Some(Self::Gone);
+        }
+        let covered = zoomed == "1" && active != "1";
+        if shown != "1" || covered || !matches!(mode, "" | "0") {
+            return Some(Self::Away);
+        }
+        if bigger == "1" {
+            return None;
+        }
+        let above = match (side, status) {
+            ("top", "on") => 1,
+            ("top", "off") => 0,
+            ("top", rows) => rows.parse().ok()?,
+            _ => 0,
+        };
+        Some(Self::Here(PaneArea {
+            left: left.parse().ok()?,
+            top: top.parse::<usize>().ok()? + above,
+            width: width.parse().ok()?,
+            height: height.parse().ok()?,
+            focused: active == "1",
+        }))
+    }
+}
+
+fn fields<const N: usize>(sent: &str) -> Option<[&str; N]> {
+    sent.split('.').collect::<Vec<_>>().try_into().ok()
+}
+
+/// Whether muxel has tmux pass on the titles of `program`: of every agent it knows, whose
+/// screen it reads. A shell's tab would get the host's name, which is what a tmux pane has for
+/// a title until a program sets one.
 pub fn passes_titles(program: Option<&str>) -> bool {
-    program.is_some_and(crate::agent::is_codex_program)
+    crate::agent::is_known_agent_program(program)
 }
 
 /// Commands to put last behind `new-session`, so that tmux passes `program`'s titles on
@@ -1144,8 +1212,9 @@ pub fn agent_title_args(session: &str, program: Option<&str>) -> Vec<String> {
     }
     // A client can be switched to another session and sends that one's titles then, so the
     // session's number and name go in front. tmux fills them in each time, so they stay
-    // right when somebody renames it.
-    let title = format!("#{{session_id}}:#{{session_name}}:{AGENT_PANE_TITLE}");
+    // right when somebody renames it. Then the place, so that muxel reads the agent's pane
+    // and not a split beside it.
+    let title = format!("#{{session_id}}:#{{session_name}}:{AGENT_PANE_PLACE}:{AGENT_PANE_TITLE}");
     let target = format!("={session}:");
     let set = format!(
         "set -q -t '{target}' set-titles on ; set -q -t '{target}' set-titles-string '{title}'"
@@ -1161,21 +1230,28 @@ pub struct AgentTitle<'a> {
     /// tmux's number for the session. It keeps that for good, and no other gets it.
     pub session_id: &'a str,
     pub session: &'a str,
+    pub place: PanePlace,
+    /// Whether muxel can have this tmux look for a question ([`finds_text`]).
+    pub finds_text: bool,
     /// The title of the agent's pane.
     pub title: &'a str,
 }
 
-/// No session name has a `:`, so the title begins behind the second one.
+/// Neither a session's name nor the place has a `:`, so the title begins behind the third one.
 pub fn parse_agent_title(sent: &str) -> Option<AgentTitle<'_>> {
     let (session_id, rest) = sent.split_once(':')?;
     let digits = session_id.strip_prefix('$')?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let (session, title) = rest.split_once(':')?;
+    let (session, rest) = rest.split_once(':')?;
+    let (place, title) = rest.split_once(':')?;
+    let (version, place) = place.split_once('/').unwrap_or_default();
     Some(AgentTitle {
         session_id,
         session,
+        place: PanePlace::parse(place).unwrap_or_default(),
+        finds_text: finds_text(version),
         title,
     })
 }
@@ -1648,16 +1724,111 @@ pub fn control_pane_mode_args(pane: &str) -> Vec<String> {
 /// Server capability carried by the existing pane lookup. Cache it with the
 /// pinned pane, avoiding another round trip or a cache that can outlive a server.
 pub fn control_pane_supports_mode_guard(session: &str, out: &str) -> bool {
-    out.lines()
-        .find_map(|line| {
-            let mut fields = line.strip_prefix(session)?.strip_prefix(':')?.split(':');
-            if !valid_control_pane(fields.next()?) || !matches!(fields.next()?, "0" | "1") {
-                return None;
-            }
-            fields.next()?; // The initial pane record may be empty on old sessions.
-            Some(control_mode_guard_supported(fields.next().unwrap_or("")))
-        })
-        .unwrap_or(false)
+    control_pane_version(session, out).is_some_and(control_mode_guard_supported)
+}
+
+/// The same for [`control_answer_args`].
+pub fn control_pane_finds_text(session: &str, out: &str) -> bool {
+    control_pane_version(session, out).is_some_and(finds_text)
+}
+
+fn control_pane_version<'a>(session: &str, out: &'a str) -> Option<&'a str> {
+    out.lines().find_map(|line| {
+        let mut fields = line.strip_prefix(session)?.strip_prefix(':')?.split(':');
+        if !valid_control_pane(fields.next()?) || !matches!(fields.next()?, "0" | "1") {
+            return None;
+        }
+        fields.next()?; // The initial pane record may be empty on old sessions.
+        Some(fields.next().unwrap_or(""))
+    })
+}
+
+/// Whether muxel has a tmux of `version` look for text in a pane. Not 3.3a: RHEL 10's build
+/// aborts in `capture-pane` (see [`SOCKET_NAME`]), and nobody has tried the search there, which
+/// reads the pane with the same function.
+fn finds_text(version: &str) -> bool {
+    version.trim() != "3.3a" && version_at_least(version, (3, 2))
+}
+
+/// [`control_mode_guard_args`] for the keys that answer `question`: tmux presses them only
+/// while the pane's own text has that question. It looks in the pane, so a split, another
+/// window or a popup in front of it makes no difference, and nothing can change between the
+/// look and the key. `None` when the question has too little text to be told from another, or
+/// more than fits into a command.
+pub fn control_answer_args(
+    pane: &str,
+    question: &crate::control::Question,
+    args: &[String],
+) -> Option<Vec<String>> {
+    let shown = question_shown(question)?;
+    let command: Vec<String> = vec![
+        "if-shell".into(),
+        "-F".into(),
+        "-t".into(),
+        pane.into(),
+        format!("#{{?#{{pane_in_mode}},,{shown}}}"),
+        args.join(" "),
+        format!(
+            "display-message -p -t {pane} \
+             '#{{?#{{pane_in_mode}},muxel-ctl-pane-in-mode,muxel-ctl-not-asked}}'"
+        ),
+    ];
+    let bytes: usize = command.iter().map(|arg| arg.len() + 1).sum();
+    (bytes <= COMMAND_BYTES).then_some(command)
+}
+
+/// How many letters and digits above its options a question needs.
+const QUESTION_LETTERS: usize = 8;
+
+/// tmux's client sends a command as one message of 16 KB with its header, and refuses a longer
+/// one.
+const COMMAND_BYTES: usize = 16_000;
+
+/// A format that is true while a pane shows `question`: every row of it, from the first line
+/// to the last option, as two questions can end in the same line and options.
+fn question_shown(question: &crate::control::Question) -> Option<String> {
+    let letters = |text: &str| text.chars().filter(char::is_ascii_alphanumeric).count();
+    if letters(&question.text) < QUESTION_LETTERS || question.options.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<String> = question
+        .rows
+        .iter()
+        .map(|row| search_text(row))
+        .filter(|text| letters(text) > 0)
+        .map(|text| format!("#{{C:{text}}}"))
+        .collect();
+    // In pairs, and those in pairs again: tmux 3.2 gives up behind ten formats in each other.
+    while rows.len() > 1 {
+        rows = rows
+            .chunks(2)
+            .map(|pair| match pair {
+                [a, b] => format!("#{{&&:{a},{b}}}"),
+                rest => rest.concat(),
+            })
+            .collect();
+    }
+    rows.pop()
+}
+
+/// A row of a screen as the text for `#{C:}` to look for. What stands on a screen can come
+/// from a file or a web page. tmux expands the text as a format, in which `#(…)` is a shell
+/// command that it runs, and then takes it as a pattern. So only ASCII letters, digits and
+/// single spaces go in as they are, and a `*` for every run of anything else.
+fn search_text(row: &str) -> String {
+    let mut text = String::new();
+    let mut chars = row.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        let space = c == ' '
+            && text.ends_with(|c: char| c.is_ascii_alphanumeric())
+            && chars.peek().is_some_and(char::is_ascii_alphanumeric);
+        if c.is_ascii_alphanumeric() || space {
+            text.push(c);
+        } else if !text.ends_with('*') {
+            text.push('*');
+        }
+    }
+    text
 }
 
 /// The paste buffer one ctl paste uses: its own, so two pastes never mix and
@@ -2226,25 +2397,210 @@ mod tests {
         let own = AgentTitle {
             session_id: "$12",
             session: "muxel_app-1",
+            place: PanePlace::Unknown,
+            finds_text: false,
             title: "a: b | Working",
         };
         assert_eq!(
-            parse_agent_title("$12:muxel_app-1:a: b | Working"),
+            parse_agent_title("$12:muxel_app-1::a: b | Working"),
             Some(own)
         );
         // The agent's pane has ended.
-        assert_eq!(parse_agent_title("$1:x:").map(|sent| sent.title), Some(""));
-        for other in ["", "id | Ready", "$:x:y", "$1", "$1:x", "$a:x:y", "1:x:y"] {
+        assert_eq!(parse_agent_title("$1:x::").map(|sent| sent.title), Some(""));
+        for other in [
+            "",
+            "id | Ready",
+            "$:x::y",
+            "$1",
+            "$1:x",
+            "$1:x:y",
+            "$a:x::y",
+            "1:x::y",
+        ] {
             assert_eq!(parse_agent_title(other), None, "{other:?}");
+        }
+    }
+
+    /// As tmux 3.4 sent them for a client of 100 columns.
+    #[test]
+    fn the_place_tells_where_the_agents_pane_is_on_the_screen() {
+        let here = |left, top, width, height, focused| {
+            Some(PanePlace::Here(PaneArea {
+                left,
+                top,
+                width,
+                height,
+                focused,
+            }))
+        };
+        for (sent, place) in [
+            (
+                "on.bottom.0.1/0.0.100.29.1.0.1.0.0",
+                here(0, 0, 100, 29, true),
+            ),
+            // A split on the left and above, with the focus.
+            (
+                "on.bottom.0.1/51.8.49.21.1.0.0.0.0",
+                here(51, 8, 49, 21, false),
+            ),
+            ("on.top.0.1/0.0.100.29.1.0.1.0.0", here(0, 1, 100, 29, true)),
+            ("2.top.0.1/0.4.100.24.1.0.1.0.0", here(0, 6, 100, 24, true)),
+            (
+                "off.top.0.1/0.0.100.30.1.0.1.0.0",
+                here(0, 0, 100, 30, true),
+            ),
+            // Zoomed itself, and behind a zoomed split.
+            (
+                "on.bottom.0.1/0.0.100.29.1.1.1.0.0",
+                here(0, 0, 100, 29, true),
+            ),
+            ("on.bottom.0.1/0.0.100.14.1.1.0.0.0", Some(PanePlace::Away)),
+            // Another window, and copy mode.
+            ("on.bottom.0.1/0.0.100.29.0.0.1.0.0", Some(PanePlace::Away)),
+            ("on.bottom.0.1/0.0.100.29.1.0.1.1.0", Some(PanePlace::Away)),
+            // Kept after its end, also in another window, and closed.
+            ("on.bottom.0.1/0.0.100.29.1.0.1.0.1", Some(PanePlace::Gone)),
+            ("on.bottom.0.1/0.0.100.29.0.0.1.0.1", Some(PanePlace::Gone)),
+            ("on.bottom.0.1/", Some(PanePlace::Gone)),
+            // Not noted yet, a window that doesn't fit, and none of ours.
+            ("on.bottom.0./", None),
+            ("on.bottom.1.1/0.0.200.60.1.0.1.0.0", None),
+            ("", None),
+            ("on.bottom.0.1/0.0.100", None),
+        ] {
+            assert_eq!(PanePlace::parse(sent), place, "{sent}");
+        }
+    }
+
+    /// tmux runs `#(…)` in a format, and an agent can show anything.
+    #[test]
+    fn nothing_on_a_screen_gets_into_a_format_but_letters_digits_and_spaces() {
+        for (row, text) in [
+            ("Do you want to proceed?", "Do you want to proceed*"),
+            ("Run #(touch /tmp/ran) now?", "Run*touch*tmp*ran*now*"),
+            ("#(id)", "*id*"),
+            ("#{pane_id} is #S, }", "*pane*id*is*S*"),
+            ("##(id) #[fg=red]", "*id*fg*red*"),
+            (r#"it's "a\b" `c` $(d); e"#, "it*s*a*b*c*d*e"),
+            ("a[0]*?b", "a*0*b"),
+            ("one\ntwo\r\n#(three)", "one*two*three*"),
+            ("two  spaces\tand a tab", "two*spaces*and a tab"),
+            // A wide letter's second column is a space here and nothing in tmux.
+            ("日 本 語 wie geht's, für", "*wie geht*s*f*r"),
+            // Cut in the middle of a letter.
+            ("half \u{fffd}", "half*"),
+            ("%H:%M 100%", "*H*M 100*"),
+            ("", ""),
+        ] {
+            assert_eq!(search_text(row), text, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_goes_in_only_while_the_pane_shows_the_question() {
+        let answer = |screen: &str| {
+            let question = crate::control::pending_question(screen).unwrap();
+            control_answer_args("%3", &question, &["send-keys".into(), "0x31".into()])
+        };
+        assert_eq!(
+            answer("Run #(id), or not?\n❯ 1. Yes\n  2. No, #{x}\n").unwrap(),
+            [
+                "if-shell",
+                "-F",
+                "-t",
+                "%3",
+                "#{?#{pane_in_mode},,#{&&:#{&&:#{C:Run*id*or not*},#{C:*1*Yes}},#{C:2*No*x*}}}",
+                "send-keys 0x31",
+                "display-message -p -t %3 \
+                 '#{?#{pane_in_mode},muxel-ctl-pane-in-mode,muxel-ctl-not-asked}'",
+            ]
+        );
+        // Two questions can differ in one row, wherever that is.
+        let whole = "Deploy to staging\nDo you want to proceed?\n› 1. Yes  Only today\n     and here\n  2. No\n";
+        let asked = answer(whole).unwrap();
+        for row in ["Deploy to staging", "1*Yes*Only today", "and here"] {
+            assert!(asked[4].contains(row), "{row}: {}", asked[4]);
+        }
+        for little in [
+            "Go on?\n  1. Yes\n  2. No\n",
+            "続けますか？\n  1. Yes\n",
+            "  1. Yes\n",
+        ] {
+            assert_eq!(answer(little), None, "{little}");
+        }
+    }
+
+    /// To a question of as many rows as muxel reads, each `columns` wide.
+    fn answer_to_a_full_screen(columns: usize) -> Option<Vec<String>> {
+        let row = "ab ".repeat(columns / 3);
+        let options: String = (1..=10)
+            .map(|n| format!("{n}. {row}\n{row}\n{row}\n"))
+            .collect();
+        let screen = format!("{}{options}11. {row}\n", format!("{row}\n").repeat(14));
+        let question = crate::control::pending_question(&screen).unwrap();
+        assert_eq!(question.rows.len(), 45);
+        control_answer_args("%3", &question, &[])
+    }
+
+    /// tmux's client refuses a command of more than 16 KB.
+    #[test]
+    fn a_question_too_long_for_one_command_is_left_alone() {
+        let asked = answer_to_a_full_screen(250).unwrap();
+        assert_eq!(asked[4].matches("#{C:").count(), 45);
+        assert!(asked.join(" ").len() < 16 * 1024 - 64);
+        assert_eq!(answer_to_a_full_screen(400), None);
+    }
+
+    /// tmux 3.2 expands no more than ten formats in each other, and leaves the rest empty.
+    #[test]
+    fn no_format_goes_deeper_than_tmux_3_2_expands() {
+        let depth = |format: &str| {
+            let (mut depth, mut deepest) = (1, 1);
+            for (i, c) in format.char_indices() {
+                match c {
+                    '{' if format[..i].ends_with('#') => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                deepest = deepest.max(depth);
+            }
+            deepest
+        };
+        let asked = answer_to_a_full_screen(80).unwrap();
+        let titles = agent_title_args("s", Some("codex"));
+        for format in [&asked[4], &titles[5], &titles[6]] {
+            assert!(depth(format) <= 10, "{}: {format}", depth(format));
+        }
+    }
+
+    #[test]
+    fn tmux_3_3a_is_not_asked_to_look_for_text() {
+        for (version, asked) in [
+            ("3.2", true),
+            ("3.2a", true),
+            ("3.3", true),
+            ("3.3a", false),
+            ("3.4", true),
+            ("next-3.7", true),
+            ("master", true),
+            ("3.1c", false),
+            ("", false),
+        ] {
+            assert_eq!(finds_text(version), asked, "{version:?}");
+            let panes = format!("s:%3:1:%3:{version}\n");
+            assert_eq!(control_pane_finds_text("s", &panes), asked, "{version:?}");
+            let sent = format!("$1:s:{version}/on.bottom.0.1/:x");
+            assert_eq!(parse_agent_title(&sent).unwrap().finds_text, asked);
         }
     }
 
     /// The name goes into a command that tmux parses.
     #[test]
-    fn titles_are_passed_on_only_for_codex_and_a_name_that_can_be_quoted() {
+    fn titles_are_passed_on_only_for_agents_and_a_name_that_can_be_quoted() {
         for (session, program, passed) in [
             ("muxel_app-1", Some("codex"), true),
-            ("muxel_app-1", Some("claude"), false),
+            ("muxel_app-1", Some("claude"), true),
+            ("muxel_app-1", Some("bash"), false),
             ("muxel_app-1", None, false),
             ("a' ; kill-server ; '", Some("codex"), false),
         ] {

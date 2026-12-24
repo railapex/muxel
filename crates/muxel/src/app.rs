@@ -52,8 +52,9 @@ use muxel_core::{
     sync_codex_approval_args,
 };
 use muxel_terminal::{
-    AgentStatus, CommandSpec, DisplayEpoch, LaunchBinding, TerminalCursorShape, TerminalLaunch,
-    TerminalMouseMode, TerminalSession, TerminalView, clean_agent_title,
+    AgentStatus, CommandSpec, DisplayEpoch, LaunchBinding, StartupQuestion, TaskNotice,
+    TerminalCursorShape, TerminalLaunch, TerminalMouseMode, TerminalSession, TerminalView,
+    clean_agent_title,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18103,41 +18104,58 @@ impl MuxelApp {
         }
         let typed = session.prompt_input_rev();
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if !pending.interrupted() {
-                    app.press_continue_enter(iid, &session, typed, cx);
+            // In tmux the keyboard can go to another pane, and the Enter waits then. tmux tells
+            // that the agent is back before it draws it, so that takes two looks.
+            let mut away = false;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
+                    .await;
+                let reached = session.keys_reach_agent();
+                let ready = reached && !away;
+                away = !reached;
+                let waits = this.update(cx, |app, cx| {
+                    !pending.interrupted()
+                        && app.press_continue_enter(iid, &session, typed, ready, cx)
+                });
+                if !waits.unwrap_or(false) {
+                    return;
                 }
-            });
+            }
         })
         .detach();
     }
 
-    /// Press Enter on the auto-continue message typed into `session` — unless
-    /// the pane was replaced, exited or is closing, muxel is quitting, or
-    /// anything else was typed into it since (its input revision moved past
+    /// Once `ready`, press Enter on the auto-continue message typed into `session` — unless
+    /// the pane was replaced, exited or is closing, muxel is quitting, the agent asks
+    /// something, or anything else was typed into it since (its input revision moved past
     /// `typed`). Withholding leaves the text in the agent's input box rather
-    /// than submitting something the user is in the middle of.
+    /// than submitting something the user is in the middle of. Returns whether it still waits.
     fn press_continue_enter(
         &self,
         iid: Uuid,
         session: &Arc<TerminalSession>,
         typed: u64,
+        ready: bool,
         cx: &App,
-    ) {
-        if self.is_closing(iid) || session.prompt_input_rev() != typed {
-            return;
+    ) -> bool {
+        if self.is_closing(iid) || session.prompt_input_rev() != typed || session.agent_is_gone() {
+            return false;
         }
         let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
-            return;
+            return false;
         };
-        if !Arc::ptr_eq(view.session(), session) || view.exited() {
-            return;
+        if !Arc::ptr_eq(view.session(), session)
+            || view.exited()
+            || view.status() == AgentStatus::Blocked
+        {
+            return false;
         }
-        session.mark_prompt_submitted();
-        session.write_input(b"\r");
+        if ready {
+            session.mark_prompt_submitted();
+            session.write_input(b"\r");
+        }
+        !ready
     }
 
     /// What auto-continue types into pane `iid`: the pane's own message if it has
@@ -18277,6 +18295,11 @@ impl MuxelApp {
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
             .filter_map(|(iid, _)| {
                 let v = self.terminals.get(iid)?.read(cx);
+                // In tmux another pane can have the keyboard. Nothing is typed then, and the
+                // screen counts as still only from when the agent has it back.
+                if !v.session().keys_reach_agent() {
+                    return Some((*iid, PaneActivity::Working, String::new()));
+                }
                 let activity = match v.status() {
                     AgentStatus::Working => PaneActivity::Working,
                     AgentStatus::Blocked => PaneActivity::Blocked,
@@ -18630,7 +18653,7 @@ impl MuxelApp {
         reported
     }
 
-    /// Report, once each, the memory-limit hits and startup tasks given up in
+    /// Report, once each, the memory-limit hits and startup tasks waiting or given up in
     /// docked and popped-out panes. Returns whether there were any.
     fn report_pane_notices(&mut self, cx: &App) -> bool {
         let notices: Vec<_> = self
@@ -18638,11 +18661,11 @@ impl MuxelApp {
             .filter(|(iid, _)| !self.is_closing(*iid))
             .map(|(iid, session)| {
                 let memory_hits = session.take_memory_limit_hits();
-                (iid, memory_hits, session.take_task_not_started())
+                (iid, memory_hits, session.take_task_notice())
             })
-            .filter(|(_, memory_hits, given_up)| given_up.is_some() || !memory_hits.is_empty())
+            .filter(|(_, memory_hits, task)| task.is_some() || !memory_hits.is_empty())
             .collect();
-        for (iid, memory_hits, given_up) in &notices {
+        for (iid, memory_hits, task) in &notices {
             let inst = self.workspace.instance(*iid);
             let title = inst
                 .map(|i| i.display_name().to_string())
@@ -18654,24 +18677,32 @@ impl MuxelApp {
             for hit in memory_hits {
                 self.report_memory_limit_hit(hit, &title, &project);
             }
-            if let Some(question) = given_up {
-                if let Some(run) = self.running_loops.get_mut(iid) {
-                    run.give_up();
+            let Some(notice) = task else { continue };
+            let why = match notice {
+                TaskNotice::Waiting => {
+                    self.add_event(
+                        NotifKind::Blocked,
+                        tf("{title}: its task is waiting", &[("title", &title)]),
+                        t("In tmux a split, another window or copy mode has the keyboard. The task goes in once the agent's pane has it again."),
+                    );
+                    continue;
                 }
-                let asked = match question {
-                    muxel_terminal::StartupQuestion::FolderTrust => t(
-                        "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
-                    ),
-                    muxel_terminal::StartupQuestion::Other => t(
-                        "The agent is asking a question. Answer it, close this pane, then run the task again.",
-                    ),
-                };
-                self.add_event(
-                    NotifKind::Error,
-                    tf("{title}: its task wasn't started", &[("title", &title)]),
-                    asked,
-                );
+                TaskNotice::Asked(StartupQuestion::FolderTrust) => t(
+                    "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
+                ),
+                TaskNotice::Asked(StartupQuestion::Other) => t(
+                    "The agent is asking a question. Answer it, close this pane, then run the task again.",
+                ),
+                TaskNotice::AgentGone => t("The agent isn't in this tmux session any more."),
+            };
+            if let Some(run) = self.running_loops.get_mut(iid) {
+                run.give_up();
             }
+            self.add_event(
+                NotifKind::Error,
+                tf("{title}: its task wasn't started", &[("title", &title)]),
+                why,
+            );
         }
         !notices.is_empty()
     }
@@ -28916,7 +28947,9 @@ impl MuxelApp {
         if self.readings.finished(generation) {
             self.read_aloud_speech = None;
             while let Some(iid) = self.readings.queue.pop_front() {
-                if self.terminals.contains_key(&iid) && self.read_aloud_pane(iid, cx) {
+                // Another tmux window can have come in front since it finished.
+                let there = self.terminals.contains_key(&iid) && !self.reply_out_of_sight(iid, cx);
+                if there && self.read_aloud_pane(iid, cx) {
                     break;
                 }
             }
@@ -28994,19 +29027,21 @@ impl MuxelApp {
             .workspace
             .instance(iid)
             .is_some_and(|inst| muxel_core::readaloud::is_agent_program(inst.program.as_deref()));
-        // A title from tmux tells that Codex finished, and not that the reply is on the screen:
-        // that can be another window, and a provider's voice would send its text off. This can
-        // go once muxel reads the agent's own pane alone.
-        let by_tmux_title = self
-            .terminal_view(iid)
-            .is_some_and(|view| view.read(cx).session().titles_are_passed_on());
         agent
-            && !by_tmux_title
+            && !self.reply_out_of_sight(iid, cx)
             && match self.settings.read_aloud_auto {
                 muxel_core::ReadAloudAuto::Off => false,
                 muxel_core::ReadAloudAuto::Focused => focused,
                 muxel_core::ReadAloudAuto::All => true,
             }
+    }
+
+    /// Whether what's on the screen may not be the agent's: in tmux another window or a split
+    /// can be there. What is read out by itself must be, also because a provider's voice sends
+    /// the text off.
+    fn reply_out_of_sight(&self, iid: Uuid, cx: &App) -> bool {
+        self.terminal_view(iid)
+            .is_some_and(|view| view.read(cx).reply_out_of_sight())
     }
 
     /// Whether `iid`'s process is up: a live view whose child hasn't exited.
