@@ -861,15 +861,18 @@ feature is added or changed, update the matching entry here in the same change**
   unless you want that scaled run."), so a plan keeps moving without you babysitting
   it. "Idle" is judged by the screen going still
   rather than by a status guess, so it won't fire over an agent that's plainly
-  mid-work (spinner still turning) even if its "working" marker isn't recognized;
-  and the *next* nudge keys off the todo list actually moving, so it follows a
-  multi-phase plan even when a phase finishes and the agent re-pauses in a blink. It
-  never nudges a genuinely-finished agent, and never answers a permission prompt
-  (that needs your real yes/no). If `continue` fires a few times and the screen
-  never changes at all — a dead loop, like an agent erroring out the instant it
-  resumes — it stands down on its own and posts a notification rather than
-  hammering forever; but an agent that keeps answering with fresh work (even when
-  its remaining tasks are blocked on you and no checkbox moves) is left running.
+  mid-work (spinner still turning) even if its "working" marker isn't recognized.
+  It never nudges a genuinely-finished agent, and never answers a permission prompt
+  (that needs your real yes/no). While the agent works after each message, the next one
+  comes as soon as it pauses. If it does nothing, the messages come further apart, after 5
+  and 30 seconds and then 2 and 10 minutes, which a notification says once. After five in
+  vain Auto stands down with another. A usage limit that Claude or Codex reports is waited
+  out instead, and so is Claude's report that it has no connection: Auto tries every ten
+  minutes for up to a day, so the plan goes on by itself afterwards. It never answers a
+  choice that Claude shows at a limit, such as to buy more. Whether Claude worked comes
+  from its own session file when it runs on this machine: it has to have used a tool, and
+  the screen has to have changed. For other agents, and where that file isn't the pane's
+  conversation, any change on the screen counts.
   When the agent says it's out of work it can do ("no responsible work left",
   "nothing further I can do"), auto-continue stops and notifies you rather than
   nudging a finished agent in circles. Runtime-only: it's off again after a restart.

@@ -66,6 +66,8 @@ mod accomplishments_ui;
 mod antigravity;
 #[cfg(all(test, not(target_os = "macos")))]
 mod auto_shell_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod auto_turn_tests;
 mod chat_ui;
 #[cfg(all(test, windows))]
 mod claude_capture_tests;
@@ -6863,6 +6865,17 @@ impl ReplySource {
             Some(intro) => format!("{}\n{spoken}", readaloud::speakable(&intro, opts)),
             None => spoken,
         })
+    }
+
+    /// What the agent did after `message`, which Auto typed at `since`. Claude's
+    /// transcript says it exactly, as long as it has that message. Blocking — call it
+    /// off the UI thread.
+    fn turn_after(self, message: &str, since: chrono::DateTime<chrono::Utc>) -> autopilot::Turn {
+        self.transcript
+            .as_deref()
+            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
+            .and_then(|jsonl| autopilot::turn_in_claude_transcript(&jsonl, message, since))
+            .unwrap_or_else(|| autopilot::turn_on_screen(&self.screen))
     }
 
     /// The pane's last reply as written, not as it would be spoken: the way
@@ -18127,7 +18140,7 @@ impl MuxelApp {
     /// not in the same instant: text and Enter written back to back can reach
     /// the agent as one input chunk (Windows ConPTY does this readily), which
     /// some TUIs (pi, for one) take as a paste and so never submit.
-    fn send_continue(&self, iid: Uuid, cx: &mut Context<Self>) {
+    fn send_continue(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         if self.is_closing(iid) {
             return;
         }
@@ -18143,10 +18156,12 @@ impl MuxelApp {
         else {
             return;
         };
-        if session
-            .try_write_input(self.continue_message_for(iid).as_bytes())
-            .is_err()
-        {
+        let message = self.continue_message_for(iid);
+        let sent = chrono::Utc::now();
+        if let Some(auto) = self.auto.get_mut(&iid) {
+            auto.note_message(&message, sent);
+        }
+        if session.try_write_input(message.as_bytes()).is_err() {
             return;
         }
         let typed = Self::keys_and_clicks(&session);
@@ -18156,7 +18171,7 @@ impl MuxelApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if !pending.interrupted() {
-                    app.press_continue_enter(iid, &session, typed, cx);
+                    app.press_continue_enter(iid, &session, typed, sent, cx);
                 }
             });
         })
@@ -18173,11 +18188,17 @@ impl MuxelApp {
         }
     }
 
+    /// Whether the agent in `view` could be asking what to do about a limit: it has met
+    /// one, or `screen` says so, and it draws no prompt.
+    fn may_ask_about_a_limit(auto: &AutoContinue, view: &TerminalView, screen: &str) -> bool {
+        (auto.held() || autopilot::limit_on_screen(screen)) && !view.draws_prompt()
+    }
+
     /// Press Enter on the auto-continue message typed into `session` — unless
-    /// the pane was replaced, exited or is closing, muxel is quitting, the agent
-    /// asks something by now, which Enter would answer, it has ended and its shell
-    /// would run the message, or anything else was typed into it since
-    /// ([`Self::keys_and_clicks`] moved past `typed`). Withholding
+    /// Auto was switched off, the pane was replaced, exited or is closing, muxel is
+    /// quitting, the agent asks something by now or could at a limit, which Enter would
+    /// answer, it has ended and its shell would run the message, or anything else was
+    /// typed into it since ([`Self::keys_and_clicks`] moved past `typed`). Withholding
     /// leaves the text in the agent's input box rather than submitting something
     /// the user is in the middle of. Auto-continue then waits for that text, so
     /// outside tmux a click withholds nothing.
@@ -18186,15 +18207,22 @@ impl MuxelApp {
         iid: Uuid,
         session: &Arc<TerminalSession>,
         typed: u64,
+        sent: chrono::DateTime<chrono::Utc>,
         cx: &App,
     ) {
         if self.is_closing(iid) || Self::keys_and_clicks(session) != typed {
             return;
         }
+        // Switched off and on again, Auto knows nothing of the message.
+        let knows = |auto: &&AutoContinue| auto.last_message().is_some_and(|(_, at)| at == sent);
+        let Some(auto) = self.auto.get(&iid).filter(knows) else {
+            return;
+        };
         let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return;
         };
-        let asks = view.status() == AgentStatus::Blocked;
+        let asks = view.status() == AgentStatus::Blocked
+            || Self::may_ask_about_a_limit(auto, view, &view.visible_text());
         if !Arc::ptr_eq(view.session(), session) || view.exited() || asks || session.shell_waits() {
             return;
         }
@@ -18324,9 +18352,9 @@ impl MuxelApp {
 
     /// Auto-continue pass, run each `tick`. For every armed pane, feed its current
     /// activity and screen to the pure state machine and act on its verdict:
-    /// resume a stalled-but-unfinished agent, wait for text of the user's in its
-    /// prompt or for the next agent once it has ended, or stand down when it's
-    /// clearly getting nowhere.
+    /// resume a stalled-but-unfinished agent, look up what it did with the last
+    /// message, wait for text of the user's in its prompt or for the next agent once
+    /// it has ended, or stand down when it's clearly getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
@@ -18338,18 +18366,20 @@ impl MuxelApp {
             .auto
             .iter()
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
-            .filter_map(|(iid, _)| {
+            .filter_map(|(iid, a)| {
                 let v = self.terminal_view(*iid)?.read(cx);
                 if v.exited() {
                     return None;
                 }
+                let screen = v.visible_text();
                 let activity = match v.status() {
                     AgentStatus::Working => PaneActivity::Working,
                     AgentStatus::Blocked => PaneActivity::Blocked,
+                    _ if Self::may_ask_about_a_limit(a, v, &screen) => PaneActivity::Blocked,
                     _ if v.prompt_has_draft() => PaneActivity::Drafted,
                     AgentStatus::Idle | AgentStatus::Done => PaneActivity::Paused,
                 };
-                Some((*iid, activity, v.visible_text(), v.session().typed().0))
+                Some((*iid, activity, screen, v.session().typed().0))
             })
             .collect();
 
@@ -18376,6 +18406,29 @@ impl MuxelApp {
             match action {
                 AutoAction::None => {}
                 AutoAction::Continue => self.send_continue(iid, cx),
+                AutoAction::Look(screen) => self.look_at_turn(iid, screen, cx),
+                AutoAction::Slowing => {
+                    let title = self.instance_title(iid, cx).to_string();
+                    let held = self.auto.get(&iid).is_some_and(AutoContinue::held);
+                    let body = if held {
+                        t(
+                            "The agent has reached a limit or has no connection. Auto-continue tries again every ten minutes, for up to a day.",
+                        )
+                    } else {
+                        t(
+                            "The agent did nothing with the last messages, so the next ones come further apart, and then they end.",
+                        )
+                    };
+                    self.add_event(
+                        NotifKind::Blocked,
+                        tf(
+                            "Auto-continue is slowing down for {title}",
+                            &[("title", &title)],
+                        ),
+                        body.to_string(),
+                    );
+                    cx.notify();
+                }
                 AutoAction::Waiting => {
                     let title = self.instance_title(iid, cx).to_string();
                     self.add_event(
@@ -18394,7 +18447,7 @@ impl MuxelApp {
                     self.add_event(
                         NotifKind::Blocked,
                         tf("Auto-continue stopped for {title}", &[("title", &title)]),
-                        t("It kept resuming without the screen changing, so it stood down. Look in on the agent and re-arm Auto if you want it to keep trying.")
+                        t("The agent did nothing with its messages, so it stood down. Look in on the agent and re-arm Auto if you want it to keep trying.")
                             .to_string(),
                     );
                     cx.notify();
@@ -18412,6 +18465,28 @@ impl MuxelApp {
                 }
             }
         }
+    }
+
+    /// Find out what the agent in pane `iid` did after Auto's last message, off the UI
+    /// thread, and tell Auto. `screen` is the one that Auto asks about.
+    fn look_at_turn(&self, iid: Uuid, screen: u64, cx: &mut Context<Self>) {
+        let message = self.auto.get(&iid).and_then(AutoContinue::last_message);
+        let source = self.reply_source(iid, cx);
+        cx.spawn(async move |this, cx| {
+            let turn = match (source, message) {
+                (Some(source), Some((message, since))) => {
+                    let look = async move { source.turn_after(&message, since) };
+                    cx.background_executor().spawn(look).await
+                }
+                _ => autopilot::Turn::Unknown,
+            };
+            let _ = this.update(cx, |app, _| {
+                if let Some(auto) = app.auto.get_mut(&iid) {
+                    auto.judge(screen, turn);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Scheduled-loop heartbeat (every ~30s): post-run cleanup, then fire any loop

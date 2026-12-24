@@ -295,6 +295,7 @@ fn departure_during_delayed_send(workflow: bool, departure: Departure) {
                     })
                     .unwrap();
                 } else {
+                    app.toggle_auto_continue(pane, cx);
                     app.send_continue(pane, cx);
                 }
             })
