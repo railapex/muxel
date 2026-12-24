@@ -876,8 +876,11 @@ feature is added or changed, update the matching entry here in the same change**
   ignores. Merge & close needs the project on the branch it names and the worktree
   on its own, and keeps a worktree that still holds other work. Commit & close
   needs a branch checked out in the worktree, to hold the commit. Neither commits
-  a conflict that isn't marked resolved. A worktree with submodules is kept, since
-  they can hold commits of their own, and so is one whose drive is away.
+  a conflict that isn't marked resolved. A merge that a hook refuses is undone, here
+  and in the Changes panel, and what was staged in the project meanwhile stays. If
+  undoing it would lose any of that, the merge stays open and the feed names the
+  files. A worktree with submodules is kept, since they can hold commits of their
+  own, and so is one whose drive is away.
 - **Git works in the background** — the commit, the merge and the removal leave the
   window usable, however long a hook takes. The worktree's row says **committing…**,
   **merging…** or **removing…**. Until that's done, muxel doesn't touch the worktree
