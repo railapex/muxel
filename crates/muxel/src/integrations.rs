@@ -2681,7 +2681,7 @@ fn worktree_registered(repo: &Path, worktree_path: &Path) -> Option<bool> {
 
 /// What `git worktree list` says of a worktree, whether its folder is there or not.
 #[derive(Debug, Default)]
-struct ListedWorktree {
+pub(crate) struct ListedWorktree {
     /// The commit checked out. `None` on a branch without any.
     head: Option<String>,
     /// The full name of the branch checked out, if one is.
@@ -2694,6 +2694,11 @@ fn listed_worktree(repo: &Path, worktree_path: &Path) -> Result<Option<ListedWor
         &RepoLoc::Local(repo.to_path_buf()),
         &["worktree", "list", "--porcelain"],
     )?;
+    Ok(find_listed_worktree(&list, worktree_path))
+}
+
+/// [`listed_worktree`] in `list`, what `git worktree list --porcelain` printed.
+pub(crate) fn find_listed_worktree(list: &str, worktree_path: &Path) -> Option<ListedWorktree> {
     let resolve = |path: &Path| {
         std::fs::canonicalize(path).ok().or_else(|| {
             // One that is gone, by the folder it was in.
@@ -2724,9 +2729,9 @@ fn listed_worktree(repo: &Path, worktree_path: &Path) -> Result<Option<ListedWor
                 found.branch = Some(branch.to_string());
             }
         }
-        return Ok(Some(found));
+        return Some(found);
     }
-    Ok(None)
+    None
 }
 
 /// Whether two paths, each as written and as the disk resolves it (`None`
