@@ -2515,6 +2515,9 @@ pub struct TerminalView {
     session: Arc<TerminalSession>,
     startup_turn: Option<muxel_core::control::StartupTurn>,
     focus_handle: FocusHandle,
+    /// The key that went down here last, until it is let go or the keyboard
+    /// leaves.
+    pressed_key: Option<String>,
     ime_window: Option<ImeWindowBinding>,
     palette: TerminalPalette,
     font_family: SharedString,
@@ -4368,6 +4371,7 @@ impl TerminalView {
             session,
             startup_turn,
             focus_handle,
+            pressed_key: None,
             ime_window: None,
             palette: TerminalPalette::default(),
             font_family: SharedString::default(),
@@ -4889,10 +4893,40 @@ impl TerminalView {
         self.session.set_default_cursor_shape(shape.to_alacritty());
     }
 
+    /// What `event` sends to the program, or `None` if it comes as text.
+    fn key_bytes(&self, event: &KeyDownEvent) -> Option<Vec<u8>> {
+        let keystroke = &event.keystroke;
+        let mods = KeyModifiers {
+            control: keystroke.modifiers.control,
+            shift: keystroke.modifiers.shift,
+            alt: keystroke.modifiers.alt,
+            platform: keystroke.modifiers.platform,
+        };
+        let app_cursor = self.session.is_app_cursor_mode();
+        key_to_bytes(
+            &keystroke.key,
+            keystroke.key_char.as_deref(),
+            &mods,
+            app_cursor,
+        )
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let t0 = Instant::now();
         let held = event.is_held;
         let m = &event.keystroke.modifiers;
+        // The Enter or Escape that closed a dialog can still be held when the
+        // terminal gets the keyboard back. Its repeats would send a draft, answer a
+        // question or stop the agent. Letters go on: they come as text, which
+        // doesn't say whether a key is held. Nor does GPUI on X11.
+        if !held {
+            self.pressed_key = Some(event.keystroke.key.clone());
+        } else if self.pressed_key.as_ref() != Some(&event.keystroke.key)
+            && self.key_bytes(event).is_some()
+        {
+            cx.stop_propagation();
+            return;
+        }
 
         // Copy / paste. On macOS the platform shortcut is ⌘C / ⌘V; elsewhere
         // ctrl-shift-c / ctrl-shift-v (plain ctrl-c must stay SIGINT).
@@ -4960,19 +4994,7 @@ impl TerminalView {
             }
         }
 
-        let mods = KeyModifiers {
-            control: m.control,
-            shift: m.shift,
-            alt: m.alt,
-            platform: m.platform,
-        };
-        let app_cursor = self.session.is_app_cursor_mode();
-        if let Some(bytes) = key_to_bytes(
-            &event.keystroke.key,
-            event.keystroke.key_char.as_deref(),
-            &mods,
-            app_cursor,
-        ) {
+        if let Some(bytes) = self.key_bytes(event) {
             // Typing dismisses any selection highlight. The terminal doesn't
             // echo locally — the typed character is drawn when the PTY echoes it
             // back (which schedules its own repaint), so only repaint here when a
@@ -5125,10 +5147,12 @@ impl TerminalView {
         // focus ID and its painted input handler until its next frame.
         self.session.clear_ime_preedit();
         let blur = cx.on_focus_out(&self.focus_handle, window, |view, _, _, cx| {
+            view.pressed_key = None;
             view.clear_ime_preedit(cx);
         });
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
+                view.pressed_key = None;
                 view.clear_ime_preedit(cx);
             }
         });
@@ -5148,6 +5172,11 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if this.pressed_key.as_ref() == Some(&event.keystroke.key) {
+                    this.pressed_key = None;
+                }
+            }))
             // OS file drops (Explorer → pane) arrive as an internal gpui drag of
             // ExternalPaths, not as FileDropEvent listeners. Same path Zed uses.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
