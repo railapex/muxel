@@ -1844,6 +1844,8 @@ struct StatusSample {
     held: bool,
     /// The restore guard holds the pane's durable state through this sample.
     preserve_restored: bool,
+    /// Done only as the pane's durable state: its program says something else.
+    kept_done: bool,
 }
 
 impl StatusSample {
@@ -1866,6 +1868,7 @@ impl StatusSample {
             attended,
             held: runtime.reason == muxel_terminal::TerminalStatusReason::BackgroundWork,
             preserve_restored,
+            kept_done: status == AgentStatus::Done && runtime.status != AgentStatus::Done,
         }
     }
 }
@@ -1904,6 +1907,7 @@ fn apply_status_sample(
         attended,
         held,
         preserve_restored,
+        kept_done,
     } = sample;
     let (changed, notify, new_binding) =
         match status_attention(*record, binding, status, attributable) {
@@ -1914,12 +1918,15 @@ fn apply_status_sample(
                 new_binding,
             } => (true, notify, new_binding),
         };
-    let previous = record.filter(|_| !new_binding).map(|seen| seen.status);
     let completion_pulse = record
         .filter(|seen| seen.binding == binding)
         .map_or(completion_revision > 0, |seen| {
             completion_revision > seen.completion_revision
         });
+    // In a new conversation that hasn't finished anything, a kept Done is still the
+    // last one's finish, and no event.
+    let new_binding = new_binding && (!kept_done || completion_pulse);
+    let previous = record.filter(|_| !new_binding).map(|seen| seen.status);
     // A new turn on a held pane stays Working, so the hold ending is the only sign
     // that it began.
     let resumed = status == AgentStatus::Working
@@ -2067,6 +2074,7 @@ mod status_attention_tests {
             attended: false,
             held,
             preserve_restored: false,
+            kept_done: false,
         };
         let mut record = seen(AgentStatus::Working, binding);
         let mut activity = muxel_core::AgentActivity::default();
@@ -2139,6 +2147,7 @@ mod status_attention_tests {
             attended: false,
             held: false,
             preserve_restored: false,
+            kept_done: false,
         };
         let previous = record;
         let effect = apply_status_sample(&mut record, Some(&mut activity), sample, 200);
@@ -2189,6 +2198,7 @@ mod status_attention_tests {
             attended: false,
             held: false,
             preserve_restored: false,
+            kept_done: false,
         };
         let previous = record;
         let effect = apply_status_sample(&mut record, Some(&mut activity), sample, 200);
@@ -2249,6 +2259,7 @@ mod status_attention_tests {
                 attended: false,
                 held: false,
                 preserve_restored: false,
+                kept_done: false,
             };
             let previous = record;
             let effect = apply_status_sample(&mut record, Some(&mut activity), sample, 200);
@@ -2287,6 +2298,7 @@ mod status_attention_tests {
             attended: false,
             held: false,
             preserve_restored: false,
+            kept_done: false,
         };
         for (status, revision, should_refresh) in [
             (AgentStatus::Working, 0, false),
@@ -2489,6 +2501,7 @@ mod status_attention_tests {
                     attended,
                     held: false,
                     preserve_restored: false,
+                    kept_done: false,
                 },
                 now,
             )
@@ -2524,6 +2537,41 @@ mod status_attention_tests {
         assert!(effect.completed, "auto-read may speak it");
         assert_eq!(pane.activity.completed_at, Some(400));
         assert!(pane.activity.has_unattended_completion());
+    }
+
+    /// The first name of a conversation can also come after its first turn, so a finish
+    /// that nobody has seen stays unread.
+    #[test]
+    fn a_new_conversation_leaves_the_last_finish_as_it_is() {
+        use AgentStatus::*;
+        let launch = Uuid::new_v4();
+        let old = StatusBinding { launch, rev: 0 };
+        // Turns the new conversation has finished by its first sample.
+        for (finished, notify, completed_at) in [(0, None, 200), (1, Some(NotifKind::Done), 300)] {
+            let mut pane = Pane {
+                record: None,
+                activity: AgentActivity::default(),
+            };
+            pane.sample(Working, old, true, false, 100);
+            pane.sample(Done, old, true, false, 200);
+            // The program says Idle, and the pane still says Done.
+            let sample = StatusSample {
+                status: Done,
+                binding: StatusBinding { launch, rev: 1 },
+                coverage: muxel_terminal::TerminalStatusCoverage::ProgramStatus,
+                completion_revision: finished,
+                attributable: true,
+                attended: false,
+                held: false,
+                preserve_restored: false,
+                kept_done: true,
+            };
+            let effect =
+                apply_status_sample(&mut pane.record, Some(&mut pane.activity), sample, 300);
+            assert_eq!((effect.notify, effect.completed), (notify, finished > 0));
+            assert_eq!(pane.activity.completed_at, Some(completed_at));
+            assert!(pane.activity.has_unattended_completion());
+        }
     }
 
     #[test]
@@ -42299,6 +42347,7 @@ mod popout_activity_tests {
                 attributable: false,
                 attended: true,
                 preserve_restored: false,
+                kept_done: false,
             },
             300,
         );
@@ -42337,6 +42386,7 @@ mod popout_activity_tests {
             attributable: true,
             attended: false,
             preserve_restored: false,
+            kept_done: false,
         };
         let completed = apply_popout_status_sample(&mut record, Some(&mut activity), sample, 300);
         assert!(completed.changed && completed.activity_changed);
