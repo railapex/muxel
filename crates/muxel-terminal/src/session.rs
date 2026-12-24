@@ -1814,6 +1814,14 @@ fn draft_after_input(previous: bool, submission_pending: bool, has_bytes: bool) 
     }
 }
 
+/// Whether `data` puts text in a prompt: a character or a paste, and no Tab, Esc,
+/// arrow or shortcut. Ctrl+V counts, which has an agent paste a picture.
+fn is_text(data: &[u8]) -> bool {
+    const CTRL_V: u8 = 0x16;
+    let character = |byte: &u8| *byte == CTRL_V || (*byte >= b' ' && *byte != 0x7f);
+    data.starts_with(b"\x1b[200~") || (!data.starts_with(b"\x1b") && data.iter().any(character))
+}
+
 /// The input word (see `TerminalSession::input_state`) after one non-empty
 /// write. The revision always advances. Typed input latches the draft, or
 /// clears it when it carries a submission (`Some(true)`); a mouse or wheel
@@ -2125,6 +2133,8 @@ pub struct TerminalSession {
     input_state: AtomicU64,
     /// Revision of local input attempts that withhold a control send's first Enter.
     prompt_input_rev: AtomicU64,
+    /// See [`Self::unsent_text`].
+    unsent_text: AtomicU64,
     /// Coalesced wakeup for the view's runtime reducer. Capacity one makes a
     /// burst of keys/resizes one reconciliation request instead of an event log.
     runtime_trigger: async_channel::Sender<()>,
@@ -2783,6 +2793,7 @@ impl TerminalSession {
             submission_pending: AtomicBool::new(false),
             input_state: AtomicU64::new(0),
             prompt_input_rev: AtomicU64::new(0),
+            unsent_text: AtomicU64::new(0),
             runtime_trigger,
             runtime_events,
             content_gen: AtomicU64::new(1),
@@ -3203,7 +3214,7 @@ impl TerminalSession {
         self.check_input_gate()?;
         // A local edit withholds ctl's delayed Enter even if the PTY refuses
         // it. The departure fence separately tracks bytes the writer accepted.
-        self.admit_input(!data.is_empty());
+        self.admit_input(!data.is_empty(), is_text(data));
         self.shell_prompt.write(data, || {
             writer.write_all(data)?;
             writer.flush()
@@ -3222,11 +3233,14 @@ impl TerminalSession {
         }
     }
 
-    fn admit_input(&self, nonempty: bool) {
+    fn admit_input(&self, nonempty: bool, text: bool) {
         self.scroll_input_to_bottom();
         if nonempty {
             let submitted_enter = self.submission_pending.swap(false, Ordering::AcqRel);
             self.advance_input(Some(submitted_enter), true);
+            if text && !submitted_enter {
+                self.unsent_text.fetch_add(1, Ordering::Relaxed);
+            }
             if submitted_enter {
                 self.trigger_runtime();
             }
@@ -3334,9 +3348,16 @@ impl TerminalSession {
         let epoch = self.input_epoch();
         let submitted = matches!(input, ControlInput::Submit | ControlInput::SubmitKey);
         let mut submit = None;
+        let mut text = false;
         let nonempty = match &input {
-            ControlInput::Paste(text) => !text.is_empty(),
-            ControlInput::Keys { keys, .. } => !keys.is_empty(),
+            ControlInput::Paste(pasted) => {
+                text = !pasted.is_empty();
+                text
+            }
+            ControlInput::Keys { keys, .. } => {
+                text = keys.iter().any(|key| is_text(&key.bytes(false)));
+                !keys.is_empty()
+            }
             ControlInput::Submit | ControlInput::SubmitKey => {
                 submit = Some((
                     Arc::downgrade(self),
@@ -3351,7 +3372,7 @@ impl TerminalSession {
                 self.scroll_input_to_bottom();
                 self.submission_pending.store(false, Ordering::Release);
             } else {
-                self.admit_input(nonempty);
+                self.admit_input(nonempty, text);
             }
         }) {
             Ok(write) => write,
@@ -3441,6 +3462,12 @@ impl TerminalSession {
     /// Input attempts since launch, excluding reported motion with no button held.
     pub fn prompt_input_rev(&self) -> u64 {
         self.prompt_input_rev.load(Ordering::Relaxed)
+    }
+
+    /// How many keys and pastes have put text in the prompt since the last
+    /// submission. Text that was deleted again still counts.
+    pub(crate) fn unsent_text(&self) -> u64 {
+        self.unsent_text.load(Ordering::Relaxed)
     }
 
     /// Hide-time cancellation: old queued input stays invalid after Undo.
@@ -3653,6 +3680,9 @@ impl TerminalSession {
     fn advance_input(&self, submitted: Option<bool>, affects_prompt: bool) {
         if affects_prompt {
             self.prompt_input_rev.fetch_add(1, Ordering::Relaxed);
+        }
+        if submitted == Some(true) {
+            self.unsent_text.store(0, Ordering::Relaxed);
         }
         let _ = self
             .input_state
@@ -9837,6 +9867,55 @@ mod input_rev_tests {
         session.process_probe_output(b"\x1b[?1003l\x1b[?1002h");
         session.report_mouse_motion(2, 0, side_button, false, false, false);
         assert_eq!(session.input_rev(), reported);
+        session.kill();
+    }
+
+    #[test]
+    fn only_text_that_wasnt_sent_counts_as_unsent() {
+        use crate::ControlInput;
+        use muxel_core::control::Key;
+        let spec = if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        };
+        let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn");
+        // Focus reports, clicks and the wheel, and an answer to the program.
+        session.process_probe_output(b"\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[6n");
+        session.report_focus(false);
+        session.report_focus(true);
+        session.report_mouse_button(0, 0, 0, true, false, false, false);
+        session.report_mouse_button(0, 0, 0, false, false, false, false);
+        session.scroll_wheel(-40.0, 20.0, 0, 0);
+        // Tab, Shift+Tab, Esc, an arrow, Page Up, Backspace, Ctrl+C, Alt+P.
+        let keys: [&[u8]; 8] = [
+            b"\t", b"\x1b[Z", b"\x1b", b"\x1b[B", b"\x1b[5~", b"\x7f", b"\x03", b"\x1bp",
+        ];
+        for key in keys {
+            session.write_input(key);
+        }
+        let _ = session.control_write(ControlInput::Keys {
+            keys: vec![Key::Escape, Key::Down],
+            app_cursor: false,
+        });
+        assert_eq!(session.unsent_text(), 0);
+
+        session.write_input("ü".as_bytes());
+        session.paste("a prompt");
+        session.process_probe_output(b"\x1b[?2004h");
+        session.paste("a prompt");
+        session.write_input(b"\x16");
+        assert_eq!(session.unsent_text(), 4);
+        // An Enter that isn't marked as a submission.
+        session.write_input(b"\r");
+        assert_eq!(session.unsent_text(), 4);
+        session.mark_turn_submitted();
+        session.write_input(b"\r");
+        assert_eq!(session.unsent_text(), 0);
+        let _ = session.control_write(ControlInput::Paste("a prompt".into()));
+        assert_eq!(session.unsent_text(), 1);
+        let _ = session.control_write(ControlInput::Submit);
+        assert_eq!(session.unsent_text(), 0);
         session.kill();
     }
 }

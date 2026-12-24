@@ -18491,22 +18491,30 @@ impl MuxelApp {
                 if let Some(run) = self.running_loops.get_mut(iid) {
                     run.give_up();
                 }
-                let asked = match question {
-                    muxel_terminal::StartupQuestion::FolderTrust => t(
-                        "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
+                let args = [("title", title.as_str())];
+                let not_started = tf("{title}: its task wasn't started", &args);
+                let (what, why) = match question {
+                    muxel_terminal::StartupQuestion::FolderTrust => (
+                        not_started,
+                        t(
+                            "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
+                        ),
                     ),
-                    muxel_terminal::StartupQuestion::Other => t(
-                        "The agent is asking a question. Answer it, close this pane, then run the task again.",
+                    muxel_terminal::StartupQuestion::Other => (
+                        not_started,
+                        t(
+                            "The agent is asking a question. Answer it, close this pane, then run the task again.",
+                        ),
                     ),
-                    muxel_terminal::StartupQuestion::Draft => t(
-                        "You were writing in this pane, so muxel left it to you. Close it, then run the task again.",
+                    // Any agent gets here, and many have rules to get and no task.
+                    muxel_terminal::StartupQuestion::Draft => (
+                        tf("{title}: its startup input wasn't sent", &args),
+                        t(
+                            "You were writing in this pane, so muxel left it to you. To have the input sent, close this pane and start it again.",
+                        ),
                     ),
                 };
-                self.add_event(
-                    NotifKind::Error,
-                    tf("{title}: its task wasn't started", &[("title", &title)]),
-                    asked,
-                );
+                self.add_event(NotifKind::Error, what, why);
             }
         }
         !notices.is_empty()
