@@ -79,6 +79,8 @@ mod conpty_test_support;
 mod control_api;
 #[cfg(test)]
 mod default_preset_tests;
+#[cfg(all(test, windows))]
+mod dialog_text_tests;
 mod diff_panes;
 use diff_panes::{CHANGES_FILES, CHANGES_WORKTREES};
 #[cfg(test)]
@@ -4003,30 +4005,185 @@ fn ago_label(secs: i64) -> String {
     }
 }
 
+/// Do nothing for these shortcuts while something in `$element` has the keyboard.
+macro_rules! ignore_actions {
+    ($element:expr, $($action:ty),+ $(,)?) => {
+        $element$(.on_action(|_: &$action, _, _| {}))+
+    };
+}
+
+/// Backdrop of a dialog. Text typed while it shows never reaches what is
+/// behind it ([`no_text_behind`]), and from a box in the dialog no shortcut
+/// opens anything there or moves the keyboard there.
 fn modal_backdrop() -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x0000_0099))
+    ignore_actions!(
+        settings_backdrop(),
+        GlobalSearch,
+        FindInProject,
+        SearchTerminal,
+        ToggleBroadcast,
+    )
+}
+
+/// [`modal_backdrop`] for docked Settings, which the palette, Find in Project
+/// and the broadcast bar open in front of.
+fn settings_backdrop() -> Div {
+    without_pane_shortcuts(
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0000_0099)),
+    )
+    .child(no_text_behind())
+}
+
+/// Keep the shortcuts for tabs, panes and projects from a dialog's box. They
+/// would move the keyboard to a pane behind the dialog, or change what is there.
+fn without_pane_shortcuts(backdrop: Div) -> Div {
+    ignore_actions!(
+        backdrop,
+        NewPane,
+        NewTab,
+        NewAgent,
+        SplitRight,
+        SplitDown,
+        ClosePane,
+        UndoClose,
+        TabNext,
+        TabPrev,
+        JumpToTab,
+        JumpToProject,
+        FocusNext,
+        FocusPrev,
+        FocusLeft,
+        FocusRight,
+        FocusUp,
+        FocusDown,
+        FocusAttention,
+        ToggleDashboard,
+    )
+}
+
+/// Keeps text from the pane behind a dialog. An input method, the emoji panel
+/// and voice typing give their text to the box the window drew last, without a
+/// key press, so the keyboard's rules for dialogs never see it. This goes first
+/// in the backdrop: a box in the dialog is drawn after it and gets its own text.
+fn no_text_behind() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, cx| {
+            let Some(focus) = window.focused(cx) else {
+                return;
+            };
+            window.handle_input(&focus, NoText, cx);
+            if let Some(app) = cx.try_global::<MuxelHandle>().map(|app| app.0.clone()) {
+                window.defer(cx, move |window, cx| {
+                    let _ = app.update(cx, |app, cx| app.drop_half_typed_word(window, cx));
+                });
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// An input handler that takes no text and holds none.
+struct NoText;
+
+impl InputHandler for NoText {
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        _text: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        _text: &str,
+        _selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut App) {}
+
+    fn bounds_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Windows turns the input method off for this, which also ends the word
+    /// being typed.
+    fn accepts_text_input(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        false
+    }
 }
 
 /// Backdrop for top-anchored palettes (project search, terminal find): a
 /// lighter scrim than [`modal_backdrop`] — the palette floats near the top of
 /// the window and the workspace behind it should stay readable.
 fn palette_backdrop() -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .flex()
-        .flex_col()
-        .items_center()
-        .pt(px(80.0))
-        .bg(rgba(0x0000_0066))
+    without_pane_shortcuts(
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(80.0))
+            .bg(rgba(0x0000_0066)),
+    )
+    .child(no_text_behind())
 }
 
 /// Display title for a shell pane. A shell's OSC title is usually
@@ -7733,6 +7890,10 @@ pub struct MuxelApp {
     /// Active password prompt (host without a saved password), + its input.
     password_prompt: Option<PasswordPrompt>,
     password_prompt_input: Entity<InputState>,
+    /// What draws the prompt. While that shows, the keyboard is in here.
+    password_prompt_focus: FocusHandle,
+    /// What had the main window's keyboard before the prompt.
+    password_prompt_return: Option<WeakFocusHandle>,
     /// Pane whose Auto button was right-clicked: the popup editing that pane's own
     /// auto-continue message is open. + its input.
     auto_message_popup: Option<Uuid>,
@@ -10513,6 +10674,8 @@ impl MuxelApp {
             session_passwords: HashMap::new(),
             password_prompt: None,
             password_prompt_input,
+            password_prompt_focus: cx.focus_handle(),
+            password_prompt_return: None,
             auto_message_popup: None,
             auto_message_input,
             runners_menu: None,
@@ -11131,7 +11294,10 @@ impl MuxelApp {
         }
     }
 
-    /// Open the password prompt for a host without a saved password.
+    /// Open the password prompt for a host without a saved password. Only the
+    /// main window draws it, so its box gets the keyboard there, whichever
+    /// window asked. Focused in another window the box would get no keys, and
+    /// the password would go to the main window's pane.
     fn prompt_password(
         &mut self,
         host_id: Uuid,
@@ -11139,6 +11305,27 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_main_window(window)
+            && let Some(main) = self.main_window
+        {
+            // A project window also asks as it opens by itself. The main window
+            // comes forward only when the one asking is in front.
+            let raise = window.is_window_active();
+            if raise {
+                self.give_up_keyboard(window, cx);
+            }
+            // Deferred: it needs the app there, which this update holds.
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&app, main, cx, |this, window, cx| {
+                    if raise {
+                        window.activate_window();
+                    }
+                    this.prompt_password(host_id, action, window, cx);
+                });
+            });
+            return;
+        }
         let owner_id = self
             .remotes
             .iter()
@@ -11152,9 +11339,65 @@ impl MuxelApp {
         });
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        let handle = self.password_prompt_input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
+        // Behind the workspace selector it gets the keyboard once it is drawn.
+        if self.main_draws_password_prompt() {
+            self.focus_password_prompt(window, cx);
+        }
         cx.notify();
+    }
+
+    fn main_draws_password_prompt(&self) -> bool {
+        self.password_prompt.is_some() && !self.show_terms && !self.show_workspace_selector
+    }
+
+    /// Whether the password prompt has the main window's keyboard: its box, or
+    /// one of its buttons.
+    fn password_prompt_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        // The box is asked for itself: GPUI knows what is inside the prompt only
+        // once that has drawn.
+        let input = self.password_prompt_input.read(cx).focus_handle(cx);
+        self.password_prompt.is_some()
+            && (input.is_focused(window) || self.password_prompt_focus.contains_focused(window, cx))
+    }
+
+    /// Put the keyboard in the password prompt's box, and keep where it was for
+    /// [`Self::leave_password_prompt`].
+    fn focus_password_prompt(&mut self, window: &mut Window, cx: &mut App) {
+        if !self.password_prompt_has_keyboard(window, cx)
+            && let Some(focus) = window.focused(cx)
+        {
+            // In a window with very many buttons, Tab can end on one outside the
+            // prompt. That isn't where the keyboard was. A pane that was picked is,
+            // and so are the workspace, for a pane that hasn't started, and what
+            // just opened and isn't drawn yet.
+            let tabbed_to = self.password_prompt_return.is_some()
+                && focus != self.focus_handle
+                && self.focus_handle.contains(&focus, window)
+                && self.pane_with_keyboard(window, cx).is_none();
+            if !tabbed_to {
+                self.password_prompt_return = Some(focus.downgrade());
+            }
+        }
+        let input = self.password_prompt_input.read(cx).focus_handle(cx);
+        window.focus(&input, cx);
+    }
+
+    /// The password prompt is closing: give the keyboard back to what had it, or
+    /// to the workspace if that isn't shown any more. From there it goes to the
+    /// first pane that starts.
+    fn leave_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self
+            .password_prompt_return
+            .take()
+            .and_then(|focus| focus.upgrade())
+            .filter(|focus| self.focus_handle.contains(focus, window));
+        window.focus(back.as_ref().unwrap_or(&self.focus_handle), cx);
+        self.take_back_keyboard(window, cx);
+        if !self.active_pane_in_use(window)
+            && let Some(iid) = self.pane_with_keyboard(window, cx)
+        {
+            self.active_instance = Some(iid);
+        }
     }
 
     fn close_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -11162,6 +11405,7 @@ impl MuxelApp {
         // Don't leave the typed password sitting in the input widget.
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.leave_password_prompt(window, cx);
         cx.notify();
     }
 
@@ -11177,6 +11421,12 @@ impl MuxelApp {
         }
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.leave_password_prompt(window, cx);
+        cx.notify();
+        // The host may have been deleted meanwhile, in floating Settings.
+        if !self.remotes.iter().any(|host| host.id == p.host_id) {
+            return;
+        }
         match p.action {
             PasswordAction::Connect(pid) => {
                 // Hold the password in memory for the session (keyed by the secret
@@ -11189,7 +11439,6 @@ impl MuxelApp {
                 self.run_ssh_check(*host, Some(pw), window, cx);
             }
         }
-        cx.notify();
     }
 
     /// Build the launch command for an instance (program/args + system-prompt
@@ -13220,7 +13469,7 @@ impl MuxelApp {
                             && let Some(iid) =
                                 this.workspace.project(pid).and_then(|p| p.first_instance())
                         {
-                            this.focus_instance_with_attendance(iid, false, window, cx);
+                            this.focus_connected(iid, window, cx);
                         }
                         this.connect_host_projects(host_id, waiting, window, cx);
                         cx.notify();
@@ -15461,11 +15710,11 @@ impl MuxelApp {
                 self.persist();
             }
         }
+        if attend && let Some(view) = self.terminals.get(&iid) {
+            // Attendance clears notification emphasis, not lifecycle state.
+            view.read(cx).session().clear_bell();
+        }
         if let Some(view) = self.terminals.get(&iid) {
-            if attend {
-                // Attendance clears notification emphasis, not lifecycle state.
-                view.read(cx).session().clear_bell();
-            }
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
         } else if let Some(ed) = self.editors.get(&iid) {
@@ -15493,10 +15742,24 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Make `iid` the active pane now that its host has connected. That can be
+    /// long after anyone asked for it, so a box being typed in keeps the keyboard.
+    fn focus_connected(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let typing_in = self
+            .box_has_keyboard(window, cx)
+            .then(|| window.focused(cx))
+            .flatten();
+        self.focus_instance_with_attendance(iid, false, window, cx);
+        if let Some(focus) = typing_in {
+            window.focus(&focus, cx);
+        }
+    }
+
     /// Pane `iid` launched in `window`: give it the keyboard there if it is the
     /// one picked last in that window. Another window may have come to the front
     /// while it launched, and then that window's pane stays the active one, and
-    /// this one isn't marked as seen.
+    /// this one isn't marked as seen. Someone typing in a box there isn't
+    /// interrupted.
     fn focus_launched(
         &mut self,
         iid: Uuid,
@@ -15515,7 +15778,7 @@ impl MuxelApp {
                         project.last_focused_instance == Some(iid)
                             && self.window_active_instance(project) == Some(iid)
                     }));
-        if picked {
+        if picked && !self.box_has_keyboard(window, cx) {
             let attend = attend && active == Some(iid);
             self.focus_instance_with_attendance(iid, attend, window, cx);
             self.active_instance = active.or(Some(iid));
@@ -25593,7 +25856,10 @@ impl MuxelApp {
                                     this.confirm_password_prompt(window, cx)
                                 }),
                             )),
-                    ),
+                    )
+                    // Tab stays in here: a letter typed anywhere else would show,
+                    // and from the broadcast bar it goes to every agent.
+                    .focus_trap("password-prompt", &self.password_prompt_focus),
             )
             .into_any_element()
     }
@@ -26143,6 +26409,36 @@ impl MuxelApp {
             };
             focus.contains_focused(window, cx)
         })
+    }
+
+    /// Whether a text box outside the panes has the keyboard in `window`, such as
+    /// a dialog's, or a name being changed. Only a box that is drawn counts: a
+    /// closed dialog can leave its box focused.
+    fn box_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        let id = window.window_handle().window_id();
+        let project_window = self.secondary_windows.iter().find(|s| s.window_id == id);
+        let root = project_window.map_or(&self.focus_handle, |s| &s.view.read(cx).focus_handle);
+        // Asked first: GPUI can't give the contexts of a window that hasn't drawn.
+        let drawn = window
+            .focused(cx)
+            .is_some_and(|focus| focus != *root && root.contains(&focus, window));
+        drawn
+            && window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("Input"))
+            && self.pane_with_keyboard(window, cx).is_none()
+    }
+
+    /// Clear the word being typed with an input method in the terminal that has
+    /// the keyboard in `window`. A dialog now covers it, and nothing gets the
+    /// finished word ([`no_text_behind`]).
+    fn drop_half_typed_word(&self, window: &Window, cx: &mut App) {
+        let popped_out = self.popouts.values().filter_map(PopOut::terminal_view);
+        let mut terminals = self.terminals.values().chain(popped_out);
+        if let Some(view) = terminals.find(|v| v.read(cx).focus_handle(cx).is_focused(window)) {
+            view.update(cx, |view, cx| view.clear_ime_preedit(cx));
+        }
     }
 
     /// Whether the OS window SHOWING `iid`'s project is currently focused
@@ -27345,14 +27641,17 @@ impl MuxelApp {
     }
 
     /// Whether an input `window` draws above its dialog holds the keyboard, so
-    /// the keys are that input's. The auto-message editor draws above either
-    /// dialog. The main window draws its other overlays with a text field (the
-    /// SSH password prompt, the git, remote-project, worktree-dispose and run
-    /// dialogs, and the terminal search and broadcast bars) above the Quit
+    /// the keys are that input's. The SSH password prompt, with its buttons, and
+    /// the auto-message editor draw above either dialog. The main window draws its
+    /// other overlays with a text field (the git, remote-project, worktree-dispose
+    /// and run dialogs, and the terminal search and broadcast bars) above the Quit
     /// question but below the confirm. Each counts only while it is drawn.
     fn input_above_dialog(&self, window: &Window, cx: &App) -> bool {
         let holds = |input: &Entity<InputState>| input.read(cx).focus_handle(cx).is_focused(window);
         let main = self.is_main_window(window) && !self.show_terms && !self.show_workspace_selector;
+        if main && self.password_prompt_has_keyboard(window, cx) {
+            return true;
+        }
         let auto_message_here = match self.auto_message_window_pid() {
             Some(pid) => self.secondary_pid_for(window) == Some(pid),
             None => main,
@@ -27371,7 +27670,6 @@ impl MuxelApp {
         let run_field = self.show_run_dialog && self.run_dialog_content().is_some();
         main && !self.main_draws_confirm()
             && [
-                (self.password_prompt.is_some(), &self.password_prompt_input),
                 (self.git_modal.is_some(), &self.git_action_input),
                 (remote_fields, &self.nr_dir),
                 (remote_fields, &self.nr_name),
@@ -35623,7 +35921,8 @@ impl MuxelApp {
             );
         }
 
-        palette_backdrop()
+        // The palette would open behind this panel.
+        ignore_actions!(palette_backdrop(), GlobalSearch)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.close_find_panel(cx)),
@@ -39221,10 +39520,11 @@ impl MuxelApp {
             return;
         }
         // Only a question that can be seen is answered by asking again: not one
-        // under a confirm or the list of closing terminals, nor one in a window
-        // that isn't the active one, such as a minimized window.
+        // under a confirm, the list of closing terminals or the password prompt,
+        // nor one in a window that isn't the active one, such as a minimized window.
         let covered = self.main_draws_confirm()
             || self.show_close_list
+            || self.main_draws_password_prompt()
             || cx.active_window() != self.main_window;
         if self.main_draws_quit() && self.restart_question.is_none() && !covered {
             self.confirm_quit_dialog(cx);
@@ -40592,6 +40892,11 @@ impl Render for MuxelApp {
             body
         };
 
+        // The prompt draws over everything here, so whatever else took the keyboard
+        // meanwhile, such as a pane that was picked, gets it once the prompt closes.
+        if self.password_prompt.is_some() && !self.password_prompt_has_keyboard(window, cx) {
+            self.focus_password_prompt(window, cx);
+        }
         self.focus_root_for_dialog(&self.focus_handle, window, cx);
         let root = div()
             .size_full()
@@ -40659,11 +40964,6 @@ impl Render for MuxelApp {
                 self.import
                     .is_some()
                     .then(|| ov(|| self.render_import_modal(cx))),
-            )
-            .children(
-                self.password_prompt
-                    .is_some()
-                    .then(|| ov(|| self.render_password_prompt(cx))),
             )
             .children(self.show_keys.then(|| ov(|| self.render_keys_overlay(cx))))
             .children(
@@ -40737,6 +41037,14 @@ impl Render for MuxelApp {
                     .popup
                     .then(|| ov(|| self.render_reminder_popup(cx))),
             )
+            // Above everything that could cover it.
+            .children(
+                self.password_prompt
+                    .is_some()
+                    .then(|| ov(|| self.render_password_prompt(cx))),
+            )
+            // Only this card is in front of the prompt. It takes no keys, runs out,
+            // and arms its buttons from when it is drawn, so it has to be seen.
             .children(
                 {
                     let _scope = ui_profile::region_scope(ui_profile::Region::Overlay);
