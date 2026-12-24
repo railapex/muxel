@@ -76,33 +76,32 @@ pub(crate) fn output(git: &mut Command, watched: bool, stop: &Stop) -> io::Resul
     let stdout = child.stdout.take().map(drain);
     let stderr = child.stderr.take().map(drain);
 
-    let mut ended = None;
-    let done = loop {
-        match exited(&mut child) {
-            Ok(false) => {}
-            done => break done,
-        }
-        let hook = hooks.as_mut().and_then(|(trace, group)| {
-            let hook = trace.hook()?;
-            group.holds(hook.git).then_some(hook)
-        });
-        stop.0.hook.store(hook.is_some(), Ordering::Relaxed);
-        if stop.asked()
-            && let Some(((_, group), hook)) = hooks.as_mut().zip(hook)
-        {
-            group.end(&hook);
-            ended.get_or_insert(hook);
-            std::thread::sleep(LOOK);
-        } else {
-            std::thread::sleep(POLL);
-        }
-    };
-    stop.0.hook.store(false, Ordering::Relaxed);
-    done?;
-    if let Some(((_, group), hook)) = hooks.as_mut().zip(ended) {
-        let until = Instant::now() + LEFTOVERS;
-        while group.end(&hook) && Instant::now() < until {
-            std::thread::sleep(LOOK);
+    if let Some((trace, group)) = &mut hooks {
+        let mut ended = None;
+        let gone = loop {
+            match exited(&mut child) {
+                Ok(false) => {}
+                // An error costs the Stop, never the commit: git goes on, and is waited for
+                // below.
+                done => break done.is_ok(),
+            }
+            let hook = trace.hook().filter(|hook| group.holds(hook.git));
+            stop.0.hook.store(hook.is_some(), Ordering::Relaxed);
+            match hook {
+                Some(hook) if stop.asked() => {
+                    group.end(&hook);
+                    ended.get_or_insert(hook);
+                    std::thread::sleep(LOOK);
+                }
+                _ => std::thread::sleep(POLL),
+            }
+        };
+        stop.0.hook.store(false, Ordering::Relaxed);
+        if let Some(hook) = ended.filter(|_| gone) {
+            let until = Instant::now() + LEFTOVERS;
+            while group.end(&hook) && Instant::now() < until {
+                std::thread::sleep(LOOK);
+            }
         }
     }
     let status = child.wait()?;
