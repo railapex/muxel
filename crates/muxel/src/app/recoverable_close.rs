@@ -25,7 +25,11 @@ pub(super) struct HeldClose {
     pub facts: CloseFacts,
     pub forced: bool,
     pub launch: HeldLaunch,
+    /// The launch that was starting, which a loop's run may be waiting for.
+    pub launch_token: Option<u64>,
     pub restart_lease: Option<RestartLease>,
+    /// A loop's task that muxel had still to type, which it now never does.
+    pub loop_task_withheld: bool,
 }
 
 pub(super) struct CloseGroup {
@@ -611,13 +615,17 @@ impl MuxelApp {
             };
             let pid = inst.project_id;
             // An attach in flight is not a restart: Undo attaches again.
+            let ticket = self.terminal_launching.get(&iid);
             let launch = held_launch(
                 self.terminal_restarts.contains(iid),
-                self.terminal_launching
-                    .get(&iid)
-                    .map(|ticket| ticket.reason),
+                ticket.map(|ticket| ticket.reason),
             );
+            let launch_token = ticket.map(|ticket| ticket.token);
             let restart_lease = self.terminal_restarts.lease(iid);
+            let loop_task_withheld = self.running_loops.contains_key(&iid)
+                && self
+                    .terminal_view(iid)
+                    .is_some_and(|view| view.read(cx).session().pending_startup_input());
             group.layouts.entry(pid).or_insert_with(|| {
                 durable
                     .project(pid)
@@ -651,7 +659,9 @@ impl MuxelApp {
                     facts,
                     forced,
                     launch,
+                    launch_token,
                     restart_lease,
+                    loop_task_withheld,
                 },
             );
             group.members.push(iid);
@@ -962,6 +972,14 @@ impl MuxelApp {
                 UndoLaunch::Resume => {}
                 UndoLaunch::Launch(reason) => {
                     self.spawn_terminal_for(iid, reason, window, cx);
+                    // This launch has the task of a loop closed during its first one.
+                    if let Some(launch) = self.loop_launch(iid, cx)
+                        && let Some(token) = held.launch_token
+                        && let Some(run) = self.running_loops.get_mut(&iid)
+                        && run.launch == LoopLaunch::Deferred(token)
+                    {
+                        run.launch = launch;
+                    }
                     if focus == Some(iid) {
                         self.focus_instance(iid, window, cx);
                     }
@@ -1027,6 +1045,17 @@ impl MuxelApp {
                 }
                 if let Some(auto) = self.auto.get_mut(&iid) {
                     auto.rebaseline();
+                }
+                if held.loop_task_withheld
+                    && let Some(run) = self.running_loops.get_mut(&iid)
+                {
+                    run.give_up();
+                    let title = self.instance_title(iid, cx).to_string();
+                    self.add_event(
+                        NotifKind::Error,
+                        tf("{title}: its task wasn't started", &[("title", &title)]),
+                        t("The pane was closed before its task was typed. Close it, then run the loop again."),
+                    );
                 }
                 restored.push((iid, held));
             }

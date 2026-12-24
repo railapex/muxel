@@ -605,6 +605,13 @@ pub struct AgentInfo {
     /// isn't running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<Uuid>,
+    /// The agent in the pane: a new id each time one is started there. Unlike
+    /// `launch_id` it stays the same when muxel only reconnects to an agent
+    /// kept in tmux, so `wait` can tell that its agent is gone. Absent while
+    /// muxel starts or restarts the agent. Not saved: after muxel itself
+    /// restarts or switches workspace, an agent that lived on in tmux has a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_start_id: Option<Uuid>,
     /// A prompt sent through `muxel ctl` whose turn hasn't ended yet.
     pub awaiting_reply: bool,
     /// What the agent's own screen says is still running beside its turn.
@@ -2343,7 +2350,8 @@ hosts ignore this caller ID, so check the target when driving one.
   unless forced. Pass `--force` there only when the user told you to.
 - `done` - finished its turn; the reply is ready to read.
 - `idle` - alive and waiting for a prompt.
-- `starting` - launching or reconnecting, or running with nothing on screen yet.
+- `starting` - launching, restarting or reconnecting, or running with nothing on
+  screen yet.
   A program that never draws stops being `starting` a minute after it was
   launched. An agent can lose an Enter that arrives this early, so `wait` for
   it. Once it has a `launch_id`, `send` and `keys` type into it with `--force`.
@@ -2359,6 +2367,14 @@ have been restarted since you last looked (one kept in tmux can still be in the
 same conversation), so check `show` before relying on what you saw. It stays the
 same when the agent switches conversation by itself, as with Claude's `/resume`,
 and is left out until the agent has a terminal and once it has exited.
+
+Its `agent_start_id` changes when another agent is started in the pane, and
+stays the same when muxel reconnects to one kept in tmux. It is left out while
+muxel is starting or restarting the agent. `wait` ends as
+`exited` once the agent it began with is gone, even with another one already idle
+in the pane. On a remote host muxel can miss that an agent was replaced, and the
+id stays. Don't keep it across a restart of muxel itself or a switch of its
+workspace: every agent has a new one then, also one that lived on in tmux.
 
 ## Workflows
 
@@ -3122,6 +3138,7 @@ mod tests {
             blocked_by: None,
             status_since: None,
             launch_id: None,
+            agent_start_id: None,
             awaiting_reply: false,
             background: None,
             turn_over: false,

@@ -949,7 +949,9 @@ feature is added or changed, update the matching entry here in the same change**
   wasn't started. Answer it, close that pane, then run the task again. A loop
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
-  closes panes after a run. Any
+  closes panes after a run. The same goes for a loop's pane that is closed
+  before its task is typed and then brought back with Undo: the task isn't
+  typed any more, and a notification says so. Any
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
@@ -1019,8 +1021,10 @@ feature is added or changed, update the matching entry here in the same change**
   pane ends the wait, since the next agent never had the task. Reconnecting to an
   agent that kept running in tmux doesn't. On a remote host muxel can't tell, so it
   takes the agent for the same one until you restart the pane. A task still to be
-  typed when its pane restarts or reconnects isn't sent, and the wait ends as
-  `submission_failed`. Providers without
+  typed when its pane closes, restarts or reconnects isn't sent, even if Undo
+  brings the pane back, and the wait ends as `submission_failed`. One whose Enter
+  was already in when the pane closed or lost its connection counts as unconfirmed,
+  as after those sixty seconds. Providers without
   a verified input/acceptance protocol (including Muse) refuse controller
   startup tasks without typing.
   A task's input stops if the pane is replaced, someone types, the writer fails,
@@ -1029,7 +1033,8 @@ feature is added or changed, update the matching entry here in the same change**
   turn (with a max-runtime safety cap). A still-running loop won't stack a second
   copy. A loop whose agent starts through a deferred launch (Claude's launch
   check) is tracked from the moment it fires and adopts only the terminal that
-  launch installs; if the pane is relaunched first or the launch starts
+  launch installs, or, if the pane is closed first and brought back with Undo,
+  the one that opens then; if the pane is relaunched first or the launch starts
   nothing, the run ends without closing anything. A launch that fails and
   leaves a fallback shell showing the error holds the loop until the runtime
   cap, so a missing program can't open a pane at every fire. A run finishes
@@ -1701,7 +1706,16 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
-- **Scripted control** — `ctl` exposes refusal codes and launch IDs, and
+- **Scripted control** — `ctl` exposes refusal codes and launch IDs. A
+  `launch_id` changes whenever muxel opens a terminal for the pane, also to
+  reconnect. The `agent_start_id` beside it changes when another agent is
+  started there, or when muxel itself restarts or switches workspace, and
+  `ctl wait` ends as `exited` once the agent it began with is gone, even with the
+  next one already idle in the pane. While the connection to an agent kept in tmux is down, the pane reads
+  `starting` and the wait goes on. A tmux client that was detached on purpose
+  reads `exited`, though its agent runs on. An agent that was replaced on a remote host while muxel was
+  disconnected from it, by a restart of the host or from another computer,
+  still counts as the same one: muxel can't tell.
   `send --launch-id ID` checks the launch again before pasting. Its success
   receipt confirms writer admission with `pasted: true` (for a pane kept in
   tmux, that tmux pasted it into the agent's tmux pane).
@@ -2501,7 +2515,11 @@ feature is added or changed, update the matching entry here in the same change**
   listed, so its agent starts again and resumes its conversation.
   An owner lookup or terminal launch already recovering a pane keeps
   its place across retry ticks; an attempt still pending after 60 seconds yields
-  to a new attempt so a hung worker cannot stall recovery forever.
+  to a new attempt so a hung worker cannot stall recovery forever. A pane whose
+  `ssh` first asks something, such as a key's passphrase, is still reconnecting
+  until that is answered. Windows 10's own console can hide whether it was, so a
+  muxel without the console that its releases bring takes such a pane for
+  reconnected after a minute.
   The notification feed reports an outage once per host, not per pane:
   one entry counts the panes still reconnecting and turns into "reconnected" when
   they're all back, so waking with a dozen agents running is one line, not two dozen

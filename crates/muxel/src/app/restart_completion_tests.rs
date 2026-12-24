@@ -4,8 +4,11 @@ use super::{
     Instance, MuxelApp, PaneNode, Project, RemoteHost, RemoteRef, RemoteRestartCompletion,
     SecondaryWindow, WorkspaceWindow,
 };
+use crate::control::{Waited, wait_poll};
+use crate::integrations;
 use crate::theme;
-use gpui::{AnyWindowHandle, TestAppContext, WindowHandle};
+use gpui::{AnyWindowHandle, App, TestAppContext, WindowHandle};
+use muxel_core::control::{AgentState, WaitOutcome};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -84,6 +87,65 @@ pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelA
     drop(cx);
     if let Err(panic) = result.and(stopped) {
         std::panic::resume_unwind(panic);
+    }
+}
+
+/// One look of `muxel ctl wait` at pane `iid`, with its agent in `state` if given.
+pub(super) fn wait_look(
+    app: &MuxelApp,
+    iid: Uuid,
+    state: Option<AgentState>,
+    waited: &mut Waited,
+    cx: &App,
+) -> Option<WaitOutcome> {
+    let info = app.control_info_of(iid, 0, cx).unwrap();
+    let state = state.or(info.status).unwrap();
+    wait_poll(&serde_json::to_value(info).unwrap(), state, false, waited)
+}
+
+/// The next agent is idle moments later, which isn't the end of the turn that
+/// was waited for. It can come from a restart, or from the wake command after
+/// the old one exited, when the pane still names the old one's tmux session.
+#[test]
+fn another_agent_in_the_pane_ends_a_wait_as_exited() {
+    for woken in [false, true] {
+        with_app(|cx, main| {
+            main.update(cx, |app, window, cx| {
+                let root = muxel_store::data_dir().unwrap().join("project");
+                std::fs::create_dir_all(&root).unwrap();
+                let project = app.workspace.add_project(Project::new("restart", &root));
+                let mut instance = Instance::shell(project);
+                instance.program = Some("cmd.exe".into());
+                instance.args = ["/d", "/q", "/c", "more"].map(String::from).into();
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                app.workspace.project_mut(project).unwrap().layout = Some(PaneNode::leaf(iid));
+                app.workspace.active_project = Some(project);
+                app.main_window = Some(main.into());
+                app.use_tmux = false;
+                app.use_worktree = false;
+                app.spawn_terminal(iid, window, cx);
+                let mut waited = Waited::default();
+                let mut look = |app: &MuxelApp, state, cx: &App| {
+                    wait_look(app, iid, Some(state), &mut waited, cx)
+                };
+                assert_eq!(look(app, AgentState::Working, cx), None);
+                if woken {
+                    let view = app.terminals.remove(&iid).unwrap();
+                    view.read(cx).session().kill();
+                    let instance = app.workspace.instance_mut(iid).unwrap();
+                    instance.tmux_session = Some(format!("muxel_ended_{}", iid.simple()));
+                    instance.tmux_socket = Some(integrations::profile_tmux_socket());
+                    assert!(app.ensure_instance_running(iid, window, cx));
+                } else {
+                    app.restart_agent(iid, window, cx);
+                }
+                assert!(app.terminals.contains_key(&iid), "another agent runs");
+                let end = look(app, AgentState::Idle, cx);
+                assert_eq!(end, Some(WaitOutcome::Exited), "woken: {woken}");
+            })
+            .unwrap();
+        });
     }
 }
 
@@ -186,6 +248,52 @@ fn close_secondary_while_pending(
         assert!(!app.terminal_launching.contains_key(&completion.instance));
     })
     .unwrap();
+}
+
+/// The pane has no terminal while its host ends the old agent. A wait goes on
+/// until another agent is there, or the host hasn't ended the old one in time. One
+/// that begins in between is for the agent that comes up.
+#[test]
+fn a_remote_restart_ends_only_the_waits_from_before_it() {
+    for ended in [true, false] {
+        with_app(|cx, main| {
+            let (mut completion, _secondary) = pending_secondary_restart(cx, main);
+            if !ended {
+                completion.killed = Err(anyhow::anyhow!("tmux probe timed out"));
+            }
+            let iid = completion.instance;
+            let [mut before, mut during] = [Waited::default(), Waited::default()];
+            main.update(cx, |app, _, cx| {
+                app.agent_starts.insert(iid, Uuid::new_v4());
+                let info = serde_json::json!({ "agent_start_id": app.agent_starts[&iid] });
+                assert_eq!(
+                    wait_poll(&info, AgentState::Working, false, &mut before),
+                    None
+                );
+                for waited in [&mut before, &mut during] {
+                    assert_eq!(wait_look(app, iid, None, waited, cx), None);
+                }
+            })
+            .unwrap();
+            let app = main.entity(cx).unwrap();
+            MuxelApp::complete_remote_restart(&app.downgrade(), completion, cx);
+            cx.run_until_parked();
+            main.update(cx, |app, _, cx| {
+                assert_eq!(app.terminals.contains_key(&iid), ended);
+                let state = ended.then_some(AgentState::Idle);
+                let end = wait_look(app, iid, state, &mut before, cx);
+                assert_eq!(end, Some(WaitOutcome::Exited));
+                let next = wait_look(app, iid, state, &mut during, cx);
+                let expected = if ended {
+                    WaitOutcome::Finished
+                } else {
+                    WaitOutcome::Exited
+                };
+                assert_eq!(next, Some(expected));
+            })
+            .unwrap();
+        });
+    }
 }
 
 /// The pane's tmux session is still on record then, and the host isn't asked

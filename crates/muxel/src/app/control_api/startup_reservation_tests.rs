@@ -1,10 +1,11 @@
 use super::{ControlTurn, Turn};
 use crate::app::LaunchTicket;
-use crate::app::restart_completion_tests::with_app;
-use gpui::AppContext as _;
+use crate::app::restart_completion_tests::{wait_look, with_app};
+use crate::control::Waited;
+use gpui::{App, AppContext as _};
 use muxel_core::control::{
-    ANSWER_GRACE_MS, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
-    StartupFailure, StartupTurnOwner, StartupTurnState,
+    ANSWER_GRACE_MS, AgentState, PromptOutcome, REPLY_GRACE_MS, StartupBlocker, StartupBlockerKind,
+    StartupFailure, StartupTurnOwner, StartupTurnState, WaitOutcome,
 };
 use muxel_core::{
     AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, TerminalLaunchReason,
@@ -53,7 +54,7 @@ fn a_closed_pane_keeps_its_task_only_with_the_agent_undo_brings_back() {
                 (iid, group, owner)
             };
             let (iid, group, held) = pane(true, true);
-            let (_, _, untyped) = pane(false, true);
+            let (untyped_pane, untyped_group, untyped) = pane(false, true);
             let (_, _, launching) = pane(true, false);
             for owner in [&untyped, &launching] {
                 assert_eq!(owner.signal().state(), StartupTurnState::Cancelled);
@@ -75,6 +76,12 @@ fn a_closed_pane_keeps_its_task_only_with_the_agent_undo_brings_back() {
                 info.prompt_delivery.unwrap().outcome,
                 Some(PromptOutcome::Submitted)
             );
+
+            // This one was never typed, so its idle agent hasn't finished it.
+            app.undo_close(untyped_group, window, cx);
+            let info = app.control_info_of(untyped_pane, 0, cx).unwrap();
+            let error = info.startup_error.expect("the task never ran");
+            assert!(error.contains("closed"), "{error}");
         })
         .unwrap();
     });
@@ -208,8 +215,9 @@ fn another_launch_in_the_pane_ends_the_last_agents_startup_task() {
 }
 
 /// A pane that lost its connection comes back to the same agent in tmux. Called
-/// lost, a task it is working on would be sent again. One that muxel had still to
-/// type never went to it.
+/// lost, a task it is working on would be sent again. But nobody saw it begin the
+/// task, so an idle agent hasn't finished it. One that muxel had still to type
+/// never went to it.
 #[test]
 fn a_pane_that_reconnects_to_tmux_keeps_the_task_its_agent_got() {
     with_app(|cx, main| {
@@ -237,9 +245,23 @@ fn a_pane_that_reconnects_to_tmux_keeps_the_task_its_agent_got() {
                 }
                 app.spawn_terminal_for(iid, TerminalLaunchReason::Recovery, window, cx);
                 let turn = &app.control_turns[&iid];
-                assert_eq!(turn.startup_error().is_none(), entered);
                 let delivery = turn.prompt_delivery("pane", false, 2).unwrap();
                 assert_eq!(delivery.enter_admitted, entered);
+                let cx: &App = cx;
+                let wait = |states: &[AgentState]| {
+                    let mut waited = Waited::default();
+                    states
+                        .iter()
+                        .find_map(|state| wait_look(app, iid, Some(*state), &mut waited, cx))
+                };
+                let idle = AgentState::Idle;
+                assert_eq!(wait(&[idle]), Some(WaitOutcome::SubmissionFailed));
+                let after_a_turn = if entered {
+                    WaitOutcome::Finished
+                } else {
+                    WaitOutcome::SubmissionFailed
+                };
+                assert_eq!(wait(&[AgentState::Working, idle]), Some(after_a_turn));
             }
         })
         .unwrap();

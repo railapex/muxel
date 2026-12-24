@@ -736,6 +736,9 @@ const TERMINAL_LAUNCH_DEADLINE: Duration = Duration::from_secs(20);
 /// the exited view it will replace. A hung worker eventually yields ownership
 /// so recovery cannot stall forever. This is separate from restore admission.
 const REATTACH_PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a client runs before it counts as attached to tmux where muxel can't
+/// see it. Only a question of `ssh` that nobody answers takes longer.
+const UNSEEN_TMUX: Duration = Duration::from_secs(60);
 /// How long after its launch a program that hasn't drawn anything still counts
 /// as starting. One that never draws reads as itself after this.
 const STARTUP_WINDOW: Duration = Duration::from_secs(60);
@@ -5506,9 +5509,10 @@ impl LoopRun {
         }
     }
 
-    /// The agent asked whether to trust the folder, so its task was never typed.
+    /// Its task was never typed: the agent asked whether to trust the folder, or
+    /// the pane was closed first and then brought back.
     /// What happens in the pane from here is the person's, and isn't closed after
-    /// their first turn. The run still holds the schedule, which would only meet
+    /// their first turn. The run still holds the schedule, which could only meet
     /// the same question again, but not a person asking for another run.
     fn give_up(&mut self) {
         self.given_up = true;
@@ -7679,6 +7683,10 @@ pub struct MuxelApp {
     control_failed: bool,
     /// Prompts typed through `muxel ctl`, per pane, for `show` and `wait`.
     control_turns: HashMap<Uuid, control_api::ControlTurn>,
+    /// The agent each pane has, by an id made when its terminal opened, so
+    /// `muxel ctl wait` can tell it from the next one. One kept in tmux has the
+    /// same id in its next terminal ([`Self::agent_ended`]).
+    agent_starts: HashMap<Uuid, Uuid>,
     /// Runtime-only click approvals; no connection waits for the human.
     control_approvals: muxel_core::control::ApprovalQueue<control_api::PreparedCreation>,
     control_approval_notified: Option<Uuid>,
@@ -10380,6 +10388,7 @@ impl MuxelApp {
             control_task: None,
             control_failed: false,
             control_turns: HashMap::new(),
+            agent_starts: HashMap::new(),
             control_approvals: Default::default(),
             control_approval_notified: None,
             issue_repos: HashMap::new(),
@@ -11704,6 +11713,14 @@ impl MuxelApp {
         // A fresh attach is a fresh `ignore-size` client, waiting to claim again.
         self.size_claimed.remove(&iid);
         self.size_claim_failures.remove(&iid);
+        // Only tmux keeps an agent running without its terminal.
+        if self
+            .workspace
+            .instance(iid)
+            .is_none_or(|instance| instance.tmux_session.is_none())
+        {
+            self.agent_starts.remove(&iid);
+        }
         // Re-baseline auto-continue against the new screen (keeping its Auto toggle):
         // otherwise a reattach's replayed scrollback is compared to the old
         // fingerprint/cooldown and can fire `continue` again for already-done work.
@@ -12615,6 +12632,9 @@ impl MuxelApp {
             .session()
             .set_text_paste_error_handler(Some(handler));
         self.terminals.insert(instance_id, view);
+        self.agent_starts
+            .entry(instance_id)
+            .or_insert_with(Uuid::new_v4);
         self.terminal_launches
             .insert(instance_id, (Instant::now(), was_resume));
         let task_launch_changed = self
@@ -14439,6 +14459,7 @@ impl MuxelApp {
 
         self.failed_launches.clear();
         self.control_turns.clear();
+        self.agent_starts.clear();
         // Invalidate background launches from the old workspace before ids from
         // the new document can be admitted.
         self.terminal_launching.clear();
@@ -17031,6 +17052,45 @@ impl MuxelApp {
         })
     }
 
+    /// A docked pane's tmux pane died in a way tmux itself never does on purpose.
+    /// Either the client was signalled (an agent's `pkill -f <project>` matching
+    /// the session name in its argv) or lost its connection, or the *server* went
+    /// away underneath it, which the client reports as a bare exit 1, no signal.
+    /// All are recoverable, so the next [`Self::tick`] relaunches it: `tmux
+    /// new-session -A` reattaches a surviving session or recreates it and resumes
+    /// the agent from its saved session id. A deliberate `tmux kill-session`, and
+    /// the agent inside simply exiting, both leave the client at 0.
+    fn tmux_client_lost(&self, iid: Uuid, cx: &App) -> bool {
+        self.workspace
+            .instance(iid)
+            .is_some_and(|instance| !instance.literal_argv && instance.tmux_session.is_some())
+            && self.terminals.get(&iid).is_some_and(|view| {
+                let view = view.read(cx);
+                view.exited() && (view.exit_signal().is_some() || view.exit_code() != Some(0))
+            })
+    }
+
+    /// Whether `ssh` got a pane through to tmux on its host. It can stop before
+    /// that at a question of its own, such as a key's passphrase. tmux shows in
+    /// the modes it sets. Where the console may hide those, a client that has run
+    /// for [`UNSEEN_TMUX`] counts as through too, or it would never be.
+    fn through_to_tmux(&self, iid: Uuid, cx: &App) -> bool {
+        let prefers = self.workspace.instance(iid).is_some_and(|i| i.use_tmux);
+        let in_tmux = |host: &RemoteHost| host.use_tmux(prefers);
+        !self
+            .remote_host_for_instance(iid)
+            .as_ref()
+            .is_some_and(in_tmux)
+            || self
+                .terminals
+                .get(&iid)
+                .is_some_and(|view| view.read(cx).session().has_set_modes())
+            || TerminalSession::console_may_hide_modes()
+                && self
+                    .launch_elapsed(iid)
+                    .is_some_and(|ran| ran >= UNSEEN_TMUX)
+    }
+
     fn should_recover_expired_resume(
         &self,
         iid: Uuid,
@@ -17510,6 +17570,7 @@ impl MuxelApp {
                     .terminal_launches
                     .get(&iid)
                     .is_some_and(|&(at, _)| at.elapsed().as_secs() >= RECONNECT_SETTLE_SECS)
+                && self.through_to_tmux(iid, cx)
             {
                 self.reconnecting.remove(&iid);
                 match self.host_outages.reconnected(iid, Instant::now()) {
@@ -17631,16 +17692,9 @@ impl MuxelApp {
                     exit_code,
                     recent_resume,
                 );
-            // A tmux pane died in a way tmux itself never does on purpose. Either the
-            // client was signalled (an agent's `pkill -f <project>` matching the
-            // session name in its argv), or the *server* went away underneath it —
-            // which the client reports as a bare exit 1, no signal. Both are
-            // recoverable: relaunching runs `tmux new-session -A`, which reattaches a
-            // surviving session or recreates it and resumes the agent from its saved
-            // session id. A deliberate `tmux kill-session`, and the agent inside
-            // simply exiting, both leave the client at 0 and fall through to the
-            // normal close/tombstone paths. The cooldown stops a client that dies on
-            // sight (tmux broken, session unusable) from respawning in a tight loop.
+            // The cooldown stops a client that dies on sight (tmux broken, session
+            // unusable) from respawning in a tight loop. One that ended on purpose
+            // falls through to the normal close/tombstone paths.
             //
             // Deliberately keyed off `exited`, not `newly_exited`: the cooldown must
             // *delay* the retry, never cancel it. A respawn that dies inside the
@@ -17648,9 +17702,7 @@ impl MuxelApp {
             // on DNS/no-route in well under a second) is only ever seen as "newly
             // exited" on one tick, so gating on that left the pane stuck on "Waiting
             // for the host…" forever with no retry ever firing again.
-            let tmux_lost = exited
-                && tmux_session.is_some()
-                && (exit_signal.is_some() || exit_code != Some(0))
+            let tmux_lost = self.tmux_client_lost(iid, cx)
                 && self
                     .terminal_launching
                     .get(&iid)
@@ -17670,14 +17722,23 @@ impl MuxelApp {
                 to_recover.push((iid, title));
             } else if let Some(session) = tmux_session.filter(|_| tmux_lost) {
                 to_reattach.push((iid, title, session));
-            } else if exited && exit_code == Some(0) && self.settings.close_on_exit {
+            } else if exited && exit_code == Some(0) {
+                // It isn't opened again, so it no longer waits for its host.
+                if self.reconnecting.remove(&iid).is_some() {
+                    if let Some(update) = self.host_outages.forget(iid, Instant::now()) {
+                        self.show_outage(update);
+                    }
+                    dirty = true;
+                }
                 // Close-on-exit keys off the actual process exit, not the display
                 // state (Done also means "finished a turn" while still running).
                 // Only a *clean* exit qualifies: a crash (non-zero) or a bare PTY
                 // close (unknown code) must leave the pane up as evidence — auto-
                 // closing it silently destroys the instance and looks like the
                 // pane randomly vanished.
-                to_close.push((iid, title));
+                if self.settings.close_on_exit {
+                    to_close.push((iid, title));
+                }
             } else if newly_exited && exit_code != Some(0) && !self.reconnecting.contains_key(&iid)
             {
                 // Abnormal exit: the pane stays as a tombstone; flag it in the
@@ -17769,6 +17830,9 @@ impl MuxelApp {
             } else if first_drop {
                 // Local pane: the local has-session check is correct.
                 let alive = integrations::tmux_session_exists(&session);
+                if !alive {
+                    self.agent_ended(iid);
+                }
                 let (heading, detail) = if alive {
                     (
                         tf("{title}: reattached", &[("title", &title)]),
@@ -17797,6 +17861,7 @@ impl MuxelApp {
         for (iid, title) in to_recover {
             // Reset to a brand-new session so the relaunch uses `--session-id`
             // (not the invalid `--resume`), then re-spawn the agent in place.
+            self.agent_ended(iid);
             self.bump_session_binding_generation(iid);
             let agent_minted = is_codex_program(self.resume_program(iid));
             if let Some(inst) = self.workspace.instance_mut(iid) {
@@ -27058,6 +27123,7 @@ impl MuxelApp {
                 cx.notify();
                 return;
             }
+            self.agent_ended(iid);
             self.spawn_terminal(iid, window, cx);
             self.focus_instance(iid, window, cx);
             cx.notify();
@@ -27079,8 +27145,9 @@ impl MuxelApp {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let (resolving_host, resolving_path, resolving_password) =
-                (host.clone(), control_path.clone(), password.clone());
+            // The pane reads as starting until these host commands end, so each
+            // has a deadline.
+            let loc = integrations::RepoLoc::remote(host, String::new(), control_path, password);
             let pending = muxel_core::tmux::ClosedSession {
                 name: session.name,
                 socket: session.socket,
@@ -27088,15 +27155,13 @@ impl MuxelApp {
                 local_close_token: None,
                 worktree: Default::default(),
             };
-            let resolved = cx
+            let (loc, resolved) = cx
                 .background_executor()
                 .spawn(async move {
-                    integrations::resolve_remote_tmux_close(
-                        &resolving_host,
-                        &resolving_path,
-                        resolving_password.as_deref(),
-                        &pending,
-                    )
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let resolved =
+                        integrations::resolve_remote_tmux_restart(&loc, &pending, deadline);
+                    (loc, resolved)
                 })
                 .await;
             let killed = match resolved {
@@ -27125,12 +27190,6 @@ impl MuxelApp {
                         let prepared = cx
                             .background_executor()
                             .spawn(async move {
-                                let loc = integrations::RepoLoc::remote(
-                                    host,
-                                    String::new(),
-                                    control_path,
-                                    password,
-                                );
                                 integrations::restart_remote_tmux(
                                     &loc,
                                     &pending,
@@ -27272,7 +27331,7 @@ impl MuxelApp {
                 return;
             }
             // The host has ended the old agent, which the launch below can't check.
-            this.retire_control_startup(iid);
+            this.agent_ended(iid);
             // A project restore may have reattached the old session meanwhile.
             this.redock_for_restart(iid, cx);
             if let Some(view) = this.terminals.remove(&iid) {
@@ -27308,6 +27367,7 @@ impl MuxelApp {
                         cx.notify();
                         return None;
                     }
+                    this.agent_ended(iid);
                     this.workspace
                         .instance(iid)
                         .map(|instance| instance.project_id)
@@ -28339,12 +28399,22 @@ impl MuxelApp {
         {
             return false;
         }
+        // The next tick opens this one again, and retries for as long as its host
+        // can't be reached. Without its old terminal it would read as failed.
+        if self.tmux_client_lost(iid, cx) {
+            self.terminal_launches.remove(&iid);
+            return true;
+        }
         if let Some(view) = self.terminals.remove(&iid) {
             view.read(cx).session().kill();
         }
         // A wake is an explicit retry, like the toolbar's Restart: drop the sticky
         // launch failure so the pane isn't skipped as a known-bad launch.
         self.failed_launches.remove(&iid);
+        // The agent may have exited, or its tmux client only detached from it.
+        if !self.agent_may_live_in_tmux(iid) {
+            self.agent_ended(iid);
+        }
         self.spawn_terminal(iid, window, cx);
         true
     }
