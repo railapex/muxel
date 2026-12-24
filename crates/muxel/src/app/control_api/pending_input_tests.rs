@@ -279,7 +279,9 @@ fn departure_during_delayed_send(workflow: bool, departure: Departure) {
             add_idle_workflow_author(cx, window)
         } else {
             // Auto-continue sends no Enter to a shell that waits for a command.
-            let args = ["/D", "/Q", "/C", "more"].map(String::from).to_vec();
+            let args = ["/D", "/Q", "/C", "ping -n 600 127.0.0.1 >nul"]
+                .map(String::from)
+                .to_vec();
             add_terminal(cx, window, CommandSpec::program("cmd.exe", args))
         };
         let before = session.input_rev();
@@ -372,7 +374,7 @@ fn departure_during_delayed_send(workflow: bool, departure: Departure) {
 
         cx.executor()
             .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        crate::test_support::show_output(cx, &session);
         let submitted = session.has_submitted_turn();
         let wrote_enter = session.input_rev() != typed;
         let should_submit = !confirm;

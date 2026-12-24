@@ -2,6 +2,7 @@ use super::popout_lifecycle_tests::{with_app_drawing, with_visual_app};
 use super::{
     ConfirmAction, MuxelApp, Quit, WorkspaceMeta, pending_input::PendingKind, register_actions,
 };
+use crate::test_support::show_output;
 use gpui::{AppContext as _, Context, Entity, VisualTestContext};
 use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity, STABLE_TICKS_REQUIRED};
 use muxel_core::{Instance, PaneNode, Project};
@@ -276,9 +277,11 @@ fn armed_auto_pane_in(
         .update(cx, |app, window, cx| {
             app._status_timer = gpui::Task::ready(());
             let pane = Uuid::new_v4();
+            // It shows none of its input, which the pane would have to catch up with.
+            let line = "echo ready& ping -n 600 127.0.0.1 >nul";
             let spec = CommandSpec::program(
                 "cmd.exe",
-                ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
+                ["/D", "/Q", "/C", line].map(String::from).to_vec(),
             )
             .with_status_program(Some("claude".into()));
             let spec = if tmux {
@@ -294,6 +297,12 @@ fn armed_auto_pane_in(
             (pane, view, session)
         })
         .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !view.read_with(cx, |view, _| view.visible_text().contains("ready")) {
+        assert!(Instant::now() < deadline, "the program never started");
+        std::thread::sleep(Duration::from_millis(20));
+        show_output(cx, &session);
+    }
     session
         .process_probe_output(b"\x1b]7501;state=idle\x07\x1b[2J\x1b[H3 pending, 1 completed\r\n");
     // Reconcile the injected report with the view before running Auto.
@@ -342,7 +351,7 @@ fn auto_continue_presses_enter_only_after_the_submit_delay() {
         );
         cx.executor()
             .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        show_output(cx, &session);
         assert_ne!(session.input_rev(), typed, "Enter was never pressed");
         assert!(session.has_submitted_turn());
     });
@@ -359,7 +368,7 @@ fn auto_continue_withholds_enter_when_the_user_types_first() {
         let typed = session.input_rev();
         cx.executor()
             .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        show_output(cx, &session);
         assert_eq!(
             session.input_rev(),
             typed,
@@ -389,7 +398,7 @@ fn auto_continue_withholds_enter_when_the_agent_asks_something() {
             .unwrap();
         cx.executor()
             .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        show_output(cx, &session);
         assert_eq!(session.typed(), (1, true), "Enter answered the question");
         assert!(!session.has_submitted_turn());
     });
@@ -432,7 +441,7 @@ fn a_click_withholds_auto_continues_enter_only_in_tmux() {
             session.report_mouse_button(0, 0, 0, false, false, false, false);
             cx.executor()
                 .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-            cx.run_until_parked();
+            show_output(cx, &session);
             assert_eq!(session.has_submitted_turn(), !tmux, "tmux: {tmux}");
         });
     }
@@ -440,7 +449,11 @@ fn a_click_withholds_auto_continues_enter_only_in_tmux() {
 
 /// Draw Claude's prompt with `text` in it, and the cursor `column` characters in.
 fn draw_prompt(session: &TerminalSession, text: &str, column: usize) {
-    let rule = "─".repeat(20);
+    let rule = format!("\x1b[90m{}\x1b[39m", "─".repeat(20));
+    draw_prompt_between(session, &rule, text, column);
+}
+
+fn draw_prompt_between(session: &TerminalSession, rule: &str, text: &str, column: usize) {
     let column = 3 + column;
     let prompt =
         format!("\x1b[?2004h\x1b[?25h\x1b[3;1H{rule}\r\n❯ {text}\x1b[K\r\n{rule}\x1b[4;{column}H");
@@ -456,14 +469,19 @@ fn run_auto(
 ) -> (usize, bool) {
     let before = session.typed();
     window
-        .update(cx, |app, _, cx| {
-            app.notifications.clear();
-            for _ in 0..180 {
-                app.tick_auto_continue(cx);
-                if session.typed() != before {
-                    break;
-                }
-            }
+        .update(cx, |app, _, _| app.notifications.clear())
+        .unwrap();
+    for _ in 0..180 {
+        show_output(cx, session);
+        window
+            .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+            .unwrap();
+        if session.typed() != before {
+            break;
+        }
+    }
+    window
+        .read_with(cx, |app, _| {
             let titles = app.notifications.iter().map(|n| &n.title);
             let told = titles.filter(|title| title.contains("Auto-continue is waiting"));
             (told.count(), session.typed() != before)
@@ -482,14 +500,30 @@ fn auto_continue_waits_for_a_persons_draft() {
         // It does now, and it's the same wait.
         draw_prompt(&session, "half a prompt", 13);
         assert_eq!(run_auto(cx, window, &session), (0, false));
+        // They've gone back to its start, where the cursor of an empty prompt is, too.
+        draw_prompt(&session, "half a prompt", 0);
+        assert_eq!(run_auto(cx, window, &session), (0, false));
         // They've deleted it. This is a suggestion of Claude's.
-        draw_prompt(&session, "fix the tests", 0);
+        draw_prompt(&session, "\x1b[2mfix the tests\x1b[22m", 0);
         assert_eq!(run_auto(cx, window, &session), (0, true));
     });
     with_app_drawing(false, |cx, window| {
         let session = armed_auto_pane(cx, window);
         draw_prompt(&session, "from another tmux client", 24);
         assert_eq!(run_auto(cx, window, &session), (1, false));
+    });
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        // Up brings an earlier one back, so none of its text was typed.
+        session.write_input(b"\x1b[A");
+        draw_prompt(&session, "an earlier prompt", 0);
+        assert_eq!(run_auto(cx, window, &session), (1, false));
+    });
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        // Claude without colours. This can be a suggestion as well, and nothing was typed.
+        draw_prompt_between(&session, &"─".repeat(20), "fix the tests", 0);
+        assert_eq!(run_auto(cx, window, &session), (0, true));
     });
 }
 
@@ -543,7 +577,7 @@ fn auto_continue_withholds_enter_once_departure_starts() {
             .unwrap();
         cx.executor()
             .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        show_output(cx, &session);
         assert_eq!(session.input_rev(), typed, "Quit let Enter through");
         assert!(!session.has_submitted_turn());
     });

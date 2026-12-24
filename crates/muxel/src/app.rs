@@ -65,6 +65,8 @@ mod accomplishments_ui;
 #[cfg(windows)]
 mod antigravity;
 #[cfg(all(test, not(target_os = "macos")))]
+mod auto_question_tests;
+#[cfg(all(test, not(target_os = "macos")))]
 mod auto_shell_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod auto_turn_tests;
@@ -18166,9 +18168,15 @@ impl MuxelApp {
         }
         let typed = Self::keys_and_clicks(&session);
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
-                .await;
+            let timer = |ms| cx.background_executor().timer(Duration::from_millis(ms));
+            timer(control_api::SUBMIT_DELAY_MS).await;
+            // An unfocused pane shows its output up to 250 ms late, and a question can be in it.
+            for _ in 0..20 {
+                if !session.output_unparsed() {
+                    break;
+                }
+                timer(25).await;
+            }
             let _ = this.update(cx, |app, cx| {
                 if !pending.interrupted() {
                     app.press_continue_enter(iid, &session, typed, sent, cx);
@@ -18188,17 +18196,24 @@ impl MuxelApp {
         }
     }
 
-    /// Whether the agent in `view` could be asking what to do about a limit: it has met
-    /// one, or `screen` says so, and it draws no prompt.
-    fn may_ask_about_a_limit(auto: &AutoContinue, view: &TerminalView, screen: &str) -> bool {
-        (auto.held() || autopilot::limit_on_screen(screen)) && !view.draws_prompt()
+    /// Whether the agent in `view` could be asking something. `screen` shows a question that
+    /// muxel knows, also beside a prompt: Codex has one for notes there. Or it draws no prompt,
+    /// although it has before, or it has met a limit, or `screen` shows a limit or a choice.
+    fn may_ask(auto: &AutoContinue, view: &TerminalView, screen: &str) -> bool {
+        view.asks_for_a_choice()
+            || (!view.draws_prompt()
+                && (auto.seen_prompt()
+                    || auto.held()
+                    || autopilot::limit_on_screen(screen)
+                    || view.cursor_on_a_choice()))
     }
 
     /// Press Enter on the auto-continue message typed into `session` — unless
     /// Auto was switched off, the pane was replaced, exited or is closing, muxel is
-    /// quitting, the agent asks something by now or could at a limit, which Enter would
-    /// answer, it has ended and its shell would run the message, or anything else was
-    /// typed into it since ([`Self::keys_and_clicks`] moved past `typed`). Withholding
+    /// quitting, the agent asks something by now or could ([`Self::may_ask`]), which Enter
+    /// would answer, the screen doesn't show all its output yet, it has ended and its shell
+    /// would run the message, or anything else was typed into it since
+    /// ([`Self::keys_and_clicks`] moved past `typed`). Withholding
     /// leaves the text in the agent's input box rather than submitting something
     /// the user is in the middle of. Auto-continue then waits for that text, so
     /// outside tmux a click withholds nothing.
@@ -18213,16 +18228,22 @@ impl MuxelApp {
         if self.is_closing(iid) || Self::keys_and_clicks(session) != typed {
             return;
         }
+        let Some(auto) = self.auto.get(&iid) else {
+            return;
+        };
         // Switched off and on again, Auto knows nothing of the message.
-        let knows = |auto: &&AutoContinue| auto.last_message().is_some_and(|(_, at)| at == sent);
-        let Some(auto) = self.auto.get(&iid).filter(knows) else {
+        let Some((message, _)) = auto.last_message().filter(|(_, at)| *at == sent) else {
             return;
         };
         let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return;
         };
+        // The menu of commands takes away what muxel knows Codex's prompt by.
+        let command =
+            message.starts_with('/') && view.prompt_got(&message) && !view.asks_for_a_choice();
         let asks = view.status() == AgentStatus::Blocked
-            || Self::may_ask_about_a_limit(auto, view, &view.visible_text());
+            || session.output_unparsed()
+            || (!command && Self::may_ask(auto, view, &view.visible_text()));
         if !Arc::ptr_eq(view.session(), session) || view.exited() || asks || session.shell_waits() {
             return;
         }
@@ -18359,41 +18380,49 @@ impl MuxelApp {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
         }
-        // Snapshot (activity, screen, keys) for the armed panes first, so the mutable
+        // Snapshot (activity, screen, keys, prompt) for the armed panes first, so the mutable
         // pass over `self.auto` below doesn't also borrow `self.terminals`.
         // `visible_text` builds a string, so only pay it for panes that opted in.
-        let inputs: Vec<(Uuid, PaneActivity, String, u64)> = self
+        let inputs: Vec<(Uuid, PaneActivity, String, u64, bool)> = self
             .auto
             .iter()
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
             .filter_map(|(iid, a)| {
                 let v = self.terminal_view(*iid)?.read(cx);
-                if v.exited() {
+                // What the screen doesn't show yet can be a question.
+                if v.exited() || v.session().output_unparsed() {
                     return None;
                 }
                 let screen = v.visible_text();
                 let activity = match v.status() {
                     AgentStatus::Working => PaneActivity::Working,
                     AgentStatus::Blocked => PaneActivity::Blocked,
-                    _ if Self::may_ask_about_a_limit(a, v, &screen) => PaneActivity::Blocked,
+                    _ if Self::may_ask(a, v, &screen) => PaneActivity::Asking,
                     _ if v.prompt_has_draft() => PaneActivity::Drafted,
                     AgentStatus::Idle | AgentStatus::Done => PaneActivity::Paused,
                 };
-                Some((*iid, activity, screen, v.session().typed().0))
+                let keys = v.session().typed().0;
+                let prompt = activity != PaneActivity::Asking && v.draws_prompt();
+                Some((*iid, activity, screen, keys, prompt))
             })
             .collect();
 
-        for (iid, activity, screen, keys) in inputs {
+        for (iid, activity, screen, keys, prompt) in inputs {
             let action = self
                 .auto
                 .get_mut(&iid)
                 .map(|a| {
                     a.note_keys(keys);
+                    a.note_prompt(prompt);
                     a.step(activity, &screen)
                 })
                 .unwrap_or(AutoAction::None);
             // Asked only now, because it can take a look at all processes.
-            if matches!(action, AutoAction::Continue | AutoAction::Waiting)
+            let due = matches!(
+                action,
+                AutoAction::Continue | AutoAction::Waiting | AutoAction::Asking
+            );
+            if due
                 && self
                     .terminal_view(iid)
                     .is_some_and(|view| view.read(cx).session().shell_waits())
@@ -18435,6 +18464,16 @@ impl MuxelApp {
                         NotifKind::Blocked,
                         tf("Auto-continue is waiting for {title}", &[("title", &title)]),
                         t("There's text in its prompt that wasn't sent. Send it or delete it, and auto-continue goes on. If the prompt is empty, press Enter there.")
+                            .to_string(),
+                    );
+                    cx.notify();
+                }
+                AutoAction::Asking => {
+                    let title = self.instance_title(iid, cx).to_string();
+                    self.add_event(
+                        NotifKind::Blocked,
+                        tf("Auto-continue is waiting for {title}", &[("title", &title)]),
+                        t("Its prompt isn't on the screen, so it may be asking you something. Once the prompt is back, auto-continue goes on.")
                             .to_string(),
                     );
                     cx.notify();
