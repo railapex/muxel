@@ -1113,6 +1113,35 @@ pub fn launch_session_args_with_command(
     v
 }
 
+/// The title of the pane the agent was started in, wherever the focus is: a split would
+/// pass on its own, and another agent's title names another conversation. Empty once that
+/// pane has ended, also while `remain-on-exit` keeps it, and in a session from before
+/// muxel noted the pane. tmux expands a format once and puts the title in as plain text,
+/// so nothing that looks like a format or a command in it is expanded or run.
+const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{pane_title},}}}";
+
+/// Commands to put last behind `new-session`, so that tmux passes `program`'s titles on
+/// to its clients: `set-titles`, for this session alone. Only for Codex, which tells in
+/// its title and nowhere else that it works or asks. A shell's tab would get the host's
+/// name, which is what a tmux pane has for a title until a program sets one.
+///
+/// They run on every attach, so a session from an older muxel gets them too. With `-q` an
+/// option or a session that isn't there is no error, which would show in the pane.
+pub fn agent_title_args(session: &str, program: Option<&str>) -> Vec<String> {
+    if !program.is_some_and(crate::agent::is_codex_program) {
+        return Vec::new();
+    }
+    let target = format!("={session}:");
+    [
+        ("set-titles", "on"),
+        ("set-titles-string", AGENT_PANE_TITLE),
+    ]
+    .into_iter()
+    .flat_map(|(option, value)| [";", "set", "-q", "-t", &target, option, value])
+    .map(String::from)
+    .collect()
+}
+
 /// Whether the tmux that printed `version` (`tmux -V`: `tmux 3.4`, `tmux 3.2a`,
 /// `tmux next-3.6`, `tmux master`) takes `new-session -e`, added in 3.2. Anything
 /// it can't read is taken as no, which only costs the variables.

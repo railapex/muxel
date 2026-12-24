@@ -8161,6 +8161,7 @@ impl PopoutView {
             PaneView::Terminal(v) => v
                 .read(cx)
                 .title()
+                .filter(|title| !title.trim().is_empty())
                 .map(|t| shell_dir_title(&t).to_string())
                 .unwrap_or_else(|| "Terminal".to_string())
                 .into(),
@@ -11591,7 +11592,7 @@ impl MuxelApp {
                         .as_ref()
                         .and_then(|(_, permit, _)| permit.as_deref())
                         .map(|permit| (crate::control::exe_path(), permit));
-                    let launch = crate::session_binding::tmux_pane_args(
+                    let mut launch = crate::session_binding::tmux_pane_args(
                         socket.clone(),
                         &session.name,
                         scoped_program.as_deref().map(|program| (program, scoped_args.as_slice())),
@@ -11606,6 +11607,10 @@ impl MuxelApp {
                         muxel_core::isolated_root::TmuxEnvironmentError::NonUnicodeRoot =>
                             t("Isolated tmux panes require a Unicode user data directory.").to_string(),
                     }))?;
+                    launch.args.extend(muxel_core::tmux::agent_title_args(
+                        &session.name,
+                        resolved.program.as_deref(),
+                    ));
                     // Fork the tmux server off a command line that names no project
                     // *before* this client creates its session — otherwise the shared
                     // server inherits this argv and a stray `pkill -f <project>` kills

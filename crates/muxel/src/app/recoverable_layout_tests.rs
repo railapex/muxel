@@ -932,6 +932,34 @@ fn a_dropped_remote_pane_checks_the_shared_layout_and_goes_once_it_is_unlisted()
     });
 }
 
+/// Codex tells its state in its title, which tmux keeps to itself unless told. A shell's
+/// tab would get the host's name that way.
+#[test]
+fn only_codex_in_a_local_tmux_has_its_titles_passed_on() {
+    with_app(|cx, window, _, iid| {
+        window
+            .update(cx, |app, _, _| {
+                for (program, passed) in [
+                    (Some("codex"), true),
+                    (Some("claude"), false),
+                    (None, false),
+                ] {
+                    let pane = app.workspace.instance_mut(iid).unwrap();
+                    pane.program = program.map(String::from);
+                    pane.tmux_session = Some("fixture-session".into());
+                    pane.tmux_socket = Some(fixture_socket());
+                    let (command, _) = app.command_for(iid, None).unwrap();
+                    assert_eq!(command.program, "tmux");
+                    // Behind `new-session`: they need the session, and also run on a reattach.
+                    let new = command.args.iter().position(|arg| arg == "new-session");
+                    let titles = command.args.iter().position(|arg| arg == "set-titles");
+                    assert_eq!(titles > new, passed, "{program:?}: {:?}", command.args);
+                }
+            })
+            .unwrap();
+    });
+}
+
 #[test]
 fn an_unconfirmed_remote_close_cannot_stop_a_project_being_removed() {
     with_app(|cx, window, pid, iid| {
