@@ -17329,6 +17329,9 @@ impl MuxelApp {
             restoring: bool,
             runtime: muxel_terminal::TerminalRuntimeSnapshot,
             binding_rev: u64,
+            /// Whether this launch runs in tmux. The pane can have a session on record
+            /// without that, and the setting can have changed since.
+            in_tmux: bool,
         }
         let snapshot: Vec<Snap> = self
             .terminals
@@ -17385,6 +17388,7 @@ impl MuxelApp {
                     restoring,
                     runtime,
                     binding_rev,
+                    in_tmux: v.session().delivers_through_tmux(),
                 }
             })
             .collect();
@@ -17428,6 +17432,7 @@ impl MuxelApp {
             restoring,
             runtime,
             binding_rev,
+            in_tmux,
         } in snapshot
         {
             // A completion that happens in the pane the user is actively watching
@@ -17596,6 +17601,7 @@ impl MuxelApp {
             let tmux_session = self
                 .workspace
                 .instance(iid)
+                .filter(|_| in_tmux)
                 .and_then(InstanceTmux::capture)
                 .and_then(|tmux| {
                     tmux.recorded_session
@@ -27227,6 +27233,23 @@ impl MuxelApp {
         Ok(())
     }
 
+    /// `iid`'s session on its host has ended. If the pane starts without tmux now, it has
+    /// none any more, and there is none to connect to again.
+    fn forget_ended_session(&mut self, iid: Uuid) {
+        let host = self.remote_host_for_instance(iid);
+        if let Some(instance) = self.workspace.instance_mut(iid)
+            && host.is_some_and(|host| !host.use_tmux(instance.use_tmux))
+        {
+            instance.tmux_session = None;
+            instance.tmux_socket = None;
+            self.persist();
+            self.reconnecting.remove(&iid);
+            if let Some(update) = self.host_outages.forget(iid, Instant::now()) {
+                self.show_outage(update);
+            }
+        }
+    }
+
     /// Finish in the window owning the project now, including a project redocked
     /// while SSH was pending. An old window never owns completion admission.
     fn complete_remote_restart(
@@ -27271,6 +27294,7 @@ impl MuxelApp {
                 cx.notify();
                 return;
             }
+            this.forget_ended_session(iid);
             // The host has ended the old agent, which the launch below can't check.
             this.retire_control_startup(iid);
             // A project restore may have reattached the old session meanwhile.
@@ -27308,6 +27332,7 @@ impl MuxelApp {
                         cx.notify();
                         return None;
                     }
+                    this.forget_ended_session(iid);
                     this.workspace
                         .instance(iid)
                         .map(|instance| instance.project_id)
