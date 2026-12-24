@@ -26781,11 +26781,12 @@ impl MuxelApp {
     }
 
     /// Whether an input `window` draws above its dialog holds the keyboard, so
-    /// the keys are that input's. The auto-message editor draws above either
-    /// dialog. The main window draws its other overlays with a text field (the
-    /// SSH password prompt, the git, remote-project, worktree-dispose and run
-    /// dialogs, and the terminal search and broadcast bars) above the Quit
-    /// question but below the confirm. Each counts only while it is drawn.
+    /// the keys are that input's. The auto-message editor draws above the confirm,
+    /// the shortcut list and the Quit question, the question about a worktree's
+    /// changes above the last two. The main window draws its other overlays with a
+    /// text field (the SSH password prompt, the git, remote-project and run
+    /// dialogs, and the terminal search and broadcast bars) above the Quit question
+    /// only. Each counts only while it is drawn.
     fn input_above_dialog(&self, window: &Window, cx: &App) -> bool {
         let holds = |input: &Entity<InputState>| input.read(cx).focus_handle(cx).is_focused(window);
         let main = self.is_main_window(window) && !self.show_terms && !self.show_workspace_selector;
@@ -26805,16 +26806,20 @@ impl MuxelApp {
             .front()
             .is_some_and(|d| d.changed > 0);
         let run_field = self.show_run_dialog && self.run_dialog_content().is_some();
+        let quit = !self.show_keys;
         main && !self.main_draws_confirm()
             && [
-                (self.password_prompt.is_some(), &self.password_prompt_input),
-                (self.git_modal.is_some(), &self.git_action_input),
-                (remote_fields, &self.nr_dir),
-                (remote_fields, &self.nr_name),
                 (commit_field, &self.dispose_commit_input),
-                (run_field, &self.runner_input),
-                (self.term_search.is_some(), &self.term_search_input),
-                (self.broadcasting, &self.broadcast_input),
+                (
+                    quit && self.password_prompt.is_some(),
+                    &self.password_prompt_input,
+                ),
+                (quit && self.git_modal.is_some(), &self.git_action_input),
+                (quit && remote_fields, &self.nr_dir),
+                (quit && remote_fields, &self.nr_name),
+                (quit && run_field, &self.runner_input),
+                (quit && self.term_search.is_some(), &self.term_search_input),
+                (quit && self.broadcasting, &self.broadcast_input),
             ]
             .into_iter()
             .any(|(shown, input)| shown && holds(input))
@@ -26841,17 +26846,40 @@ impl MuxelApp {
                     .is_some_and(|settings| settings.window_id() == here))
     }
 
-    /// Whether `window` shows a dialog on top: the confirm, or the Quit
-    /// question, with no input drawn above it holding the keyboard.
+    /// Whether `window` is currently drawing the shortcut list.
+    fn shortcut_list_in(&self, window: &Window) -> bool {
+        self.show_keys
+            && self.is_main_window(window)
+            && !self.show_terms
+            && !self.show_workspace_selector
+    }
+
+    /// Whether the main window is drawing the reminder popup.
+    fn draws_reminder_popup(&self) -> bool {
+        self.reminders.popup && !self.show_terms && !self.show_workspace_selector
+    }
+
+    /// Whether `window` is currently drawing the reminder popup.
+    fn reminder_popup_in(&self, window: &Window) -> bool {
+        self.draws_reminder_popup() && self.is_main_window(window)
+    }
+
+    /// Whether `window` shows a dialog on top: the reminder popup, or the
+    /// confirm, the shortcut list or the Quit question with no input drawn above
+    /// it holding the keyboard.
     fn dialog_shown_in(&self, window: &Window, cx: &App) -> bool {
-        (self.confirm_in(window) || (self.main_draws_quit() && self.is_main_window(window)))
-            && !self.input_above_dialog(window, cx)
+        self.reminder_popup_in(window)
+            || (self.confirm_in(window)
+                || self.shortcut_list_in(window)
+                || (self.main_draws_quit() && self.is_main_window(window)))
+                && !self.input_above_dialog(window, cx)
     }
 
     /// Handle a key-down event before GPUI matches bindings or calls key-down
     /// listeners. While a dialog shows, Escape cancels it and the Quit shortcut
-    /// still quits (a second press answers the Quit question). Return true to
-    /// consume Escape and every other key-down event except Quit.
+    /// still quits (a second press answers the Quit question), except while the
+    /// reminder popup waits. The shortcut that opened the shortcut list closes
+    /// it. Return true to consume Escape and every other key-down event.
     fn dialog_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -26862,9 +26890,21 @@ impl MuxelApp {
             return false;
         }
         let keystroke = &event.keystroke;
-        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            if self.confirm_in(window) {
+        let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
+        let reminder = self.reminder_popup_in(window);
+        if reminder && self.reminder_popup_waits(escape, cx) {
+            return true;
+        }
+        let confirm = !reminder && self.confirm_in(window);
+        let list = !reminder && !confirm && self.shortcut_list_in(window);
+        if escape {
+            if reminder {
+                self.close_reminder_popup(cx);
+            } else if confirm {
                 self.cancel_confirm(cx);
+            } else if list {
+                self.show_keys = false;
+                cx.notify();
             } else {
                 self.cancel_quit_dialog();
                 cx.notify();
@@ -26875,9 +26915,10 @@ impl MuxelApp {
             .key_bindings()
             .borrow()
             .bindings_for_input(std::slice::from_ref(keystroke), &event.context_stack);
-        !bindings
-            .first()
-            .is_some_and(|binding| binding.action().partial_eq(&Quit))
+        !bindings.first().is_some_and(|binding| {
+            let action = binding.action();
+            action.partial_eq(&Quit) || (list && action.partial_eq(&ShowKeys))
+        })
     }
 
     /// A key goes from the window's root to the focused element, so with
@@ -26885,9 +26926,17 @@ impl MuxelApp {
     /// While a dialog shows, `root` takes focus then, so the window's
     /// shortcuts work once the dialog goes.
     fn focus_root_for_dialog(&self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
-        if self.dialog_shown_in(window, cx) && !root.contains_focused(window, cx) {
-            window.focus(root, cx);
+        if !self.dialog_shown_in(window, cx) {
+            return;
         }
+        // Once this frame is drawn: a pane that just started and got the
+        // keyboard isn't in the last one, and has to keep it.
+        let root = root.clone();
+        window.defer(cx, move |window, cx| {
+            if !root.contains_focused(window, cx) {
+                window.focus(&root, cx);
+            }
+        });
     }
 
     /// Execute the pending confirmed action.
@@ -38364,10 +38413,12 @@ impl MuxelApp {
             return;
         }
         // Only a question that can be seen is answered by asking again: not one
-        // under a confirm or the list of closing terminals, nor one in a window
-        // that isn't the active one, such as a minimized window.
+        // under something `quit_or_ask` puts away, nor one in a window that isn't the
+        // active one, such as a minimized window.
         let covered = self.main_draws_confirm()
             || self.show_close_list
+            || self.show_keys
+            || self.reminders.popup
             || cx.active_window() != self.main_window;
         if self.main_draws_quit() && self.restart_question.is_none() && !covered {
             self.confirm_quit_dialog(cx);
@@ -38408,11 +38459,13 @@ impl MuxelApp {
             self.leave_workspace_selector(cx);
             self.show_workspace_selector = no_workspace;
         }
-        // These two draw above the question.
+        // These draw above the question.
         if self.main_draws_confirm() {
             self.cancel_confirm(cx);
         }
         self.show_close_list = false;
+        self.show_keys = false;
+        self.reminders.popup = false;
         self.open_quit_dialog(cx);
     }
 
@@ -39778,7 +39831,6 @@ impl Render for MuxelApp {
                     .is_some()
                     .then(|| ov(|| self.render_password_prompt(cx))),
             )
-            .children(self.show_keys.then(|| ov(|| self.render_keys_overlay(cx))))
             .children(
                 self.term_search
                     .is_some()
@@ -39789,10 +39841,6 @@ impl Render for MuxelApp {
                     .then(|| ov(|| self.render_broadcast_bar(cx))),
             )
             .children((self.stt_state != SttState::Idle).then(|| ov(|| self.render_stt_bar(cx))))
-            .children(
-                (!self.pending_worktree_dispose.is_empty())
-                    .then(|| ov(|| self.render_worktree_dispose_modal(cx))),
-            )
             .children(
                 self.place_menu
                     .is_some()
@@ -39831,6 +39879,13 @@ impl Render for MuxelApp {
                 self.library_dialog
                     .is_some()
                     .then(|| ov(|| self.render_library_dialog(cx))),
+            )
+            // Under the questions, which can come up on their own: what waits for an
+            // answer is never behind the list. `dialog_keystroke` has this order.
+            .children(self.show_keys.then(|| ov(|| self.render_keys_overlay(cx))))
+            .children(
+                (!self.pending_worktree_dispose.is_empty())
+                    .then(|| ov(|| self.render_worktree_dispose_modal(cx))),
             )
             // A pane-scoped confirm belongs to the window showing that pane; when
             // that's a project window on another monitor, it draws there instead.
