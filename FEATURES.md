@@ -514,7 +514,10 @@ feature is added or changed, update the matching entry here in the same change**
   used you're told as soon as you press the button, rather than after speaking: no
   input device says so plainly, and a *blocked* mic (which macOS otherwise reports
   only as silence) comes with an **Open Settings** button that opens the OS
-  microphone privacy screen. Dictation settings disable **Local** when
+  microphone privacy screen. If the agent you spoke to ends before the words are
+  there, no other agent gets them. They wait in Notifications, with a **Copy**
+  button, until you dismiss them. If you type in a search or another text box by
+  then, the keyboard stays there. Dictation settings disable **Local** when
   the build omits the default `local-whisper` Cargo feature or runs on Windows
   ARM64. Choose **Provider** explicitly to dictate in those builds.
 - **Spoken wake command** — an opt-in toggle in Settings → Dictation: say the wake
@@ -1429,6 +1432,8 @@ feature is added or changed, update the matching entry here in the same change**
   failures report once per cause, not on every autosave). Agent rows are
   click-to-navigate (jump to the pane + dismiss); all rows are individually
   dismissable, with a clear-all. Collected even when desktop notifications are off.
+  Dictated words that found no agent have a Copy button, are kept in memory only, and
+  stay when you click the row.
   Each row shows one line of title and one of detail; hovering it shows both in
   full, so a long message (a path in an error) can be read without the developer
   console. Click the NOTIFICATIONS header to collapse the section to one line showing how
