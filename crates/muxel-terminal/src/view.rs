@@ -3115,8 +3115,8 @@ trait QuietStartupTarget {
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
     fn output_unparsed(&self) -> bool;
-    /// How often text was typed or pasted that hasn't been sent.
-    fn unsent_text(&self) -> u64;
+    /// See [`TerminalSession::typed`].
+    fn typed(&self) -> (u64, bool);
     /// The question `provider` has up, for a person to answer.
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
     /// Have the app say that the task was given up.
@@ -3145,8 +3145,8 @@ impl QuietStartupTarget for TerminalSession {
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
     }
-    fn unsent_text(&self) -> u64 {
-        TerminalSession::unsent_text(self)
+    fn typed(&self) -> (u64, bool) {
+        TerminalSession::typed(self)
     }
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
         startup_question(provider, &self.startup_screen())
@@ -3167,8 +3167,9 @@ struct QuietStartup {
 
 /// Whether startup automation may send its next key. Not while the agent has a
 /// question up: its answer is for a person, and the task is given up. The same for
-/// text that a person hasn't sent, which an Enter would send. `own` is how much of
-/// the unsent text is automation's.
+/// text that a person hasn't sent, which an Enter would send. Once automation's own is
+/// in, `pasted` is [`TerminalSession::typed`]'s count then. Any key since may have
+/// changed it, or sent it.
 ///
 /// After the first Shift+Tab (`switching_mode`) only the folder-trust question
 /// counts. That key can open Claude's question about auto mode, which the Enter
@@ -3177,7 +3178,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     target: &T,
     plan: &QuietStartup,
     switching_mode: bool,
-    own: u64,
+    pasted: Option<u64>,
     timer: &mut impl FnMut(u64) -> F,
     can_write: &impl Fn() -> bool,
 ) -> bool {
@@ -3196,15 +3197,16 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
         .then(|| target.question(plan.provider))
         .flatten()
         .filter(|question| !switching_mode || *question == StartupQuestion::FolderTrust);
-    let draft = (target.unsent_text() > own).then_some(StartupQuestion::Draft);
-    let question = question.or(draft);
+    let (typed, unsent) = target.typed();
+    let theirs = pasted.map_or(unsent, |pasted| typed != pasted);
+    let question = question.or((theirs && unsent).then_some(StartupQuestion::Draft));
     // A reopened runner only switches modes. It has no task to run again.
     if let Some(question) = question
         && plan.input.is_some()
     {
         target.task_not_started(question);
     }
-    question.is_none()
+    question.is_none() && !theirs
 }
 
 /// Startup automation for runners, TypeIn presets and loops — everything but a
@@ -3264,7 +3266,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     event("automation-settled", 0);
     for press in 0..plan.auto_mode_presses {
-        if !may_type(target, &plan, press > 0, 0, &mut timer, &can_write).await {
+        if !may_type(target, &plan, press > 0, None, &mut timer, &can_write).await {
             return;
         }
         target.write_input(SHIFT_TAB);
@@ -3272,7 +3274,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
-        if !may_type(target, &plan, true, 0, &mut timer, &can_write).await {
+        if !may_type(target, &plan, true, None, &mut timer, &can_write).await {
             return;
         }
         target.write_input(b"\r");
@@ -3285,7 +3287,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     if let Some(input) = &plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !may_type(target, &plan, false, 0, &mut timer, &can_write).await {
+        if !may_type(target, &plan, false, None, &mut timer, &can_write).await {
             return;
         }
         if let Err(error) = target.paste(input) {
@@ -3293,12 +3295,12 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
             event("automation-paste-refused", 0);
             return;
         }
-        let own = target.unsent_text();
+        let pasted = target.typed().0;
         event("automation-pasted", input.len());
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !may_type(target, &plan, false, own, &mut timer, &can_write).await {
+            if !may_type(target, &plan, false, Some(pasted), &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -5978,8 +5980,8 @@ mod startup_readiness_tests {
         asked: Option<(StartupQuestion, u64)>,
         /// Whether the first Enter answers it. Else it stays up.
         enter_answers: bool,
-        /// When a person types something, and whether they send it.
-        person: Option<(u64, bool)>,
+        /// When a person presses keys, and which.
+        person: Option<(u64, &'static [u8])>,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
         given_up: std::cell::RefCell<Vec<StartupQuestion>>,
@@ -6017,18 +6019,17 @@ mod startup_readiness_tests {
         fn output_unparsed(&self) -> bool {
             false
         }
-        fn unsent_text(&self) -> u64 {
-            let pasted = |(_, keys): &(u64, Vec<u8>)| keys.len() > 1 && keys[0] != 0x1b;
-            let own = self
-                .writes
-                .borrow()
-                .iter()
-                .filter(|write| pasted(write))
-                .count();
-            let person = self
-                .person
-                .is_some_and(|(at, sent)| !sent && self.clock.get() >= at);
-            own as u64 + u64::from(person)
+        fn typed(&self) -> (u64, bool) {
+            let text = |keys: &[u8]| keys.len() > 1 && keys[0] != 0x1b;
+            let writes = self.writes.borrow();
+            let own = writes.iter().any(|(_, keys)| text(keys));
+            match self.person {
+                Some((at, keys)) if self.clock.get() >= at => {
+                    let unsent = keys != b"\r" && (own || text(keys));
+                    (writes.len() as u64 + 1, unsent)
+                }
+                _ => (writes.len() as u64, own),
+            }
         }
         fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
             let (question, at) = self.asked?;
@@ -6302,8 +6303,8 @@ mod startup_readiness_tests {
             fn output_unparsed(&self) -> bool {
                 false
             }
-            fn unsent_text(&self) -> u64 {
-                0
+            fn typed(&self) -> (u64, bool) {
+                (0, false)
             }
             fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
                 None
@@ -6398,26 +6399,37 @@ mod startup_readiness_tests {
     /// The next Enter would send it.
     #[test]
     fn a_startup_task_is_given_up_at_a_persons_draft() {
-        // When they type, whether they send it, and what goes in.
-        for (typed_at, sent, expected) in [
-            (0, false, vec![]),
-            (2_050, false, vec!["\x1b[Z"]),
-            (2_200, false, vec!["\x1b[Z", "\r"]),
-            (2_650, false, vec!["\x1b[Z", "\r", TASK]),
-            (0, true, vec!["\x1b[Z", "\r", TASK, "\r"]),
-        ] {
+        const DRAFT: &[u8] = b"half a prompt";
+        const ALL: [&str; 4] = ["\x1b[Z", "\r", TASK, "\r"];
+        // When they press keys, how much goes in, and whether that's told.
+        let cases: [(u64, &'static [u8], usize, bool); 11] = [
+            (0, DRAFT, 0, true),
+            (2_050, DRAFT, 1, true),
+            (2_200, DRAFT, 2, true),
+            (2_650, DRAFT, 3, true),
+            // Before the task is in, other keys and a prompt they sent are fine.
+            (0, b"\r", 4, false),
+            (0, b"\x1b[B", 4, false),
+            (2_050, b"\t", 4, false),
+            (2_200, b"\x7f", 4, false),
+            // After that, any key may have changed it. Their Enter sent it.
+            (2_650, b"\x1b[B", 3, true),
+            (2_650, b"\x7f", 3, true),
+            (2_650, b"\r", 3, false),
+        ];
+        for (at, keys, goes_in, told) in cases {
             let ui = FakeUi {
                 output_at: Some(0),
-                person: Some((typed_at, sent)),
+                person: Some((at, keys)),
                 ..Default::default()
             };
-            let case = format!("typed at {typed_at}, sent: {sent}");
-            assert_eq!(startup_asked(&ui, Some(TASK)), expected, "{case}");
-            assert_eq!(ui.submitted.get(), sent, "{case}");
-            let given_up = if sent {
-                vec![]
-            } else {
+            let case = format!("{:?} at {at}", String::from_utf8_lossy(keys));
+            assert_eq!(startup_asked(&ui, Some(TASK)), ALL[..goes_in], "{case}");
+            assert_eq!(ui.submitted.get(), goes_in == 4, "{case}");
+            let given_up = if told {
                 vec![StartupQuestion::Draft]
+            } else {
+                vec![]
             };
             assert_eq!(*ui.given_up.borrow(), given_up, "{case}");
         }
