@@ -4158,6 +4158,12 @@ fn in_window(
     }
 }
 
+/// Whether a right-click opens the menu of [`terminal_pane_element`]: on a link,
+/// or anywhere in `RightClickMenu` mouse mode.
+fn right_click_opens_menu(view: &TerminalView, cx: &App) -> bool {
+    view.mouse_mode() == TerminalMouseMode::RightClickMenu || view.link_at_pointer(cx).is_some()
+}
+
 /// Render a terminal pane. In `RightClickMenu` mouse mode it wraps the view in a
 /// right-click Copy/Paste context menu (the menu component lives in this crate, not
 /// in muxel-terminal); the other modes handle the mouse inside the terminal element
@@ -15162,6 +15168,32 @@ impl MuxelApp {
             window,
             cx,
         );
+    }
+
+    /// Pane `iid` was pressed with another button than the left. What the press
+    /// landed on has the keyboard now, so the pane becomes the active one. A menu
+    /// gives the keyboard back when it closes, so opening one changes nothing.
+    fn pane_pressed(
+        &mut self,
+        iid: Uuid,
+        button: MouseButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = button == MouseButton::Right
+            && self
+                .terminals
+                .get(&iid)
+                .is_some_and(|view| right_click_opens_menu(view.read(cx), cx));
+        if menu || self.pane_with_keyboard(window, cx) != Some(iid) {
+            return;
+        }
+        let pressed = window.focused(cx);
+        self.focus_instance_from_pointer(iid, window, cx);
+        // In a page that can be its address bar.
+        if let Some(pressed) = pressed {
+            window.focus(&pressed, cx);
+        }
     }
 
     fn focus_instance_with_reason(
@@ -31460,12 +31492,15 @@ impl MuxelApp {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    this.focus_instance_from_pointer(iid, window, cx);
-                                }),
-                            )
+                            .on_any_mouse_down(cx.listener(
+                                move |this, ev: &MouseDownEvent, window, cx| {
+                                    if ev.button == MouseButton::Left {
+                                        this.focus_instance_from_pointer(iid, window, cx);
+                                    } else {
+                                        this.pane_pressed(iid, ev.button, window, cx);
+                                    }
+                                },
+                            ))
                             .on_drag_move::<DragInstance>(cx.listener(
                                 move |this, ev: &DragMoveEvent<DragInstance>, _w, cx| {
                                     if !ev.bounds.contains(&ev.event.position) {
