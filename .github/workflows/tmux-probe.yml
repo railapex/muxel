@@ -1,0 +1,35 @@
+name: tmux-probe
+on:
+  push:
+    branches: ['probe/tmux-32a*']
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    steps:
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq tmux
+      - name: questions
+        shell: bash
+        run: |
+          set +e
+          T="tmux -L probe3 -f /dev/null"
+          tmux -V
+          pid() { $T display-message -p '#{pid}' 2>&1; }
+          fresh() { $T kill-server 2>/dev/null; sleep 0.4; $T new-session -d -s one 'sleep 600'; }
+          ask() { fresh; echo "--- $*"; "$@"; echo "exit $?, server $(pid)"; }
+          ask $T display-message -p -t '=missing:' '#{pane_title}'
+          ask $T display-message -p -t '=missing:' '#{session_name}:#{pane_title}'
+          ask $T display-message -p -t '=missing:' '#{session_name}:#{session_attached}'
+          ask $T display-message -p -t '=missing:' '#{session_name}:#{session_id}:#{@muxel_x}'
+          ask $T display-message -p -t '=missing:' '#{m:a*,ab}'
+          ask $T display-message -p -t '%99' '#{pane_id}'
+          ask $T display-message -p -t '%99' '#{pane_in_mode}'
+          ask $T display-message -p -t '=missing:' '#{pane_dead} #{window_bell_flag} #{window_activity}'
+          ask $T has-session -t '=missing' ';' display-message -p -t '=missing:' '%s #{session_created}'
+          ask $T has-session -t '=one' ';' display-message -p -t '=one:' '%s #{session_created}'
+          ask $T list-panes -s -t '=missing' -F '#{session_name} #{start_time}'
+          echo "=== a server with no sessions left"
+          $T kill-server; sleep 0.4; $T new-session -d -s one 'sleep 600' ';' set-option -g exit-empty off; $T kill-session -t '=one'
+          $T has-session -t '=missing' ';' display-message -p -t '=missing:' '%s #{session_created}'; echo "exit $?"
+          $T list-sessions; echo "exit $?"
+          $T kill-server; exit 0
