@@ -1878,9 +1878,9 @@ pub fn unlanded_work(
 
 /// [`unlanded_work`], but a commit counts only if no other branch, no tag and
 /// nothing fetched has it: what would be on none once the worktree and its
-/// `branch` are gone. Nor does it count if the worktree started with it.
-/// `made_from` is [`muxel_core::Worktree::base`], a commit when the project was on
-/// no branch then.
+/// `branch` are gone. Nor does it count if the worktree started with it, as long as
+/// it is in what the project has checked out. `made_from` is
+/// [`muxel_core::Worktree::base`], a commit when the project was on no branch then.
 pub fn work_only_there(
     repo: &Path,
     path: &Path,
@@ -1893,7 +1893,7 @@ pub fn work_only_there(
     if let Some(made_from) = made_from {
         let loc = RepoLoc::Local(repo.to_path_buf());
         let commit = format!("{made_from}^{{commit}}");
-        others.extend(git_name(
+        let started = git_name(
             &loc,
             &[
                 "rev-parse",
@@ -1902,7 +1902,11 @@ pub fn work_only_there(
                 "--end-of-options",
                 &commit,
             ],
-        ));
+        );
+        others.extend(started.filter(|started| {
+            git_output(&loc, &["merge-base", "--is-ancestor", started, "HEAD"])
+                .is_ok_and(|out| out.status.success())
+        }));
     }
     work_outside(repo, path, branch, &others)
 }

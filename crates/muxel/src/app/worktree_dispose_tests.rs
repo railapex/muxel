@@ -285,6 +285,30 @@ fn a_worktree_made_from_a_commit_on_no_branch_goes_by_itself() {
     }
 }
 
+/// Then only the worktree's branch still holds it.
+#[test]
+fn a_commit_on_no_branch_that_the_project_has_left_is_asked_about() {
+    for by_run in [false, true] {
+        with_app(|cx, main, fx| {
+            fx.a.git(&["switch", "-q", "--detach"]);
+            fx.a.git(&["commit", "-q", "--allow-empty", "-m", "on no branch"]);
+            let commit = fx.a.git(&["rev-parse", "HEAD"]);
+            let wt = worktree_of_a(cx, main, fx, Some(commit.trim()));
+            git_out(&wt.path, &["reset", "-q", "--hard", commit.trim()]);
+            fx.a.git(&["switch", "-q", "--detach", "main"]);
+            if by_run {
+                main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+                let notice = last_notice(cx, main);
+                assert!(notice.starts_with("Worktree kept: "), "{notice}");
+            } else {
+                last_pane_closed(cx, main, &wt);
+                assert_eq!(asked(cx, main), Some((0, 1)));
+            }
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        });
+    }
+}
+
 /// Git still knows the commit that a deleted folder had checked out, until muxel
 /// has it forget the folder.
 #[test]
