@@ -2544,9 +2544,11 @@ fn a_page_right_clicked_in_its_address_bar_is_active_and_leaves_the_bar_the_keyb
                 app.update(cx, |app, cx| {
                     let url = "https://example.test/first".to_string();
                     let near = ResourceOrigin::Pane(panes[1].iid);
+                    // Beside a terminal in the same pane it would be hidden behind it.
+                    let beside = Some(super::PlacementMode::Split(SplitDirection::Horizontal));
                     let focus = OpenFocus::Focus;
                     let page = app
-                        .open_browser_in_project(panes[1].pid, url, near, None, focus, window, cx)
+                        .open_browser_in_project(panes[1].pid, url, near, beside, focus, window, cx)
                         .unwrap();
                     app.focus_instance(panes[0].iid, window, cx);
                     page
