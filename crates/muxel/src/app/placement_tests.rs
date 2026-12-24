@@ -2292,6 +2292,85 @@ fn the_broadcast_bar_opened_from_a_second_window_gets_what_is_typed() {
     );
 }
 
+/// What the terminal search bar has in its box, and how many matches it found.
+fn searched_for(cx: &TestAppContext, app: &Entity<MuxelApp>) -> (String, usize) {
+    app.read_with(cx, |app, cx| {
+        let typed = app.term_search_input.read(cx).value().to_string();
+        let found = app.term_search.as_ref().map(|search| search.matches.len());
+        (typed, found.unwrap_or_default())
+    })
+}
+
+#[test]
+fn terminal_search_opens_in_the_window_it_is_pressed_in() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let received = || windows.each_ref().map(|on| on.session.input_rev());
+        for on in &windows {
+            to_front(cx, on.window);
+            let before = received();
+            cx.simulate_keystrokes(on.window, "ctrl-shift-f");
+            cx.simulate_input(on.window, "a line");
+            let (typed, found) = searched_for(cx, &app);
+            assert_eq!(typed, "a line");
+            assert!(found > 100, "found {found}");
+            cx.simulate_keystrokes(on.window, "escape");
+            assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
+            assert_eq!(focused(cx, on.window), Some(on.keyboard.clone()));
+            assert_eq!(received(), before, "an agent got what was typed");
+        }
+    });
+}
+
+/// You can click another pane while the bar is open, to read or copy something.
+#[test]
+fn terminal_search_stays_with_the_pane_it_was_opened_in() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, _] = two_terminals(cx, &app, main);
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-shift-f");
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let (beside, _) = live_terminal(app, here.pid, window, cx);
+                let layout = &mut app.workspace.project_mut(here.pid).unwrap().layout;
+                assert!(split(layout, here.iid, SplitDirection::Horizontal, beside));
+                app.focus_instance(beside, window, cx);
+                // Then back into the bar.
+                let bar = app.term_search_input.read(cx).focus_handle(cx);
+                window.focus(&bar, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(main, "a line");
+        let (typed, found) = searched_for(cx, &app);
+        assert_eq!(typed, "a line");
+        assert!(found > 100, "found {found}");
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(focused(cx, main), Some(here.keyboard));
+    });
+}
+
+/// Pages stay hidden for as long as something is open above the panes.
+#[test]
+fn terminal_search_ends_when_its_window_closes() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, there] = two_terminals(cx, &app, main);
+        cx.simulate_keystrokes(there.window, "ctrl-shift-f");
+        assert!(app.read_with(cx, |app, cx| app.any_overlay_open(cx)));
+        cx.update_window(there.window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, cx| !app.any_overlay_open(cx)));
+    });
+}
+
 /// Bring `window` to the front without a click in a pane, as Alt+Tab does.
 fn to_front(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.update_window(window, |_, window, _| window.activate_window())
