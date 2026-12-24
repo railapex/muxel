@@ -1402,15 +1402,39 @@ pub fn stored_host_key_fingerprints(entry: &str, file: Option<&str>) -> Vec<(Str
         .unwrap_or_default()
 }
 
-/// Whether `path` is inside a git working tree.
-pub fn is_git_repo(path: &Path) -> bool {
-    git_read_command()
+/// [`create_worktree`] for a new pane. `Ok(None)`: `repo` is in no repository, or there
+/// is no git to say so.
+pub fn new_worktree(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+) -> std::result::Result<Option<NewWorktree>, NoWorktree> {
+    let looked = git_read_command()
+        .env("LC_ALL", "C")
         .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .profiled_output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .arg(repo)
+        .args(["rev-parse", "--git-dir"])
+        .profiled_output();
+    let Ok(looked) = looked else {
+        return Ok(None);
+    };
+    if !looked.status.success() {
+        let why = String::from_utf8_lossy(&looked.stderr);
+        if !repo.is_dir() || why.contains(remote_ops::NOT_A_REPOSITORY) {
+            return Ok(None);
+        }
+        return Err(NoWorktree::Failed(why.trim().into()));
+    }
+    if git_line(repo, &["rev-parse", "--verify", "HEAD^{commit}"]).is_none() {
+        return Err(NoWorktree::NoCommit);
+    }
+    let base = create_worktree(repo, path, branch)
+        .map_err(|error| NoWorktree::Failed(format!("{error:#}")))?;
+    Ok(Some(NewWorktree {
+        path: path.into(),
+        branch: branch.into(),
+        base,
+    }))
 }
 
 /// Make the worktree `dir` on a new `branch` of the repository at `c`, on its host: see
@@ -8303,9 +8327,6 @@ mod tests {
         std::fs::write(repo.join("file.txt"), "hello").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
-
-        assert!(is_git_repo(&repo));
-        assert!(!is_git_repo(&std::env::temp_dir()));
 
         create_worktree(&repo, &worktree, "muxel/test").expect("create worktree");
         assert!(

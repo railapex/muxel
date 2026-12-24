@@ -1,6 +1,7 @@
-//! A new agent in a project on a host, with the worktree toggle on.
+//! A new agent in a project with the worktree toggle on.
 use super::diff_refresh_tests::{Fixture, with_app};
 use super::{MuxelApp, NotifKind, PlacementMode, WaitingPane};
+use crate::test_support::TestRepo;
 use gpui::{App, Focusable as _, Window};
 use muxel_core::cloud::tasks::{Task, TaskStatus};
 use muxel_core::ssh::PANE_WORKTREE_GONE_EXIT;
@@ -8,6 +9,7 @@ use muxel_core::worktree::{NewWorktree, NoWorktree};
 use muxel_core::{
     AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, SplitDirection, SshAuth,
 };
+use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -42,6 +44,36 @@ fn an_agent_doesnt_start_when_its_host_makes_no_worktree() {
         });
         let here = fx.a.git(&["branch", "--list", "muxel/*"]);
         assert_eq!(here.trim(), "", "a worktree was made on this computer");
+    });
+}
+
+/// The toggle promises that an agent stays out of the project's own checkout.
+#[test]
+fn a_local_agent_doesnt_start_when_git_makes_no_worktree() {
+    with_app(|cx, main, fx| {
+        let plain = std::env::temp_dir().join(format!("muxel-plain-{}", Uuid::new_v4()));
+        std::fs::create_dir(&plain).unwrap();
+        let mut start = |root: &Path| {
+            main.update(cx, |app, window, cx| {
+                app.workspace.project_mut(fx.pid).unwrap().root_path = root.into();
+                app.use_worktree = true;
+                app.add_agent(SplitDirection::Horizontal, window, cx);
+                let said = app.notifications.last().map(|event| event.subtitle.clone());
+                (app.workspace.instances.len(), said.unwrap_or_default())
+            })
+        };
+        let (panes, said) = start(TestRepo::init().path());
+        assert_eq!(panes, 0, "it started without a commit to branch from");
+        assert!(said.contains("Make the first commit"), "{said}");
+
+        // Many keep the toggle on, and a plain folder has nothing to branch.
+        assert_eq!(start(&plain).0, 1);
+
+        std::fs::write(plain.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let (panes, said) = start(&plain);
+        assert_eq!(panes, 1, "it started in a repository that git can't use");
+        assert!(said.contains("couldn't be made"), "{said}");
+        let _ = std::fs::remove_dir_all(&plain);
     });
 }
 

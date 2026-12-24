@@ -18836,46 +18836,21 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Create a git worktree for `instance`, filling in its worktree fields, and
-    /// return what it was made from (see [`Worktree::base`]). On any problem the
-    /// worktree option is turned off for this instance.
-    fn setup_worktree(&self, pid: Uuid, instance: &mut Instance) -> Option<String> {
-        let Some(root) = self.workspace.project(pid).map(|p| p.root_path.clone()) else {
-            instance.use_worktree = false;
-            return None;
+    /// Make a worktree of local project `pid` for its new pane `iid`. `Ok(None)`: there is
+    /// no repository.
+    fn make_local_worktree(&self, pid: Uuid, iid: Uuid) -> Result<Option<NewWorktree>, NoWorktree> {
+        let Some(project) = self.workspace.project(pid) else {
+            return Ok(None);
         };
-        let repo_name = self
-            .workspace
-            .project(pid)
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        if !integrations::is_git_repo(&root) {
-            log::warn!(
-                "worktree requested but {} is not a git repo",
-                root.display()
-            );
-            instance.use_worktree = false;
-            return None;
-        }
-        let Some(base) = muxel_store::data_dir().map(|d| d.join("worktrees")) else {
-            instance.use_worktree = false;
-            return None;
+        let Some(data) = muxel_store::data_dir() else {
+            let why = t("muxel has no data folder to make it in.");
+            return Err(NoWorktree::Failed(why.into()));
         };
-        let _ = std::fs::create_dir_all(&base);
-        let path = muxel_core::worktree::worktree_path(&base, &repo_name, instance.id);
-        let branch = muxel_core::worktree::branch_name(instance.id);
-        match integrations::create_worktree(&root, &path, &branch) {
-            Ok(made_from) => {
-                instance.worktree_path = Some(path);
-                instance.worktree_branch = Some(branch);
-                made_from
-            }
-            Err(e) => {
-                log::warn!("worktree creation failed: {e}");
-                instance.use_worktree = false;
-                None
-            }
-        }
+        let folder = data.join("worktrees");
+        let _ = std::fs::create_dir_all(&folder);
+        let path = muxel_core::worktree::worktree_path(&folder, &project.name, iid);
+        let branch = muxel_core::worktree::branch_name(iid);
+        integrations::new_worktree(&project.root_path, &path, &branch)
     }
 
     /// Create a new agent from the current preset in a new pane: split the
@@ -19182,7 +19157,7 @@ impl MuxelApp {
             // tab OR split inherits the worktree of the pane it joins, if it has one;
             // only when joining a worktree-less pane (or seeding an empty project)
             // does the toggle decide whether to make a fresh worktree.
-            let choice = explicit_worktree.unwrap_or_else(|| match placed_target {
+            let mut choice = explicit_worktree.unwrap_or_else(|| match placed_target {
                 Some(t)
                     if self
                         .workspace
@@ -19195,26 +19170,29 @@ impl MuxelApp {
                 _ if self.use_worktree => WorktreeChoice::New,
                 _ => WorktreeChoice::None,
             });
-            if matches!(choice, WorktreeChoice::New)
-                && self
-                    .workspace
-                    .project(pid)
-                    .is_some_and(|project| project.is_remote())
-            {
-                let pane = WaitingPane {
-                    pid,
-                    instance,
-                    placement,
-                    target,
-                    focus,
-                    folder: self.host_folder(pid),
-                    from: self.active_instance,
-                    maximized: self.maximized,
-                    keyboard: None,
-                };
-                return self.make_worktree_on_host(pane, cx);
+            if matches!(choice, WorktreeChoice::New) {
+                let project = self.workspace.project(pid);
+                if project.is_some_and(|project| project.is_remote()) {
+                    let pane = WaitingPane {
+                        pid,
+                        instance,
+                        placement,
+                        target,
+                        focus,
+                        folder: self.host_folder(pid),
+                        from: self.active_instance,
+                        maximized: self.maximized,
+                        keyboard: None,
+                    };
+                    return self.make_worktree_on_host(pane, cx);
+                }
+                let made = self.make_local_worktree(pid, iid);
+                match self.settle_new_worktree(pid, &instance.title, made, cx) {
+                    Some(settled) => choice = settled,
+                    None => return,
+                }
             }
-            self.apply_worktree_choice(pid, &mut instance, choice);
+            self.apply_worktree_choice(&mut instance, choice);
 
             if instance.use_tmux && !adopted {
                 let project_name = self
@@ -19435,20 +19413,10 @@ impl MuxelApp {
         id
     }
 
-    /// Set `instance`'s worktree fields per `choice` (and create/register a new
-    /// worktree when needed).
-    fn apply_worktree_choice(
-        &mut self,
-        pid: Uuid,
-        instance: &mut Instance,
-        choice: WorktreeChoice,
-    ) {
+    /// Set `instance`'s worktree fields per `choice`. A new worktree is made and listed
+    /// before this, and then resumed.
+    fn apply_worktree_choice(&mut self, instance: &mut Instance, choice: WorktreeChoice) {
         match choice {
-            WorktreeChoice::New => {
-                instance.launch_dir = None;
-                instance.use_worktree = true;
-                self.setup_worktree_into_registry(pid, instance);
-            }
             WorktreeChoice::Inherit(src) => {
                 if let Some(s) = self.workspace.instance(src) {
                     instance.launch_dir = None;
@@ -19470,22 +19438,7 @@ impl MuxelApp {
                     w.detached = false;
                 }
             }
-            WorktreeChoice::None => instance.use_worktree = false,
-        }
-    }
-
-    /// Create a fresh git worktree for `instance` (via `setup_worktree`) and add a
-    /// named, colored registry entry, linking the instance to it.
-    fn setup_worktree_into_registry(&mut self, pid: Uuid, instance: &mut Instance) {
-        // Sets path/branch, or clears use_worktree.
-        let made_from = self.setup_worktree(pid, instance);
-        if instance.use_worktree {
-            let made = NewWorktree {
-                path: instance.worktree_path.clone().unwrap_or_default(),
-                branch: instance.worktree_branch.clone().unwrap_or_default(),
-                base: made_from,
-            };
-            instance.worktree_id = Some(self.list_new_worktree(pid, made));
+            WorktreeChoice::New | WorktreeChoice::None => instance.use_worktree = false,
         }
     }
 
