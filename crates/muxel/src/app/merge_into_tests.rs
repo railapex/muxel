@@ -1,20 +1,31 @@
 //! **Merge into…** and **Merge & close** on a worktree: it is removed only once
 //! the branch it was merged into has all of its work.
 use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_of_a};
+use super::worktree_dispose_tests::shows;
 use super::{WorktreeDispose, WorktreeDisposeAction};
 use crate::integrations::{RepoLoc, list_branches};
 use crate::test_support::git_out;
 use gpui::TestAppContext;
 use std::path::Path;
 
-/// Choose `target` from the worktree's **Merge into…** menu.
+/// Choose `target` from the worktree's **Merge into…** menu, and let git run.
 fn merge_into(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA, target: &str) {
+    choose_merge_into(cx, main, fx, wt, target);
+    cx.run_until_parked();
+}
+
+fn choose_merge_into(
+    cx: &mut TestAppContext,
+    main: &Main,
+    fx: &Fixture,
+    wt: &WorktreeOfA,
+    target: &str,
+) {
     let menu = list_branches(&RepoLoc::Local(fx.a.path().to_path_buf()));
     let chosen = menu.into_iter().find(|name| name.ends_with(target));
-    main.update(cx, |app, window, cx| {
-        app.worktree_merge_into(wt.wid, chosen.expect("the menu lists it"), window, cx)
+    main.update(cx, |app, _, cx| {
+        app.worktree_merge_into(wt.wid, chosen.expect("the menu lists it"), cx)
     });
-    cx.run_until_parked();
 }
 
 fn asks_to_remove(cx: &mut TestAppContext, main: &Main) -> bool {
@@ -177,6 +188,7 @@ pub(super) fn answer(
     main.update(cx, |app, _, cx| {
         app.execute_worktree_dispose(choice, action, cx)
     });
+    cx.run_until_parked();
 }
 
 /// Set up a submodule in the worktree. The project's own copy isn't.
@@ -290,4 +302,32 @@ fn merge_into_leaves_a_merge_in_progress_alone() {
 #[test]
 fn merge_and_close_leaves_a_merge_in_progress_alone() {
     leaves_a_merge_in_progress_alone(merge_and_close);
+}
+
+/// The last pane can close while a hook of the merge still runs. What becomes of the
+/// worktree is decided once after that, and by git alone when nothing would be lost.
+#[test]
+fn a_worktree_whose_last_pane_closed_during_the_merge_is_settled_after_it() {
+    for draft in [true, false] {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            if draft {
+                std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+            }
+            choose_merge_into(cx, main, fx, &wt, "main");
+            main.update(cx, |app, _, cx| {
+                app.dispose_worktree_if_orphaned(wt.wid, cx);
+                assert!(app.pending_worktree_dispose.is_empty());
+            });
+            assert!(shows(cx, main, "worktree-at-work"), "its row is gone");
+            cx.run_until_parked();
+            assert!(!asks_to_remove(cx, main));
+            let asked = main.update(cx, |app, _, _| {
+                let question = app.pending_worktree_dispose.front();
+                question.map(|d| (d.changed, d.unmerged))
+            });
+            assert_eq!(asked, draft.then_some((1, 0)));
+            assert_eq!(there(cx, main, fx, &wt), [draft; 3]);
+        });
+    }
 }
