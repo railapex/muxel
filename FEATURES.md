@@ -827,7 +827,11 @@ feature is added or changed, update the matching entry here in the same change**
   and presses Enter for you. Enter follows the text after a short pause, so an
   agent that reads text and Enter arriving together as a paste (pi under Windows'
   console, for one) still submits it. If you type into the pane in that pause,
-  Enter is held back. The message is yours to change in Settings → General
+  Enter is held back. It types nothing while there's text of yours in the prompt that
+  you haven't sent, and goes on once you've sent or deleted it; after a minute a
+  notification says that it's waiting. In Claude and Codex muxel reads the prompt for
+  that. For other agents it goes by what was typed, so after deleting your text press
+  Enter once. The message is yours to change in Settings → General
   → Auto-continue message (kept to one line; blank restores `continue`), and
   right-clicking a pane's **Auto** button gives that one pane its own, in a popup
   pre-filled with what it types now. A pane's message stays with it, across
@@ -950,7 +954,8 @@ feature is added or changed, update the matching entry here in the same change**
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
   closes panes after a run. Text of yours in the pane that you haven't sent
-  stops the task or rules the same way. Any
+  stops the task or rules the same way, also an earlier prompt that you've fetched
+  with Up in Claude or Codex. Any
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.

@@ -352,6 +352,79 @@ fn auto_continue_withholds_enter_when_the_user_types_first() {
     });
 }
 
+/// Else its text would stay in the prompt, and it would wait for that.
+#[test]
+fn a_click_does_not_withhold_auto_continues_enter() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        session.process_probe_output(b"\x1b[?1000h\x1b[?1006h");
+        window
+            .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+            .unwrap();
+        session.report_mouse_button(0, 0, 0, true, false, false, false);
+        session.report_mouse_button(0, 0, 0, false, false, false, false);
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert!(session.has_submitted_turn());
+    });
+}
+
+/// Draw Claude's prompt with `text` in it, and the cursor `column` characters in.
+fn draw_prompt(session: &TerminalSession, text: &str, column: usize) {
+    let rule = "─".repeat(20);
+    let column = 3 + column;
+    let prompt =
+        format!("\x1b[?2004h\x1b[?25h\x1b[3;1H{rule}\r\n❯ {text}\x1b[K\r\n{rule}\x1b[4;{column}H");
+    session.process_probe_output(prompt.as_bytes());
+}
+
+/// Run Auto for three minutes, or until it types. How often it tells that it waits,
+/// and whether it typed.
+fn run_auto(
+    cx: &mut gpui::TestAppContext,
+    window: gpui::WindowHandle<super::MuxelApp>,
+    session: &TerminalSession,
+) -> (usize, bool) {
+    let before = session.typed();
+    window
+        .update(cx, |app, _, cx| {
+            app.notifications.clear();
+            for _ in 0..180 {
+                app.tick_auto_continue(cx);
+                if session.typed() != before {
+                    break;
+                }
+            }
+            let titles = app.notifications.iter().map(|n| &n.title);
+            let told = titles.filter(|title| title.contains("Auto-continue is waiting"));
+            (told.count(), session.typed() != before)
+        })
+        .unwrap()
+}
+
+/// Its own text and Enter would send that.
+#[test]
+fn auto_continue_waits_for_a_persons_draft() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        // muxel finds no prompt here, so it goes by what was typed.
+        session.write_input(b"half a prompt");
+        assert_eq!(run_auto(cx, window, &session), (1, false));
+        // It does now, and it's the same wait.
+        draw_prompt(&session, "half a prompt", 13);
+        assert_eq!(run_auto(cx, window, &session), (0, false));
+        // They've deleted it. This is a suggestion of Claude's.
+        draw_prompt(&session, "fix the tests", 0);
+        assert_eq!(run_auto(cx, window, &session), (0, true));
+    });
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        draw_prompt(&session, "from another tmux client", 24);
+        assert_eq!(run_auto(cx, window, &session), (1, false));
+    });
+}
+
 #[test]
 fn auto_continue_cannot_type_after_departure_starts() {
     with_app_drawing(false, |cx, window| {

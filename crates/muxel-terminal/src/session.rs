@@ -3480,9 +3480,15 @@ impl TerminalSession {
     /// How many keys and pastes went in, whichever they were, and whether text of
     /// theirs hasn't been sent. Deleting it doesn't show here. The mouse isn't in
     /// either.
-    pub(crate) fn typed(&self) -> (u64, bool) {
+    pub fn typed(&self) -> (u64, bool) {
         let unsent = self.unsent_text.load(Ordering::Relaxed);
         (self.typed_rev.load(Ordering::Relaxed), unsent)
+    }
+
+    /// The agent's question is gone, so what was typed was its answer. A single key
+    /// can be one, without an Enter.
+    pub(crate) fn question_answered(&self) {
+        self.unsent_text.store(false, Ordering::Relaxed);
     }
 
     /// Hide-time cancellation: old queued input stays invalid after Undo.
