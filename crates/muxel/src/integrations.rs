@@ -1941,18 +1941,31 @@ fn work_outside(
 }
 
 /// How many files at `loc` were changed or never added, whatever the config there
-/// would hide.
+/// would hide. A new folder counts as one.
 pub fn uncommitted_files(loc: &RepoLoc) -> Result<usize> {
-    let status = git_read(
-        loc,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ],
-    )?;
-    Ok(status.lines().count())
+    Ok(read_status(loc, "--untracked-files=normal")?
+        .lines()
+        .count())
+}
+
+/// [`uncommitted_files`], with every file in a new folder, which can be a lot to read.
+/// Also says whether another repository is among them. Git doesn't look into one, so it
+/// stays a single folder.
+pub fn every_uncommitted_file(loc: &RepoLoc) -> Result<(usize, bool)> {
+    let status = read_status(loc, "--untracked-files=all")?;
+    let is_folder =
+        |line: &str| line.starts_with("?? ") && line.trim_end_matches('"').ends_with('/');
+    Ok((status.lines().count(), status.lines().any(is_folder)))
+}
+
+fn read_status(loc: &RepoLoc, untracked: &str) -> Result<String> {
+    let args = [
+        "status",
+        "--porcelain",
+        untracked,
+        "--ignore-submodules=none",
+    ];
+    git_read(loc, &args)
 }
 
 /// Whether a merge or rebase at `loc` left files in conflict that nobody has marked
@@ -2204,12 +2217,10 @@ fn base_rev(base: &str) -> Option<String> {
 /// [`muxel_core::Worktree::base`]), renames found, with paths from the
 /// repository's root as [`git_status_files`] lists them and each status a
 /// letter padded to that list's two columns (`"M "`, `"R "`). Its uncommitted
-/// edits are [`git_status_files`]'s. Empty when nothing was committed since,
-/// or git can't find `base` or where HEAD left it.
-pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
-    let Some(range) = since_base(base) else {
-        return Vec::new();
-    };
+/// edits are [`git_status`]'s. Empty when nothing was committed since; an error
+/// when git can't find `base` or where HEAD left it.
+pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Result<Vec<GitChange>> {
+    let range = since_base(base).with_context(|| format!("{base} isn't a branch"))?;
     let args = [
         "-c",
         "diff.relative=false",
@@ -2220,11 +2231,11 @@ pub fn git_committed_files(loc: &RepoLoc, base: &str) -> Vec<GitChange> {
         &range,
         "--",
     ];
-    git_output(loc, &args)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_name_status_z(&o.stdout))
-        .unwrap_or_default()
+    let out = git_output(loc, &args)?;
+    if !out.status.success() {
+        bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(parse_name_status_z(&out.stdout))
 }
 
 /// Parse `git diff --name-status -z`: a status field (`M`, `A`, `D`, `T`, or
@@ -2479,19 +2490,63 @@ fn branch_ref(branch: &str) -> String {
     format!("refs/heads/{branch}")
 }
 
-/// Remove the worktree at `worktree_path` (force) and prune stale entries, at
-/// `loc`. `RepoLoc` (local + remote) variant of [`remove_worktree`].
+/// What git says of a path at which it lists no worktree.
+const NO_WORKTREE_THERE: &str = "is not a working tree";
+
+/// Remove the worktree at `worktree_path` (force) at `loc`. `RepoLoc` (local +
+/// remote) variant of [`remove_worktree`].
 pub fn remove_worktree_loc(loc: &RepoLoc, worktree_path: &str) -> Result<String> {
     let out = git_write_output(loc, &["worktree", "remove", "--force", worktree_path])
         .context("running `git worktree remove`")?;
-    if !out.status.success() {
-        bail!(
-            "git worktree remove: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let error = String::from_utf8_lossy(&out.stderr);
+    // It has gone already if git doesn't list it and its folder isn't there either.
+    let gone = || error.contains(NO_WORKTREE_THERE) && folder_is_gone(loc, worktree_path);
+    if !out.status.success() && !gone() {
+        bail!("git worktree remove: {}", error.trim());
     }
-    let _ = git_write_output(loc, &["worktree", "prune"]);
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether git at `loc` finds no folder at `path`.
+fn folder_is_gone(loc: &RepoLoc, path: &str) -> bool {
+    git_output(loc, &["-C", path, "rev-parse"]).is_ok_and(|out| {
+        let error = String::from_utf8_lossy(&out.stderr);
+        !out.status.success()
+            && error.contains("cannot change to")
+            && error.contains("No such file or directory")
+    })
+}
+
+/// Remove the worktree at `path` and its `branch`, whatever they hold. Returns what is
+/// left of the worktree and whether the branch is gone, which stays with a worktree
+/// that git keeps, and with a folder that git doesn't know as one. A host isn't asked
+/// what it still lists after an error.
+pub fn delete_worktree(
+    loc: &RepoLoc,
+    path: &Path,
+    branch: &str,
+) -> (Result<(), WorktreeLeft>, bool) {
+    if let RepoLoc::Local(repo) = loc {
+        let mut left = remove_worktree(repo, path);
+        if let Err(left) = &mut left
+            && left.error.contains(NO_WORKTREE_THERE)
+        {
+            left.registered = Some(true);
+        }
+        let branch_gone = !removal_refused(&left) && delete_branch(repo, branch);
+        return (left, branch_gone);
+    }
+    if let Err(why) = remove_worktree_loc(loc, &path.to_string_lossy()) {
+        let left = WorktreeLeft {
+            registered: None,
+            forced: true,
+            error: format!("{why:#}"),
+        };
+        return (Err(left), false);
+    }
+    let deleted = delete_branch_loc(loc, branch);
+    let gone = deleted.map_or_else(|why| why.to_string().contains("not found"), |_| true);
+    (Ok(()), gone)
 }
 
 /// Delete `branch` (force, `git branch -D`) at `loc`. `RepoLoc` (local + remote)
@@ -2593,8 +2648,8 @@ pub fn discard_worktree_changes(worktree_path: &Path, base_ref: &str) -> Result<
 #[derive(Debug)]
 pub struct WorktreeLeft {
     /// Whether git still lists the worktree. `Some(true)`: git refused the
-    /// removal (a locked worktree, a repository error), so nothing was removed
-    /// and the folder is still a working checkout. `Some(false)`: git dropped
+    /// removal (a locked worktree, a repository error, or, for [`delete_worktree`],
+    /// a folder it doesn't know), so nothing was removed. `Some(false)`: git dropped
     /// the worktree and only its folder is left. `None`: git can't be asked,
     /// or the folder can't be checked, so neither is known.
     pub registered: Option<bool>,
@@ -2611,8 +2666,10 @@ pub fn removal_refused(left: &Result<(), WorktreeLeft>) -> bool {
         .is_err_and(|left| left.registered != Some(false))
 }
 
-/// Remove a worktree (force) and prune stale entries. Fails when the folder is
-/// still on disk afterwards, or can't be checked, with what git says of it.
+/// Remove a worktree (force). Fails when the folder is still on disk afterwards, or
+/// can't be checked, with what git says of it. Without a `git worktree prune`: git
+/// drops the entry of one whose folder was deleted by hand too, and a prune takes
+/// those of all worktrees whose drive is away.
 /// Git drops the worktree's registration even when it can't delete the folder
 /// (on Windows, while a program has it as its current folder or holds a file in
 /// it open), and then nothing can retry the removal through git. It keeps the
@@ -2639,11 +2696,6 @@ fn remove_worktree_with(
         .arg(repo)
         .args(remove)
         .arg(worktree_path)
-        .profiled_output();
-    let _ = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["worktree", "prune"])
         .profiled_output();
     // A folder that can't be read is not known to be gone.
     let exists = worktree_path.try_exists();
@@ -8147,6 +8199,21 @@ mod tests {
         ));
     }
 
+    /// Asked the same way of a host's folder.
+    #[test]
+    fn a_worktree_that_git_does_not_list_is_gone_only_if_its_folder_is() {
+        let repo = crate::test_support::TestRepo::init();
+        let loc = RepoLoc::Local(repo.path().to_path_buf());
+        let folder = crate::test_support::short_temp_path();
+        let shown = folder.to_string_lossy().into_owned();
+        remove_worktree_loc(&loc, &shown).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let refused = remove_worktree_loc(&loc, &shown);
+        std::fs::remove_dir_all(&folder).unwrap();
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("is not a working tree"), "{refused}");
+    }
+
     /// Git won't delete a branch a worktree has checked out: `delete_branch`
     /// says it stayed, and says it is gone once deleted, or already gone.
     #[test]
@@ -8513,7 +8580,7 @@ mod tests {
             path: path.into(),
             orig: orig.map(str::to_string),
         };
-        let mut files = files;
+        let mut files = files.unwrap();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
             files,
@@ -8527,9 +8594,11 @@ mod tests {
         assert!(notes.contains("+committed"), "{notes}");
         assert!(!notes.contains("uncommitted"), "{notes}");
         assert!(moved.contains("rename from old.txt"), "{moved}");
-        assert!(gone.is_empty(), "{gone:?}");
+        let gone = gone.unwrap_err().to_string();
+        assert!(gone.contains("no-such-branch"), "{gone}");
         assert!(gone_diff.contains("Can't compare with no-such-branch"));
-        assert!(option.is_empty(), "a leading `-` never reaches git");
+        // A leading `-` never reaches git.
+        assert_eq!(option.unwrap_err().to_string(), "--output=x isn't a branch");
     }
 
     #[test]
