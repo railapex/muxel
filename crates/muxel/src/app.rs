@@ -6750,9 +6750,9 @@ impl Readings {
     }
 
     /// Drop what belongs to panes that are gone.
-    fn retain(&mut self, live: &HashSet<Uuid>) {
-        self.panes.retain(|iid, _| live.contains(iid));
-        self.queue.retain(|iid| live.contains(iid));
+    fn retain(&mut self, live: impl Fn(&Uuid) -> bool) {
+        self.panes.retain(|iid, _| live(iid));
+        self.queue.retain(live);
     }
 }
 
@@ -7964,6 +7964,8 @@ struct PopoutView {
 struct PopoutAppState {
     present: bool,
     held: bool,
+    /// A terminal's Auto switch, and what auto-continue types there.
+    auto: Option<(bool, String)>,
     confirm: Option<PopoutConfirmState>,
 }
 
@@ -7993,6 +7995,11 @@ impl PopoutAppState {
         Self {
             present: app.popouts.contains_key(&iid),
             held: app.closing.contains_key(&iid),
+            auto: app
+                .popouts
+                .get(&iid)
+                .and_then(PopOut::terminal_view)
+                .map(|_| (app.auto_continue_on(iid), app.continue_message_for(iid))),
             confirm,
         }
     }
@@ -8806,6 +8813,7 @@ impl Render for PopoutView {
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Popout);
         let title = self.title(cx);
         let can_save = matches!(&self.view, PaneView::Editor(v) if v.read(cx).can_save());
+        let auto = self.app_state.as_ref().and_then(|state| state.auto.clone());
         let has_close_confirm = self.central_close_confirm(cx).is_some();
         // A native webview child draws above all gpui content, so it has to go
         // away while the close confirmation sits on top of it.
@@ -8923,6 +8931,35 @@ impl Render for PopoutView {
                                             .tooltip(t("Save"))
                                             .on_click(cx.listener(|this, _e, window, cx| {
                                                 this.save(window, cx)
+                                            }))
+                                    }))
+                                    .children(auto.map(|(on, message)| {
+                                        Button::new("auto")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(on)
+                                            .label(t("Auto"))
+                                            .tooltip(if on {
+                                                tf(
+                                                    "Auto-continue is on — types “{message}” when the agent stalls with tasks still to do. Click to turn off.",
+                                                    &[("message", &message)],
+                                                )
+                                            } else {
+                                                tf(
+                                                    "Auto-continue: keep this agent going — type “{message}” whenever it stalls with unfinished tasks on screen.",
+                                                    &[("message", &message)],
+                                                )
+                                            })
+                                            .on_click(cx.listener(|this, _e, _window, cx| {
+                                                let iid = this.iid;
+                                                if let Some(app) = cx
+                                                    .try_global::<MuxelHandle>()
+                                                    .and_then(|h| h.0.upgrade())
+                                                {
+                                                    app.update(cx, |app, cx| {
+                                                        app.toggle_auto_continue(iid, cx)
+                                                    });
+                                                }
                                             }))
                                     }))
                                     .child(
@@ -17848,18 +17885,18 @@ impl MuxelApp {
             self.persist();
         }
 
-        // Activity follows the live view across windows. The remaining cleanup
-        // below keeps its existing docked-pane automation/recovery scope.
+        // These follow the live view across windows. Reconnecting and the message
+        // popup below are for docked panes only.
         let docked = &self.terminals;
         let popouts = &self.popouts;
-        self.last_status.retain(|iid, _| {
-            terminal_view_in(*iid, docked, popouts, PopOut::terminal_view).is_some()
-        });
-        self.last_activity_labels.retain(|iid, _| {
-            terminal_view_in(*iid, docked, popouts, PopOut::terminal_view).is_some()
-        });
+        let in_a_window =
+            |iid: &Uuid| terminal_view_in(*iid, docked, popouts, PopOut::terminal_view).is_some();
+        self.last_status.retain(|iid, _| in_a_window(iid));
+        self.last_activity_labels.retain(|iid, _| in_a_window(iid));
+        self.exit_logged.retain(in_a_window);
+        self.auto.retain(|iid, _| in_a_window(iid));
+        self.readings.retain(in_a_window);
         let live: HashSet<Uuid> = self.terminals.keys().copied().collect();
-        self.exit_logged.retain(|iid| live.contains(iid));
         let closed_mid_outage: Vec<Uuid> = self
             .reconnecting
             .keys()
@@ -17880,8 +17917,6 @@ impl MuxelApp {
             self.auto_message_popup = None;
             dirty = true;
         }
-        self.auto.retain(|iid, _| live.contains(iid));
-        self.readings.retain(&live);
         // Auto-continue: nudge armed panes whose agent has stalled with work left.
         self.tick_auto_continue(cx);
         // Sync remote projects' layouts to their hosts (change-detect + debounce).
@@ -17925,8 +17960,7 @@ impl MuxelApp {
             return;
         }
         let Some(session) = self
-            .terminals
-            .get(&iid)
+            .terminal_view(iid)
             .map(|v| v.read(cx).session().clone())
         else {
             return;
@@ -17984,7 +18018,7 @@ impl MuxelApp {
         if self.is_closing(iid) || Self::keys_and_clicks(session) != typed {
             return;
         }
-        let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
+        let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return;
         };
         let asks = view.status() == AgentStatus::Blocked;
@@ -18131,7 +18165,7 @@ impl MuxelApp {
             .iter()
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
             .filter_map(|(iid, _)| {
-                let v = self.terminals.get(iid)?.read(cx);
+                let v = self.terminal_view(*iid)?.read(cx);
                 if v.exited() {
                     return None;
                 }
@@ -28270,7 +28304,7 @@ impl MuxelApp {
         if self.readings.finished(generation) {
             self.read_aloud_speech = None;
             while let Some(iid) = self.readings.queue.pop_front() {
-                if self.terminals.contains_key(&iid) && self.read_aloud_pane(iid, cx) {
+                if self.read_aloud_pane(iid, cx) {
                     break;
                 }
             }
