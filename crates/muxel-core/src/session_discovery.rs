@@ -36,7 +36,7 @@ pub struct SessionDiscoveryKey {
     pub cwd: PathBuf,
     /// Canonical provider identity hint, excluding title activity/spinners.
     pub hint: Option<String>,
-    /// Local tmux owner for a Codex pane whose OSC title cannot reach the view.
+    /// Local tmux owner for a Codex pane whose OSC title hasn't reached the view.
     pub tmux_session: Option<String>,
     pub tmux_socket: Option<Socket>,
 }
