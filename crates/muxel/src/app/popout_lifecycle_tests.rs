@@ -753,9 +753,19 @@ fn types_into(
     window: gpui::AnyWindowHandle,
     view: &Entity<TerminalView>,
 ) -> Vec<&'static str> {
+    keys_into(cx, window, view, &DIALOG_KEYS)
+}
+
+/// Which of `keys`, each typed into `window`, reached `view`'s terminal.
+fn keys_into(
+    cx: &mut TestAppContext,
+    window: gpui::AnyWindowHandle,
+    view: &Entity<TerminalView>,
+    keys: &[&'static str],
+) -> Vec<&'static str> {
     let session = view.read_with(cx, |view, _| view.session().clone());
     let mut typed = Vec::new();
-    for keys in DIALOG_KEYS {
+    for keys in keys.iter().copied() {
         let before = session.input_rev();
         cx.simulate_keystrokes(window, keys);
         cx.run_until_parked();
@@ -843,6 +853,374 @@ fn a_dialog_keeps_keys_from_the_terminal_under_it() {
             DIALOG_KEYS,
             "the terminal takes keys again"
         );
+    });
+}
+
+/// What a [`super::PlainDialog`] test opens, over project `Uuid`.
+type OpenDialog = fn(&mut MuxelApp, Uuid, &mut gpui::Window, &mut gpui::Context<MuxelApp>);
+
+fn open_docked_settings(
+    app: &mut MuxelApp,
+    _: Uuid,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<MuxelApp>,
+) {
+    app.settings.settings_floating = false;
+    app.toggle_settings(window, cx);
+}
+
+fn open_import(
+    app: &mut MuxelApp,
+    project: Uuid,
+    _: &mut gpui::Window,
+    cx: &mut gpui::Context<MuxelApp>,
+) {
+    app.import = Some(super::ImportState {
+        project,
+        found: Some(Vec::new()),
+        error: None,
+    });
+    cx.notify();
+}
+
+fn open_update(app: &mut MuxelApp, notes: &str, cx: &mut gpui::Context<MuxelApp>) {
+    app.update_state = super::UpdateState::Available(crate::update::UpdateInfo {
+        version: "99.0.0".into(),
+        notes: notes.into(),
+        assets: Vec::new(),
+    });
+    app.open_update_modal(cx);
+}
+
+/// None of these takes the keyboard as it opens. No key reaches the terminal
+/// behind one, muxel's shortcuts work, and Escape closes it.
+#[test]
+fn a_dialog_that_takes_no_keys_keeps_them_from_the_terminal_behind_it() {
+    use muxel_core::library::{LibItemKey, LibKind, RunnerContent};
+
+    let dialogs: [(&str, OpenDialog); 6] = [
+        ("Settings", open_docked_settings),
+        ("the update dialog", |app, _, _, cx| {
+            open_update(app, "Notes", cx)
+        }),
+        ("New remote project", |app, _, window, cx| {
+            app.open_remote_project_modal(window, cx)
+        }),
+        ("Import", open_import),
+        ("Run task", |app, _, _, cx| {
+            let id = Uuid::new_v4();
+            app.runners = vec![muxel_core::Runner {
+                id,
+                name: "Runner".into(),
+                prompt: "Run with {{input}}".into(),
+                preset_id: None,
+                auto_mode_presses: 0,
+            }];
+            // Its box can lose the keyboard while it shows.
+            app.active_runner = Some(super::ActiveRunner::Local(id));
+            app.show_run_dialog = true;
+            cx.notify();
+        }),
+        ("the shared task question", |app, _, _, cx| {
+            app.library_dialog = Some(super::libraries_ui::LibraryDialog::RunnerConfirm {
+                key: LibItemKey {
+                    library: Uuid::new_v4(),
+                    kind: LibKind::Runner,
+                    name: "Review".into(),
+                },
+                shown: RunnerContent {
+                    prompt: "Look".into(),
+                    preset: None,
+                    auto_mode_presses: 0,
+                },
+            });
+            cx.notify();
+        }),
+    ];
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".into()));
+        for (name, open) in dialogs {
+            window.update_app(cx, |app, window, cx| open(app, project, window, cx));
+            cx.run_until_parked();
+            let shown = |cx: &mut TestAppContext| {
+                window.update_app(cx, |app, window, _| app.plain_dialog_in(window).is_some())
+            };
+            assert!(shown(cx), "{name} didn't open");
+            let keys = [
+                "x",
+                "enter",
+                "ctrl-c",
+                "up",
+                "tab",
+                "shift-tab",
+                "ctrl-v",
+                "shift-insert",
+                "alt-s",
+            ];
+            assert_eq!(
+                keys_into(cx, main, &view, &keys),
+                Vec::<&str>::new(),
+                "keys reached the terminal behind {name}"
+            );
+            // A letter in the middle of a Compose sequence, as Linux sends it.
+            let session = view.read_with(cx, |view, _| view.session().clone());
+            let before = session.input_rev();
+            gpui::VisualTestContext::from_window(main, cx).simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers: Default::default(),
+                    key: "a".into(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+            assert_eq!(session.input_rev(), before, "a Compose letter, {name}");
+
+            let zoom = |cx: &TestAppContext| app.read_with(cx, |app, _| app.settings.zoom);
+            let before = zoom(cx);
+            cx.simulate_keystrokes(main, "ctrl-shift-up");
+            assert!(zoom(cx) > before, "zoom stopped working behind {name}");
+            cx.simulate_keystrokes(main, "ctrl-shift-down");
+            // Ctrl+Shift+/ on a US keyboard. The list opens in front.
+            let before = session.input_rev();
+            for listed in [true, false] {
+                cx.simulate_keystrokes(main, "ctrl-?");
+                cx.run_until_parked();
+                let shows = app.read_with(cx, |app, _| app.show_keys);
+                assert_eq!(shows, listed, "the shortcut list over {name}");
+                assert!(shown(cx), "Ctrl+? closed {name}");
+            }
+            assert_eq!(session.input_rev(), before, "Ctrl+? reached the terminal");
+
+            cx.simulate_keystrokes(main, "escape");
+            cx.run_until_parked();
+            assert!(!shown(cx), "Escape left {name} open");
+            assert_eq!(
+                types_into(cx, main, &view),
+                DIALOG_KEYS,
+                "the terminal didn't get its keys back after {name}"
+            );
+        }
+
+        // Settings' own shortcut opens and closes it, Ctrl+Shift+, on a US keyboard.
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        let before = session.input_rev();
+        for open in [true, false] {
+            cx.simulate_keystrokes(main, "ctrl-<");
+            cx.run_until_parked();
+            assert_eq!(app.read_with(cx, |app, _| app.show_settings), open);
+        }
+        assert_eq!(session.input_rev(), before, "Ctrl+< reached the terminal");
+    });
+}
+
+/// An editor's Enter and Backspace are shortcuts bound inside it, so they don't
+/// come as the keys a terminal gets.
+#[test]
+fn a_dialog_that_takes_no_keys_keeps_them_from_the_editor_behind_it() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let project = showing_a_project(cx, window.clone());
+        let editor = window.update_app(cx, |app, window, cx| {
+            let file = app
+                .workspace
+                .project(project)
+                .unwrap()
+                .root_path
+                .join("a.txt");
+            std::fs::write(&file, "one\n").unwrap();
+            app.file_browser_pid = Some(project);
+            app.open_browser_file(file, window, cx);
+            let editor = app.active_instance.expect("an editor opened");
+            app.focus_instance(editor, window, cx);
+            editor
+        });
+        cx.run_until_parked();
+        let text = |cx: &TestAppContext| {
+            app.read_with(cx, |app, cx| app.editors[&editor].read(cx).text(cx))
+        };
+        let main = window.handle();
+        cx.simulate_keystrokes(main, "enter");
+        let typed = text(cx);
+        assert_ne!(typed, "one\n", "the editor takes keys");
+        window.update_app(cx, |app, window, cx| {
+            open_docked_settings(app, project, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "enter delete x");
+        assert_eq!(text(cx), typed, "keys reached the editor behind Settings");
+    });
+}
+
+/// One Escape closes one thing: what has the keyboard in front of a dialog, or
+/// else the dialog on top, whichever dialog the keyboard is in.
+#[test]
+fn escape_closes_the_dialogs_from_the_top() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let open = |cx: &mut TestAppContext| {
+            app.read_with(cx, |app, _| {
+                let shown = [
+                    (app.show_settings, "Settings"),
+                    (app.settings_ui.kb_recording.is_some(), "recording"),
+                    (app.show_search_palette, "palette"),
+                    (app.show_update_modal, "update"),
+                    (app.show_new_remote, "New remote project"),
+                    (app.import.is_some(), "Import"),
+                    (app.password_prompt.is_some(), "password"),
+                ];
+                let shown = shown.into_iter().filter(|(shown, _)| *shown);
+                shown.map(|(_, name)| name).collect::<Vec<_>>()
+            })
+        };
+        let escape = |cx: &mut TestAppContext| {
+            cx.simulate_keystrokes(main, "escape");
+            cx.run_until_parked();
+            open(cx)
+        };
+
+        // A shortcut being recorded, the palette and the password prompt, each in
+        // front of Settings.
+        window.update_app(cx, |app, window, cx| {
+            open_docked_settings(app, project, window, cx);
+            app.start_key_recording("NewTab".into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open(cx), ["Settings", "recording"]);
+        assert_eq!(escape(cx), ["Settings"]);
+        window.update_app(cx, |app, window, cx| app.open_search_palette(window, cx));
+        cx.run_until_parked();
+        assert_eq!(open(cx), ["Settings", "palette"]);
+        assert_eq!(escape(cx), ["Settings"]);
+        window.update_app(cx, |app, window, cx| {
+            let action = super::PasswordAction::Connect(project);
+            app.prompt_password(Uuid::new_v4(), action, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open(cx), ["Settings", "password"]);
+        assert_eq!(escape(cx), ["Settings"]);
+
+        // Import over Settings, with the keyboard in Settings' search box.
+        window.update_app(cx, |app, window, cx| {
+            open_import(app, project, window, cx);
+            let search = app.settings_ui.search.clone();
+            window.focus(&gpui::Focusable::focus_handle(search.read(cx), cx), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open(cx), ["Settings", "Import"]);
+        assert_eq!(escape(cx), ["Settings"]);
+        assert_eq!(escape(cx), Vec::<&str>::new());
+
+        // From the search box, straight back to the terminal.
+        window.update_app(cx, |app, window, cx| {
+            open_docked_settings(app, project, window, cx);
+            let search = app.settings_ui.search.clone();
+            window.focus(&gpui::Focusable::focus_handle(search.read(cx), cx), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(escape(cx), Vec::<&str>::new());
+        assert_eq!(types_into(cx, main, &view), DIALOG_KEYS);
+
+        // The update dialog comes up under New remote project, whose box has the
+        // keyboard.
+        window.update_app(cx, |app, window, cx| {
+            // Its boxes are drawn once there is a host.
+            app.remotes
+                .push(muxel_core::RemoteHost::new("build box", "unused.invalid"));
+            app.open_remote_project_modal(window, cx);
+            let name = app.nr_name.clone();
+            window.focus(&gpui::Focusable::focus_handle(name.read(cx), cx), cx);
+            open_update(app, "Notes", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open(cx), ["update", "New remote project"]);
+        assert_eq!(escape(cx), ["update"]);
+        assert_eq!(escape(cx), Vec::<&str>::new());
+        assert_eq!(types_into(cx, main, &view), DIALOG_KEYS);
+    });
+}
+
+/// Selecting text in a dialog gives that text the keyboard, so Ctrl+C is a copy
+/// and not a key for the terminal behind.
+#[test]
+fn ctrl_c_copies_what_is_selected_in_a_dialog() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window.update_app(cx, |app, _, cx| open_update(app, "Fixes a crash", cx));
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(main, cx);
+        let notes = visual
+            .debug_bounds("release-notes")
+            .expect("the notes are drawn");
+        let position = notes.origin + gpui::point(gpui::px(10.0), gpui::px(10.0));
+        for click_count in 1..=3 {
+            let (modifiers, button) = (Default::default(), gpui::MouseButton::Left);
+            visual.simulate_event(gpui::MouseDownEvent {
+                position,
+                modifiers,
+                button,
+                click_count,
+                first_mouse: false,
+            });
+            visual.simulate_event(gpui::MouseUpEvent {
+                position,
+                modifiers,
+                button,
+                click_count,
+            });
+            visual.run_until_parked();
+        }
+        let copies = |cx: &mut TestAppContext| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            assert_eq!(keys_into(cx, main, &view, &["ctrl-c"]), Vec::<&str>::new());
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            copied.unwrap().trim_end().to_string()
+        };
+        assert_eq!(copies(cx), "Fixes a crash");
+
+        window.update_app(cx, |app, window, cx| {
+            app.show_update_modal = false;
+            app.remotes
+                .push(muxel_core::RemoteHost::new("build box", "unused.invalid"));
+            app.open_remote_project_modal(window, cx);
+            app.nr_name.update(cx, |name, cx| {
+                name.set_value("new-name", window, cx);
+                name.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "ctrl-a");
+        assert_eq!(copies(cx), "new-name");
     });
 }
 
