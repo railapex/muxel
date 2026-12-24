@@ -2641,6 +2641,85 @@ fn terminal_search_gives_the_keyboard_to_a_pane_on_screen() {
     });
 }
 
+/// Click the X of the search bar in `window`.
+fn click_search_away(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    let mut visual = gpui::VisualTestContext::from_window(window, cx);
+    let close = visual.debug_bounds("terminal-search-close");
+    let close = close.expect("the search bar is drawn");
+    visual.simulate_click(close.center(), gpui::Modifiers::none());
+}
+
+/// The bar is drawn above them, and they stay open.
+#[test]
+fn terminal_search_clicked_away_leaves_the_palette_and_find_the_keyboard() {
+    type Open = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
+    type Input = fn(&MuxelApp) -> &Entity<InputState>;
+    let boxes: [(Open, Input, &str); 2] = [
+        (
+            MuxelApp::open_search_palette,
+            |app| &app.search_input,
+            "clear scrollback",
+        ),
+        (MuxelApp::open_find_panel, |app| &app.find_input, "notes"),
+    ];
+    for (open, input, text) in boxes {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let windows = two_terminals(cx, &app, main);
+            let received = || windows.each_ref().map(|on| on.session.input_rev());
+            to_front(cx, main);
+            cx.simulate_keystrokes(main, "ctrl-shift-f");
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let before = received();
+
+            click_search_away(cx, main);
+            assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
+            cx.simulate_input(main, text);
+            let typed = app.read_with(cx, |app, cx| input(app).read(cx).value().to_string());
+            cx.simulate_keystrokes(main, "enter");
+            assert_eq!((typed.as_str(), received()), (text, before));
+        });
+    }
+}
+
+#[test]
+fn terminal_search_closed_on_the_dashboard_gives_the_keyboard_to_no_pane() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let received = || windows.each_ref().map(|on| on.session.input_rev());
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-shift-f");
+        app.update(cx, |app, cx| {
+            app.toggle_dashboard(cx);
+            app.add_notification(windows[0].iid, NotifKind::Done, "agent", "repo");
+        });
+        cx.run_until_parked();
+        let before = received();
+
+        click_search_away(cx, main);
+        cx.simulate_keystrokes(main, "q enter");
+        assert_eq!(
+            received(),
+            before,
+            "an agent nobody sees got what was typed"
+        );
+        app.read_with(cx, |app, _| {
+            let noticed = app.notifications.iter().map(|n| n.instance);
+            assert!(noticed.eq([Some(windows[0].iid)]), "its notice was cleared");
+        });
+        // Shortcuts still work.
+        let root = app.read_with(cx, |app, _| app.focus_handle.clone());
+        assert_eq!(focused(cx, main), Some(root));
+    });
+}
+
 /// Its matches mean nothing in another terminal, and pages stay hidden for as
 /// long as the bar is open.
 #[test]

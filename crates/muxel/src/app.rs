@@ -7726,11 +7726,13 @@ enum SearchItem {
     OpenIssue { issue: String, url: String },
 }
 
-/// Active terminal-scrollback search: the window its bar is in, the searched pane
-/// and the terminal it had then, that terminal's match lines (buffer line indices,
-/// oldest→newest) and the current index.
+/// Active terminal-scrollback search: the window its bar is in, the bar, the
+/// searched pane and the terminal it had then, that terminal's match lines (buffer
+/// line indices, oldest→newest) and the current index.
 struct TermSearch {
     window: WindowId,
+    /// Has the box and the buttons in it.
+    bar: FocusHandle,
     pane: Uuid,
     terminal: EntityId,
     matches: Vec<i32>,
@@ -27553,6 +27555,7 @@ impl MuxelApp {
         self.end_term_search(cx);
         self.term_search = Some(TermSearch {
             window: window.window_handle().window_id(),
+            bar: cx.focus_handle(),
             pane,
             terminal,
             matches: Vec::new(),
@@ -27631,11 +27634,22 @@ impl MuxelApp {
         Some(pane)
     }
 
-    /// Close the search bar in `window`, and give the keyboard back to the
-    /// terminal. If the window doesn't show that one now, as behind a maximized
-    /// pane, it goes to a pane it does show.
+    /// Close the search bar in `window`. If the bar has the keyboard, that goes back
+    /// to the terminal. If the window doesn't show that one now, as behind a
+    /// maximized pane, it goes to a pane it does show, and to none behind the
+    /// Dashboard.
     fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.term_search.as_ref().map(|search| search.bar.clone());
+        let typing = bar.is_some_and(|bar| bar.contains_focused(window, cx));
         let searched = self.end_term_search(cx);
+        // Its X can be clicked while you type somewhere else, as in the palette.
+        if !typing {
+            return;
+        }
+        if self.is_main_window(window) && self.main_panes_covered() {
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
         let pid = self.window_pid(window);
         let shown = pid
             .and_then(|pid| self.workspace.project(pid)?.layout.as_ref())
@@ -38304,6 +38318,11 @@ impl MuxelApp {
             .shadow_md()
             // It lies over the toolbar's lower edge and the pane below.
             .occlude()
+            .when_some(self.term_search.as_ref(), |bar, search| {
+                bar.track_focus(&search.bar)
+            })
+            // A click between its parts leaves the keyboard where it is.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     this.close_term_search(window, cx);
@@ -38339,13 +38358,17 @@ impl MuxelApp {
                     .on_click(cx.listener(|this, _e, _w, cx| this.term_search_step(1, cx))),
             )
             .child(
-                Button::new("ts-close")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(t("Close (Esc)"))
-                    .on_click(
-                        cx.listener(|this, _e, window, cx| this.close_term_search(window, cx)),
+                div()
+                    .debug_selector(|| "terminal-search-close".into())
+                    .child(
+                        Button::new("ts-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(t("Close (Esc)"))
+                            .on_click(cx.listener(|this, _e, window, cx| {
+                                this.close_term_search(window, cx)
+                            })),
                     ),
             )
             .into_any_element()
