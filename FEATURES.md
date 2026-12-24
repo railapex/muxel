@@ -141,7 +141,10 @@ feature is added or changed, update the matching entry here in the same change**
   palette's *Restart agent*) stops the pane's process *and* its tmux session,
   local or remote, then relaunches in place in a fresh session. A resume-capable
   agent comes back on its saved conversation, so an updated harness binary takes
-  effect without losing it; a shell or other program starts over. On Windows,
+  effect without losing it; a shell or other program starts over. In a pane that
+  is still starting or shows a launch error, Restart stops nothing and only
+  launches again, so an agent still working in the pane's tmux session is there
+  again. On Windows,
   a Grok restart first saves any newly discovered conversation. If that save
   fails, the pane keeps running and reports the error.
 - **Tab cycling** — keyboard shortcuts cycle to the next/previous tab.

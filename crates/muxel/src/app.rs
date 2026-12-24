@@ -85,6 +85,7 @@ mod diff_panes;
 mod diff_refresh_tests;
 #[cfg(test)]
 mod editor_save_tests;
+mod failed_launches;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
@@ -135,6 +136,8 @@ mod restart_guard;
 mod restart_pending;
 #[cfg(all(test, windows))]
 mod restart_refused_launch_tests;
+#[cfg(all(test, windows))]
+mod restart_retry_tests;
 use restart_pending::RestartPhase;
 #[cfg(all(test, not(target_os = "macos")))]
 mod project_window_tests;
@@ -177,6 +180,7 @@ mod workflows_ui;
 #[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
 
+use failed_launches::FailedLaunches;
 use popout_lifecycle::loop_heartbeat;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
@@ -7317,8 +7321,8 @@ pub struct MuxelApp {
     terminal_restarts: PendingRestarts,
     /// Instances whose launch failed *completely* (even the fallback shell
     /// couldn't spawn), with the error. The pane shows it in place; Restart
-    /// retries. Runtime-only, cleared on success / teardown.
-    failed_launches: HashMap<Uuid, String>,
+    /// retries.
+    failed_launches: FailedLaunches,
     /// Local save failures already reported (per target), so a persistent
     /// failure (disk full, read-only config dir) notifies once per cause
     /// instead of on every autosave. Cleared when that target saves again.
@@ -10330,7 +10334,7 @@ impl MuxelApp {
             restart_refused_launches: HashMap::new(),
             next_terminal_launch_token: 0,
             terminal_restarts: PendingRestarts::default(),
-            failed_launches: HashMap::new(),
+            failed_launches: FailedLaunches::default(),
             save_errors: HashMap::new(),
             split_resize_notify_task: None,
             memory_ensured: HashSet::new(),
@@ -26975,6 +26979,7 @@ impl MuxelApp {
     /// old process — then relaunch, so `new-session -A` starts a fresh session and
     /// a resume-capable agent comes back on its saved conversation (e.g. to pick
     /// up an updated harness binary). Other programs (shells, …) start over.
+    /// A pane that has no terminal yet only launches again.
     fn restart_agent(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_in_progress() {
             return;
@@ -26998,6 +27003,20 @@ impl MuxelApp {
         // Editors, diffs and browsers have no process (respawning would put a
         // shell over them).
         if !inst.permits_launch(muxel_core::TerminalLaunchReason::Restart) {
+            return;
+        }
+        // The pane has no terminal: its launch failed, or still runs. An agent in
+        // its session may be at work all the same. Launching again attaches to
+        // that, or starts a new one.
+        if self.terminal_view(iid).is_none()
+            && (self.terminal_launching.contains_key(&iid)
+                || self.failed_launches.only_launch_failed(&iid))
+        {
+            self.terminal_launching.remove(&iid);
+            self.failed_launches.remove(&iid);
+            self.spawn_terminal(iid, window, cx);
+            self.focus_instance(iid, window, cx);
+            cx.notify();
             return;
         }
         let owner_generation = self.terminal_restarts.owner_generation(iid);
@@ -27026,6 +27045,10 @@ impl MuxelApp {
         let Some(host) = remote_host else {
             let restarted = (|| -> anyhow::Result<()> {
                 if let Some(session) = recorded_session {
+                    #[cfg(all(test, windows))]
+                    if restart_retry_tests::ends_session(&session) {
+                        return Ok(());
+                    }
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let (session, next) =
                         integrations::restart_local_tmux(&session, deadline, |owner| {
@@ -27125,6 +27148,10 @@ impl MuxelApp {
                         let prepared = cx
                             .background_executor()
                             .spawn(async move {
+                                #[cfg(all(test, windows))]
+                                if restart_retry_tests::ends_session(&pending) {
+                                    return Ok(pending);
+                                }
                                 let loc = integrations::RepoLoc::remote(
                                     host,
                                     String::new(),
@@ -27186,7 +27213,7 @@ impl MuxelApp {
 
     fn fail_restart(&mut self, iid: Uuid, title: impl Into<String>, error: &str) {
         let message = tf("The pane was not restarted: {err}", &[("err", error)]);
-        self.failed_launches.insert(iid, message.clone());
+        self.failed_launches.insert_restart(iid, message.clone());
         self.add_event(NotifKind::Error, title, message);
     }
 
