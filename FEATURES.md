@@ -2477,7 +2477,8 @@ feature is added or changed, update the matching entry here in the same change**
   Service / macOS Keychain / Windows Credential Manager), never in muxel's config,
   and fed to ssh via `sshpass`. Password auth requires `sshpass` (Linux/macOS only;
   the panel warns when it's missing) — Windows uses key-file or ssh-agent auth,
-  which work everywhere.
+  which work everywhere. muxel asks for a password that isn't saved in its main
+  window, with the keyboard in the box, whichever of its windows needs it.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. A host's panes share multiplexed SSH connections across all
@@ -2772,10 +2773,18 @@ feature is added or changed, update the matching entry here in the same change**
   applies in the main window, project windows, pop-outs, and floating Settings.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
-  its keys while it has focus, and the window's shortcuts work as usual
-  meanwhile. If nothing has focus, the main and project workspace roots take
-  it so shortcuts work after dismissal. Releasing a push-to-hold dictation
-  chord still ends the recording.
+  its keys while it has focus, and the window's shortcuts work meanwhile, except
+  those for panes (see Typing in a dialog). If nothing has focus, the main and
+  project workspace roots take it so shortcuts work after dismissal. Releasing a
+  push-to-hold dictation chord still ends the recording.
+- **Typing in a dialog** — text never reaches a pane behind a dialog, also when an
+  input method, the emoji panel or voice typing gives it to muxel without a key
+  press. A word you were in the middle of when the dialog came up is dropped. From
+  a box in a dialog, the palette or Find in Project, the shortcuts that switch,
+  open or close tabs, panes and projects do nothing, and from a dialog's box
+  neither do those that open the palette, Find in Project or the broadcast bar.
+  Docked Settings still lets those three open in front of it. A pane that starts,
+  or a host that connects, leaves the keyboard in the box you are typing in.
 - **Local tmux by default** — General → "Run in a tmux session" defaults **on**
   whenever `tmux` is installed, so local panes survive a muxel restart and reattach
   (matching remote panes); the toggle greys out and has no effect when tmux isn't
