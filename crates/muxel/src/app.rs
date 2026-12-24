@@ -5117,7 +5117,8 @@ fn resume_missing_message(program: Option<&str>, id: Option<&str>, text: &str) -
 /// the missing-ID detector rarely sees it. Only a local `codex resume` whose
 /// rollout muxel could not confirm, starting a session that tmux says is not
 /// running, qualifies: reattaching a running session runs nothing new, so its
-/// clean exit is a quit. `session_running` is asked only for such a resume.
+/// clean exit is a quit. `session_running` is asked only for such a resume. The
+/// same goes for a [`ClaudeBackgroundLaunch`].
 fn arms_tmux_resume_recovery(
     unconfirmed_resume: bool,
     session_running: impl FnOnce() -> Option<bool>,
@@ -5143,12 +5144,62 @@ fn tmux_codex_resume_ended(armed: bool, exit_code: Option<i32>, recent_resume: b
     armed && exit_code == Some(0) && recent_resume
 }
 
+/// How a pane's launch opened a conversation that Claude has in a background
+/// session, and whether that failed. Attaching opens the session with the flags
+/// it was started with, and starts it again if it has stopped. It can fail for
+/// good, and then the pane's own process may still resume the conversation.
+/// That one fails while the session runs. So after a failure the next launch
+/// goes the other way. Only Restart launches such a pane again, so the two
+/// can't take turns by themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClaudeBackgroundLaunch {
+    /// With `claude attach`, or with `--resume` in a process of the pane's own.
+    attached: bool,
+    failed: bool,
+}
+
+impl ClaudeBackgroundLaunch {
+    fn after(last: Option<Self>) -> Self {
+        Self {
+            attached: last.is_none_or(|last| !(last.attached && last.failed)),
+            failed: false,
+        }
+    }
+
+    /// The launch has ended. Returns whether it failed. Under tmux the client
+    /// ends cleanly either way and takes Claude's message with it, so there an
+    /// early end counts. A `--resume` that ran for a while did open it.
+    fn ended(&mut self, in_tmux: bool, exit_code: Option<i32>, killed: bool, early: bool) -> bool {
+        self.failed |= if in_tmux {
+            early && exit_code == Some(0)
+        } else {
+            (self.attached || early) && !killed && exit_code.is_some_and(|code| code != 0)
+        };
+        self.failed
+    }
+
+    /// What a pane whose launch failed says, in place of "Restart to relaunch".
+    fn advice(self) -> Option<SharedString> {
+        self.failed.then(|| {
+            if self.attached {
+                t(
+                    "Claude's background session for this conversation didn't stay open. Restart resumes the conversation in this pane.",
+                )
+            } else {
+                t(
+                    "Claude didn't resume this conversation here. It may still be running in a background session. Restart opens that one.",
+                )
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod claude_resume_tests {
     use super::{
-        AgentPreset, CommandSpec, Instance, SessionTarget, arms_tmux_resume_recovery,
-        claude_hook_writer_survives, create_missing_cwd, effective_local_cwd,
-        generated_resume_receipt, omp_session_gone, resume_missing_message,
+        AgentPreset, ClaudeBackgroundLaunch, CommandSpec, Instance, SessionTarget,
+        arms_tmux_resume_recovery, claude_hook_writer_survives, create_missing_cwd,
+        effective_local_cwd, generated_resume_receipt, omp_session_gone, resume_missing_message,
         should_recover_expired_session, tmux_codex_resume_ended,
     };
     use std::path::Path;
@@ -5358,6 +5409,36 @@ mod claude_resume_tests {
         // A failing client belongs to the reattach path.
         assert!(!tmux_codex_resume_ended(true, Some(1), true));
         assert!(!tmux_codex_resume_ended(true, None, true));
+    }
+
+    /// `claude attach` and `claude --resume` both exit with status 1 when they
+    /// can't open the conversation, and with 0 when someone leaves it. A tmux
+    /// client exits 0 for both.
+    #[test]
+    fn a_background_conversation_that_didnt_open_opens_the_other_way_next() {
+        let mut launch = ClaudeBackgroundLaunch::after(None);
+        assert!(launch.attached);
+        assert!(!launch.ended(false, Some(0), false, true));
+        assert!(
+            !launch.ended(false, Some(1), true, true),
+            "someone killed it"
+        );
+        assert!(!launch.ended(true, Some(0), false, false), "left it later");
+        assert!(
+            !launch.ended(true, Some(1), false, true),
+            "the client failed"
+        );
+        assert!(launch.advice().is_none());
+        assert!(ClaudeBackgroundLaunch::after(Some(launch)).attached);
+
+        assert!(launch.ended(false, Some(1), false, false));
+        let attaching = launch.advice().unwrap();
+        let mut launch = ClaudeBackgroundLaunch::after(Some(launch));
+        assert!(!launch.attached && launch.advice().is_none());
+        assert!(!launch.ended(false, Some(1), false, false), "a later crash");
+        assert!(launch.ended(true, Some(0), false, true));
+        assert_ne!(launch.advice().unwrap(), attaching);
+        assert!(ClaudeBackgroundLaunch::after(Some(launch)).attached);
     }
 
     #[test]
@@ -7145,6 +7226,9 @@ pub struct MuxelApp {
     /// Per pane, the PTY launch and receipt identity of the last Claude hook
     /// record read (the same identity `Instance::claude_hook_record` persists).
     claude_hook_seen: HashMap<Uuid, (Uuid, String)>,
+    /// Panes whose latest launch opened a conversation that Claude has in a
+    /// background session (runtime only).
+    claude_background: HashMap<Uuid, ClaudeBackgroundLaunch>,
     /// Each restored Codex pane's one pre-launch history lookup (runtime only).
     codex_restore_lookups: muxel_core::session_discovery::CodexRestoreLookups,
     /// Panes whose latest launch is armed by `arms_tmux_resume_recovery`
@@ -10201,6 +10285,7 @@ impl MuxelApp {
             #[cfg(windows)]
             grok_observations: HashMap::new(),
             claude_hook_seen: HashMap::new(),
+            claude_background: HashMap::new(),
             codex_restore_lookups: Default::default(),
             codex_unconfirmed_resumes: HashSet::new(),
             theme: settings.theme.clone(),
@@ -11425,14 +11510,40 @@ impl MuxelApp {
         let local_claude = is_claude_program(agent_program.as_deref())
             && inst.is_none_or(|i| !i.literal_argv)
             && project.is_some_and(|project| project.remote.is_none());
+        // Claude may have the conversation in a background session. `--resume`
+        // with any flag that sets a session up, as `--settings` does, ends with
+        // an error while that session runs.
+        let background = inst.filter(|_| local_claude && resuming).and_then(|i| {
+            crate::session_binding::claude_background_session(
+                &home_dir()?,
+                i.session_id.as_deref()?,
+            )
+        });
+        let attach = if let Some(id) = background {
+            let launch =
+                ClaudeBackgroundLaunch::after(self.claude_background.get(&instance_id).copied());
+            self.claude_background.insert(instance_id, launch);
+            launch.attached.then_some(id)
+        } else {
+            self.claude_background.remove(&instance_id);
+            None
+        };
         // The hook finds its pane through `MUXEL_INSTANCE_ID`. Direct launches
         // get it below; new tmux sessions get it when tmux supports `-e`.
-        if local_claude
+        if attach.is_none()
+            && local_claude
             && !has_custom_settings
             && let Some(settings_path) = crate::session_binding::claude_hook_settings()
         {
             resolved.args.push("--settings".to_string());
             resolved.args.push(settings_path);
+        }
+        // The session keeps its own flags, instructions and permission mode.
+        if let Some(id) = attach {
+            resolved.args = vec!["attach".to_string(), id];
+            resolved.startup_input = None;
+            resolved.session_context = None;
+            resolved.auto_mode_presses = 0;
         }
 
         let root = std::env::var_os(muxel_store::USER_DATA_DIR_ENV).map(PathBuf::from);
@@ -11539,15 +11650,22 @@ impl MuxelApp {
                         .as_ref()
                         .and_then(|(target, _, _)| target.socket.clone())
                         .unwrap_or_else(|| integrations::local_tmux_socket(&session));
+                    let session_running = || {
+                        session_discovery::tmux_session_running(&SessionTarget::new(
+                            session.name.clone(),
+                            Some(socket.clone()),
+                        ))
+                    };
                     armed_resume = arms_tmux_resume_recovery(
                         self.codex_unconfirmed_resumes.contains(&instance_id),
-                        || {
-                            session_discovery::tmux_session_running(&SessionTarget::new(
-                                session.name.clone(),
-                                Some(socket.clone()),
-                            ))
-                        },
+                        session_running,
                     );
+                    if !arms_tmux_resume_recovery(
+                        self.claude_background.contains_key(&instance_id),
+                        session_running,
+                    ) {
+                        self.claude_background.remove(&instance_id);
+                    }
                     // Linux: the program tmux starts runs in a scope of its own,
                     // so a process killed for memory there doesn't stop the
                     // agent with it (see `muxel_core::pane_scope`).
@@ -16874,6 +16992,7 @@ impl MuxelApp {
             self.browsers.remove(&iid);
             self.last_status.remove(&iid);
             self.failed_launches.remove(&iid);
+            self.claude_background.remove(&iid);
             if let Some(data_dir) = muxel_store::data_dir() {
                 crate::session_binding::clear_muse_binding(&data_dir, iid);
             }
@@ -17063,11 +17182,14 @@ impl MuxelApp {
         let previous_hook_record = instance.claude_hook_record.clone();
         let previous_session_started = instance.session_started;
         let previous_auto_name = instance.auto_name.clone();
+        let previous_entered = instance.activity.conversation_entered.clone();
         if switches {
             instance.session_id = Some(binding.session_id);
             instance.session_path = Some(binding.path);
             instance.session_started = true;
             instance.auto_name = None;
+            let at = binding.stamp.map(|stamp| stamp.recorded_at);
+            instance.enter_conversation(at.unwrap_or_else(std::time::SystemTime::now));
         }
         instance.claude_hook_record = Some(receipt.clone());
         if switches {
@@ -17088,6 +17210,7 @@ impl MuxelApp {
             instance.claude_hook_record = previous_hook_record;
             instance.session_started = previous_session_started;
             instance.auto_name = previous_auto_name;
+            instance.activity.conversation_entered = previous_entered;
             if switches {
                 self.bump_session_binding_generation(iid);
             }
@@ -17762,6 +17885,15 @@ impl MuxelApp {
                     .is_some_and(|&(at, was_resume)| {
                         was_resume && at.elapsed().as_secs() < RECOVER_WITHIN_SECS
                     });
+            let unopened = exited
+                && self.claude_background.get_mut(&iid).is_some_and(|launch| {
+                    launch.ended(
+                        tmux_session.is_some(),
+                        exit_code,
+                        exit_signal.is_some(),
+                        recent_resume,
+                    )
+                });
             let exit_recover =
                 exited && exit_code != Some(0) && tmux_session.is_none() && recent_resume;
             let tmux_resume_ended = exited
@@ -17809,7 +17941,7 @@ impl MuxelApp {
                 to_recover.push((iid, title));
             } else if let Some(session) = tmux_session.filter(|_| tmux_lost) {
                 to_reattach.push((iid, title, session));
-            } else if exited && exit_code == Some(0) && self.settings.close_on_exit {
+            } else if exited && exit_code == Some(0) && self.settings.close_on_exit && !unopened {
                 // Close-on-exit keys off the actual process exit, not the display
                 // state (Done also means "finished a turn" while still running).
                 // Only a *clean* exit qualifies: a crash (non-zero) or a bare PTY
@@ -22754,6 +22886,7 @@ impl MuxelApp {
         }
         self.last_status.remove(&iid);
         self.failed_launches.remove(&iid);
+        self.claude_background.remove(&iid);
 
         // If the closed tab was active, retarget to its pane's surviving tab if
         // the pane lives on, else the active project's first instance.
@@ -30855,7 +30988,10 @@ impl MuxelApp {
                         let hint = if reconnecting {
                             t("Waiting for the host…")
                         } else {
-                            t("Restart to relaunch")
+                            self.claude_background
+                                .get(&iid)
+                                .and_then(|launch| launch.advice())
+                                .unwrap_or_else(|| t("Restart to relaunch"))
                         };
                         let action = if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
                         {
