@@ -2423,7 +2423,6 @@ fn closing_the_palette_or_find_leaves_the_main_windows_pane_active() {
             cx.simulate_keystrokes(main, "escape");
             assert_eq!(active(cx), Some(windows[0].iid));
         }
-        // Not by its key: closing them leaves the keyboard on nothing.
         app.update(cx, |app, cx| app.clear_active_terminal(cx));
         assert_eq!(have_history(&windows), [false, true]);
     });
@@ -3119,8 +3118,12 @@ fn a_dictation_ends_on_its_agent_in_that_agents_window() {
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
         let [_, there] = two_terminals(cx, &app, main);
+        // You had clicked its toolbar.
+        let root = app.read_with(cx, |app, cx| {
+            app.secondary_windows[0].view.read(cx).focus_handle.clone()
+        });
         for in_front in [true, false] {
-            cx.update_window(there.window, |_, window, _| window.blur())
+            cx.update_window(there.window, |_, window, cx| window.focus(&root, cx))
                 .unwrap();
             to_front(cx, main);
             if !in_front {
@@ -3219,8 +3222,9 @@ fn a_dictation_doesnt_bring_back_an_agent_you_left() {
         let [here, _] = two_terminals(cx, &app, main);
         to_front(cx, main);
         let before = here.session.input_rev();
+        let root = app.read_with(cx, |app, _| app.focus_handle.clone());
         cx.update_window(main, |_, window, cx| {
-            window.blur();
+            window.focus(&root, cx);
             app.update(cx, |app, cx| {
                 app.main_view = MainView::Dashboard;
                 let target = app.terminal_input_admission(here.iid, cx);
@@ -3231,7 +3235,7 @@ fn a_dictation_doesnt_bring_back_an_agent_you_left() {
         .unwrap();
         cx.run_until_parked();
         assert_ne!(here.session.input_rev(), before, "the words went nowhere");
-        assert_eq!(focused(cx, main), None);
+        assert_eq!(focused(cx, main), Some(root));
         app.read_with(cx, |app, _| {
             assert!(
                 app.main_view == MainView::Dashboard,
