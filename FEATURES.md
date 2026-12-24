@@ -879,7 +879,9 @@ feature is added or changed, update the matching entry here in the same change**
   on its own, and keeps a worktree that still holds other work. Commit & close
   needs a branch checked out in the worktree, to hold the commit. Neither commits
   a conflict that isn't marked resolved. A worktree with submodules is kept, since
-  they can hold commits of their own, and so is one whose drive is away.
+  they can hold commits of their own, and so is one whose drive is away. While it
+  shows, what you type doesn't reach a pane. Esc keeps the worktree, like a click
+  beside the question.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch
