@@ -119,6 +119,13 @@ impl ShellPrompt {
         self.state.lock().current_reading()
     }
 
+    /// Whether the shell is at its prompt, where muxel marks that itself. Other marks don't
+    /// count here: an agent can print them as well.
+    pub fn at_own_prompt(&self) -> Option<bool> {
+        let reading = self.reading();
+        (self.token.is_some() && reading.marks > 0).then_some(reading.idle || reading.busy)
+    }
+
     pub fn screen_reading(&self) -> (ShellCloseReading, Progress, bool) {
         let state = self.state.lock();
         let progress = Progress {

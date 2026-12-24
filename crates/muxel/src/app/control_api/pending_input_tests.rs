@@ -278,7 +278,9 @@ fn departure_during_delayed_send(workflow: bool, departure: Departure) {
         let (pane, session) = if workflow {
             add_idle_workflow_author(cx, window)
         } else {
-            add_shell(cx, window)
+            // Auto-continue sends no Enter to a shell that waits for a command.
+            let args = ["/D", "/Q", "/C", "more"].map(String::from).to_vec();
+            add_terminal(cx, window, CommandSpec::program("cmd.exe", args))
         };
         let before = session.input_rev();
         let ticket = Ticket {

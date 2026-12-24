@@ -2015,6 +2015,7 @@ pub struct TerminalSession {
     launched: Instant,
     launch_resumed: bool,
     launch_work: LaunchWork,
+    shell_keeps_its_children: bool,
     term: Arc<Mutex<Term<MuxelListener>>>,
     processor: Mutex<Processor>,
     prompt_end: Mutex<PromptEnd>,
@@ -2441,6 +2442,7 @@ impl TerminalSession {
         // Record the effective process before adding Muxel's own PowerShell
         // command, which only installs the prompt helper.
         let launch_work = spec.classify_launch_work(&program);
+        let shell_keeps_its_children = muxel_core::pane_work::shell_keeps_its_children(&program);
         // Append the helper only to an interactive Windows PowerShell.
         // Exact argv and scripted launches retain their original arguments.
         #[cfg(windows)]
@@ -2743,6 +2745,7 @@ impl TerminalSession {
             launched,
             launch_resumed: spec.launch_resumed,
             launch_work,
+            shell_keeps_its_children,
             term: Arc::new(Mutex::new(term)),
             processor: Mutex::new(Processor::new()),
             prompt_end: Mutex::new(PromptEnd::new(prompt_token)),
@@ -3595,6 +3598,29 @@ impl TerminalSession {
     /// Wrapped PowerShell waits for its own end mark, after its busy checks.
     pub fn shell_at_prompt(&self) -> bool {
         self.shell_prompt.at_prompt()
+    }
+
+    /// Whether the shell that this pane started waits for a command, so that it would get
+    /// what is typed and no program would. `false` as well where that can't be told: behind
+    /// tmux, SSH and WSL, in Git Bash, and on Windows with a job in the background of a
+    /// shell that muxel doesn't mark. Can take a look at all processes.
+    pub fn shell_waits(&self) -> bool {
+        let at_prompt = self.shell_prompt.at_own_prompt();
+        muxel_core::pane_work::shell_waits(self.launch_work, at_prompt, || {
+            if !self.shell_keeps_its_children {
+                return None;
+            }
+            // Here a job in the background can be told from an agent: it hasn't got the
+            // terminal.
+            #[cfg(unix)]
+            {
+                self.unix_shell_work(crate::process_tree_unix::shell_has_group_children)
+            }
+            #[cfg(not(unix))]
+            {
+                self.close_children(&ShellCloseCheck::default(), self.shell_prompt.reading())
+            }
+        })
     }
 
     /// Pair Windows prompt revisions with a fresh child-process snapshot.
@@ -4811,6 +4837,12 @@ impl TerminalSession {
 
     #[cfg(unix)]
     fn unix_shell_children(&self) -> Option<bool> {
+        self.unix_shell_work(crate::process_tree_unix::shell_has_session_children)
+    }
+
+    /// Whether another program has the terminal, or the shell has any of `children`.
+    #[cfg(unix)]
+    fn unix_shell_work(&self, children: impl FnOnce(u32) -> Option<bool>) -> Option<bool> {
         let pid = self.child_pid?;
         let foreground = || {
             self.master
@@ -4822,7 +4854,7 @@ impl TerminalSession {
         };
         unix_foreground_children(pid as libc::pid_t, foreground, || {
             if self.child_identity.as_ref()?.is_shell(pid)? {
-                crate::process_tree_unix::shell_has_session_children(pid)
+                children(pid)
             } else {
                 Some(true)
             }

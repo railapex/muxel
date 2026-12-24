@@ -145,6 +145,8 @@ pub struct AutoContinue {
     told_waiting: bool,
     /// How many keys had gone into the pane last tick (see [`Self::note_keys`]).
     keys: u64,
+    /// The screen on which the agent turned out to have ended (see [`Self::no_agent`]).
+    ended_screen: Option<u64>,
 }
 
 impl AutoContinue {
@@ -186,6 +188,15 @@ impl AutoContinue {
         }
     }
 
+    /// Say that the last [`Self::step`] found no agent to act on: it has ended, and the shell
+    /// that it was started from would get the message. That was no nudge, and nothing more
+    /// comes until the screen changes. Stays on for the next agent there.
+    pub fn no_agent(&mut self) {
+        let screen = self.last_screen;
+        self.rebaseline();
+        self.ended_screen = screen;
+    }
+
     /// Decide what to do with the pane this tick, given what it's doing and the
     /// text on its screen. Advances the internal state (stability, cooldown, stall).
     ///
@@ -224,6 +235,9 @@ impl AutoContinue {
         // fails the stillness test even if its status was misclassified.
         let paused = matches!(activity, PaneActivity::Paused | PaneActivity::Drafted);
         if !paused || self.stable_ticks < STABLE_TICKS_REQUIRED {
+            return AutoAction::None;
+        }
+        if self.ended_screen == Some(digest) {
             return AutoAction::None;
         }
         // Nothing is typed over a draft, so it's no nudge and no stall either. And the
@@ -516,6 +530,23 @@ Wrapped up.
         assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::Continue);
         // Same still screen, now cooling down → no repeat.
         assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::None);
+    }
+
+    #[test]
+    fn a_shell_whose_agent_has_ended_is_left_alone_until_the_screen_changes() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let shell = format!("{MID_PLAN}$ ");
+        assert_eq!(nudge_after_settling(&mut a, &shell), AutoAction::Continue);
+        a.no_agent();
+        for _ in 0..super::WAITING_TICKS {
+            assert_eq!(a.step(PaneActivity::Paused, &shell), AutoAction::None);
+        }
+        // The next agent there.
+        assert_eq!(
+            nudge_after_settling(&mut a, PROGRESSED),
+            AutoAction::Continue
+        );
     }
 
     #[test]

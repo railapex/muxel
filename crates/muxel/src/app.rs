@@ -64,6 +64,8 @@ use uuid::Uuid;
 mod accomplishments_ui;
 #[cfg(windows)]
 mod antigravity;
+#[cfg(all(test, not(target_os = "macos")))]
+mod auto_shell_tests;
 mod chat_ui;
 #[cfg(all(test, windows))]
 mod claude_capture_tests;
@@ -18173,8 +18175,9 @@ impl MuxelApp {
 
     /// Press Enter on the auto-continue message typed into `session` — unless
     /// the pane was replaced, exited or is closing, muxel is quitting, the agent
-    /// asks something by now, which Enter would answer, or anything else was typed
-    /// into it since ([`Self::keys_and_clicks`] moved past `typed`). Withholding
+    /// asks something by now, which Enter would answer, it has ended and its shell
+    /// would run the message, or anything else was typed into it since
+    /// ([`Self::keys_and_clicks`] moved past `typed`). Withholding
     /// leaves the text in the agent's input box rather than submitting something
     /// the user is in the middle of. Auto-continue then waits for that text, so
     /// outside tmux a click withholds nothing.
@@ -18192,7 +18195,7 @@ impl MuxelApp {
             return;
         };
         let asks = view.status() == AgentStatus::Blocked;
-        if !Arc::ptr_eq(view.session(), session) || view.exited() || asks {
+        if !Arc::ptr_eq(view.session(), session) || view.exited() || asks || session.shell_waits() {
             return;
         }
         session.mark_prompt_submitted();
@@ -18322,7 +18325,8 @@ impl MuxelApp {
     /// Auto-continue pass, run each `tick`. For every armed pane, feed its current
     /// activity and screen to the pure state machine and act on its verdict:
     /// resume a stalled-but-unfinished agent, wait for text of the user's in its
-    /// prompt, or stand down when it's clearly getting nowhere.
+    /// prompt or for the next agent once it has ended, or stand down when it's
+    /// clearly getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
@@ -18358,6 +18362,17 @@ impl MuxelApp {
                     a.step(activity, &screen)
                 })
                 .unwrap_or(AutoAction::None);
+            // Asked only now, because it can take a look at all processes.
+            if matches!(action, AutoAction::Continue | AutoAction::Waiting)
+                && self
+                    .terminal_view(iid)
+                    .is_some_and(|view| view.read(cx).session().shell_waits())
+            {
+                if let Some(a) = self.auto.get_mut(&iid) {
+                    a.no_agent();
+                }
+                continue;
+            }
             match action {
                 AutoAction::None => {}
                 AutoAction::Continue => self.send_continue(iid, cx),

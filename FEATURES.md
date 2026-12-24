@@ -848,7 +848,9 @@ feature is added or changed, update the matching entry here in the same change**
   yours in the prompt that you haven't sent, and goes on once you've sent or deleted
   it; after a minute a notification says that it's waiting. In Claude and Codex muxel
   reads the prompt for that. For other agents it goes by what was typed, so after
-  deleting your text press Enter once. The message is yours to change in Settings → General
+  deleting your text press Enter once. When an agent that you started from a shell has
+  ended, Auto waits for the next one there, wherever muxel can tell that the shell is at
+  its prompt. The message is yours to change in Settings → General
   → Auto-continue message (kept to one line; blank restores `continue`), and
   right-clicking a pane's **Auto** button gives that one pane its own, in a popup
   pre-filled with what it types now. A pane's message stays with it, across
