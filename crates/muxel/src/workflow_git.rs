@@ -31,6 +31,11 @@ const POLL: Duration = Duration::from_millis(20);
 /// grandchild that outlives the command can keep the pipe open.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 
+/// How long a command has to end by itself once its time is up. Asked to, git takes its
+/// lock files away, and a worktree it has half made.
+#[cfg(unix)]
+const END_GRACE: Duration = Duration::from_millis(500);
+
 /// How much of a failed command's output [`failure`] keeps.
 const DETAIL_CHARS: usize = 2_000;
 
@@ -110,21 +115,25 @@ fn describe(cmd: &Command) -> String {
     text
 }
 
-/// Kill `child` and everything it started, then reap it.
+/// End `child` and everything it started, then reap it.
 ///
 /// On Unix `child` must have been started with [`new_session`]: its pid is then
-/// the id of a process group that holds the whole tree. On Windows the tree is
-/// killed with `taskkill /T`, as for every other process muxel runs under a
-/// deadline.
+/// the id of a process group that holds the whole tree. The group is asked to end,
+/// and killed after [`END_GRACE`]. On Windows the tree is killed at once, with
+/// `taskkill /T`, as for every other process muxel runs under a deadline: a program
+/// without a window can't be asked there.
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        // SAFETY: `killpg` only sends a signal. The child called `setsid`, so its
-        // pid is its process group's id, and it has not been reaped, so the pid
-        // cannot belong to anything else yet.
-        unsafe {
-            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-        }
+        let signal = |signal| {
+            // SAFETY: `killpg` only sends a signal. The child called `setsid`, so its
+            // pid is its process group's id, and it is reaped only below, so the pid
+            // cannot belong to anything else yet.
+            unsafe { libc::killpg(child.id() as libc::pid_t, signal) };
+        };
+        signal(libc::SIGTERM);
+        std::thread::sleep(END_GRACE);
+        signal(libc::SIGKILL);
     }
     #[cfg(not(unix))]
     {
@@ -498,8 +507,8 @@ pub(crate) fn exclude_reports(dir: &Path, deadline: Instant) -> Result<()> {
         .with_context(|| format!("writing {}", file.display()))
 }
 
-/// How long the cleanup of a failed [`create_run_worktree`] may take, counted
-/// from when it starts: the deadline of the run may already have passed.
+/// How long each command that cleans up after a failed [`create_run_worktree`] may
+/// take: the deadline of the run may already have passed.
 const CLEANUP: Duration = Duration::from_secs(10);
 
 /// What a run's worktree was made from.
@@ -546,7 +555,7 @@ fn branch_exists(repo: &Path, branch: &str, deadline: Instant) -> Result<bool> {
 /// one commit, and neither `path` nor `branch` may exist yet: a failure removes
 /// the worktree and the branch again (best effort, even after a timeout), and
 /// that must never touch something that was there before. The original error is
-/// returned.
+/// returned. A branch that a hook has committed to stays, and the error names it.
 pub(crate) fn create_run_worktree(
     repo: &Path,
     path: &Path,
@@ -555,7 +564,8 @@ pub(crate) fn create_run_worktree(
 ) -> Result<RunBase> {
     check_arg("branch", branch)?;
     check_arg("path", &path.to_string_lossy())?;
-    head_sha(repo, deadline).map_err(|e| {
+    let allowed = deadline.saturating_duration_since(Instant::now());
+    let base = head_sha(repo, deadline).map_err(|e| {
         anyhow!(
             "{} needs a git repository with at least one commit: {e:#}",
             repo.display()
@@ -569,6 +579,11 @@ pub(crate) fn create_run_worktree(
     {
         bail!("{} already exists", path.display());
     }
+    // One whose folder is away, as on a drive that isn't connected.
+    let list = git_read_checked(repo, &["worktree", "list", "--porcelain"], deadline)?.stdout;
+    if integrations::find_listed_worktree(&list, path).is_some() {
+        bail!("git still lists a worktree at {}", path.display());
+    }
     if branch_exists(repo, branch, deadline)? {
         bail!("branch {branch:?} already exists");
     }
@@ -576,7 +591,13 @@ pub(crate) fn create_run_worktree(
     let made = (|| {
         let mut add = git(repo);
         add.args(["worktree", "add", "-b"]).arg(branch).arg(path);
-        run_checked(add, None, deadline)?;
+        run_checked(add, None, deadline).map_err(|e| {
+            if Instant::now() < deadline {
+                return e;
+            }
+            let seconds = allowed.as_secs_f32();
+            anyhow!("{e:#}: the checkout and its hook took longer than {seconds:.0} seconds")
+        })?;
         exclude_reports(path, deadline)?;
         head_sha(path, deadline)
     })();
@@ -585,24 +606,37 @@ pub(crate) fn create_run_worktree(
             made_from: checked_out.unwrap_or_else(|| sha.clone()),
             sha,
         }),
+        // None of it was there before this call (checked above), so what is there now
+        // is ours to remove.
         Err(e) => {
-            let deadline = Instant::now() + CLEANUP;
-            let mut remove = git(repo);
-            remove.args(["worktree", "remove", "--force"]).arg(path);
-            let _ = run(remove, None, deadline);
-            // A checkout killed part-way can leave a folder git no longer
-            // counts as a worktree. The folder did not exist before this call
-            // (checked above), so what is there is ours to remove.
+            let remove = || {
+                let mut remove = git(repo);
+                // Twice: git keeps a worktree locked while it checks the files out.
+                remove
+                    .args(["worktree", "remove", "--force", "--force"])
+                    .arg(path);
+                let _ = run(remove, None, Instant::now() + CLEANUP);
+            };
+            remove();
+            // Git removes none that lacks a part, but drops one without a folder.
             if path.exists() {
                 let _ = std::fs::remove_dir_all(path);
+                remove();
             }
-            let mut prune = git(repo);
-            prune.args(["worktree", "prune"]);
-            let _ = run(prune, None, deadline);
-            let mut delete = git(repo);
-            delete.args(["branch", "-D"]).arg(branch);
-            let _ = run(delete, None, deadline);
-            Err(e)
+            let full = format!("refs/heads/{branch}");
+            let tip = git_read_checked(
+                repo,
+                &["rev-parse", "--verify", "--quiet", &full],
+                Instant::now() + CLEANUP,
+            );
+            match tip {
+                Ok(tip) if tip.stdout.trim() == base => {
+                    let _ = git_checked(repo, &["branch", "-D", branch], Instant::now() + CLEANUP);
+                    Err(e)
+                }
+                Ok(_) => Err(anyhow!("{e:#}\nBranch {branch} has commits and was kept.")),
+                Err(_) => Err(e),
+            }
         }
     }
 }
@@ -880,7 +914,6 @@ mod tests {
     /// `ran` file exists): under load a short deadline can pass before the hook
     /// starts, and the test would prove nothing. Gives the last result and how long
     /// the call took beyond its deadline.
-    #[cfg(unix)]
     fn until_the_hook_runs<T>(ran: &Path, mut attempt: impl FnMut(Instant) -> T) -> (T, Duration) {
         let mut budget = Duration::from_millis(500);
         loop {
@@ -1445,6 +1478,85 @@ mod tests {
         assert!(git(&repo, &["branch", "--list", "taken"]).contains("taken"));
     }
 
+    /// Git lists one whose folder is away, such as on a drive that isn't connected, and
+    /// makes the new branch before it refuses the path.
+    #[test]
+    fn create_run_worktree_leaves_one_whose_folder_is_away_alone() {
+        let tmp = TempDir::new("run-worktree-away");
+        let repo = init_repo(tmp.path());
+        let path = tmp.path().join("run");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "old", path.to_str().unwrap()],
+        );
+        fs::rename(&path, tmp.path().join("away")).unwrap();
+        assert!(create_run_worktree(&repo, &path, "wf", deadline()).is_err());
+        assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 2);
+        assert_eq!(git(&repo, &["branch", "--list", "wf"]), "");
+    }
+
+    /// Make `repo` check files out, or take them in, through a filter that hangs.
+    /// Returns the file that is there once it has started.
+    fn install_slow_filter(root: &Path, repo: &Path, direction: &str) -> PathBuf {
+        fs::write(repo.join(".gitattributes"), "slow.txt filter=slow\n").unwrap();
+        fs::write(repo.join("slow.txt"), "slow\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-m", "with a filter"]);
+        let ran = root.join("filter.ran");
+        let shown = ran.to_str().unwrap().replace('\\', "/");
+        git(
+            repo,
+            &[
+                "config",
+                &format!("filter.slow.{direction}"),
+                &format!("touch '{shown}'; sleep 30; cat"),
+            ],
+        );
+        ran
+    }
+
+    /// Git keeps the worktree locked until its files are checked out.
+    #[test]
+    fn a_checkout_that_times_out_says_so_and_leaves_nothing_behind() {
+        let tmp = TempDir::new("run-worktree-slow");
+        let repo = init_repo(tmp.path());
+        let ran = install_slow_filter(tmp.path(), &repo, "smudge");
+        let path = tmp.path().join("run");
+
+        let (result, _) = until_the_hook_runs(&ran, |deadline| {
+            create_run_worktree(&repo, &path, "wf", deadline)
+        });
+        let err = result.unwrap_err().to_string();
+        assert!(
+            ran.exists(),
+            "the deadline passed before the checkout: {err}"
+        );
+        assert!(!path.exists());
+        assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+        assert_eq!(git(&repo, &["branch", "--list", "wf"]), "");
+        assert!(
+            err.contains("the checkout and its hook took longer"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_that_a_checkout_hook_committed_to_stays() {
+        let tmp = TempDir::new("run-worktree-hook-commit");
+        let repo = init_repo(tmp.path());
+        install_hook(
+            &repo,
+            "post-checkout",
+            "echo made > made.txt\ngit add made.txt\ngit commit -q -m 'by the hook'\nexit 1",
+        );
+        let path = tmp.path().join("run");
+        let err = create_run_worktree(&repo, &path, "wf", deadline()).unwrap_err();
+        assert_eq!(git(&repo, &["show", "wf:made.txt"]), "made");
+        assert!(err.to_string().contains("Branch wf has commits"), "{err:#}");
+        assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+    }
+
     #[test]
     fn create_run_worktree_refuses_a_path_that_looks_like_an_option() {
         let tmp = TempDir::new("run-worktree-dash-path");
@@ -1578,6 +1690,21 @@ mod tests {
             let pid: libc::pid_t = text.trim().parse().unwrap();
             assert!(process_gone(pid), "process {pid} survived the timeout");
         }
+    }
+
+    /// Killed at once, git leaves its lock, and every later git there stops at it.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_times_out_while_adding_leaves_no_lock() {
+        let tmp = TempDir::new("commit-slow-add");
+        let repo = init_repo(tmp.path());
+        let ran = install_slow_filter(tmp.path(), &repo, "clean");
+        fs::write(repo.join("slow.txt"), "changed\n").unwrap();
+        let (result, _) = until_the_hook_runs(&ran, |deadline| commit_all(&repo, "msg", deadline));
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(ran.exists(), "the deadline passed before git add");
+        assert!(!repo.join(".git/index.lock").exists());
     }
 
     /// A repository on branch `topic` whose `origin` is an empty bare repository.
