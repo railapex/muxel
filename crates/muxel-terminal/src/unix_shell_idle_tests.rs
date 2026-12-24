@@ -362,6 +362,22 @@ fn a_foreground_command_is_not_idle() {
 }
 
 #[test]
+fn a_shell_waits_until_a_command_runs() {
+    for marked in [false, true] {
+        let mut shell = Shell::start(marked);
+        assert!(shell.session.shell_waits());
+        shell.start_job(true);
+        assert!(!shell.session.shell_waits());
+        shell.end_job();
+        assert!(shell.session.shell_waits());
+        // A dev server, for one, is no reason to take the shell for busy.
+        shell.start_job(false);
+        assert!(shell.session.shell_waits());
+        shell.end_job();
+    }
+}
+
+#[test]
 fn a_foreground_command_asks_even_without_shell_identity() {
     let mut shell = Shell::start(false);
     Arc::get_mut(&mut shell.session)

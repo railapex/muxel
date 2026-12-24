@@ -2,6 +2,8 @@
 //! including jobs running behind its prompt. A child that started a session of
 //! its own runs on another terminal (zsh's zpty worker, used by zsh-async
 //! prompts), so it doesn't count. Failure to inspect children never proves idle.
+//! Whether the shell waits for a command is another question: a job in the
+//! background has a process group of its own then, and doesn't count.
 
 use std::path::{Path, PathBuf};
 
@@ -132,45 +134,74 @@ pub(crate) fn shell_has_session_children(pid: u32) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: getsid only reads a process's session id.
-        let session = unsafe { libc::getsid(pid) };
-        if session < 0 {
-            return None;
-        }
-        // A full buffer can miss some children.
-        let mut children: [libc::pid_t; 64] = [0; 64];
-        // libproc maps some errors to a zero count, so clear and read errno
-        // on this thread around the call to distinguish failure from no child.
-        // SAFETY: __error points to this thread's errno; children is a
-        // writable, aligned pid_t array and the size passed is exactly its own.
-        let (count, error) = unsafe {
-            *libc::__error() = 0;
-            let count = libc::proc_listchildpids(
-                pid,
-                children.as_mut_ptr().cast(),
-                std::mem::size_of_val(&children) as libc::c_int,
-            );
-            (count, *libc::__error())
-        };
-        let count = usize::try_from(count).ok()?;
-        if error != 0 || count > children.len() {
-            return None;
-        }
-        let mut complete = count < children.len();
-        for &child in &children[..count] {
-            // SAFETY: getsid only reads a process's session id.
-            let child_session = unsafe { libc::getsid(child) };
-            if child_session == session {
-                return Some(true);
-            }
-            complete &= child_session >= 0;
-        }
-        complete.then_some(false)
+        mac_has_children(pid, |pid| unsafe { libc::getsid(pid) })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
     }
+}
+
+/// [`shell_has_session_children`], for the shell's process group. A command that
+/// runs without job control stays in it, so it has the terminal while the
+/// shell's group does.
+pub(crate) fn shell_has_group_children(pid: u32) -> Option<bool> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::has_no_group_children(std::path::Path::new("/proc"), pid)
+            .ok()
+            .map(|childless| !childless)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: getpgid only reads a process's group id.
+        mac_has_children(pid, |pid| unsafe { libc::getpgid(pid) })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether a child of `pid` has the same `id`, which is negative if it can't be read.
+#[cfg(target_os = "macos")]
+fn mac_has_children(pid: libc::pid_t, id: impl Fn(libc::pid_t) -> libc::pid_t) -> Option<bool> {
+    let shared = id(pid);
+    if shared < 0 {
+        return None;
+    }
+    // A full buffer can miss some children.
+    let mut children: [libc::pid_t; 64] = [0; 64];
+    // libproc maps some errors to a zero count, so clear and read errno
+    // on this thread around the call to distinguish failure from no child.
+    // SAFETY: __error points to this thread's errno; children is a
+    // writable, aligned pid_t array and the size passed is exactly its own.
+    let (count, error) = unsafe {
+        *libc::__error() = 0;
+        let count = libc::proc_listchildpids(
+            pid,
+            children.as_mut_ptr().cast(),
+            std::mem::size_of_val(&children) as libc::c_int,
+        );
+        (count, *libc::__error())
+    };
+    let count = usize::try_from(count).ok()?;
+    if error != 0 || count > children.len() {
+        return None;
+    }
+    let mut complete = count < children.len();
+    for &child in &children[..count] {
+        let child = id(child);
+        if child == shared {
+            return Some(true);
+        }
+        complete &= child >= 0;
+    }
+    complete.then_some(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -262,8 +293,20 @@ mod linux {
         })
     }
 
+    /// Reads one of a process's ids from its `stat`.
+    type Id = fn(&[u8]) -> io::Result<libc::pid_t>;
+
     pub(super) fn has_no_session_children(proc: &Path, pid: libc::pid_t) -> io::Result<bool> {
-        let session = session_id(&fs::read(proc.join(pid.to_string()).join("stat"))?)?;
+        has_no_children(proc, pid, session_id)
+    }
+
+    pub(super) fn has_no_group_children(proc: &Path, pid: libc::pid_t) -> io::Result<bool> {
+        has_no_children(proc, pid, group_id)
+    }
+
+    /// Whether no child of `pid` has the same `id`.
+    fn has_no_children(proc: &Path, pid: libc::pid_t, id: Id) -> io::Result<bool> {
+        let shared = id(&fs::read(proc.join(pid.to_string()).join("stat"))?)?;
         let mut saw_task = false;
         for task in fs::read_dir(proc.join(pid.to_string()).join("task"))? {
             let children = match fs::read(task?.path().join("children")) {
@@ -274,7 +317,7 @@ mod linux {
                         && children_interface_missing(proc)?
                         && complete_visibility(proc)? =>
                 {
-                    return no_children_by_parent(proc, pid, session);
+                    return no_children_by_parent(proc, pid, id, shared);
                 }
                 result => result?,
             };
@@ -284,7 +327,7 @@ mod linux {
                     .and_then(|child| child.parse::<libc::pid_t>().ok())
                     .ok_or_else(invalid_process)?;
                 let stat = fs::read(proc.join(child.to_string()).join("stat"))?;
-                if session_id(&stat)? == session {
+                if id(&stat)? == shared {
                     return Ok(false);
                 }
             }
@@ -300,7 +343,8 @@ mod linux {
     pub(super) fn no_children_by_parent(
         proc: &Path,
         pid: libc::pid_t,
-        session: libc::pid_t,
+        id: Id,
+        shared: libc::pid_t,
     ) -> io::Result<bool> {
         let mut saw_shell = false;
         for process in fs::read_dir(proc)? {
@@ -313,7 +357,7 @@ mod linux {
                 continue;
             };
             let stat = fs::read(process.path().join("stat"))?;
-            if parent_pid(&stat)? == pid && session_id(&stat)? == session {
+            if parent_pid(&stat)? == pid && id(&stat)? == shared {
                 return Ok(false);
             }
             saw_shell |= process_pid == pid;
@@ -330,6 +374,14 @@ mod linux {
         std::str::from_utf8(stat_field(stat, 1)?)
             .ok()
             .and_then(|parent| parent.parse().ok())
+            .ok_or_else(invalid_process)
+    }
+
+    fn group_id(stat: &[u8]) -> io::Result<libc::pid_t> {
+        // Field 5: state, parent pid, then process group.
+        std::str::from_utf8(stat_field(stat, 2)?)
+            .ok()
+            .and_then(|group| group.parse().ok())
             .ok_or_else(invalid_process)
     }
 
@@ -372,7 +424,8 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            has_no_session_children, parent_pid, session_id, start_time, without_deleted_marker,
+            has_no_group_children, has_no_session_children, parent_pid, session_id, start_time,
+            without_deleted_marker,
         };
         use std::fs;
         use std::path::PathBuf;
@@ -446,6 +499,22 @@ mod linux {
             // An unreadable child's session doesn't prove work or idleness.
             proc.write("40/task/40/children", b"51 53");
             assert!(has_no_session_children(&proc.0, 40).is_err());
+        }
+
+        #[test]
+        fn a_background_job_is_no_child_in_the_shells_group() {
+            let proc = Proc::new();
+            proc.write("40/task/40/children", b"51");
+            proc.write("51/stat", b"51 (sleep) S 40 51 40");
+            assert!(has_no_group_children(&proc.0, 40).unwrap());
+            // Without job control a command runs in the shell's own group.
+            proc.write("40/task/40/children", b"51 52");
+            proc.write("52/stat", b"52 (agent) S 40 40 40");
+            assert!(!has_no_group_children(&proc.0, 40).unwrap());
+            fs::remove_file(proc.0.join("40/task/40/children")).unwrap();
+            assert!(!has_no_group_children(&proc.0, 40).unwrap());
+            fs::remove_dir_all(proc.0.join("52")).unwrap();
+            assert!(has_no_group_children(&proc.0, 40).unwrap());
         }
 
         #[test]
