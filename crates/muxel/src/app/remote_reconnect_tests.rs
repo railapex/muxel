@@ -1,6 +1,9 @@
-use super::{MuxelApp, launch_token_current};
+use super::restart_completion_tests::wait_look;
+use super::{MuxelApp, TerminalSpawnMeta, launch_token_current};
+use crate::control::Waited;
 use crate::theme;
-use gpui::{TestAppContext, WindowHandle};
+use gpui::{App, TestAppContext, WindowHandle};
+use muxel_core::control::{AgentState, WaitOutcome};
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{Instance, PaneNode, Project, RemoteHost, RemoteRef};
 use muxel_terminal::{CommandSpec, TerminalLaunch};
@@ -92,6 +95,19 @@ fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>, &Probe
 }
 
 fn exited_remote_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Uuid {
+    let pane = exited_pane(cx, window, 37);
+    window
+        .update(cx, |app, window, cx| {
+            app.reconnecting.insert(pane, 64);
+            app.spawn_terminal(pane, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    pane
+}
+
+/// A pane kept in tmux on a host, whose client has just ended with `code`.
+fn exited_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, code: u8) -> Uuid {
     let pane = window
         .update(cx, |app, window, cx| {
             // Keep unrelated branch polling from launching SSH Git queries
@@ -114,30 +130,18 @@ fn exited_remote_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -
                 .unwrap()
                 .ready_parts()
                 .expect("non-Claude fixture must prepare synchronously");
-            let command =
-                CommandSpec::program("cmd.exe", vec!["/d".into(), "/c".into(), "exit 37".into()]);
+            let args = vec!["/d".into(), "/c".into(), format!("exit {code}")];
+            let command = CommandSpec::program("cmd.exe", args);
             let launch = TerminalLaunch::spawn_for_instance(command, size, iid).unwrap();
             app.finish_terminal_spawn(meta, Ok(launch), window, cx);
             iid
         })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        // Output coalescing may be waiting on GPUI's virtual paint timer even
-        // though the real child has already exited.
-        cx.executor().advance_clock(Duration::from_millis(10));
-        cx.run_until_parked();
-        let exited = window
-            .read_with(cx, |app, cx| app.terminals[&pane].read(cx).exited())
-            .unwrap();
-        if exited {
-            break;
-        }
-        assert!(Instant::now() < deadline, "owned fixture did not exit");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(cx, window, "the owned fixture to exit", |app, cx| {
+        app.terminals[&pane].read(cx).exited()
+    });
     window
-        .update(cx, |app, window, cx| {
+        .update(cx, |app, _, _| {
             let host = RemoteHost::new("fixture", "unused.invalid");
             let instance = app.workspace.instance_mut(pane).unwrap();
             instance.use_tmux = true;
@@ -151,12 +155,175 @@ fn exited_remote_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -
             app.remotes.push(host);
             app.terminal_launches
                 .insert(pane, (Instant::now() - Duration::from_secs(120), false));
-            app.reconnecting.insert(pane, 64);
-            app.spawn_terminal(pane, window, cx);
         })
         .unwrap();
-    cx.run_until_parked();
     pane
+}
+
+fn wait_until(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    what: &str,
+    done: impl Fn(&MuxelApp, &App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Output coalescing may be waiting on GPUI's virtual paint timer even
+        // though the real child has already exited.
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        if window.read_with(cx, |app, cx| done(app, cx)).unwrap() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn status(app: &MuxelApp, pane: Uuid, cx: &App) -> Option<AgentState> {
+    app.control_info_of(pane, 0, cx).unwrap().status
+}
+
+/// What `status` says from the drop until the agent, which never noticed, has
+/// finished its turn. Only that ends a wait.
+#[test]
+fn a_dropped_connection_in_the_middle_of_a_turn_does_not_end_a_wait() {
+    with_app(|cx, window, probes| {
+        let iid = exited_pane(cx, window, 37);
+        let mut waited = Waited::default();
+        let mut look = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |app, cx| {
+                    let end = wait_look(app, iid, None, &mut waited, cx);
+                    (status(app, iid, cx), end)
+                })
+                .unwrap()
+        };
+        let tick = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |app, window, cx| app.tick(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let starting = (Some(AgentState::Starting), None);
+        assert_eq!(look(cx), starting, "muxel hasn't noticed yet");
+        tick(cx);
+        assert_eq!(probes.count(), 1, "the pane is reconnecting");
+        assert_eq!(look(cx), starting);
+        probes.fail(0, "the host is out of reach");
+        cx.run_until_parked();
+        assert_eq!(look(cx), starting, "muxel tries again");
+
+        // The next try gets through to the agent.
+        tick(cx);
+        assert_eq!(probes.count(), 2);
+        window
+            .update(cx, |app, window, cx| {
+                let meta = TerminalSpawnMeta {
+                    instance_id: iid,
+                    token: app.terminal_launching[&iid].token,
+                    program: "cmd.exe".into(),
+                    cwd: String::new(),
+                    was_resume: false,
+                    task_launch_hash: None,
+                    started: Instant::now(),
+                };
+                // ssh asks for a key's passphrase, then tmux takes the terminal.
+                let attach = "set /p key=Enter passphrase: & echo \x1b[?1049hstill working& more";
+                let args = ["/d", "/q", "/c", attach];
+                let command = CommandSpec::program("cmd.exe", args.map(String::from).to_vec())
+                    .with_markers(vec!["still working".into()], Vec::new());
+                let launch = TerminalLaunch::spawn_for_instance(command, (80, 24), iid).unwrap();
+                app.finish_terminal_spawn(meta, Ok(launch), window, cx);
+            })
+            .unwrap();
+        assert_eq!(look(cx), starting, "it could drop again at once");
+        window
+            .update(cx, |app, _, _| {
+                let settled = Instant::now() - Duration::from_secs(5);
+                app.terminal_launches.insert(iid, (settled, false));
+            })
+            .unwrap();
+        wait_until(cx, window, "ssh to ask", |app, cx| {
+            app.terminals[&iid].read(cx).screen_has("Enter passphrase")
+        });
+        tick(cx);
+        assert_eq!(look(cx), starting, "ssh waits for an answer");
+        window
+            .read_with(cx, |app, cx| {
+                let session = app.terminals[&iid].read(cx).session();
+                session.write_input(b"secret\r");
+            })
+            .unwrap();
+        wait_until(cx, window, "tmux to attach", |app, cx| {
+            app.terminals[&iid].read(cx).screen_has("still working")
+        });
+        tick(cx);
+        wait_until(cx, window, "the agent's turn", |app, cx| {
+            status(app, iid, cx) == Some(AgentState::Working)
+        });
+        assert_eq!(look(cx), (Some(AgentState::Working), None));
+
+        window
+            .read_with(cx, |app, cx| {
+                let session = app.terminals[&iid].read(cx).session();
+                session.write_input(&b"\r".repeat(80));
+            })
+            .unwrap();
+        wait_until(cx, window, "the end of the turn", |app, cx| {
+            status(app, iid, cx) != Some(AgentState::Working)
+        });
+        assert_eq!(look(cx).1, Some(WaitOutcome::Finished));
+    });
+}
+
+/// The wake command makes the next try come at once. Without the ended terminal
+/// a failed one would leave the pane `failed`, and end every wait on it.
+#[test]
+fn waking_a_pane_that_reconnects_leaves_it_reconnecting() {
+    with_app(|cx, window, probes| {
+        let iid = exited_pane(cx, window, 37);
+        let tick = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |app, window, cx| app.tick(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        tick(cx);
+        probes.fail(0, "the host is out of reach");
+        cx.run_until_parked();
+        window
+            .update(cx, |app, window, cx| {
+                app.terminal_launches.insert(iid, (Instant::now(), false));
+                assert!(app.ensure_instance_running(iid, window, cx));
+            })
+            .unwrap();
+        tick(cx);
+        assert_eq!(probes.count(), 2, "the wake didn't bring the next try on");
+        probes.fail(1, "the host is out of reach");
+        cx.run_until_parked();
+        let state = window
+            .read_with(cx, |app, cx| status(app, iid, cx))
+            .unwrap();
+        assert_eq!(state, Some(AgentState::Starting));
+    });
+}
+
+/// muxel opens a pane again only if its connection was lost, so nothing would
+/// ever end this `starting`.
+#[test]
+fn a_clean_exit_right_after_a_reconnect_is_not_starting() {
+    with_app(|cx, window, _| {
+        let iid = exited_pane(cx, window, 0);
+        window
+            .update(cx, |app, window, cx| {
+                app.settings.close_on_exit = false;
+                app.reconnecting.insert(iid, 1);
+                app.tick(window, cx);
+                assert_eq!(status(app, iid, cx), Some(AgentState::Exited));
+            })
+            .unwrap();
+    });
 }
 
 #[test]

@@ -1701,7 +1701,16 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
-- **Scripted control** — `ctl` exposes refusal codes and launch IDs, and
+- **Scripted control** — `ctl` exposes refusal codes and launch IDs. A
+  `launch_id` changes whenever muxel opens a terminal for the pane, also to
+  reconnect. The `agent_start_id` beside it changes when another agent is
+  started there, or when muxel itself restarts or switches workspace, and
+  `ctl wait` ends as `exited` once the agent it began with is gone, even with the
+  next one already idle in the pane. While the connection to an agent kept in tmux is down, the pane reads
+  `starting` and the wait goes on. A tmux client that was detached on purpose
+  reads `exited`, though its agent runs on. An agent that was replaced on a remote host while muxel was
+  disconnected from it, by a restart of the host or from another computer,
+  still counts as the same one: muxel can't tell.
   `send --launch-id ID` checks the launch again before pasting. Its success
   receipt confirms writer admission with `pasted: true` (for a pane kept in
   tmux, that tmux pasted it into the agent's tmux pane).
@@ -2501,7 +2510,9 @@ feature is added or changed, update the matching entry here in the same change**
   listed, so its agent starts again and resumes its conversation.
   An owner lookup or terminal launch already recovering a pane keeps
   its place across retry ticks; an attempt still pending after 60 seconds yields
-  to a new attempt so a hung worker cannot stall recovery forever.
+  to a new attempt so a hung worker cannot stall recovery forever. A pane whose
+  `ssh` first asks something, such as a key's passphrase, is still reconnecting
+  until that is answered.
   The notification feed reports an outage once per host, not per pane:
   one entry counts the panes still reconnecting and turns into "reconnected" when
   they're all back, so waking with a dozen agents running is one line, not two dozen

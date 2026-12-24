@@ -5591,25 +5591,47 @@ pub fn resolve_remote_tmux_close(
     password: Option<&str>,
     closed: &muxel_core::tmux::ClosedSession,
 ) -> Result<muxel_core::tmux::ClosedSession> {
+    resolve_remote_owner(closed, |sockets| {
+        let command = format!(
+            "export LC_ALL=C; {}",
+            ssh::list_session_names_command_on(sockets)
+        );
+        let out = ssh_run(host, control_path, password, &command)?;
+        if !out.status.success() {
+            bail!("{}", ssh_error_message(&out))
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+}
+
+/// [`resolve_remote_tmux_close`] for a restart, whose pane reads as starting
+/// until the host answers.
+pub fn resolve_remote_tmux_restart(
+    loc: &RepoLoc,
+    closed: &muxel_core::tmux::ClosedSession,
+    deadline: Instant,
+) -> Result<muxel_core::tmux::ClosedSession> {
+    let RepoLoc::Remote(conn) = loc else {
+        bail!("not a remote project")
+    };
+    resolve_remote_owner(closed, |sockets| {
+        remote_session_names(conn, sockets, deadline)
+    })
+}
+
+fn resolve_remote_owner(
+    closed: &muxel_core::tmux::ClosedSession,
+    session_names: impl FnOnce(&[Socket]) -> Result<String>,
+) -> Result<muxel_core::tmux::ClosedSession> {
     let mut closed = closed.clone();
     closed.socket = profile_tmux_target(&closed.target()).socket;
     if closed.socket.is_some() {
         return Ok(closed);
     }
     let sockets = local_tmux_sockets();
-    let command = format!(
-        "export LC_ALL=C; {}",
-        ssh::list_session_names_command_on(&sockets)
-    );
-    let out = ssh_run(host, control_path, password, &command)?;
-    if !out.status.success() {
-        bail!("{}", ssh_error_message(&out))
-    }
-    let sessions = ssh::parse_session_listings_for_migration_on(
-        &String::from_utf8_lossy(&out.stdout),
-        &sockets,
-    )
-    .ok_or_else(|| anyhow::anyhow!("couldn't determine the tmux session's server"))?;
+    let sessions =
+        ssh::parse_session_listings_for_migration_on(&session_names(&sockets)?, &sockets)
+            .ok_or_else(|| anyhow::anyhow!("couldn't determine the tmux session's server"))?;
     Ok(closed.resolve_owner(&sessions, profile_tmux_socket()))
 }
 

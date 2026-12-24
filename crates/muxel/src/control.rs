@@ -1116,7 +1116,7 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
     // Pin the agent by uuid: its name follows its title, which can change mid-turn.
     let mut target = agent.to_string();
     let mut background: Value;
-    let mut seen_turn = false;
+    let mut waited = Waited::default();
     let outcome = loop {
         let info = request(Command::Status {
             agent: Some(target.clone()),
@@ -1128,7 +1128,7 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
             return Err(format!("'{agent}' is not a terminal pane").into());
         };
         background = info["background"].clone();
-        if let Some(outcome) = wait_poll(&info, state, turn, &mut seen_turn) {
+        if let Some(outcome) = wait_poll(&info, state, turn, &mut waited) {
             break outcome;
         }
         if started.elapsed() >= timeout {
@@ -1150,8 +1150,19 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
     Ok(shown)
 }
 
+/// What a `wait` remembers from one status reply to the next.
+#[derive(Default)]
+pub(crate) struct Waited {
+    /// The agent it began with (`agent_start_id`), or the one that came up if
+    /// muxel was still starting it.
+    agent: Option<String>,
+    /// The pane was working or blocked beside a startup failure.
+    seen_turn: bool,
+}
+
 /// What one of `wait`'s status replies (`info`, the pane in `state`) settles,
-/// or `None` to keep waiting. A startup task that failed ends the wait, except
+/// or `None` to keep waiting. An agent that is gone ends the wait, whatever the
+/// one that took its place is doing. A startup task that failed ends the wait, except
 /// one that went in without a receipt (`prompt_delivery.outcome` `unconfirmed`
 /// with `enter_admitted` or `launched_with_task`) once this wait has seen the pane
 /// working or blocked beside the failure (`seen_turn`): that turn may be the
@@ -1161,11 +1172,11 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
 /// failure, so a turn it follows may be another one (the reply still carries
 /// `startup_error`), and a pane idle when the wait sees the failure still
 /// reads `submission_failed`.
-fn wait_poll(
+pub(crate) fn wait_poll(
     info: &Value,
     state: AgentState,
     turn: bool,
-    seen_turn: &mut bool,
+    waited: &mut Waited,
 ) -> Option<WaitOutcome> {
     let delivery = &info["prompt_delivery"];
     // The agent holds its task behind a card that only a person answers.
@@ -1175,9 +1186,19 @@ fn wait_poll(
     if info["startup_error"].is_string() {
         let went_in = delivery["outcome"] == "unconfirmed"
             && (delivery["enter_admitted"] == true || delivery["launched_with_task"] == true);
-        *seen_turn |= went_in && matches!(state, AgentState::Working | AgentState::Blocked);
-        if !(went_in && *seen_turn) {
+        waited.seen_turn |= went_in && matches!(state, AgentState::Working | AgentState::Blocked);
+        if !(went_in && waited.seen_turn) {
             return Some(WaitOutcome::SubmissionFailed);
+        }
+    }
+    // There is none while muxel starts or restarts the agent, and a muxel from
+    // before this id never sends it.
+    let agent = info["agent_start_id"].as_str();
+    if agent.is_some() || state != AgentState::Starting {
+        if waited.agent.is_none() {
+            waited.agent = agent.map(str::to_owned);
+        } else if waited.agent.as_deref() != agent {
+            return Some(WaitOutcome::Exited);
         }
     }
     if turn && info["turn_over"].as_bool().unwrap_or(false) {
@@ -1195,10 +1216,10 @@ mod request_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        BUSY_IO, DELIVERY_WAIT, MAX_CONNECTIONS, Places, Server, Task, accept, choose_endpoint,
-        create, dispatch, drain_request, failure_body, process_alive, read_endpoint, request_at,
-        same_secret, spawn_in_slot, task_of, wait_creation_with, wait_poll,
-        wait_prompt_delivery_with, write_busy, write_endpoint,
+        BUSY_IO, DELIVERY_WAIT, MAX_CONNECTIONS, Places, Server, Task, Waited, accept,
+        choose_endpoint, create, dispatch, drain_request, failure_body, process_alive,
+        read_endpoint, request_at, same_secret, spawn_in_slot, task_of, wait_creation_with,
+        wait_poll, wait_prompt_delivery_with, write_busy, write_endpoint,
     };
     use muxel_core::control::{
         self, CliCommand, Command, Endpoint, ErrorCode, PROTOCOL_VERSION, Response,
@@ -1250,7 +1271,12 @@ mod tests {
                 "startup_error": turn.startup_error(),
                 "prompt_delivery": turn.delivery("abcd", false),
             });
-            wait_poll(&info, control::AgentState::Idle, true, &mut false)
+            wait_poll(
+                &info,
+                control::AgentState::Idle,
+                true,
+                &mut Waited::default(),
+            )
         };
         assert_eq!(poll(), None);
         owner.blocked(StartupBlocker {
@@ -1258,6 +1284,73 @@ mod tests {
             excerpt: "Trust this folder?".into(),
         });
         assert_eq!(poll(), Some(control::WaitOutcome::Blocked));
+    }
+
+    /// The next agent in the pane is soon idle, which isn't the end of the turn
+    /// that was waited for.
+    #[test]
+    fn a_wait_ends_with_the_agent_it_began_with() {
+        use control::WaitOutcome::{Exited, Finished, SubmissionFailed};
+        let (first, next) = (Some("first"), Some("next"));
+        let restarted = Some("The pane was restarted.");
+        let cases = [
+            (
+                &[("working", first, None), ("idle", next, None)][..],
+                Exited,
+            ),
+            (&[("working", first, None), ("working", next, None)], Exited),
+            (
+                &[("working", first, None), ("not_running", None, None)],
+                Exited,
+            ),
+            // Its host is still ending the agent.
+            (
+                &[
+                    ("working", first, None),
+                    ("starting", None, None),
+                    ("idle", next, None),
+                ],
+                Exited,
+            ),
+            // Reconnected to the same agent.
+            (
+                &[
+                    ("working", first, None),
+                    ("starting", first, None),
+                    ("working", first, None),
+                    ("idle", first, None),
+                ],
+                Finished,
+            ),
+            // It began while muxel was reconnecting to the first one.
+            (&[("starting", first, None), ("idle", next, None)], Exited),
+            // It began while the pane was starting, so for the agent that came up.
+            (&[("starting", None, None), ("idle", next, None)], Finished),
+            // That its task never ran says more.
+            (
+                &[("working", first, None), ("idle", next, restarted)],
+                SubmissionFailed,
+            ),
+            // A muxel from before the id.
+            (&[("working", None, None), ("idle", None, None)], Finished),
+        ];
+        for (polls, expected) in cases {
+            let mut waited = Waited::default();
+            let ends: Vec<_> = polls
+                .iter()
+                .map(|&(state, agent, startup_error)| {
+                    let info = serde_json::json!({
+                        "agent_start_id": agent,
+                        "startup_error": startup_error,
+                    });
+                    let state = serde_json::from_value(state.into()).unwrap();
+                    wait_poll(&info, state, false, &mut waited)
+                })
+                .collect();
+            let (last, before) = ends.split_last().unwrap();
+            assert!(before.iter().all(Option::is_none), "{polls:?}: {ends:?}");
+            assert_eq!(*last, Some(expected), "{polls:?}");
+        }
     }
 
     /// A startup task whose Enter went in without a receipt may be the turn the
@@ -1330,11 +1423,11 @@ mod tests {
             })
         };
         let wait = |polls: &[(&str, Stage)]| {
-            let mut seen_turn = false;
+            let mut waited = Waited::default();
             polls.iter().find_map(|&(state, task)| {
                 let info = reply(state, task);
                 let state = serde_json::from_value(info["status"].clone()).unwrap();
-                wait_poll(&info, state, true, &mut seen_turn)
+                wait_poll(&info, state, true, &mut waited)
             })
         };
         let cases = [

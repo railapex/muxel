@@ -1181,6 +1181,7 @@ impl MuxelApp {
         }
         let live: HashSet<Uuid> = self.workspace.instances.iter().map(|i| i.id).collect();
         self.control_turns.retain(|id, _| live.contains(id));
+        self.agent_starts.retain(|id, _| live.contains(id));
         let now = now_ms();
         match command {
             Command::New { project, options } => Answer::Open { project, options },
@@ -1358,7 +1359,10 @@ impl MuxelApp {
             return None;
         }
         let id = inst.id;
-        Some(if self.failed_launches.contains_key(&id) {
+        Some(if self.tmux_client_lost(id, cx) {
+            // muxel opens the session again, also after a try that failed.
+            AgentState::Starting
+        } else if self.failed_launches.contains_key(&id) {
             AgentState::Failed
         } else if let Some(view) = self.terminal_view(id) {
             let view = view.read(cx);
@@ -1369,7 +1373,7 @@ impl MuxelApp {
             } else {
                 runtime_control_state(view.runtime_snapshot(), view.session().binding_revision())
             }
-        } else if self.terminal_launching.contains_key(&id) {
+        } else if self.terminal_launching.contains_key(&id) || self.terminal_restarts.contains(id) {
             AgentState::Starting
         } else {
             AgentState::NotRunning
@@ -1384,7 +1388,7 @@ impl MuxelApp {
             .unwrap_or_default()
     }
 
-    fn control_info_of(&self, iid: Uuid, now: i64, cx: &App) -> CtlResult<AgentInfo> {
+    pub(super) fn control_info_of(&self, iid: Uuid, now: i64, cx: &App) -> CtlResult<AgentInfo> {
         let inst = self.workspace.instance(iid).ok_or_else(just_closed)?;
         Ok(self.control_info(inst, now, cx))
     }
@@ -1446,6 +1450,11 @@ impl MuxelApp {
                     .get(&inst.id)
                     .map(|view| view.read(cx).session().id),
             ),
+            agent_start_id: self
+                .agent_starts
+                .get(&inst.id)
+                .filter(|_| !self.terminal_restarts.contains(inst.id))
+                .copied(),
             awaiting_reply: self
                 .control_turns
                 .get(&inst.id)
@@ -2344,7 +2353,7 @@ impl MuxelApp {
     }
 
     /// Asking a host would block, so there a recorded session counts as alive.
-    fn agent_may_live_in_tmux(&self, iid: Uuid) -> bool {
+    pub(super) fn agent_may_live_in_tmux(&self, iid: Uuid) -> bool {
         let Some(instance) = self.workspace.instance(iid) else {
             return false;
         };
@@ -2358,8 +2367,14 @@ impl MuxelApp {
             ))
     }
 
+    /// The pane's agent is gone, and its tmux session with it.
+    pub(super) fn agent_ended(&mut self, iid: Uuid) {
+        self.retire_control_startup(iid);
+        self.agent_starts.remove(&iid);
+    }
+
     /// The agent that had the pane's startup task is gone.
-    pub(super) fn retire_control_startup(&self, iid: Uuid) {
+    fn retire_control_startup(&self, iid: Uuid) {
         if let Some(startup) = self
             .control_turns
             .get(&iid)

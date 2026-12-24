@@ -3178,6 +3178,16 @@ impl TerminalSession {
             .is_some_and(|list| list.content_gen == current)
     }
 
+    /// Whether the program has set a mode that one which only prints and asks
+    /// leaves alone. tmux sets some first thing, its agent's bracketed paste too.
+    pub fn has_set_modes(&self) -> bool {
+        let modes = TermMode::ALT_SCREEN
+            | TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD
+            | TermMode::BRACKETED_PASTE;
+        self.term.lock().mode().intersects(modes)
+    }
+
     /// Whether the child has produced any output yet.
     pub fn has_output(&self) -> bool {
         self.output_seen.load(Ordering::Relaxed)
