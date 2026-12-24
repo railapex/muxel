@@ -3,7 +3,7 @@
 use super::claude_test_home;
 use super::control_api::SUBMIT_DELAY_MS;
 use super::diff_refresh_tests::{Fixture, Main, with_app};
-use crate::test_support::short_temp_path;
+use crate::test_support::{short_temp_path, show_output};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use muxel_core::{AgentPreset, Instance};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 const LIMIT: &str = "You've hit your session limit · resets 1pm (America/Phoenix)";
 /// An empty prompt, as Claude draws it.
-const SUGGESTION: &str = "❯ Try \"fix lint errors\"";
+const SUGGESTION: &str = "❯ \x1b[2mTry \"fix lint errors\"\x1b[22m";
 const HOUR: usize = 60 * 60;
 
 struct Pane {
@@ -148,6 +148,7 @@ impl Pane {
     fn types(&self, cx: &mut TestAppContext, main: &Main, ticks: usize) -> bool {
         let before = self.session.typed().0;
         for _ in 0..ticks {
+            show_output(cx, &self.session);
             main.update(cx, |app, _, cx| app.tick_auto_continue(cx));
             cx.run_until_parked();
             if self.session.typed().0 != before {
@@ -162,7 +163,7 @@ impl Pane {
         let before = self.session.typed().0;
         cx.executor()
             .advance_clock(Duration::from_millis(SUBMIT_DELAY_MS));
-        cx.run_until_parked();
+        show_output(cx, &self.session);
         self.session.typed().0 != before
     }
 

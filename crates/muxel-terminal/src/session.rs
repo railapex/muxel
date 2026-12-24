@@ -4335,6 +4335,35 @@ impl TerminalSession {
         })
     }
 
+    /// Whether text stands in `rows` of the prompt from the cursor's column on. A suggestion
+    /// of the agent's isn't any: it's dim. `None` if there's no telling one from the other, as
+    /// in a Claude without colours. Its prompt has a frame in a colour, and Codex's has a bold
+    /// marker.
+    pub(crate) fn text_behind_cursor(&self, rows: std::ops::Range<usize>) -> Option<bool> {
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::Flags;
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        self.with_term(|term| {
+            let grid = term.grid();
+            let left = grid.cursor.point.column.0;
+            let text = rows.clone().any(|row| {
+                let row = &grid[Line(row as i32)];
+                (left..grid.columns()).any(|column| {
+                    let cell = &row[Column(column)];
+                    !cell.c.is_whitespace() && !cell.flags.contains(Flags::DIM)
+                })
+            });
+            let styled = (rows.start.saturating_sub(1)..=rows.start).any(|row| {
+                grid[Line(row as i32)].into_iter().any(|cell| {
+                    let plain = cell.fg == Color::Named(NamedColor::Foreground)
+                        && !cell.flags.contains(Flags::BOLD);
+                    !cell.c.is_whitespace() && !plain
+                })
+            });
+            (!text || styled).then_some(text)
+        })
+    }
+
     /// The last `max_lines` rows of the buffer — scrollback as well as screen — as
     /// text, with soft-wrapped rows rejoined into the lines they were written as.
     /// Used by read-aloud, whose reply has often scrolled off the top of the screen.

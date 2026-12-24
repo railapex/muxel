@@ -2769,6 +2769,9 @@ fn drawn_prompt_text(provider: TitleProvider, screen: &crate::startup::Screen) -
     text.map(|_| true)
 }
 
+/// The agents whose prompt muxel can read.
+const CLAUDE_AND_CODEX: [TitleProvider; 2] = [TitleProvider::Claude, TitleProvider::Codex];
+
 fn startup_pending_draft_matches(
     provider: TitleProvider,
     screen: &crate::startup::Screen,
@@ -4853,17 +4856,59 @@ impl TerminalView {
     /// Claude and Codex. For the others, and where muxel can't find the prompt, as typed.
     /// Text that was deleted again counts there until the next Enter.
     pub fn prompt_has_draft(&self) -> bool {
-        drawn_prompt_text(self.title_provider, &self.session.startup_screen())
-            .unwrap_or_else(|| self.session.typed().1)
+        let screen = self.session.startup_screen();
+        let typed = self.session.typed().1;
+        match self.drawn_prompt(&screen) {
+            Some(true) => true,
+            // The cursor is at its start, before a suggestion, or before the text of a person
+            // who went back there or got an earlier one with Up.
+            Some(false) => screen
+                .prompt_rows_from_the_start()
+                .and_then(|rows| self.session.text_behind_cursor(rows))
+                .unwrap_or(typed),
+            None => typed,
+        }
     }
 
     /// Whether Claude or Codex draws its prompt with the cursor in it, also when a shell or
-    /// a host started it. A choice takes its place, or at least the cursor.
+    /// a host started it. A question takes its place, or at least the cursor.
     pub fn draws_prompt(&self) -> bool {
+        self.drawn_prompt(&self.session.startup_screen()).is_some()
+    }
+
+    /// Whether `text` has reached the prompt of the agent, and is all that's in it.
+    pub fn prompt_got(&self, text: &str) -> bool {
+        self.session.startup_screen().prompt_ends_in(text)
+    }
+
+    /// [`drawn_prompt_text`] of the agent here. In a pane that muxel doesn't know one in, it
+    /// can be Claude or Codex.
+    fn drawn_prompt(&self, screen: &crate::startup::Screen) -> Option<bool> {
+        match self.title_provider {
+            TitleProvider::Other => CLAUDE_AND_CODEX
+                .into_iter()
+                .find_map(|provider| drawn_prompt_text(provider, screen)),
+            provider => drawn_prompt_text(provider, screen),
+        }
+    }
+
+    /// Whether the screen shows a question of Claude's or Codex's that muxel can read, also
+    /// when a shell or a host started them, which [`Self::status`] doesn't know.
+    pub fn asks_for_a_choice(&self) -> bool {
         let screen = self.session.startup_screen();
-        [TitleProvider::Claude, TitleProvider::Codex]
-            .into_iter()
-            .any(|provider| drawn_prompt_text(provider, &screen).is_some())
+        is_claude_blocked_prompt(&screen.text)
+            || muxel_core::control::asks_for_a_choice(&screen.text)
+            || CLAUDE_AND_CODEX
+                .into_iter()
+                .any(|provider| folder_trust_card(provider, &screen))
+    }
+
+    /// Whether the cursor of Claude or Codex could be on a choice. That's only worth something
+    /// while there's no prompt ([`Self::draws_prompt`]).
+    pub fn cursor_on_a_choice(&self) -> bool {
+        let known = CLAUDE_AND_CODEX.contains(&self.title_provider);
+        (known || self.title_provider == TitleProvider::Other)
+            && muxel_core::control::cursor_on_a_choice(&self.visible_text())
     }
 
     /// The current visible grid as text (rows joined by newlines). Used by the

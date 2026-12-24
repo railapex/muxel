@@ -849,7 +849,10 @@ feature is added or changed, update the matching entry here in the same change**
   rather than by a status guess, so it won't fire over an agent that's plainly
   mid-work (spinner still turning) even if its "working" marker isn't recognized.
   It never nudges a genuinely-finished agent, and never answers a permission prompt
-  (that needs your real yes/no). While the agent works after each message, the next one
+  (that needs your real yes/no), also when you started Claude or Codex from a shell. Once
+  it has seen their prompt in a pane, it types only while that prompt is there. If the
+  prompt is gone for a minute and the pane's status shows no question, a notification says
+  that Auto is waiting for you. While the agent works after each message, the next one
   comes as soon as it pauses. If it does nothing, the messages come further apart, after 5
   and 30 seconds and then 2 and 10 minutes, which a notification says once. After five in
   vain Auto stands down with another. A usage limit that Claude or Codex reports is waited

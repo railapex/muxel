@@ -10,6 +10,7 @@
 //! to [`AutoContinue::step`], and acts on the returned [`AutoAction`]. No timers,
 //! no I/O, no agent-specific coupling beyond the todo-list heuristics below.
 
+use crate::control::pending_question;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
@@ -98,6 +99,9 @@ pub enum PaneActivity {
     /// Paused, with text in the prompt that a person hasn't sent. A nudge would send
     /// it, so it waits until the text is gone.
     Drafted,
+    /// Its prompt isn't there, so it may be asking something, and the pane's status doesn't
+    /// say so. As untouchable as [`Self::Blocked`], but nobody else tells the user.
+    Asking,
 }
 
 /// What an agent did after Auto's last message.
@@ -130,6 +134,9 @@ pub enum AutoAction {
     /// It would type now, and has waited for a while on a person's text in the prompt.
     /// Still on. The app tells the user, once for each wait.
     Waiting,
+    /// It has waited for a while on an agent that may be asking something, which the pane's
+    /// status doesn't show. Still on. The app tells the user, once for each question.
+    Asking,
     /// Auto-continue disarmed itself: message after message brought no work. The app
     /// tells the user and clears the toggle.
     StopStalled,
@@ -137,6 +144,17 @@ pub enum AutoAction {
     /// left it can do. Nudging further just produces another "nothing to do" reply,
     /// so it stops. The app tells the user and clears the toggle.
     StopDone,
+}
+
+/// How Auto waits on [`PaneActivity::Asking`].
+#[derive(Clone, Debug, Default)]
+struct Asked {
+    ticks: u32,
+    /// The question on the screen. Empty if it has no numbered choices, as there's no telling
+    /// one from the next then.
+    question: String,
+    /// Whether the user knows that it waits ([`AutoAction::Asking`]).
+    told: bool,
 }
 
 /// Per-pane auto-continue state. Runtime-only (never persisted): arming an agent
@@ -169,6 +187,12 @@ pub struct AutoContinue {
     told_slowing: bool,
     /// Whether the user knows that it waits for the text in the prompt.
     told_waiting: bool,
+    /// The wait for an answer, while the agent may be asking something.
+    asked: Asked,
+    /// For how many ticks the agent has been working.
+    working: u32,
+    /// Whether the agent's prompt has been there (see [`Self::note_prompt`]).
+    seen_prompt: bool,
     /// How many keys had gone into the pane last tick (see [`Self::note_keys`]).
     keys: u64,
     /// The screen on which the agent turned out to have ended (see [`Self::no_agent`]).
@@ -212,6 +236,20 @@ impl AutoContinue {
             self.keys = keys;
             self.last_screen = None;
         }
+    }
+
+    /// Say whether the agent draws its prompt, as far as muxel can read it. Once it has, a
+    /// question must have taken its place when it's gone, whatever that looks like.
+    pub fn note_prompt(&mut self, drawn: bool) {
+        if drawn {
+            self.seen_prompt = true;
+            self.asked = Asked::default();
+        }
+    }
+
+    /// Whether the agent has drawn its prompt before.
+    pub fn seen_prompt(&self) -> bool {
+        self.seen_prompt
     }
 
     /// Say that the last [`Self::step`] found no agent to act on: it has ended, and the shell
@@ -288,6 +326,15 @@ impl AutoContinue {
         if activity != PaneActivity::Drafted {
             self.told_waiting = false;
         }
+        self.working = match activity {
+            PaneActivity::Working => self.working.saturating_add(1),
+            _ => 0,
+        };
+        // A key that only goes to the next choice reads as work for a moment.
+        let moment = (1..=STABLE_TICKS_REQUIRED).contains(&self.working);
+        if activity != PaneActivity::Asking && !moment {
+            self.asked = Asked::default();
+        }
 
         // Track screen stillness every tick, whatever the status.
         let digest = screen_digest(screen);
@@ -296,6 +343,34 @@ impl AutoContinue {
         } else {
             self.stable_ticks = 0;
             self.last_screen = Some(digest);
+        }
+
+        if activity == PaneActivity::Asking {
+            if self.ended_screen == Some(digest) {
+                return AutoAction::None;
+            }
+            let question = pending_question(screen)
+                .filter(|question| !question.options.is_empty())
+                .map_or_else(String::new, |question| question.text);
+            if self.asked.question != question {
+                self.asked.question = question;
+                if self.asked.told {
+                    self.asked.ticks = 0;
+                }
+            }
+            self.asked.ticks = self.asked.ticks.saturating_add(1);
+            // The last message is over, whatever became of it. A limit may still be there. But
+            // the prompt can also be gone for a moment without any question.
+            if self.asked.ticks >= STABLE_TICKS_REQUIRED {
+                self.sent = 0;
+                self.told_slowing = false;
+            }
+            // Something else can move on the screen all the while, such as a clock.
+            if self.asked.ticks != WAITING_TICKS {
+                return AutoAction::None;
+            }
+            self.asked.told = true;
+            return AutoAction::Asking;
         }
 
         // Act only on a pane that is both reported paused (not Working, and never a
@@ -1194,6 +1269,72 @@ Wrapped up.
         assert!(waited(&mut a, &writing).is_empty());
         assert!(waited(&mut a, &|_: u32| ALL_DONE.to_string()).is_empty());
         assert!(a.enabled);
+    }
+
+    /// An agent that gets nowhere is still left alone in the end.
+    #[test]
+    fn a_moment_without_the_prompt_is_no_question() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let stopped = (0..3600).any(|_| match a.step(PaneActivity::Paused, MID_PLAN) {
+            AutoAction::Continue => {
+                a.step(PaneActivity::Asking, MID_PLAN);
+                false
+            }
+            AutoAction::Look(screen) => {
+                a.judge(screen, Turn::Idle);
+                false
+            }
+            action => action == AutoAction::StopStalled,
+        });
+        assert!(stopped);
+    }
+
+    #[test]
+    fn a_question_holds_the_nudge_and_is_told_once() {
+        let card = |question: &str, chosen: usize| {
+            let row = |n: usize| format!("{} {n}. Way {n}\n", if n == chosen { "❯" } else { " " });
+            let rows: String = (1..=3).map(row).collect();
+            format!("{MID_PLAN}\n────────\n{question}\n\n{rows}\n Esc to cancel\n")
+        };
+        let mut a = AutoContinue::default();
+        a.enable();
+        // The agent has got nowhere, so the next message is minutes away.
+        for _ in 0..200 {
+            if let AutoAction::Look(screen) = a.step(PaneActivity::Paused, MID_PLAN) {
+                a.judge(screen, Turn::Idle);
+            }
+        }
+        let trust = |chosen: &str| {
+            let rows = "  No, exit\n  Yes, I trust it\n";
+            rows.replace(&format!("  {chosen}"), &format!("❯ {chosen}"))
+        };
+        // The cursor goes from choice to choice, which can read as work, and there are
+        // other questions. The last one comes twice.
+        let screens = [
+            card("Which way?", 1),
+            card("Which way?", 2),
+            card("And then?", 1),
+            trust("No"),
+            trust("Yes"),
+            trust("Yes"),
+        ];
+        let mut told = Vec::new();
+        for (at, screen) in screens.iter().enumerate() {
+            a.note_prompt(at + 1 == screens.len());
+            a.step(PaneActivity::Working, "");
+            for tick in 0..3 * super::WAITING_TICKS {
+                let clock = ["noon", "midnight"][tick as usize % 2];
+                match a.step(PaneActivity::Asking, &format!("{screen}\n{clock}")) {
+                    AutoAction::None => {}
+                    AutoAction::Asking => told.push((at, tick)),
+                    other => panic!("{other:?} over a question"),
+                }
+            }
+        }
+        assert_eq!(told, [0, 2, 3, 5].map(|at| (at, super::WAITING_TICKS - 1)));
+        // Answered, it starts from the beginning, also on the same screen as before.
+        assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
     }
 
     #[test]
