@@ -17,7 +17,7 @@ use muxel_core::control::AgentState;
 use muxel_core::recoverable_close::CloseEvidence;
 use muxel_core::{AgentPreset, Instance, PaneNode, RemoteHost, RemoteRef};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
@@ -38,7 +38,7 @@ fn asked(cx: &mut TestAppContext, main: &Main) -> Option<(usize, usize)> {
     })
 }
 
-fn last_notice(cx: &mut TestAppContext, main: &Main) -> String {
+pub(super) fn last_notice(cx: &mut TestAppContext, main: &Main) -> String {
     main.update(cx, |app, _, _| {
         let last = app.notifications.last();
         last.map(|n| format!("{}: {}", n.title, n.subtitle))
@@ -894,24 +894,205 @@ fn a_merge_does_not_go_into_a_branch_the_project_switched_to_meanwhile() {
         fx.a.git(&["branch", "other"]);
         let before = newest(fx, "other");
         let project = fx.a.path().to_string_lossy().replace('\\', "/");
-        let hooks = format!("{project}/.git/hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        fx.a.git(&["config", "core.hooksPath", &hooks]);
-        let hook = format!(
-            "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit -C '{project}' switch -q other\n"
+        let switch = format!(
+            "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit -C '{project}' switch -q other"
         );
-        let path = format!("{hooks}/pre-commit");
-        std::fs::write(&path, hook).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        fx.a.hook("pre-commit", &switch);
         answer(cx, main, merge());
         assert_eq!(newest(fx, "other"), before);
         assert_eq!(there(cx, main, fx, &wt), [true; 3]);
         let notice = last_notice(cx, main);
         assert!(notice.contains("is on other now, not main"), "{notice}");
+    });
+}
+
+/// Have the hook `name` hang for some twenty seconds once it has run `first`. A worker
+/// that it started, and whose parent has gone, writes to the file this returns.
+pub(super) fn set_hanging_hook(fx: &Fixture, name: &str, first: &str) -> PathBuf {
+    let ticks = fx.a.path().join(".git").join("ticks");
+    let shown = ticks.to_string_lossy().replace('\\', "/");
+    let wait =
+        |tick: &str| format!("n=0; while [ $n -lt 100 ]; do {tick} sleep 0.2; n=$((n+1)); done");
+    let worker = wait(&format!("echo tick >> '{shown}';"));
+    let waits = wait("");
+    let trace = format!("printf %s \"$GIT_TRACE2_EVENT\" > '{shown}.trace'");
+    let script = format!("{first}\n{trace}\n( {{ {worker}; }} & )\n{waits}");
+    fx.a.hook(name, &script);
+    ticks
+}
+
+/// Let git run. Once the hook that writes to `ticks` has begun, do `meanwhile` and choose
+/// **Stop** in the menu of the worktree's row.
+pub(super) fn stop_in_hook(
+    cx: &mut TestAppContext,
+    main: &Main,
+    wt: &WorktreeOfA,
+    ticks: &Path,
+    meanwhile: impl FnOnce() + Send + 'static,
+) {
+    let stop = main.update(cx, |app, _, _| app.worktree_work[&wt.wid].stop.clone());
+    let begun = ticks.to_path_buf();
+    // Git runs on this thread, in `run_until_parked`.
+    let stopping = std::thread::spawn(move || {
+        let started = Instant::now();
+        while !(begun.exists() && stop.offered()) {
+            assert!(started.elapsed() < Duration::from_secs(60), "no Stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        meanwhile();
+        stop.ask();
+    });
+    cx.run_until_parked();
+    stopping.join().unwrap();
+    let ticked = || std::fs::metadata(ticks).unwrap().len();
+    let then = ticked();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(ticked(), then, "the hook's worker went on");
+    let trace = std::fs::read_to_string(ticks.with_file_name("ticks.trace")).unwrap();
+    let trace = Path::new(&trace).parent().unwrap();
+    assert!(
+        trace.is_absolute() && !trace.exists(),
+        "{}",
+        trace.display()
+    );
+    assert!(!shows(cx, main, "worktree-at-work"));
+}
+
+/// It hangs when it waits for an answer nobody can give, say.
+#[test]
+fn a_commit_stopped_in_its_hook_keeps_the_worktree_and_its_files() {
+    let made = "You stopped it, but the commit was already made.";
+    for (hook, first, said, subject) in [
+        ("pre-commit", "", "You stopped it.", "worktree work"),
+        // This one and its worker don't end when they are asked to.
+        (
+            "pre-commit",
+            "trap '' TERM",
+            "You stopped it.",
+            "worktree work",
+        ),
+        ("post-commit", "", made, "saved"),
+    ] {
+        with_app(|cx, main, fx| {
+            let wt = asked_about_a_draft(cx, main, fx);
+            let ticks = set_hanging_hook(fx, hook, first);
+            give(cx, main, commit());
+            stop_in_hook(cx, main, &wt, &ticks, || {});
+            assert_eq!(last_notice(cx, main), format!("Worktree kept: {said}"));
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            let draft = std::fs::read_to_string(wt.path.join("draft.txt")).unwrap();
+            assert_eq!(draft, "draft\n");
+            assert_eq!(newest(fx, "muxel/wt"), subject);
+        });
+    }
+}
+
+/// Merge a worktree that changed notes.txt into a project where other.txt has an edit that
+/// isn't committed. Each of `hooks` hangs. Do `meanwhile` in the first, which gets the
+/// project's folder, and stop the merge. Returns what the feed says.
+fn stop_a_merge(
+    cx: &mut TestAppContext,
+    main: &Main,
+    fx: &Fixture,
+    hooks: &[&str],
+    meanwhile: impl FnOnce(&Path) + Send + 'static,
+) -> String {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    // The same on every machine, as muxel's own git reads the settings there.
+    fx.a.git(&["config", "core.autocrlf", "false"]);
+    // So that it isn't a fast-forward, which runs hardly any hook.
+    fx.a.commit(&[("other.txt", "other\n")], "meanwhile");
+    std::fs::write(fx.a.path().join("other.txt"), "edited\n").unwrap();
+    last_pane_closed(cx, main, &wt);
+    let mut ticks = PathBuf::new();
+    for hook in hooks {
+        ticks = set_hanging_hook(fx, hook, "");
+    }
+    give(cx, main, merge());
+    let project = fx.a.path().to_path_buf();
+    stop_in_hook(cx, main, &wt, &ticks, move || meanwhile(&project));
+    // The test's own git would run them as well.
+    fx.a.git(&["config", "core.hooksPath", "none"]);
+    assert_eq!(there(cx, main, fx, &wt), [true; 3], "{hooks:?}");
+    assert!(!fx.a.path().join(".git/MERGE_HEAD").exists(), "{hooks:?}");
+    last_notice(cx, main)
+}
+
+fn read(fx: &Fixture, file: &str) -> String {
+    std::fs::read_to_string(fx.a.path().join(file)).unwrap()
+}
+
+#[test]
+fn a_merge_stopped_in_its_hook_leaves_the_project_as_it_was() {
+    let cases: [(&[&str], &str); 4] = [
+        (&["pre-merge-commit"], "false"),
+        (&["pre-merge-commit"], "true"),
+        (&["commit-msg"], "false"),
+        // Git goes on after the first one, and undoing the merge runs it again.
+        (&["post-index-change", "pre-merge-commit"], "false"),
+    ];
+    for (hooks, auto_stash) in cases {
+        with_app(|cx, main, fx| {
+            fx.a.git(&["config", "merge.autoStash", auto_stash]);
+            let said = stop_a_merge(cx, main, fx, hooks, |_| {});
+            assert_eq!(said, "Worktree kept: You stopped it.");
+            assert_eq!(newest(fx, "main"), "meanwhile", "{hooks:?}");
+            let status = fx.a.git(&["status", "--porcelain"]);
+            assert_eq!(status, "M other.txt", "{hooks:?}");
+            assert_eq!(read(fx, "other.txt"), "edited\n");
+            assert_eq!(read(fx, "notes.txt"), "first\n");
+        });
+    }
+}
+
+/// The hook can run for minutes, and somebody works on in the project's own folder.
+#[test]
+fn what_is_staged_while_a_merge_hangs_is_not_lost_with_it() {
+    for (hook, said, notes) in [
+        ("pre-merge-commit", "You stopped it.", "first\n"),
+        (
+            "post-merge",
+            "You stopped it, but the merge was already done.",
+            "first\nsecond\n",
+        ),
+    ] {
+        with_app(|cx, main, fx| {
+            let stage = |project: &Path| {
+                std::fs::write(project.join("new.txt"), "by hand\n").unwrap();
+                git_out(project, &["add", "new.txt"]);
+            };
+            let feed = stop_a_merge(cx, main, fx, &[hook], stage);
+            assert_eq!(feed, format!("Worktree kept: {said}"));
+            let staged = fx.a.git(&["diff", "--cached", "--name-only"]);
+            assert_eq!(staged, "new.txt", "{hook}");
+            assert_eq!(read(fx, "new.txt"), "by hand\n");
+            assert_eq!(read(fx, "other.txt"), "edited\n");
+            assert_eq!(read(fx, "notes.txt"), notes, "{hook}");
+        });
+    }
+}
+
+/// A server, say. Git itself is done long before that.
+#[test]
+fn what_a_hook_leaves_running_neither_keeps_the_worktree_busy_nor_ends() {
+    with_app(|cx, main, fx| {
+        let _wt = asked_about_a_draft(cx, main, fx);
+        let git_dir = fx.a.path().join(".git");
+        let shown = git_dir.to_string_lossy().replace('\\', "/");
+        // It gives up after a while, so that a failure can't hang the test.
+        let wait = "n=0; while [ ! -e go-on ] && [ $n -lt 150 ]; do sleep 0.2; n=$((n+1)); done";
+        let server = format!("cd '{shown}'\n({wait}; : > ended) &");
+        fx.a.hook("pre-commit", &server);
+        answer(cx, main, commit());
+        assert!(!shows(cx, main, "worktree-at-work"));
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert!(!git_dir.join("ended").exists(), "muxel waited for it");
+        std::fs::write(git_dir.join("go-on"), "").unwrap();
+        let started = Instant::now();
+        while !git_dir.join("ended").exists() {
+            assert!(started.elapsed() < Duration::from_secs(60), "it was ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     });
 }
 

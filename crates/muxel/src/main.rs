@@ -20,6 +20,7 @@ mod control;
 mod editor;
 mod file_watch;
 mod filetree;
+mod git_hooks;
 mod i18n;
 mod integrations;
 mod libraries;

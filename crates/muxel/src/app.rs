@@ -7,6 +7,7 @@ use crate::accomplishments_view;
 use crate::editor::{
     DiskChange, DiskStamp, EditorConfig, EditorView, ExternalChange, Unreadable, read_disk_change,
 };
+use crate::git_hooks::Stop;
 use crate::i18n::{t, tf, tn};
 use crate::integrations;
 use crate::power;
@@ -15943,7 +15944,7 @@ impl MuxelApp {
             pid,
             t("Committed all changes").into(),
             t("Commit failed").into(),
-            move |loc| integrations::git_commit(loc, &commit_msg),
+            move |loc| integrations::git_commit(loc, &commit_msg, &Stop::default()),
             window,
             cx,
         );
@@ -16068,8 +16069,13 @@ impl MuxelApp {
         self.work_on_worktree(
             wid,
             Doing::MergeInto(target.clone()),
-            move || integrations::merge_into(&loc, &branch, &target_for_op, worktree.as_deref()),
-            move |this, result, cx| {
+            move |stop| {
+                let worktree = worktree.as_deref();
+                let merged =
+                    integrations::merge_into(&loc, &branch, &target_for_op, worktree, stop);
+                (merged, stop.asked())
+            },
+            move |this, (result, stopped), cx| {
                 match result {
                     Ok(merged) => {
                         // Its last pane closed meanwhile, and it goes by itself.
@@ -16107,7 +16113,12 @@ impl MuxelApp {
                         if this.handle_ssh_error(&msg, None, SshRetry::None, cx) {
                             this.stay_open_to_say();
                         } else {
-                            this.worktree_work_failed(t("Merge failed"), msg);
+                            let title = if stopped {
+                                t("Merge stopped")
+                            } else {
+                                t("Merge failed")
+                            };
+                            this.worktree_work_failed(title, msg);
                         }
                     }
                 }
@@ -16181,7 +16192,7 @@ impl MuxelApp {
         self.work_on_worktree(
             wid,
             Doing::Remove,
-            move || {
+            move |_| {
                 let (left, branch_gone) = integrations::delete_worktree(&loc, &w.path, &w.branch);
                 // Git won't remove one it can't read, and this is the way to be rid of it.
                 let broken = left.is_err()
@@ -23348,7 +23359,11 @@ impl MuxelApp {
     /// Commit everything in the worktree a question is about. Not with a conflict
     /// that nobody has marked resolved, as staging it would commit its markers. Nor
     /// with no branch checked out, as only the worktree would hold the commit.
-    fn commit_disposed_worktree(d: &WorktreeDispose, message: &str) -> anyhow::Result<()> {
+    fn commit_disposed_worktree(
+        d: &WorktreeDispose,
+        message: &str,
+        stop: &Stop,
+    ) -> anyhow::Result<()> {
         let worktree = integrations::RepoLoc::Local(d.path.clone());
         anyhow::ensure!(
             !integrations::has_conflicts(&worktree)?,
@@ -23366,12 +23381,16 @@ impl MuxelApp {
                 &[("name", &d.name)],
             )
         );
-        integrations::git_commit(&worktree, message).map(|_| ())
+        integrations::git_commit(&worktree, message, stop).map(|_| ())
     }
 
     /// Merge the branch of the worktree a question is about into the project's, once what
     /// isn't committed there is. Git and hooks run in it, so not on the UI thread.
-    fn merge_disposed_worktree(d: &WorktreeDispose, message: &str) -> anyhow::Result<()> {
+    fn merge_disposed_worktree(
+        d: &WorktreeDispose,
+        message: &str,
+        stop: &Stop,
+    ) -> anyhow::Result<()> {
         let root = integrations::RepoLoc::Local(d.root.clone());
         // From before the look at the project's branch: a merge into another one checks
         // that out.
@@ -23411,11 +23430,11 @@ impl MuxelApp {
             );
             // Recheck at execution: the agent could edit during its hold.
             if integrations::uncommitted_files(&worktree)? > 0 {
-                Self::commit_disposed_worktree(d, message)?;
+                Self::commit_disposed_worktree(d, message, stop)?;
                 still_on_target()?;
             }
         }
-        integrations::merge_branch(&root, &d.branch).map(|_| ())
+        integrations::merge_branch(&root, &d.branch, stop).map(|_| ())
     }
 
     /// Do what was answered to the question `d`. The commit, the merge and the removal
@@ -23446,7 +23465,7 @@ impl MuxelApp {
             WorktreeDisposeAction::Commit(message) => self.work_on_worktree(
                 wid,
                 Doing::Commit,
-                move || Self::commit_disposed_worktree(&d, &message),
+                move |stop| Self::commit_disposed_worktree(&d, &message, stop),
                 move |this, committed, cx| {
                     if let Err(error) = committed {
                         return this.worktree_work_failed(t("Worktree kept"), error.to_string());
@@ -23465,7 +23484,7 @@ impl MuxelApp {
                 self.work_on_worktree(
                     wid,
                     Doing::MergeInto(target.clone()),
-                    move || Self::merge_disposed_worktree(&d, &message),
+                    move |stop| Self::merge_disposed_worktree(&d, &message, stop),
                     move |this, merged, cx| match merged {
                         Ok(()) => this.remove_landed_worktree(wid, target, cx),
                         Err(error) => {
@@ -32640,7 +32659,9 @@ impl MuxelApp {
         let color = worktree_color(w.color);
         let name: SharedString = w.name.clone().into();
         let detached = w.detached;
-        let working = self.worktree_work.get(&wid).map(WorktreeWork::tag);
+        let work = self.worktree_work.get(&wid);
+        let working = work.map(WorktreeWork::tag);
+        let stop = work.map(WorktreeWork::stop_item);
         let changes = self.worktree_changes.get(&wid).copied().unwrap_or(0);
         // Runner list (id + name) for the per-runner "review" menu items.
         let runners: Vec<(Uuid, SharedString)> = self
@@ -32717,6 +32738,19 @@ impl MuxelApp {
                     .child(tag)
             }))
             .context_menu(move |menu, window, _cx| {
+                // Looked at as the menu opens. The row isn't drawn again for each hook.
+                let menu = match stop.as_ref().filter(|(stop, _)| stop.offered()) {
+                    Some((_, label)) => menu
+                        .item(
+                            PopupMenuItem::new(label.clone())
+                                .icon(IconName::CircleX)
+                                .on_click(window.listener_for(&entity, move |this, _, _w, cx| {
+                                    this.stop_work_on_worktree(wid, cx)
+                                })),
+                        )
+                        .separator(),
+                    None => menu,
+                };
                 let mut menu = menu
                     .item(
                         PopupMenuItem::new(t("New agent here"))

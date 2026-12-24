@@ -25,11 +25,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often a running command is checked for having exited.
-const POLL: Duration = Duration::from_millis(20);
+pub(crate) const POLL: Duration = Duration::from_millis(20);
 
 /// How long to wait for a pipe to reach its end once the command has exited. A
 /// grandchild that outlives the command can keep the pipe open.
-const PIPE_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 /// How much of a failed command's output [`failure`] keeps.
 const DETAIL_CHARS: usize = 2_000;
@@ -47,26 +47,30 @@ struct Finished {
 
 /// One pipe of a child, read to its end on its own thread so that a full pipe
 /// can never block the child.
-struct Drain {
+pub(crate) struct Drain {
     /// Everything read so far.
     bytes: Arc<Mutex<Vec<u8>>>,
     /// Receives once the pipe has reached its end.
     done: Receiver<()>,
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
+pub(crate) fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let (finished, done) = mpsc::channel();
-    let sink = Arc::clone(&bytes);
+    let sink = Arc::downgrade(&bytes);
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => sink
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(&chunk[..n]),
+                // Something left running can go on writing. Once the output is
+                // collected, that is read and dropped.
+                Ok(n) => {
+                    if let Some(bytes) = sink.upgrade() {
+                        let mut bytes = bytes.lock().unwrap_or_else(|e| e.into_inner());
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
@@ -80,9 +84,17 @@ impl Drain {
     /// The output, waiting at most [`PIPE_GRACE`] for the pipe to end. Past that
     /// it is what has arrived so far.
     fn collect(self) -> String {
-        let _ = self.done.recv_timeout(PIPE_GRACE);
-        let bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, _) = self.collect_until(Instant::now() + PIPE_GRACE);
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// What has arrived by `until`, and whether that is all of it. Returns as soon as
+    /// it is.
+    pub(crate) fn collect_until(self, until: Instant) -> (Vec<u8>, bool) {
+        let left = until.saturating_duration_since(Instant::now());
+        let all = self.done.recv_timeout(left).is_ok();
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut *bytes), all)
     }
 }
 

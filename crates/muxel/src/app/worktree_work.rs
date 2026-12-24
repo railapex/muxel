@@ -3,6 +3,7 @@
 //! make slow. Until it's done the worktree's row says what is happening, and nothing
 //! else in muxel touches that worktree.
 use super::{MuxelApp, NotifKind};
+use crate::git_hooks::{STOPPING, Stop};
 use crate::i18n::{t, tf};
 use crate::integrations::{Place, WorktreeLeft, is_inside};
 use gpui::prelude::*;
@@ -28,16 +29,29 @@ pub(super) struct WorktreeWork {
     path: PathBuf,
     /// Its last pane closed meanwhile, which has to be looked at once this is done.
     pub(super) look_again: bool,
+    pub(super) stop: Stop,
 }
 
 impl WorktreeWork {
     /// For the worktree's row.
     pub(super) fn tag(&self) -> SharedString {
+        if self.stop.stopping() {
+            return t("stopping…");
+        }
         match self.doing {
             Doing::Commit => t("committing…"),
             Doing::MergeInto(_) => t("merging…"),
             Doing::Remove => t("removing…"),
         }
+    }
+
+    /// For the row's menu, which offers it while a hook runs that can be ended.
+    pub(super) fn stop_item(&self) -> (Stop, SharedString) {
+        let label = match self.doing {
+            Doing::Commit => t("Stop committing"),
+            _ => t("Stop merging"),
+        };
+        (self.stop.clone(), label)
     }
 
     fn sentence(&self) -> String {
@@ -122,27 +136,30 @@ fn kept_for_sleepers(
 impl MuxelApp {
     /// Run `work` on worktree `wid` off the UI thread, then `then` with what it returned,
     /// even if another workspace is open by then. Nothing starts once muxel is quitting.
+    /// Its [`Stop`] is for git's hooks, and once it was asked for the worktree stays.
     pub(super) fn work_on_worktree<T: Send + 'static>(
         &mut self,
         wid: Uuid,
         doing: Doing,
-        work: impl FnOnce() -> T + Send + 'static,
+        work: impl FnOnce(&Stop) -> T + Send + 'static,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(w) = self.workspace.worktree(wid).filter(|_| !self.confirm_quit) else {
             return;
         };
+        let stop = Stop::default();
         let started = WorktreeWork {
             doing,
             project: w.project_id,
             name: w.name.clone(),
             path: w.path.clone(),
             look_again: false,
+            stop: stop.clone(),
         };
         self.worktree_work.insert(wid, started);
         cx.notify();
-        let work = cx.background_executor().spawn(async move { work() });
+        let work = cx.background_executor().spawn(async move { work(&stop) });
         cx.spawn(async move |this, cx| {
             let done = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -150,8 +167,12 @@ impl MuxelApp {
                 // It can have changed what the sidebar and the Changes panel show.
                 this.worktree_changes_stale = true;
                 this.request_changes(cx);
-                if was.is_some_and(|work| work.look_again) {
-                    this.dispose_worktree_if_orphaned(wid, cx);
+                if let Some(was) = was.filter(|was| was.look_again) {
+                    if was.stop.asked() {
+                        this.keep_stopped_worktree(was.project, wid, cx);
+                    } else {
+                        this.dispose_worktree_if_orphaned(wid, cx);
+                    }
                 }
                 then(this, done, cx);
                 // What a removal held up, unless another one has begun.
@@ -192,7 +213,7 @@ impl MuxelApp {
         self.work_on_worktree(
             wid,
             Doing::Remove,
-            move || {
+            move |_| {
                 if let Some(why) = home.and_then(|home| kept_for_sleepers(asleep, &home, &w)) {
                     anyhow::bail!(why);
                 }
@@ -336,6 +357,32 @@ impl MuxelApp {
                 && is_inside(dir, &work.path).unwrap_or(true)
         })?;
         Some(work.busy_note())
+    }
+
+    /// End the hook that keeps git busy on worktree `wid`. Git then fails like for a hook
+    /// that refused. If it goes on all the same, the row says so again after a while.
+    pub(super) fn stop_work_on_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        let Some(work) = self.worktree_work.get(&wid) else {
+            return;
+        };
+        work.stop.ask();
+        cx.notify();
+        let waited = cx.background_executor().timer(STOPPING);
+        cx.spawn(async move |this, cx| {
+            waited.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Keep worktree `wid`, whose last pane closed before git was stopped. That goes for
+    /// one that was to be removed after that, too.
+    fn keep_stopped_worktree(&mut self, pid: Uuid, wid: Uuid, cx: &mut Context<Self>) {
+        if self.workspace.worktree(wid).is_some() && self.workspace.instances_using(wid).is_empty()
+        {
+            self.take_deferred_worktree_dispose(pid, wid);
+            self.keep_worktree(wid, cx);
+        }
     }
 
     /// Say in the feed what git refused.

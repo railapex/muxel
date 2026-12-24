@@ -449,6 +449,21 @@ impl TestRepo {
         self.git(&["rev-parse", "HEAD"])
     }
 
+    /// Have git run `script` as its hook `name`, here and in the worktrees of this.
+    pub fn hook(&self, name: &str, script: &str) {
+        let hooks = self.path.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let shown = hooks.to_string_lossy().replace('\\', "/");
+        self.git(&["config", "core.hooksPath", &shown]);
+        let hook = hooks.join(name);
+        std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     /// Replace the tip commit as a force-push would, so a clone of the old tip
     /// can no longer fast-forward. Returns the new HEAD.
     pub fn force_push(&self, files: &[(&str, &str)], msg: &str) -> String {

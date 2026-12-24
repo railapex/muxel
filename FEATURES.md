@@ -887,6 +887,12 @@ feature is added or changed, update the matching entry here in the same change**
   otherwise, and its project can't be removed. **Quit** waits for a merge or a removal,
   and offers **Quit now** for one that hangs. It doesn't wait for a commit, and
   keeps that worktree. A restart for an update asks to be tried again later.
+- **Stop a hook that hangs** — while a hook runs, **Stop committing** or **Stop merging**
+  in the menu of the worktree's row ends it, with what it started. Git then takes it for a
+  hook that refused: a merge that isn't done is undone, and the worktree stays. Not on a
+  host, and not while git also has a filter running, such as Git LFS, or is traced with
+  `GIT_TRACE2_EVENT`. What a hook leaves running by itself, such as a server, holds
+  nothing up.
 - **Others at work in a worktree** — a worktree stays while a terminal that doesn't belong
   to it works in its folder or below, such as an agent from `muxel ctl new --cwd`. Closing
   its last own pane then asks nothing, and the feed says who keeps it. So do **Resolve…**,

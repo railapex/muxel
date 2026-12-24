@@ -2,6 +2,7 @@
 //! muxel-core's pure tmux/worktree helpers.
 
 use crate::editor::{ExternalChange, MAX_EDITOR_BYTES, Unreadable};
+use crate::git_hooks::{self, Stop};
 use crate::i18n::{t, tf};
 #[cfg(test)]
 use crate::test_support::{GitStopReason, GitTimingReceipt, GitTimings};
@@ -200,16 +201,23 @@ pub(crate) fn git_launches() -> usize {
 
 impl ProfiledOutput for Command {
     fn profiled_output(&mut self) -> std::io::Result<std::process::Output> {
-        #[cfg(test)]
-        LAUNCHES.with(|n| n.set(n.get() + 1));
-        if !crate::ui_profile::is_enabled() {
-            return self.output();
-        }
-        let started = Instant::now();
-        let out = self.output();
-        crate::ui_profile::git_launched(self, started.elapsed(), &out);
-        out
+        profiled(self, Command::output)
     }
+}
+
+fn profiled(
+    cmd: &mut Command,
+    run: impl FnOnce(&mut Command) -> std::io::Result<std::process::Output>,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(test)]
+    LAUNCHES.with(|n| n.set(n.get() + 1));
+    if !crate::ui_profile::is_enabled() {
+        return run(cmd);
+    }
+    let started = Instant::now();
+    let out = run(cmd);
+    crate::ui_profile::git_launched(cmd, started.elapsed(), &out);
+    out
 }
 
 /// Run `git <args>` at a [`RepoLoc`]: locally (`git -C <path>`) or on the host
@@ -221,6 +229,27 @@ fn git_output(loc: &RepoLoc, args: &[&str]) -> std::io::Result<std::process::Out
 /// Mutations deliberately keep git's normal locking behavior.
 fn git_write_output(loc: &RepoLoc, args: &[&str]) -> std::io::Result<std::process::Output> {
     git_command_at(loc, args, false).profiled_output()
+}
+
+/// [`git_write_output`] for a command that runs hooks, any of which can hang. `stop` ends
+/// them, but not on a host: it would only end muxel's own ssh, and git would go on there.
+fn git_hooks_output(loc: &RepoLoc, args: &[&str], stop: &Stop) -> Result<std::process::Output> {
+    let out = if matches!(loc, RepoLoc::Local(_)) {
+        // Git writes one trace of itself at most, and somebody who wants one keeps it.
+        let traced = std::env::var_os("GIT_TRACE2_EVENT").is_some()
+            || git_line_loc(loc, &["config", "--get", "trace2.eventTarget"]).is_some();
+        profiled(&mut git_command_at(loc, args, false), |git| {
+            git_hooks::output(git, !traced, stop)
+        })
+    } else {
+        git_write_output(loc, args)
+    };
+    out.with_context(|| format!("running `git {}`", args.join(" ")))
+}
+
+/// [`git_run_loc`] for a command that runs hooks.
+fn git_run_hooks(loc: &RepoLoc, args: &[&str], stop: &Stop) -> Result<String> {
+    git_summary(args, &git_hooks_output(loc, args, stop)?)
 }
 
 const READ_ONLY_GIT_CONFIG: &str = "diff.autoRefreshIndex=false";
@@ -1065,6 +1094,10 @@ fn git_line_loc(loc: &RepoLoc, args: &[&str]) -> Option<String> {
 fn git_run_loc(loc: &RepoLoc, args: &[&str]) -> Result<String> {
     let out =
         git_write_output(loc, args).with_context(|| format!("running `git {}`", args.join(" ")))?;
+    git_summary(args, &out)
+}
+
+fn git_summary(args: &[&str], out: &std::process::Output) -> Result<String> {
     if !out.status.success() {
         bail!(
             "git {}: {}",
@@ -2000,10 +2033,17 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// Stage **all** changes (tracked, untracked, and deletions) and commit them at
 /// `loc`. Used where committing an entire worktree's work is the intent (e.g.
 /// disposing a worktree). For a reviewed, file-by-file commit use
-/// [`git_status_files`] + [`git_commit_paths`]. Errors on git failure.
-pub fn git_commit(loc: &RepoLoc, msg: &str) -> Result<String> {
-    git_run_loc(loc, &["add", "-A"])?;
-    git_run_loc(loc, &["commit", "-m", msg])
+/// [`git_status_files`] + [`git_commit_paths`]. Errors on git failure, and once it was
+/// stopped, whether the commit was made by then or not.
+pub fn git_commit(loc: &RepoLoc, msg: &str, stop: &Stop) -> Result<String> {
+    git_run_hooks(loc, &["add", "-A"], stop)?;
+    stop.check()?;
+    let committed = git_run_hooks(loc, &["commit", "-m", msg], stop);
+    if committed.is_ok() && stop.asked() {
+        bail!("{}", t("You stopped it, but the commit was already made."));
+    }
+    stop.check()?;
+    committed
 }
 
 /// Stage `paths` (`git add -- <paths>`), relative to the repo root. A directory
@@ -2374,18 +2414,17 @@ pub fn merge_turn(loc: &RepoLoc) -> MutexGuard<'static, ()> {
 
 /// Merge local branch `branch` into whatever is checked out at `loc` (the base).
 /// Undoes a failed merge, so the repo isn't left mid-merge (see [`undo_merge`]). That
-/// needs the [`merge_turn`].
-pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
+/// needs the [`merge_turn`]. An error once it was stopped, even if it was done by then.
+pub fn merge_branch(loc: &RepoLoc, branch: &str, stop: &Stop) -> Result<String> {
     refuse_mid_merge(loc)?;
     // Git's own spelling: `heads/<branch>` where a tag shares the name, since
     // git would merge the tag.
     let full = branch_ref(branch);
     let name = verified_ref(loc, &["--abbrev-ref", &full])?
         .with_context(|| format!("there is no branch called {branch}"))?;
-    let out =
-        git_write_output(loc, &["merge", "--no-edit", &name]).context("running `git merge`")?;
+    let out = git_hooks_output(loc, &["merge", "--no-edit", &name], stop)?;
     if !out.status.success() {
-        let note = undo_merge(loc, &name).unwrap_or_else(|why| {
+        let note = undo_merge(loc, &name, stop).unwrap_or_else(|why| {
             Some(tf(
                 "Git couldn't undo the merge, so the project may still be in the middle of it: {error}",
                 &[("error", &format!("{why:#}"))],
@@ -2395,6 +2434,9 @@ pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
         // Git names the files in conflict on stdout, and says nothing on stderr then.
         let said = String::from_utf8_lossy(&out.stdout);
         let conflicts: Vec<_> = said.lines().filter(|l| l.starts_with("CONFLICT")).collect();
+        if stop.asked() && conflicts.is_empty() {
+            bail!("{}{note}", t("You stopped it."));
+        }
         let why = [
             conflicts.join("\n"),
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -2403,6 +2445,9 @@ pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
         let why = why.into_iter().find(|why| !why.is_empty());
         bail!("git merge: {}{note}", why.unwrap_or_default());
     }
+    if stop.asked() {
+        bail!("{}", t("You stopped it, but the merge was already done."));
+    }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -2410,7 +2455,7 @@ pub fn merge_branch(loc: &RepoLoc, branch: &str) -> Result<String> {
 /// is to say. A hook can take minutes before it refuses one, and `git merge --abort`
 /// drops what somebody has staged by then. Where git can't take back the merge alone,
 /// it stays open.
-fn undo_merge(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
+fn undo_merge(loc: &RepoLoc, branch: &str, stop: &Stop) -> Result<Option<String>> {
     // Git began none, or this is somebody else's.
     let Some(merged) = verified_ref(loc, &["MERGE_HEAD"])? else {
         return Ok(None);
@@ -2432,7 +2477,9 @@ fn undo_merge(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
         let out = git_read(loc, &[&list[..], args].concat())?;
         Ok(out.split_terminator('\0').map(str::to_string).collect())
     };
-    let abort = || git_run_loc(loc, &["merge", "--abort"]);
+    // These run hooks too.
+    let run = |args: &[&str]| git_run_hooks(loc, args, stop);
+    let abort = || run(&["merge", "--abort"]);
     // On a conflict no hook has run, so nobody had the time.
     if !files(&["--diff-filter=U"])?.is_empty() {
         abort()?;
@@ -2452,8 +2499,8 @@ fn undo_merge(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
     }
     let Some(result) = result else {
         let name = format!("muxel: before undoing the merge of {branch}");
-        let copy = git_run_loc(loc, &["stash", "create", &name])?;
-        git_run_loc(loc, &["stash", "store", "-m", &name, &copy])?;
+        let copy = run(&["stash", "create", &name])?;
+        run(&["stash", "store", "-m", &name, &copy])?;
         abort()?;
         return Ok(Some(tf(
             "This version of git can't tell what else was staged in the project meanwhile, so a copy of all of it is in the stash: {name}",
@@ -2463,9 +2510,9 @@ fn undo_merge(loc: &RepoLoc, branch: &str) -> Result<Option<String>> {
     // What `merge.autoStash` put aside only comes back when the merge ends in git.
     if verified_ref(loc, &["MERGE_AUTOSTASH"])?.is_none() {
         // A hook can have written a file again with the same text, which is no change.
-        let _ = git_write_output(loc, &["update-index", "-q", "--refresh"]);
-        if git_run_loc(loc, &["read-tree", "-m", "-u", &result, "HEAD"]).is_ok() {
-            git_run_loc(loc, &["merge", "--quit"])?;
+        let _ = run(&["update-index", "-q", "--refresh"]);
+        if run(&["read-tree", "-m", "-u", &result, "HEAD"]).is_ok() {
+            run(&["merge", "--quit"])?;
             return Ok(None);
         }
     }
@@ -2506,12 +2553,13 @@ pub fn merge_into(
     branch: &str,
     target: &str,
     worktree: Option<&Path>,
+    stop: &Stop,
 ) -> Result<MergedInto> {
     let _turn = merge_turn(loc);
     checkout_branch(loc, target)?;
     let tip = || git_line_loc(loc, &["rev-parse", &branch_ref(target)]);
     let before = tip();
-    let summary = merge_branch(loc, branch)?;
+    let summary = merge_branch(loc, branch, stop)?;
     Ok(MergedInto {
         summary,
         moved: tip() != before,
@@ -7209,7 +7257,7 @@ mod tests {
         assert_eq!(repo.git(&["branch", "--show-current"]), "main");
         assert!(refused.is_err(), "{refused:?}");
         repo.git(&["branch", "topic/next"]);
-        let refused = merge_branch(&loc, "topic");
+        let refused = merge_branch(&loc, "topic", &Stop::default());
         assert!(refused.is_err(), "merged topic/next: {refused:?}");
         repo.git(&["branch", "-D", "topic/next"]);
 
@@ -7260,7 +7308,9 @@ mod tests {
         }
         let merge = |branch: &'static str, folder: &str| {
             let loc = RepoLoc::Local(repo.path().join(folder));
-            std::thread::spawn(move || merge_into(&loc, branch, "main", None).map(|m| m.moved))
+            std::thread::spawn(move || {
+                merge_into(&loc, branch, "main", None, &Stop::default()).map(|m| m.moved)
+            })
         };
         let started = Instant::now();
         let first = merge("one", "");
@@ -7288,7 +7338,10 @@ mod tests {
     fn a_failure_to_look_for_a_branch_is_passed_on() {
         let gone = std::env::temp_dir().join(format!("muxel-no-repo-{}", uuid::Uuid::new_v4()));
         let loc = RepoLoc::Local(gone.clone());
-        for result in [checkout_branch(&loc, "main"), merge_branch(&loc, "main")] {
+        for result in [
+            checkout_branch(&loc, "main"),
+            merge_branch(&loc, "main", &Stop::default()),
+        ] {
             let error = format!("{:#}", result.unwrap_err());
             let name = gone.file_name().unwrap().to_str().unwrap();
             assert!(error.contains(name), "git's own message: {error}");
@@ -8473,7 +8526,8 @@ mod tests {
         assert_eq!(unlanded(), (0, 1), "tree should be clean");
 
         // Merge it into the repo's base branch → the work lands there.
-        merge_branch(&RepoLoc::Local(repo.clone()), "muxel/test").expect("merge");
+        let loc = RepoLoc::Local(repo.clone());
+        merge_branch(&loc, "muxel/test", &Stop::default()).expect("merge");
         assert!(
             repo.join("feature.txt").exists(),
             "merged file should appear in the base repo"
@@ -8521,7 +8575,9 @@ mod tests {
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let loc = RepoLoc::Local(repo.path().to_path_buf());
-        merge_branch(&loc, "topic").unwrap_err().to_string()
+        merge_branch(&loc, "topic", &Stop::default())
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! **Merge into…** and **Merge & close** on a worktree: it is removed only once
 //! the branch it was merged into has all of its work.
 use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_of_a};
-use super::worktree_dispose_tests::shows;
+use super::worktree_dispose_tests::{last_notice, set_hanging_hook, shows, stop_in_hook};
 use super::{WorktreeDispose, WorktreeDisposeAction};
 use crate::integrations::{RepoLoc, list_branches};
 use crate::test_support::git_out;
@@ -330,4 +330,23 @@ fn a_worktree_whose_last_pane_closed_during_the_merge_is_settled_after_it() {
             assert_eq!(there(cx, main, fx, &wt), [draft; 3]);
         });
     }
+}
+
+/// As above, but the hook was stopped. That one is kept, even though the merge was done by
+/// then and nothing in it would be lost.
+#[test]
+fn a_worktree_whose_last_pane_closed_stays_when_its_merge_is_stopped() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let ticks = set_hanging_hook(fx, "post-merge", "");
+        choose_merge_into(cx, main, fx, &wt, "main");
+        main.update(cx, |app, _, cx| {
+            app.dispose_worktree_if_orphaned(wt.wid, cx)
+        });
+        stop_in_hook(cx, main, &wt, &ticks, || {});
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(!asks_to_remove(cx, main));
+        let said = "Merge stopped: You stopped it, but the merge was already done.";
+        assert_eq!(last_notice(cx, main), said);
+    });
 }
