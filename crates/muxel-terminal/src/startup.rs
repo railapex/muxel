@@ -1200,18 +1200,17 @@ impl Screen {
         if !self.bracketed_paste || (empty.is_some() && !self.cursor_visible) {
             return None;
         }
-        let Ok(cursor) = usize::try_from(self.cursor_row) else {
-            return None;
-        };
         let rows: Vec<_> = self.text.lines().collect();
-        if cursor >= rows.len() {
-            return None;
-        }
+        // A tmux split can have the cursor. The box is there then too, but takes no input.
+        let cursor = usize::try_from(self.cursor_row)
+            .ok()
+            .filter(|&row| row < rows.len());
         let rule = |row: &str| {
             let row = row.trim();
             row.chars().count() >= 8 && row.chars().all(|ch| ch == '─' || ch == '━')
         };
         let (top, bottom) = if empty.is_some() {
+            let cursor = cursor?;
             let bottom = rows[cursor + 1..]
                 .iter()
                 .position(|row| rule(row))
@@ -1247,7 +1246,7 @@ impl Screen {
         {
             return None;
         }
-        let cursor_at_start = cursor == top + 1 && self.cursor_column == prefix + 2;
+        let cursor_at_start = cursor == Some(top + 1) && self.cursor_column == prefix + 2;
         empty
             .is_none_or(|empty| cursor_at_start == empty)
             .then_some(top + 1..bottom)

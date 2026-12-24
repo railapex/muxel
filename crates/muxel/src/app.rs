@@ -28994,14 +28994,13 @@ impl MuxelApp {
             .workspace
             .instance(iid)
             .is_some_and(|inst| muxel_core::readaloud::is_agent_program(inst.program.as_deref()));
-        // A title from tmux tells that Codex finished, and not that the reply is on the screen:
-        // that can be another window, and a provider's voice would send its text off. This can
-        // go once muxel reads the agent's own pane alone.
-        let by_tmux_title = self
+        // What is read out by itself must be the agent's, also because a provider's voice sends
+        // the text off. In tmux another window or a split can be on the screen.
+        let out_of_sight = self
             .terminal_view(iid)
-            .is_some_and(|view| view.read(cx).session().titles_are_passed_on());
+            .is_some_and(|view| view.read(cx).reply_out_of_sight());
         agent
-            && !by_tmux_title
+            && !out_of_sight
             && match self.settings.read_aloud_auto {
                 muxel_core::ReadAloudAuto::Off => false,
                 muxel_core::ReadAloudAuto::Focused => focused,

@@ -7,6 +7,7 @@ use crate::replies::Replies;
 use crate::session::LaunchBinding;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::term::ClipboardType;
+use muxel_core::tmux::PanePlace;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -496,6 +497,8 @@ pub(crate) struct TmuxTitles {
     session: String,
     /// tmux's number for the session, once muxel has had a title from it.
     id: OnceLock<String>,
+    place: Mutex<PanePlace>,
+    finds_text: AtomicBool,
 }
 
 impl TmuxTitles {
@@ -503,6 +506,8 @@ impl TmuxTitles {
         Self {
             session,
             id: OnceLock::new(),
+            place: Mutex::default(),
+            finds_text: AtomicBool::new(false),
         }
     }
 
@@ -517,18 +522,40 @@ impl TmuxTitles {
         self.id().is_some()
     }
 
+    /// Where the client shows the agent's pane. When a window or a split changes, tmux sends
+    /// the title before it draws. Around copy mode it draws first, and then the pane's text is
+    /// the same on both sides of the title.
+    pub fn place(&self) -> PanePlace {
+        *self.place.lock()
+    }
+
+    /// Whether muxel can have this tmux look for a question before it answers.
+    pub fn finds_text(&self) -> bool {
+        self.finds_text.load(Ordering::Relaxed)
+    }
+
     /// The agent's title in one that tmux sent. `None` for another session's: what the own
     /// one said before still holds. In a session that somebody else made, tmux sends what
     /// their options say, and that counts as it is.
     fn own<'a>(&self, sent: &'a str) -> Option<&'a str> {
         let Some(title) = muxel_core::tmux::parse_agent_title(sent) else {
-            return (!self.known()).then_some(sent);
+            if self.known() {
+                *self.place.lock() = PanePlace::Away;
+                return None;
+            }
+            return Some(sent);
         };
         // The name finds the session, and the number stays with it when it's renamed.
         let own = match self.id.get() {
             Some(id) => id == title.session_id,
             None => title.session == self.session,
         };
+        if own {
+            *self.place.lock() = title.place;
+            self.finds_text.store(title.finds_text, Ordering::Relaxed);
+        } else if self.known() {
+            *self.place.lock() = PanePlace::Away;
+        }
         own.then(|| {
             self.id.get_or_init(|| title.session_id.to_string());
             title.title
