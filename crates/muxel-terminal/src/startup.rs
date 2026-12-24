@@ -209,8 +209,8 @@ impl Guard {
     }
 
     pub(crate) fn submitted(&self, at: i64) {
-        if let Some(owner) = &self.control_turn {
-            owner.submitted(at);
+        if let (Some(owner), Some(launch)) = (&self.control_turn, self.launch) {
+            owner.submitted(at, launch);
         }
     }
 
@@ -1194,6 +1194,12 @@ impl Screen {
         self.composer_rows_inner(Some(empty))
     }
 
+    /// The rows of Claude's input box while the cursor is in it: at its start
+    /// (`at_start`), where a placeholder leaves it, or anywhere else.
+    pub(crate) fn claude_input_rows(&self, at_start: bool) -> Option<std::ops::Range<usize>> {
+        self.composer_rows(at_start)
+    }
+
     /// `empty` is the startup-input test, which needs the visible cursor inside
     /// the box. `None` finds the box for status alone and never grants input.
     fn composer_rows_inner(&self, empty: Option<bool>) -> Option<std::ops::Range<usize>> {
@@ -1294,7 +1300,7 @@ const CODEX_AGENTS_HINT: &str = "← for agents";
 /// so a status line must open with a model-like token and no later segment may
 /// read as a key hint, except Codex's own trailing `← for agents`. A segment
 /// that merely is such a word (a project folder named `continue`) is not one.
-fn codex_footer(row: &str) -> bool {
+pub(crate) fn codex_footer(row: &str) -> bool {
     let row = row.trim();
     if row.starts_with("? for shortcuts") || row.contains("% context left") {
         return true;
@@ -1378,15 +1384,20 @@ mod tests {
     fn startup_control_turn_tracks_guarded_paste_submit_and_every_stop_tail() {
         use muxel_core::control::{StartupTurn, StartupTurnState};
         let turn = StartupTurn::default();
-        let mut guard = Guard::new(0, None).with_control_turn(turn.claim());
+        let launch = uuid::Uuid::new_v4();
+        let mut guard = Guard::new(0, None)
+            .with_control_turn(turn.claim())
+            .with_launch(launch);
         guard.write(ms(1), 0, || Ok(())).unwrap();
         assert_eq!(turn.state(), StartupTurnState::Pending);
         guard.write(ms(2), 1, || Ok(())).unwrap();
         guard.enter_admitted(123);
         assert_eq!(turn.state(), StartupTurnState::AwaitingAcceptance(123));
+        assert_eq!(turn.taken_by(), None);
         guard.submitted(123);
         drop(guard);
         assert_eq!(turn.state(), StartupTurnState::Submitted(123));
+        assert_eq!(turn.taken_by(), Some(launch));
 
         for stop in [
             None,

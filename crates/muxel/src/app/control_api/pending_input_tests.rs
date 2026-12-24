@@ -25,7 +25,7 @@ pub(super) fn add_shell(
     )
 }
 
-fn add_terminal(
+pub(super) fn add_terminal(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     spec: CommandSpec,
@@ -94,6 +94,7 @@ fn send_command(pane: Uuid) -> Command {
         text: "echo submitted".into(),
         force: true,
         launch_id: None,
+        session_id: None,
     }
 }
 
@@ -115,7 +116,7 @@ fn send_request(client: &mut TcpStream, token: String, command: Command) {
     client.write_all(b"\n").unwrap();
 }
 
-fn poll_app(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
+pub(super) fn poll_app(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         cx.run_until_parked();
@@ -138,7 +139,7 @@ fn reply(client: TcpStream) -> Response {
     serde_json::from_str(&line).expect("muxel returned no control reply")
 }
 
-fn ask(
+pub(super) fn ask(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     command: Command,
@@ -160,6 +161,17 @@ fn ask(
         })
         .unwrap();
     response
+}
+
+/// The reply, once the pane has caught up with its output and the app has answered.
+pub(super) fn answered(cx: &mut TestAppContext, reply: mpsc::Receiver<Response>) -> Response {
+    let mut answer = None;
+    poll_app(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(25));
+        answer = reply.try_recv().ok();
+        answer.is_some()
+    });
+    answer.unwrap()
 }
 
 #[test]
@@ -202,6 +214,7 @@ fn a_pane_reads_starting_until_its_program_draws() {
             text: "echo submitted".into(),
             force,
             launch_id: None,
+            session_id: None,
         };
         let keys = |force| Command::Keys {
             agent: pane.to_string(),
@@ -677,6 +690,7 @@ fn send_at_dispatch_timeout(
         text: "echo submitted".into(),
         force: false,
         launch_id: None,
+        session_id: None,
     };
     let request = Request {
         version: ctl::request_version(&command),
@@ -793,11 +807,16 @@ const CODEX_TRUST: &str = "  Folder access\r\n  C:\\work\\demo\r\n\r\n  \
 
 /// A Codex that asks to trust its folder once the returned folder has `ask`.
 fn trust_question_child() -> (CommandSpec, std::path::PathBuf) {
+    codex_that_writes(CODEX_TRUST)
+}
+
+/// A Codex that writes `later` once the returned folder has `ask`.
+pub(super) fn codex_that_writes(later: &str) -> (CommandSpec, std::path::PathBuf) {
     let folder = muxel_store::data_dir()
         .unwrap()
         .join(Uuid::new_v4().to_string());
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("card.txt"), CODEX_TRUST).unwrap();
+    std::fs::write(folder.join("card.txt"), later).unwrap();
     let script = folder.join("codex.cmd");
     std::fs::write(
         &script,
@@ -843,10 +862,17 @@ fn send_almost_due(
         text: "echo submitted".into(),
         force: false,
         launch_id: None,
+        session_id: None,
     };
     let before = session.input_rev();
     let reply = ask(cx, window, command);
-    poll_app(cx, |_| session.input_rev() != before);
+    poll_app(cx, |cx| {
+        let pasted = session.input_rev() != before;
+        if !pasted {
+            cx.executor().advance_clock(Duration::from_millis(25));
+        }
+        pasted
+    });
     let pasted = session.input_rev();
     cx.executor()
         .advance_clock(Duration::from_millis(super::SUBMIT_DELAY_MS - 50));
@@ -860,14 +886,8 @@ fn assert_enter_withheld(
     reply: mpsc::Receiver<Response>,
     pasted: u64,
 ) {
-    let mut late = None;
-    poll_app(cx, |cx| {
-        cx.executor().advance_clock(Duration::from_millis(25));
-        late = reply.try_recv().ok();
-        late.is_some()
-    });
+    let late = answered(cx, reply);
     assert_eq!(session.input_rev(), pasted, "Enter answered the question");
-    let late = late.unwrap();
     assert_eq!(late.pasted, Some(true), "{late:?}");
     assert_eq!(late.reason.as_deref(), Some("folder_trust"), "{late:?}");
 }
@@ -899,6 +919,7 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
             text: "echo submitted".into(),
             force,
             launch_id: None,
+            session_id: None,
         };
         let answer = |force| Command::Answer {
             agent: pane.to_string(),
@@ -923,12 +944,23 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
         session.clear_bell();
         cx.run_until_parked();
         let info = window
-            .read_with(cx, |app, cx| app.control_info_of(pane, 0, cx).unwrap())
+            .read_with(cx, |app, cx| {
+                app.control_status(app.workspace.instance(pane).unwrap(), None, 0, cx)
+            })
             .unwrap();
         assert_eq!(info.status, Some(ctl::AgentState::Blocked));
         assert_eq!(info.blocked_by, Some(ctl::StartupBlockerKind::FolderTrust));
+        assert_eq!(
+            info.send,
+            Some(ctl::SendCheck {
+                admitted: false,
+                code: Some(ErrorCode::Blocked),
+                reason: Some("folder_trust".into()),
+            })
+        );
         for command in [send(false), answer(false)] {
-            let refused = ask(cx, window, command).try_recv().unwrap();
+            let reply = ask(cx, window, command);
+            let refused = answered(cx, reply);
             assert_eq!(refused.code, Some(ErrorCode::Blocked), "{refused:?}");
             assert_eq!(refused.reason.as_deref(), Some("folder_trust"));
             assert_eq!(refused.pasted, None, "{refused:?}");

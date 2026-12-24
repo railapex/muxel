@@ -1701,6 +1701,32 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
+- **A send looks first** — before an unforced `ctl send` types into Claude or
+  Codex, muxel lets the pane catch up with its output and looks at what is where
+  the prompt would go. It types nothing while something is in the way:
+  - A menu is open instead, where Enter would pick a choice (`blocked`, with the
+    reason `prompt_hidden`). muxel knows a menu by its shape: a highlighted choice
+    in a list, with what Enter and Esc do as the last thing on screen.
+  - Text is in the box, and Enter would submit both (`draft_present`). The reason
+    `typed_text` means your half-written message, say, or a pasted image. The
+    agent's own dim suggestion doesn't count. `leftover_paste` means the prompt of
+    an earlier send, whose Enter was withheld: it is or may be there still. That
+    lasts until the next Enter, or until muxel has seen the box empty.
+  - The box may be behind (`draft_present`, with the reason `recent_input`): a key
+    or paste went in during the last three seconds or is still on its way, or what
+    the agent wrote since isn't on screen yet. A script can try again.
+
+  While another `send` from this muxel hasn't pressed its Enter, the refusal is
+  `claimed_elsewhere`. Where muxel can't read the box, only a menu, a leftover
+  prompt and recent input refuse. Text with the cursor before it that isn't dim
+  counts as the agent's own suggestion until something is typed, and in a terminal
+  without colour always. `--force` passes all of these. Shells and other agents
+  take a `send` as before.
+- **Ask first whether a send would go in** — `ctl status` gives each terminal a
+  `send`: `admitted`, or the `code` an unforced `send` would be refused with at that
+  moment, and its `reason` if it has one. It goes by what the pane shows and doesn't
+  ask tmux whether another muxel has claimed the agent. `send` looks again, and
+  does ask.
 - **Scripted control** — `ctl` exposes refusal codes and launch IDs, and
   `send --launch-id ID` checks the launch again before pasting. Its success
   receipt confirms writer admission with `pasted: true` (for a pane kept in
@@ -1743,14 +1769,49 @@ feature is added or changed, update the matching entry here in the same change**
   completion or ambiguous drafts are left for inspection. Claude and Grok get no
   automatic retry. Text is never pasted again, and an unconfirmed receipt does
   not authorize resending it.
+- **Sends that stay in one conversation** — `launch_id` stays the same when an
+  agent changes conversation by itself (`/clear`, `/resume`, a new thread), so a
+  script that read one conversation could type into the next. `status`, `panes`
+  and `show` give a `session_id` while muxel can confirm which conversation the
+  agent is in, and `send --session-id ID` types only while it's still that one.
+  muxel checks just before pasting and again before Enter, and `--force` never
+  bypasses it. With `--launch-id` too, both must hold. `show` gives the id only
+  beside a prompt and reply that are sure to be from that conversation, so a send
+  that answers them can be pinned to it. What the agent said before a `/clear` can
+  still be on its screen, or be the last prompt muxel sent it, and stands there
+  without an id. The id is back once `show` has a prompt and a reply from the new
+  conversation; for a Codex that takes a restart and a new prompt. What a refusal
+  says to do next:
+  - `session_mismatch`, `reason` `conversation_unconfirmed` — muxel can't tell
+    yet, as for a moment after the agent changes conversation. Try again in a few
+    seconds.
+  - `session_mismatch`, `reason` `conversation_changed` — the agent is in another
+    conversation. Read `status` and decide. With `pasted: true`, muxel lost track
+    of the conversation after the paste, also if the agent has come back since.
+    Enter is withheld and the text may be in its input box: look at the pane first,
+    then decide.
+  - `parameter_unsupported` — muxel can never tell for this agent. Send without
+    `--session-id`, or don't send.
+
+  Only a Claude or Codex that muxel runs directly on this computer can be
+  confirmed. Any other agent is refused with the `reason` `unsupported_agent`, a
+  remote one with `remote_project` and one kept in tmux with `tmux_delivery`. A
+  Codex names its thread in the window title muxel sets up for it, and a new
+  thread has no `session_id` until its first prompt. A Claude runs muxel's
+  `SessionStart` hook, which also notes a fresh start. One given its own
+  `--settings` doesn't run it (`own_settings`), and one whose hooks are turned
+  off stays unconfirmed, since muxel would never hear it leave. muxel can act only
+  on a change the agent has reported: a prompt sent in the moment around the
+  report can still land in the new conversation's box, and be submitted there.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status` and
-  `send.launch_id`. Those at version 1 aren't listed, so a script should use an
-  option it knows to need a later version only when it is. The list says nothing
-  of what the settings allow or whether an agent is ready. It needs outside
-  control on, but no workspace open, and muxel looks at no pane to answer. A
-  muxel from before this command fails it, and the CLI asks nothing else instead.
+  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
+  and `send.session_id`. Those at version 1 aren't listed, so a script should use
+  an option it knows to need a later version only when it is. A request that uses
+  several carries the highest of their versions. The list says nothing of what
+  the settings allow or whether an agent is ready. It needs outside control on,
+  but no workspace open, and muxel looks at no pane to answer. A muxel from
+  before this command fails it, and the CLI asks nothing else instead.
 - **Requests muxel can't honor in full are refused** — a program may write the
   JSON itself rather than run `muxel ctl`. A command muxel doesn't know, a field
   it doesn't know in or beside one it does (`new`'s options included), or a
