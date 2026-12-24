@@ -6,7 +6,9 @@
 mod editor_owner_window_tests;
 
 use super::hotbar::MainView;
-use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
+use super::popout_lifecycle_tests::{
+    with_app, with_app_drawing, with_visual_app, with_visual_app_ending,
+};
 use super::{
     AgentPreset, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView, Project,
     ResourceOrigin, SecondaryWindow, SttState, WorkspaceWindow,
@@ -2469,7 +2471,7 @@ fn a_pane_clicked_with_another_button_than_the_left_is_the_active_one() {
         (Right, true, true),
         (Middle, false, false),
     ] {
-        with_visual_app(|app, cx| {
+        with_visual_app_ending(std::mem::forget, |app, cx| {
             let main = cx.update(|window, _| window.window_handle());
             let cx: &mut TestAppContext = cx;
             let panes = beside_each_other(cx, &app, main);
@@ -2505,7 +2507,7 @@ fn a_pane_clicked_with_another_button_than_the_left_is_the_active_one() {
 /// The menu gives the keyboard back to the pane that had it.
 #[test]
 fn a_menu_opened_in_another_pane_leaves_the_active_one_as_it_is() {
-    with_visual_app(|app, cx| {
+    with_visual_app_ending(std::mem::forget, |app, cx| {
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
         let panes = beside_each_other(cx, &app, main);
