@@ -468,6 +468,56 @@ fn secondary_fixture(
     (project, handle)
 }
 
+/// `/new` after a finished turn that was read aloud and seen: nothing has finished
+/// since, though the pane still reads as done.
+#[test]
+fn a_new_conversation_is_no_finish_of_the_last_one() {
+    with_app(|cx, main| {
+        let (pane, view, _child) = popout_fixture_with_status(cx, main, Some("codex"));
+        main.update(cx, |app, window, cx| {
+            app._status_timer = gpui::Task::ready(());
+            app.notifications_enabled = false;
+            app.settings.sound_volume = 0;
+            app.settings.read_aloud_auto = muxel_core::ReadAloudAuto::All;
+            // The voice is busy, so what it reads next waits in the queue.
+            app.readings.begin(None);
+            // Not a shell, so it's read aloud.
+            app.workspace.instance_mut(pane).unwrap().program = Some("agent".into());
+            app.redock_popout(pane, cx);
+            window.activate_window();
+        })
+        .unwrap();
+        // Whether it has a card, and is to be read aloud, after `output`.
+        let mut told = |watched: bool, output: String| {
+            view.read_with(cx, |view, _| {
+                view.session().process_probe_output(output.as_bytes());
+            });
+            cx.run_until_parked();
+            main.update(cx, |app, window, cx| {
+                app.active_instance = watched.then_some(pane);
+                app.tick(window, cx);
+                let card = app.notifications.iter().any(|n| n.instance == Some(pane));
+                app.clear_notifications_for(pane);
+                let read = app.readings.queue.contains(&pane);
+                app.readings.queue.clear();
+                (card, read)
+            })
+            .unwrap()
+        };
+        let title = |conversation: u32, state: &str| {
+            format!("\x1b]0;019f95d7-db31-7db0-904d-9e08330e000{conversation} | {state}\x07")
+        };
+        let after_new = [(1, false), (3, true)].map(|(conversation, watched)| {
+            let working = title(conversation, "Working") + "\x1b]7501;state=working\x07";
+            assert_eq!(told(watched, working), (false, false));
+            let done = "\x1b]7501;state=done\x07".to_string();
+            assert_eq!(told(watched, done), (!watched, true));
+            told(watched, title(conversation + 1, "Ready"))
+        });
+        assert_eq!(after_new, [(false, false); 2]);
+    });
+}
+
 #[test]
 fn actual_popout_lifecycle_workspace_switch_closes_windows_and_preserves_target_workspace() {
     with_app(|cx, window| {
