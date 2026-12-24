@@ -2500,6 +2500,39 @@ fn searched_for(cx: &TestAppContext, app: &Entity<MuxelApp>) -> (String, usize) 
     })
 }
 
+/// A word in each window's terminal that the other one doesn't have, on three
+/// lines above what its shell may still print as it starts.
+fn own_words(windows: &[OnTerminal; 2]) -> [&'static str; 2] {
+    let words = ["apple", "pear"];
+    for (on, word) in windows.iter().zip(words) {
+        let lines = format!("{word}\r\n").repeat(3) + &"\r\n".repeat(200);
+        on.session.process_probe_output(lines.as_bytes());
+    }
+    words
+}
+
+/// Split `on`'s pane, with a terminal of its own beside it. Focus stays.
+fn terminal_beside(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    on: &OnTerminal,
+) -> (Uuid, FocusHandle) {
+    let beside = cx
+        .update_window(on.window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let (beside, view) = live_terminal(app, on.pid, window, cx);
+                let layout = &mut app.workspace.project_mut(on.pid).unwrap().layout;
+                assert!(split(layout, on.iid, SplitDirection::Horizontal, beside));
+                cx.notify();
+                (beside, view.read(cx).focus_handle(cx))
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    beside
+}
+
+/// The first bar is still open when the second one opens.
 #[test]
 fn terminal_search_opens_in_the_window_it_is_pressed_in() {
     with_visual_app(|app, cx| {
@@ -2507,51 +2540,140 @@ fn terminal_search_opens_in_the_window_it_is_pressed_in() {
         let cx: &mut TestAppContext = cx;
         let windows = two_terminals(cx, &app, main);
         let received = || windows.each_ref().map(|on| on.session.input_rev());
-        for on in &windows {
+        for (on, word) in windows.iter().zip(own_words(&windows)) {
             to_front(cx, on.window);
             let before = received();
             cx.simulate_keystrokes(on.window, "ctrl-shift-f");
-            cx.simulate_input(on.window, "a line");
-            let (typed, found) = searched_for(cx, &app);
-            assert_eq!(typed, "a line");
-            assert!(found > 100, "found {found}");
-            cx.simulate_keystrokes(on.window, "escape");
-            assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
-            assert_eq!(focused(cx, on.window), Some(on.keyboard.clone()));
+            cx.simulate_input(on.window, word);
+            assert_eq!(searched_for(cx, &app), (word.to_string(), 3));
             assert_eq!(received(), before, "an agent got what was typed");
         }
+        let [_, there] = windows;
+        cx.simulate_keystrokes(there.window, "escape");
+        assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
+        assert_eq!(focused(cx, there.window), Some(there.keyboard));
     });
 }
 
 /// You can click another pane while the bar is open, to read or copy something.
+/// The bar's field is partly over the toolbar and partly over a pane.
 #[test]
 fn terminal_search_stays_with_the_pane_it_was_opened_in() {
     with_visual_app(|app, cx| {
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
-        let [here, _] = two_terminals(cx, &app, main);
+        let windows = two_terminals(cx, &app, main);
+        own_words(&windows);
+        let [here, _] = windows;
         to_front(cx, main);
         cx.simulate_keystrokes(main, "ctrl-shift-f");
+        let (beside, _) = terminal_beside(cx, &app, &here);
         cx.update_window(main, |_, window, cx| {
-            app.update(cx, |app, cx| {
-                let (beside, _) = live_terminal(app, here.pid, window, cx);
-                let layout = &mut app.workspace.project_mut(here.pid).unwrap().layout;
-                assert!(split(layout, here.iid, SplitDirection::Horizontal, beside));
-                app.focus_instance(beside, window, cx);
-                // Then back into the bar.
-                let bar = app.term_search_input.read(cx).focus_handle(cx);
-                window.focus(&bar, cx);
-            });
+            app.update(cx, |app, cx| app.focus_instance(beside, window, cx))
         })
         .unwrap();
         cx.run_until_parked();
-        cx.simulate_input(main, "a line");
-        let (typed, found) = searched_for(cx, &app);
-        assert_eq!(typed, "a line");
-        assert!(found > 100, "found {found}");
+
+        let mut window = gpui::VisualTestContext::from_window(main, cx);
+        let field = window.debug_bounds("terminal-search-field");
+        let field = field.expect("the search bar is drawn");
+        let inset = gpui::px(2.);
+        for (y, typed) in [(field.top() + inset, "app"), (field.bottom() - inset, "le")] {
+            let end = gpui::point(field.right() - inset, y);
+            window.simulate_click(end, gpui::Modifiers::none());
+            window.simulate_input(typed);
+        }
+        assert_eq!(searched_for(cx, &app), ("apple".to_string(), 3));
         cx.simulate_keystrokes(main, "escape");
         assert_eq!(focused(cx, main), Some(here.keyboard));
     });
+}
+
+/// While you dictate, the active pane is the one you speak to, in whichever
+/// window that is.
+#[test]
+fn terminal_search_leaves_the_pane_you_dictate_to_active() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let [_, word] = own_words(&windows);
+        let [spoken_to, searched] = windows;
+        to_front(cx, main);
+        app.update(cx, |app, _| app.stt_state = SttState::Recording);
+        to_front(cx, searched.window);
+
+        cx.simulate_keystrokes(searched.window, "ctrl-shift-f");
+        cx.simulate_input(searched.window, word);
+        assert_eq!(searched_for(cx, &app), (word.to_string(), 3));
+        cx.simulate_keystrokes(searched.window, "escape");
+        assert_eq!(focused(cx, searched.window), Some(searched.keyboard));
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(spoken_to.iid), "another agent gets the words");
+    });
+}
+
+#[test]
+fn terminal_search_gives_the_keyboard_to_a_pane_on_screen() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [here, _] = two_terminals(cx, &app, main);
+        let (beside, keyboard) = terminal_beside(cx, &app, &here);
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-shift-f");
+        app.update(cx, |app, cx| {
+            app.toggle_maximize(beside, cx);
+            app.add_notification(here.iid, NotifKind::Done, "agent", "repo");
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(focused(cx, main), Some(keyboard));
+        let notified = |app: &MuxelApp| {
+            app.notifications
+                .iter()
+                .any(|n| n.instance == Some(here.iid))
+        };
+        assert!(
+            app.read_with(cx, |app, _| notified(app)),
+            "its notice was cleared, and nobody saw the pane"
+        );
+    });
+}
+
+/// Its matches mean nothing in another terminal, and pages stay hidden for as
+/// long as the bar is open.
+#[test]
+fn terminal_search_ends_with_its_terminal() {
+    type Leave = fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>);
+    let leaves: [(&str, Leave); 3] = [
+        ("closed", |app, iid, _, cx| {
+            app.request_close_instance(iid, cx)
+        }),
+        ("restarted", |app, iid, window, cx| {
+            app.restart_agent(iid, window, cx)
+        }),
+        ("left with its workspace", |app, _, window, cx| {
+            app.enter_workspace(Uuid::new_v4(), window, cx)
+        }),
+    ];
+    for (how, leave) in leaves {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let [_, there] = two_terminals(cx, &app, main);
+            let overlay =
+                |cx: &TestAppContext| app.read_with(cx, |app, cx| app.any_overlay_open(cx));
+            cx.simulate_keystrokes(there.window, "ctrl-shift-f");
+            assert!(overlay(cx));
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| leave(app, there.iid, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(!overlay(cx), "it went on after its terminal was {how}");
+        });
+    }
 }
 
 /// Pages stay hidden for as long as something is open above the panes.

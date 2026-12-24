@@ -7726,12 +7726,13 @@ enum SearchItem {
     OpenIssue { issue: String, url: String },
 }
 
-/// Active terminal-scrollback search: the window its bar is in, the searched pane,
-/// that pane's match lines (buffer line indices, oldest→newest) and the current
-/// index.
+/// Active terminal-scrollback search: the window its bar is in, the searched pane
+/// and the terminal it had then, that terminal's match lines (buffer line indices,
+/// oldest→newest) and the current index.
 struct TermSearch {
     window: WindowId,
     pane: Uuid,
+    terminal: EntityId,
     matches: Vec<i32>,
     idx: usize,
 }
@@ -20027,7 +20028,7 @@ impl MuxelApp {
             || self.workflow_template_menu.is_some()
             || self.snippets_menu.is_some()
             || self.library_dialog.is_some()
-            || self.term_search.is_some()
+            || self.searched_terminal().is_some()
             || !self.pending_worktree_dispose.is_empty()
             || cx.has_active_drag()
     }
@@ -26624,7 +26625,7 @@ impl MuxelApp {
                 (remote_fields, &self.nr_name),
                 (commit_field, &self.dispose_commit_input),
                 (run_field, &self.runner_input),
-                (self.term_search.is_some(), &self.term_search_input),
+                (self.searched_terminal().is_some(), &self.term_search_input),
                 (self.broadcasting, &self.broadcast_input),
             ]
             .into_iter()
@@ -27539,19 +27540,21 @@ impl MuxelApp {
         input
     }
 
-    /// Open the search bar for the active terminal, in the window it was asked for.
+    /// Open the search bar in `window`, for the terminal that has its keyboard. The
+    /// active pane can be in another window, as while you dictate.
     fn open_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_term = |iid: &Uuid| {
-            let instance = self.workspace.instance(*iid);
-            instance.is_some_and(|i| i.kind == InstanceKind::Terminal)
-        };
-        let Some(pane) = self.active_instance.filter(is_term) else {
+        let pane = self
+            .pane_with_keyboard(window, cx)
+            .or_else(|| self.project_pane(self.window_pid(window)));
+        let Some((pane, view)) = pane.and_then(|iid| Some((iid, self.terminal_view(iid)?))) else {
             return;
         };
+        let terminal = view.entity_id();
         self.end_term_search(cx);
         self.term_search = Some(TermSearch {
             window: window.window_handle().window_id(),
             pane,
+            terminal,
             matches: Vec::new(),
             idx: 0,
         });
@@ -27563,17 +27566,21 @@ impl MuxelApp {
 
     fn term_search_in(&self, window: &Window) -> bool {
         let here = window.window_handle().window_id();
-        self.term_search.as_ref().is_some_and(|s| s.window == here)
+        self.searched_terminal().is_some()
+            && self.term_search.as_ref().is_some_and(|s| s.window == here)
     }
 
-    fn searched_terminal(&self) -> Option<Entity<TerminalView>> {
-        let pane = self.term_search.as_ref()?.pane;
-        self.terminal_view(pane).cloned()
+    /// The terminal being searched. The search is over once that one has left its
+    /// pane: closed, restarted, put to sleep or gone with its workspace.
+    fn searched_terminal(&self) -> Option<&Entity<TerminalView>> {
+        let search = self.term_search.as_ref()?;
+        self.terminal_view(search.pane)
+            .filter(|view| view.entity_id() == search.terminal && !self.is_closing(search.pane))
     }
 
     /// Recompute matches for `query`, highlight, and jump to the newest match.
     fn refresh_term_search(&mut self, query: &str, cx: &mut Context<Self>) {
-        let Some(view) = self.searched_terminal() else {
+        let Some(view) = self.searched_terminal().cloned() else {
             return;
         };
         let session = view.read(cx).session().clone();
@@ -27605,7 +27612,7 @@ impl MuxelApp {
             ts.idx = (ts.idx as i32 + delta).rem_euclid(n) as usize;
             ts.matches[ts.idx]
         };
-        if let Some(view) = self.searched_terminal() {
+        if let Some(view) = self.searched_terminal().cloned() {
             view.read(cx).session().scroll_to_line(line);
             view.update(cx, |_, cx| cx.notify());
         }
@@ -27614,25 +27621,39 @@ impl MuxelApp {
 
     /// End the search and clear its highlight. Returns the pane it was in.
     fn end_term_search(&mut self, cx: &mut Context<Self>) -> Option<Uuid> {
-        if let Some(view) = self.searched_terminal() {
+        let pane = self.term_search.take()?.pane;
+        // Also in a pane that is closing: Undo can bring it back.
+        if let Some(view) = self.terminal_view(pane).cloned() {
             view.read(cx).session().set_search("");
             view.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
-        self.term_search.take().map(|search| search.pane)
+        Some(pane)
     }
 
-    /// Close the search bar in `window`, and refocus the terminal.
+    /// Close the search bar in `window`, and give the keyboard back to the
+    /// terminal. If the window doesn't show that one now, as behind a maximized
+    /// pane, it goes to a pane it does show.
     fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let searched = self.end_term_search(cx);
         let pid = self.window_pid(window);
-        let project = pid.and_then(|pid| self.workspace.project(pid));
-        // Its pane can be closed by now, or in another window.
-        let pane = searched
-            .filter(|iid| project.is_some_and(|p| p.instances().contains(iid)))
-            .or_else(|| self.project_pane(pid));
-        if let Some(iid) = pane {
-            self.focus_instance(iid, window, cx);
+        let shown = pid
+            .and_then(|pid| self.workspace.project(pid)?.layout.as_ref())
+            .map(|layout| layout.shown_tabs(self.active_instance, self.maximized))
+            .unwrap_or_default();
+        let pane = [searched, self.project_pane(pid)]
+            .into_iter()
+            .flatten()
+            .find(|iid| shown.contains(iid))
+            .or_else(|| shown.first().copied());
+        let Some(iid) = pane else {
+            return;
+        };
+        let active = self.active_instance;
+        let in_use = self.active_pane_in_use(window);
+        self.focus_instance_with_attendance(iid, searched == Some(iid), window, cx);
+        if in_use {
+            self.active_instance = active;
         }
     }
 
@@ -38281,6 +38302,8 @@ impl MuxelApp {
             .border_1()
             .border_color(cx.theme().border)
             .shadow_md()
+            // It lies over the toolbar's lower edge and the pane below.
+            .occlude()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     this.close_term_search(window, cx);
@@ -38288,6 +38311,7 @@ impl MuxelApp {
             }))
             .child(
                 div()
+                    .debug_selector(|| "terminal-search-field".into())
                     .w(px(180.0))
                     .child(Input::new(&self.term_search_input)),
             )
