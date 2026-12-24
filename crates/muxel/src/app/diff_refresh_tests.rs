@@ -779,7 +779,7 @@ fn switching_projects_stops_showing_the_last_ones_changes() {
 }
 
 /// The Changes panel, docked beside the panes with its first list read.
-fn dock_changes(cx: &mut TestAppContext, main: &Main) {
+pub(super) fn dock_changes(cx: &mut TestAppContext, main: &Main) {
     main.update(cx, |app, _, cx| app.toggle_git_diff(cx));
     seconds_pass(cx, main, 1);
     assert_eq!(changes_shown(cx, main), Some(Vec::new()));
@@ -1725,9 +1725,20 @@ pub(super) fn worktree_of_a(
     fx: &Fixture,
     base: Option<&str>,
 ) -> WorktreeOfA {
+    worktree_on(cx, main, fx, base, "muxel/wt")
+}
+
+/// [`worktree_of_a`] on the new branch `branch`, for a test that needs a second one.
+pub(super) fn worktree_on(
+    cx: &mut TestAppContext,
+    main: &Main,
+    fx: &Fixture,
+    base: Option<&str>,
+    branch: &str,
+) -> WorktreeOfA {
     let path = crate::test_support::short_temp_path();
     let shown = path.to_string_lossy().into_owned();
-    fx.a.git(&["worktree", "add", "-q", "-b", "muxel/wt", &shown]);
+    fx.a.git(&["worktree", "add", "-q", "-b", branch, &shown]);
     let worktree = WorktreeOfA {
         path: path.clone(),
         wid: Uuid::new_v4(),
@@ -1742,7 +1753,7 @@ pub(super) fn worktree_of_a(
             project_id: pid,
             name: "fixture".into(),
             path,
-            branch: "muxel/wt".into(),
+            branch: branch.into(),
             color: 0,
             detached: false,
             base,
