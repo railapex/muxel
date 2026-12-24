@@ -1527,7 +1527,10 @@ mod tests {
             );
             let env = Arc::new(GitEnv::for_tests());
             // git can't clone into the `\\?\` path that the test root has on Windows.
-            let work = skills_work_dir().unwrap().to_string_lossy().replace(r"\\?\", "");
+            let work = skills_work_dir()
+                .unwrap()
+                .to_string_lossy()
+                .replace(r"\\?\", "");
             let work = std::path::PathBuf::from(work);
             let fetched = sk::fetch(&env, &work, &file_url(repo.path())).unwrap();
 
