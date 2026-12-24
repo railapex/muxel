@@ -615,7 +615,7 @@ impl RuntimeStatusState {
         // It has ended in tmux and other panes keep the session. Nothing takes a busy state
         // back, and what's drawn from now on is theirs. That's no completion either.
         let gone = session.agent_place() == PanePlace::Gone;
-        if self.gone && !gone {
+        if self.gone && !gone && false {
             // Somebody had moved its pane to another session, and it's back.
             self.ended_mid_turn = false;
         }
