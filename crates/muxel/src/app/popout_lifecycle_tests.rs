@@ -444,6 +444,165 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
     });
 }
 
+/// Settings, "Chime for". A question in the pane you're looking at never chimes, and
+/// neither of them has a card there.
+#[test]
+fn the_done_chime_for_every_pane_rings_in_the_pane_you_look_at() {
+    use muxel_core::muse::{MuseMetadata, MuseState};
+    use muxel_core::sound_alert::AlertSound;
+    use muxel_core::{DONE_CHIME_ALWAYS, DONE_CHIME_BACKGROUND};
+    with_app(|cx, main| {
+        let (pane, view, _child) = popout_fixture_with_status(cx, main, Some("muse"));
+        main.update(cx, |app, window, cx| {
+            app._status_timer = gpui::Task::ready(());
+            app.notifications_enabled = false;
+            app.settings.sound_volume = 0;
+            // Not a shell, so it chimes.
+            app.workspace.instance_mut(pane).unwrap().program = Some("agent".into());
+            app.redock_popout(pane, cx);
+            window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        main.update(cx, |app, window, cx| app.focus_instance(pane, window, cx))
+            .unwrap();
+        let done = (MuseState::Done, AlertSound::Done);
+        for (when, (state, sound), rings) in [
+            (
+                DONE_CHIME_ALWAYS,
+                (MuseState::Blocked, AlertSound::Blocked),
+                false,
+            ),
+            (DONE_CHIME_BACKGROUND, done, false),
+            (DONE_CHIME_ALWAYS, done, true),
+        ] {
+            for state in [MuseState::Working, state] {
+                view.update(cx, |view, cx| {
+                    // Working is what the output says, more than the hook.
+                    view.session().process_probe_output(b"\x1b]0;Agent\x07");
+                    let metadata = MuseMetadata {
+                        state,
+                        ..Default::default()
+                    };
+                    view.set_muse_hook_state(&metadata, cx);
+                });
+                cx.run_until_parked();
+                main.update(cx, |app, window, cx| {
+                    assert!(app.window_active);
+                    app.settings.sound_done_when = when.to_string();
+                    app.tick(window, cx);
+                    assert!(app.notifications.iter().all(|n| n.instance != Some(pane)));
+                })
+                .unwrap();
+            }
+            let settled = Instant::now() + Duration::from_secs(1);
+            let chime = main
+                .update(cx, |app, _, _| app.alert_gate.due(|_| Some(sound), settled))
+                .unwrap();
+            assert_eq!(chime, rings.then_some(sound), "{when} {state:?}");
+        }
+    });
+}
+
+/// An agent in the pane you look at, with the done chime set to always. It names its
+/// conversation in its title and reports its status, as Codex can.
+fn watched_agent(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    args: &[&str],
+) -> (Entity<TerminalView>, StopChild) {
+    let (pane, view, child) = popout_fixture_with_args(cx, main, Some("codex"), args);
+    main.update(cx, |app, window, cx| {
+        app._status_timer = gpui::Task::ready(());
+        app.notifications_enabled = false;
+        app.settings.sound_volume = 0;
+        app.settings.sound_done_when = muxel_core::DONE_CHIME_ALWAYS.into();
+        // Not a shell, so it chimes.
+        app.workspace.instance_mut(pane).unwrap().program = Some("agent".into());
+        app.redock_popout(pane, cx);
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    main.update(cx, |app, window, cx| app.focus_instance(pane, window, cx))
+        .unwrap();
+    (view, child)
+}
+
+/// Whether the done chime rings for what the status tick finds now. A chime keeps
+/// the next one back for two seconds, so `step` counts up.
+fn done_chime_at(cx: &mut TestAppContext, main: WindowHandle<MuxelApp>, step: u64) -> bool {
+    use muxel_core::sound_alert::AlertSound::Done;
+    cx.run_until_parked();
+    main.update(cx, |app, window, cx| {
+        assert!(app.window_active);
+        app.tick(window, cx);
+        let at = Instant::now() + Duration::from_secs(3 * step);
+        app.alert_gate.due(|_| Some(Done), at) == Some(Done)
+    })
+    .unwrap()
+}
+
+/// A conversation begun with `/new` hasn't finished anything, though the pane still
+/// reads as done.
+#[test]
+fn a_new_conversation_in_the_pane_you_look_at_rings_no_done_chime() {
+    with_app(|cx, main| {
+        let (view, _child) = watched_agent(cx, main, &["/d", "/q", "/c", "more"]);
+        for (step, (output, rings)) in [
+            (
+                "\x1b]0;019f95d7-db31-7db0-904d-9e08330e0001 | Working\x07\x1b]7501;state=working\x07",
+                false,
+            ),
+            ("\x1b]7501;state=done\x07", true),
+            (
+                "\x1b]0;019f95d7-db31-7db0-904d-9e08330e0002 | Ready\x07",
+                false,
+            ),
+            // A whole turn between two ticks, and the agent waits again.
+            (
+                "\x1b]7501;state=working\x07\x1b]7501;state=done\x07\x1b]7501;state=idle\x07",
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            view.read_with(cx, |view, _| {
+                view.session().process_probe_output(output.as_bytes());
+                // The view reads it now, as it does with output from the PTY.
+                view.session().clear_bell();
+            });
+            assert_eq!(done_chime_at(cx, main, step as u64 + 1), rings, "{output:?}");
+        }
+    });
+}
+
+/// Any exit reads as done, a crash in the middle of a turn too.
+#[test]
+fn an_agent_that_ends_in_the_pane_you_look_at_rings_no_done_chime() {
+    with_app(|cx, main| {
+        let args = ["/d", "/q", "/c", "set /p line=&exit 7"];
+        let (view, child) = watched_agent(cx, main, &args);
+        view.read_with(cx, |view, _| {
+            view.session()
+                .process_probe_output(b"\x1b]7501;state=working\x07");
+            view.session().clear_bell();
+        });
+        assert!(!done_chime_at(cx, main, 1));
+        child.session.write_input(b"\r");
+        wait_for_exit(cx, &child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !view.read_with(cx, |view, _| view.exited()) {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!done_chime_at(cx, main, 2));
+    });
+}
+
 fn secondary_fixture(
     cx: &mut TestAppContext,
     window: impl MainWindow,
