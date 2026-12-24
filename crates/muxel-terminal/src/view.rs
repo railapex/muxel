@@ -485,8 +485,7 @@ impl RuntimeStatusState {
         let (_, title_text) = session.title_snapshot();
         // Codex says Starting while it boots, also into a resumed conversation that nobody
         // has asked anything. It shows as work, but Ready after it finishes no turn, also
-        // none that a Codex left open which crashed in this terminal before. What that one
-        // had finished still counts.
+        // none that was still open. What had finished before it counts.
         let starting = |title: Option<&str>| {
             title_provider == TitleProvider::Codex
                 && title_status(title_provider, title, None) == Some(AgentStatus::Working)
@@ -13683,8 +13682,7 @@ mod provider_switch_tests {
         }
     }
 
-    /// Codex crashes in the middle of a turn and starts again in the same terminal. The
-    /// turn it had finished before that still counts.
+    /// Starting drops a turn that is still open, and none that had finished before it.
     #[test]
     fn a_codex_that_starts_again_has_not_finished_the_turn_it_left_open() {
         let titles = [
@@ -13695,13 +13693,16 @@ mod provider_switch_tests {
             "Starting ⠼",
             "Ready",
         ]
-        .map(|state| format!("\x1b]0;00000000-0000-4000-8000-000000000001 | {state}\x07"));
+        .map(|state| format!("\x1b]0;codex:00000000-0000-4000-8000-000000000001 | {state}\x07"));
         // One read can end after any of them, also after the last.
         let cuts = (1..=titles.len())
             .map(|cut| vec![titles[..cut].concat(), titles[cut..].concat()])
             .chain([titles.to_vec()]);
         for batches in cuts {
-            let (session, _receiver) = fixture();
+            let (session, _receiver) = fixture_in_tmux();
+            // A turn begins with a prompt. Without one, Working in the same read as the
+            // first Ready is no turn.
+            session.try_submit_input(b"\r").unwrap();
             let mut viewer = Viewer::new(TitleProvider::Codex);
             let mut last = AgentStatus::Idle;
             for batch in &batches {
