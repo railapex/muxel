@@ -311,6 +311,8 @@ struct RuntimeStatusState {
     working_after_submission: bool,
     provider_settled: bool,
     completion_ready: bool,
+    /// Whether there was unsent text when the agent's question came. It's no answer.
+    draft_before_question: bool,
     semantic_title_status: Option<AgentStatus>,
     grok_blocked_at: Option<Instant>,
     grok_screen_working_at: Option<Instant>,
@@ -362,6 +364,7 @@ impl RuntimeStatusState {
             working_after_submission: false,
             provider_settled: false,
             completion_ready: false,
+            draft_before_question: false,
             semantic_title_status: None,
             grok_blocked_at: None,
             grok_screen_working_at: None,
@@ -1006,6 +1009,14 @@ impl RuntimeStatusState {
             (AgentStatus::Working, _) => self.working_after_submission,
             _ => session.first_submission_at().is_some(),
         };
+        match (self.status, status) {
+            (AgentStatus::Blocked, AgentStatus::Blocked) => {}
+            (_, AgentStatus::Blocked) => self.draft_before_question = session.typed().1,
+            (AgentStatus::Blocked, _) if !self.draft_before_question => {
+                session.question_answered();
+            }
+            _ => {}
+        }
         self.status = status;
         self.background = background;
         self.reason = reason;
@@ -2744,6 +2755,20 @@ fn startup_empty_composer(provider: TitleProvider, screen: &crate::startup::Scre
     }
 }
 
+/// Whether the prompt that `provider` draws holds text. A suggestion in an empty one
+/// isn't any. `None` if muxel can't read it there.
+fn drawn_prompt_text(provider: TitleProvider, screen: &crate::startup::Screen) -> Option<bool> {
+    if startup_empty_composer(provider, screen) {
+        return Some(false);
+    }
+    let text = match provider {
+        TitleProvider::Claude => screen.claude_composer_context(false),
+        TitleProvider::Codex => screen.codex_composer_context(false),
+        _ => None,
+    };
+    text.map(|_| true)
+}
+
 fn startup_pending_draft_matches(
     provider: TitleProvider,
     screen: &crate::startup::Screen,
@@ -3117,6 +3142,8 @@ trait QuietStartupTarget {
     fn output_unparsed(&self) -> bool;
     /// See [`TerminalSession::typed`].
     fn typed(&self) -> (u64, bool);
+    /// Whether muxel can read text in the prompt that `provider` draws.
+    fn prompt_has_text(&self, provider: TitleProvider) -> bool;
     /// The question `provider` has up, for a person to answer.
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
     /// Have the app say that the task was given up.
@@ -3148,6 +3175,9 @@ impl QuietStartupTarget for TerminalSession {
     fn typed(&self) -> (u64, bool) {
         TerminalSession::typed(self)
     }
+    fn prompt_has_text(&self, provider: TitleProvider) -> bool {
+        drawn_prompt_text(provider, &self.startup_screen()) == Some(true)
+    }
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
         startup_question(provider, &self.startup_screen())
     }
@@ -3167,9 +3197,12 @@ struct QuietStartup {
 
 /// Whether startup automation may send its next key. Not while the agent has a
 /// question up: its answer is for a person, and the task is given up. The same for
-/// text that a person hasn't sent, which an Enter would send. Once automation's own is
-/// in, `pasted` is [`TerminalSession::typed`]'s count then. Any key since may have
-/// changed it, or sent it.
+/// text that a person hasn't sent, which an Enter would send.
+///
+/// `own` is what [`TerminalSession::typed`] counts without a key of a person. With
+/// one, text that muxel can read in the prompt is theirs as well: Up fetches an earlier
+/// one. Without, it's no reason to stop, since the prompt may be half drawn. Once
+/// automation's own text is in (`pasted`), any key may have changed it, or sent it.
 ///
 /// After the first Shift+Tab (`switching_mode`) only the folder-trust question
 /// counts. That key can open Claude's question about auto mode, which the Enter
@@ -3178,7 +3211,8 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     target: &T,
     plan: &QuietStartup,
     switching_mode: bool,
-    pasted: Option<u64>,
+    own: u64,
+    pasted: bool,
     timer: &mut impl FnMut(u64) -> F,
     can_write: &impl Fn() -> bool,
 ) -> bool {
@@ -3198,8 +3232,10 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
         .flatten()
         .filter(|question| !switching_mode || *question == StartupQuestion::FolderTrust);
     let (typed, unsent) = target.typed();
-    let theirs = pasted.map_or(unsent, |pasted| typed != pasted);
-    let question = question.or((theirs && unsent).then_some(StartupQuestion::Draft));
+    let pressed = typed != own;
+    let draft = unsent || (pressed && !pasted && target.prompt_has_text(plan.provider));
+    let theirs = if pasted { pressed } else { draft };
+    let question = question.or((theirs && draft).then_some(StartupQuestion::Draft));
     // A reopened runner only switches modes. It has no task to run again.
     if let Some(question) = question
         && plan.input.is_some()
@@ -3265,19 +3301,22 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
         }
     }
     event("automation-settled", 0);
+    let mut own = 0;
     for press in 0..plan.auto_mode_presses {
-        if !may_type(target, &plan, press > 0, None, &mut timer, &can_write).await {
+        if !may_type(target, &plan, press > 0, own, false, &mut timer, &can_write).await {
             return;
         }
         target.write_input(SHIFT_TAB);
+        own += 1;
         timer(STARTUP_KEY_GAP_MS).await;
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
-        if !may_type(target, &plan, true, None, &mut timer, &can_write).await {
+        if !may_type(target, &plan, true, own, false, &mut timer, &can_write).await {
             return;
         }
         target.write_input(b"\r");
+        own += 1;
         if plan.input.is_some() {
             timer(STARTUP_KEY_GAP_MS).await;
             if !can_write() {
@@ -3287,7 +3326,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     if let Some(input) = &plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !may_type(target, &plan, false, None, &mut timer, &can_write).await {
+        if !may_type(target, &plan, false, own, false, &mut timer, &can_write).await {
             return;
         }
         if let Err(error) = target.paste(input) {
@@ -3295,12 +3334,12 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
             event("automation-paste-refused", 0);
             return;
         }
-        let pasted = target.typed().0;
+        own = target.typed().0;
         event("automation-pasted", input.len());
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !may_type(target, &plan, false, Some(pasted), &mut timer, &can_write).await {
+            if !may_type(target, &plan, false, own, true, &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -4810,6 +4849,14 @@ impl TerminalView {
         self.session.visible_text().contains(needle)
     }
 
+    /// Whether the agent's prompt holds text that an Enter would send. As drawn, by
+    /// Claude and Codex. For the others, and where muxel can't find the prompt, as typed.
+    /// Text that was deleted again counts there until the next Enter.
+    pub fn prompt_has_draft(&self) -> bool {
+        drawn_prompt_text(self.title_provider, &self.session.startup_screen())
+            .unwrap_or_else(|| self.session.typed().1)
+    }
+
     /// The current visible grid as text (rows joined by newlines). Used by the
     /// app's auto-continue to scan an agent's todo list.
     pub fn visible_text(&self) -> String {
@@ -5982,6 +6029,8 @@ mod startup_readiness_tests {
         enter_answers: bool,
         /// When a person presses keys, and which.
         person: Option<(u64, &'static [u8])>,
+        /// Whether muxel reads text in the prompt, whoever's it is.
+        text_drawn: bool,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
         given_up: std::cell::RefCell<Vec<StartupQuestion>>,
@@ -6030,6 +6079,9 @@ mod startup_readiness_tests {
                 }
                 _ => (writes.len() as u64, own),
             }
+        }
+        fn prompt_has_text(&self, _: TitleProvider) -> bool {
+            self.text_drawn
         }
         fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
             let (question, at) = self.asked?;
@@ -6306,6 +6358,9 @@ mod startup_readiness_tests {
             fn typed(&self) -> (u64, bool) {
                 (0, false)
             }
+            fn prompt_has_text(&self, _: TitleProvider) -> bool {
+                false
+            }
             fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
                 None
             }
@@ -6433,6 +6488,62 @@ mod startup_readiness_tests {
             };
             assert_eq!(*ui.given_up.borrow(), given_up, "{case}");
         }
+    }
+
+    /// Up fetches an earlier one. A prompt that nobody has touched may be half drawn.
+    #[test]
+    fn a_prompt_that_a_person_fetched_is_theirs() {
+        for (up_at, goes_in) in [(None, 4), (Some(0), 0), (Some(2_050), 1), (Some(2_200), 2)] {
+            let ui = FakeUi {
+                output_at: Some(0),
+                person: up_at.map(|at| (at, b"\x1b[A".as_slice())),
+                text_drawn: true,
+                ..Default::default()
+            };
+            let written = startup_asked(&ui, Some(TASK));
+            assert_eq!(
+                written,
+                ["\x1b[Z", "\r", TASK, "\r"][..goes_in],
+                "{up_at:?}"
+            );
+            let told = usize::from(up_at.is_some());
+            assert_eq!(*ui.given_up.borrow(), [StartupQuestion::Draft][..told]);
+        }
+    }
+
+    #[test]
+    fn a_prompts_text_is_read_where_muxel_finds_the_prompt() {
+        let claude = |text: &str, column| Screen {
+            text: text.into(),
+            cursor_row: 1,
+            cursor_column: column,
+            cursor_visible: true,
+            bracketed_paste: true,
+        };
+        let suggested = "────────────\n❯ Try \"fix the tests\"\n────────────\n";
+        let read = super::drawn_prompt_text;
+        assert_eq!(
+            read(TitleProvider::Claude, &claude(suggested, 2)),
+            Some(false)
+        );
+        assert_eq!(
+            read(TitleProvider::Claude, &claude(suggested, 9)),
+            Some(true)
+        );
+        assert_eq!(
+            read(TitleProvider::Claude, &claude("1 task\n❯ a\n", 3)),
+            None
+        );
+        let empty = codex_screen("Ask Codex to do anything");
+        assert_eq!(read(TitleProvider::Codex, &empty), Some(false));
+        assert_eq!(
+            read(TitleProvider::Codex, &codex_screen("half a prompt")),
+            Some(true)
+        );
+        assert_eq!(
+            read(TitleProvider::Other, &codex_screen("half a prompt")),
+            None
+        );
     }
 
     /// The runner's Shift+Tab can open Claude's question about auto mode, and the
@@ -11941,6 +12052,31 @@ mod provider_switch_tests {
             Instant::now(),
         );
         assert_eq!(runtime.reason, TerminalStatusReason::ProcessExit);
+        session.kill();
+    }
+
+    /// Some agents take a single key for an answer, without an Enter.
+    #[test]
+    fn what_was_typed_at_a_question_is_no_draft() {
+        let (session, _receiver) = fixture();
+        let mut runtime = RuntimeStatusState::new(TerminalStatusCoverage::ProviderVisible);
+        let mut report = |state: &str| {
+            session.test_program_status(format!("\x1b]7501;state={state}\x07").as_bytes());
+            let now = Instant::now();
+            runtime.reconcile(&session, TitleProvider::Grok, &[], &[], false, now);
+            runtime.snapshot(&session).status
+        };
+        assert_eq!(report("blocked"), AgentStatus::Blocked);
+        session.write_input(b"y");
+        assert!(session.typed().1);
+        assert_eq!(report("working"), AgentStatus::Working);
+        assert!(!session.typed().1);
+        // Written before a question, it's still one after the answer.
+        session.write_input(b"half a prompt");
+        assert_eq!(report("blocked"), AgentStatus::Blocked);
+        session.write_input(b"y");
+        assert_eq!(report("working"), AgentStatus::Working);
+        assert!(session.typed().1);
         session.kill();
     }
 

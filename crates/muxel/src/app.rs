@@ -17943,7 +17943,7 @@ impl MuxelApp {
         {
             return;
         }
-        let typed = session.prompt_input_rev();
+        let typed = Self::keys_and_clicks(&session);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(control_api::SUBMIT_DELAY_MS))
@@ -17957,11 +17957,23 @@ impl MuxelApp {
         .detach();
     }
 
+    /// How many keys have gone into `session`. In tmux the mouse counts as well: a click
+    /// there can move the focus to another split, which would get the next key.
+    fn keys_and_clicks(session: &TerminalSession) -> u64 {
+        if session.delivers_through_tmux() {
+            session.prompt_input_rev()
+        } else {
+            session.typed().0
+        }
+    }
+
     /// Press Enter on the auto-continue message typed into `session` — unless
-    /// the pane was replaced, exited or is closing, muxel is quitting, or
-    /// anything else was typed into it since (its input revision moved past
-    /// `typed`). Withholding leaves the text in the agent's input box rather
-    /// than submitting something the user is in the middle of.
+    /// the pane was replaced, exited or is closing, muxel is quitting, the agent
+    /// asks something by now, which Enter would answer, or anything else was typed
+    /// into it since ([`Self::keys_and_clicks`] moved past `typed`). Withholding
+    /// leaves the text in the agent's input box rather than submitting something
+    /// the user is in the middle of. Auto-continue then waits for that text, so
+    /// outside tmux a click withholds nothing.
     fn press_continue_enter(
         &self,
         iid: Uuid,
@@ -17969,13 +17981,14 @@ impl MuxelApp {
         typed: u64,
         cx: &App,
     ) {
-        if self.is_closing(iid) || session.prompt_input_rev() != typed {
+        if self.is_closing(iid) || Self::keys_and_clicks(session) != typed {
             return;
         }
         let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
             return;
         };
-        if !Arc::ptr_eq(view.session(), session) || view.exited() {
+        let asks = view.status() == AgentStatus::Blocked;
+        if !Arc::ptr_eq(view.session(), session) || view.exited() || asks {
             return;
         }
         session.mark_prompt_submitted();
@@ -18104,39 +18117,56 @@ impl MuxelApp {
 
     /// Auto-continue pass, run each `tick`. For every armed pane, feed its current
     /// activity and screen to the pure state machine and act on its verdict:
-    /// resume a stalled-but-unfinished agent, or stand down when it's clearly
-    /// getting nowhere.
+    /// resume a stalled-but-unfinished agent, wait for text of the user's in its
+    /// prompt, or stand down when it's clearly getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
         }
-        // Snapshot (activity, screen) for the armed panes first, so the mutable
+        // Snapshot (activity, screen, keys) for the armed panes first, so the mutable
         // pass over `self.auto` below doesn't also borrow `self.terminals`.
         // `visible_text` builds a string, so only pay it for panes that opted in.
-        let inputs: Vec<(Uuid, PaneActivity, String)> = self
+        let inputs: Vec<(Uuid, PaneActivity, String, u64)> = self
             .auto
             .iter()
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
             .filter_map(|(iid, _)| {
                 let v = self.terminals.get(iid)?.read(cx);
+                if v.exited() {
+                    return None;
+                }
                 let activity = match v.status() {
                     AgentStatus::Working => PaneActivity::Working,
                     AgentStatus::Blocked => PaneActivity::Blocked,
+                    _ if v.prompt_has_draft() => PaneActivity::Drafted,
                     AgentStatus::Idle | AgentStatus::Done => PaneActivity::Paused,
                 };
-                Some((*iid, activity, v.visible_text()))
+                Some((*iid, activity, v.visible_text(), v.session().typed().0))
             })
             .collect();
 
-        for (iid, activity, screen) in inputs {
+        for (iid, activity, screen, keys) in inputs {
             let action = self
                 .auto
                 .get_mut(&iid)
-                .map(|a| a.step(activity, &screen))
+                .map(|a| {
+                    a.note_keys(keys);
+                    a.step(activity, &screen)
+                })
                 .unwrap_or(AutoAction::None);
             match action {
                 AutoAction::None => {}
                 AutoAction::Continue => self.send_continue(iid, cx),
+                AutoAction::Waiting => {
+                    let title = self.instance_title(iid, cx).to_string();
+                    self.add_event(
+                        NotifKind::Blocked,
+                        tf("Auto-continue is waiting for {title}", &[("title", &title)]),
+                        t("There's text in its prompt that wasn't sent. Send it or delete it, and auto-continue goes on. If the prompt is empty, press Enter there.")
+                            .to_string(),
+                    );
+                    cx.notify();
+                }
                 // Both stops already disabled the state machine; drop the entry so
                 // the toolbar button reflects "off".
                 AutoAction::StopStalled => {

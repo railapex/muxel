@@ -3,9 +3,11 @@ use super::{
     ConfirmAction, MuxelApp, Quit, WorkspaceMeta, pending_input::PendingKind, register_actions,
 };
 use gpui::{AppContext as _, Context, Entity, VisualTestContext};
-use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity};
+use muxel_core::autopilot::{AutoAction, AutoContinue, PaneActivity, STABLE_TICKS_REQUIRED};
 use muxel_core::{Instance, PaneNode, Project};
-use muxel_terminal::{AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
+use muxel_terminal::{
+    AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -261,6 +263,15 @@ fn armed_auto_pane(
     cx: &mut gpui::TestAppContext,
     window: gpui::WindowHandle<super::MuxelApp>,
 ) -> Arc<TerminalSession> {
+    armed_auto_pane_in(cx, window, false)
+}
+
+/// [`armed_auto_pane`], as a client of tmux or not.
+fn armed_auto_pane_in(
+    cx: &mut gpui::TestAppContext,
+    window: gpui::WindowHandle<super::MuxelApp>,
+    tmux: bool,
+) -> Arc<TerminalSession> {
     let (pane, view, session) = window
         .update(cx, |app, window, cx| {
             app._status_timer = gpui::Task::ready(());
@@ -270,6 +281,12 @@ fn armed_auto_pane(
                 ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
             )
             .with_status_program(Some("claude".into()));
+            let spec = if tmux {
+                let route = |_: &[String], _: Option<&[u8]>| Err(std::io::Error::other("no tmux"));
+                spec.with_tmux_input(TmuxInputRoute::new("muxel_fixture", true, route))
+            } else {
+                spec
+            };
             let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
             let view = cx.new(|cx| TerminalView::new(launch, pane, Instant::now(), window, cx));
             let session = view.read(cx).session().clone();
@@ -349,6 +366,151 @@ fn auto_continue_withholds_enter_when_the_user_types_first() {
             "Enter went over the user's typing"
         );
         assert!(!session.has_submitted_turn());
+    });
+}
+
+/// The Enter would pick an answer.
+#[test]
+fn auto_continue_withholds_enter_when_the_agent_asks_something() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        window
+            .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+            .unwrap();
+        assert_eq!(session.typed(), (1, true), "the message was not typed");
+        session.process_probe_output(b"\x1b]7501;state=blocked:kind=question\x07");
+        session.clear_bell();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, cx| {
+                let view = app.terminals.values().next().unwrap().read(cx);
+                assert_eq!(view.status(), AgentStatus::Blocked);
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_eq!(session.typed(), (1, true), "Enter answered the question");
+        assert!(!session.has_submitted_turn());
+    });
+}
+
+/// Its last screen can still show unfinished tasks.
+#[test]
+fn auto_continue_leaves_a_pane_alone_whose_program_has_exited() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        let view = window
+            .read_with(cx, |app, _| app.terminals.values().next().unwrap().clone())
+            .unwrap();
+        session.kill();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !view.read_with(cx, |view, _| view.exited()) {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.process_probe_output(b"\x1b[2J\x1b[H3 pending, 1 completed\r\n");
+        assert_eq!(run_auto(cx, window, &session), (0, false));
+    });
+}
+
+/// Its text would stay in the prompt, and it would wait for that. In tmux the click
+/// may have moved the focus to another split, which would get the Enter.
+#[test]
+fn a_click_withholds_auto_continues_enter_only_in_tmux() {
+    for tmux in [false, true] {
+        with_app_drawing(false, |cx, window| {
+            let session = armed_auto_pane_in(cx, window, tmux);
+            session.process_probe_output(b"\x1b[?1000h\x1b[?1006h");
+            window
+                .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+                .unwrap();
+            assert_eq!(session.typed(), (1, true));
+            session.report_mouse_button(0, 0, 0, true, false, false, false);
+            session.report_mouse_button(0, 0, 0, false, false, false, false);
+            cx.executor()
+                .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+            cx.run_until_parked();
+            assert_eq!(session.has_submitted_turn(), !tmux, "tmux: {tmux}");
+        });
+    }
+}
+
+/// Draw Claude's prompt with `text` in it, and the cursor `column` characters in.
+fn draw_prompt(session: &TerminalSession, text: &str, column: usize) {
+    let rule = "─".repeat(20);
+    let column = 3 + column;
+    let prompt =
+        format!("\x1b[?2004h\x1b[?25h\x1b[3;1H{rule}\r\n❯ {text}\x1b[K\r\n{rule}\x1b[4;{column}H");
+    session.process_probe_output(prompt.as_bytes());
+}
+
+/// Run Auto for three minutes, or until it types. How often it tells that it waits,
+/// and whether it typed.
+fn run_auto(
+    cx: &mut gpui::TestAppContext,
+    window: gpui::WindowHandle<super::MuxelApp>,
+    session: &TerminalSession,
+) -> (usize, bool) {
+    let before = session.typed();
+    window
+        .update(cx, |app, _, cx| {
+            app.notifications.clear();
+            for _ in 0..180 {
+                app.tick_auto_continue(cx);
+                if session.typed() != before {
+                    break;
+                }
+            }
+            let titles = app.notifications.iter().map(|n| &n.title);
+            let told = titles.filter(|title| title.contains("Auto-continue is waiting"));
+            (told.count(), session.typed() != before)
+        })
+        .unwrap()
+}
+
+/// Its own text and Enter would send that.
+#[test]
+fn auto_continue_waits_for_a_persons_draft() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        // muxel finds no prompt here, so it goes by what was typed.
+        session.write_input(b"half a prompt");
+        assert_eq!(run_auto(cx, window, &session), (1, false));
+        // It does now, and it's the same wait.
+        draw_prompt(&session, "half a prompt", 13);
+        assert_eq!(run_auto(cx, window, &session), (0, false));
+        // They've deleted it. This is a suggestion of Claude's.
+        draw_prompt(&session, "fix the tests", 0);
+        assert_eq!(run_auto(cx, window, &session), (0, true));
+    });
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        draw_prompt(&session, "from another tmux client", 24);
+        assert_eq!(run_auto(cx, window, &session), (1, false));
+    });
+}
+
+/// The agent may not have drawn it yet.
+#[test]
+fn a_key_right_before_the_tick_holds_auto_continue() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        draw_prompt(&session, "", 0);
+        window
+            .update(cx, |app, _, cx| {
+                for _ in 0..STABLE_TICKS_REQUIRED {
+                    app.tick_auto_continue(cx);
+                }
+                session.write_input(b"h");
+                app.tick_auto_continue(cx);
+            })
+            .unwrap();
+        assert_eq!(session.typed().0, 1);
+        // It has left nothing there.
+        assert_eq!(run_auto(cx, window, &session), (0, true));
     });
 }
 
