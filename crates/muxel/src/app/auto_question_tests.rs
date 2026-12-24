@@ -259,6 +259,10 @@ impl Pane {
         self.until(cx, "it never came to rest", |view| {
             view.status() != AgentStatus::Working
         });
+        // The screen isn't read for it again within 50 ms.
+        std::thread::sleep(Duration::from_millis(60));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
     }
 
     fn switch_auto_on(&self, cx: &mut TestAppContext, main: &Main) {
@@ -327,7 +331,7 @@ fn auto_leaves_an_agents_questions_to_the_person() {
         ("a plan", PLAN, "claude", 0),
         ("a plan, on the second choice", PLAN_SECOND, "claude", 1),
         ("folder trust", TRUST, "codex", 0),
-        ("notes on a question", NOTES, "codex", 1),
+        ("notes on a question", NOTES, "codex", 0),
     ] {
         for (by, agent, told) in [("muxel", Some(agent), told), ("a shell", None, 1)] {
             with_pane(agent, |cx, main, pane| {

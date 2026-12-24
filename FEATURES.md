@@ -752,7 +752,10 @@ feature is added or changed, update the matching entry here in the same change**
   still count, as before, where muxel can't pick out the box whole: a rule drawn
   below it, a draft line that lands on the box's edge, or bash mode's `!` prompt.
   Grok's unanswered question card reports **blocked** in a pane without a tmux
-  status bar. A marker-based agent whose turn finishes
+  status bar. A Codex approval or question, and a Claude form with numbered
+  choices, reports **blocked** from the screen as well, for a pane in tmux,
+  which passes on neither their status reports nor their titles. A marker-based
+  agent whose turn finishes
   is held at **done** until the agent works again — even if it never rang the bell —
   and that completion survives a muxel restart. Focusing the pane marks its
   notification read without rewriting lifecycle state or age. Sidebar badges include
