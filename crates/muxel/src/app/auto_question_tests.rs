@@ -259,6 +259,10 @@ impl Pane {
         self.until(cx, "it never came to rest", |view| {
             view.status() != AgentStatus::Working
         });
+        // The screen isn't read for it again within 50 ms.
+        std::thread::sleep(Duration::from_millis(60));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
     }
 
     fn switch_auto_on(&self, cx: &mut TestAppContext, main: &Main) {
@@ -377,6 +381,34 @@ fn auto_withholds_enter_from_a_question_that_comes_up() {
         assert!(pane.types(cx, main, 2 * STABLE_TICKS_REQUIRED), "too late");
         assert!(pane.enters(cx), "it never pressed Enter");
     });
+}
+
+/// Claude hides its cursor for as long as it draws, and then there's no prompt to be seen. If
+/// that lasts, it can be a question that muxel doesn't know.
+#[test]
+fn auto_presses_enter_if_the_prompt_is_gone_for_a_moment_only() {
+    for (gone_ms, sends) in [(100, true), (600, false)] {
+        with_pane(Some("claude"), |cx, main, pane| {
+            let pass = |cx: &mut TestAppContext, ms: u64| {
+                for _ in 0..ms / 25 {
+                    cx.executor().advance_clock(Duration::from_millis(25));
+                    cx.run_until_parked();
+                }
+            };
+            pane.draw(cx, PROMPT);
+            pane.switch_auto_on(cx, main);
+            assert!(pane.types(cx, main, 2 * STABLE_TICKS_REQUIRED), "too late");
+            let typed = pane.session.typed().0;
+            pane.session.process_probe_output(b"\x1b[?25l");
+            assert!(!pane.enters(cx), "it pressed Enter without a prompt");
+            pass(cx, gone_ms);
+            assert_eq!(pane.session.typed().0, typed, "no prompt yet");
+            pane.session.process_probe_output(b"\x1b[?25h");
+            pass(cx, 100);
+            let sent = pane.session.typed().0 != typed;
+            assert_eq!(sent, sends, "the prompt was gone for {gone_ms} ms");
+        });
+    }
 }
 
 /// A pane without the focus shows its output up to 250 ms late.

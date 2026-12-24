@@ -18019,18 +18019,18 @@ impl MuxelApp {
         cx.spawn(async move |this, cx| {
             let timer = |ms| cx.background_executor().timer(Duration::from_millis(ms));
             timer(control_api::SUBMIT_DELAY_MS).await;
-            // An unfocused pane shows its output up to 250 ms late, and a question can be in it.
-            for _ in 0..20 {
-                if !session.output_unparsed() {
+            // An unfocused pane shows its output up to 250 ms late. And Claude hides its cursor
+            // for as long as it draws, which looks as if its prompt was gone.
+            for _ in 0..=20 {
+                let settled = this.update(cx, |app, cx| {
+                    pending.interrupted()
+                        || app.press_continue_enter(iid, &session, typed, sent, cx)
+                });
+                if settled.unwrap_or(true) {
                     break;
                 }
                 timer(25).await;
             }
-            let _ = this.update(cx, |app, cx| {
-                if !pending.interrupted() {
-                    app.press_continue_enter(iid, &session, typed, sent, cx);
-                }
-            });
         })
         .detach();
     }
@@ -18066,6 +18066,9 @@ impl MuxelApp {
     /// leaves the text in the agent's input box rather than submitting something
     /// the user is in the middle of. Auto-continue then waits for that text, so
     /// outside tmux a click withholds nothing.
+    ///
+    /// Returns whether that's settled. It isn't while output is on its way, or no question
+    /// shows but no prompt either: a moment later both can be there.
     fn press_continue_enter(
         &self,
         iid: Uuid,
@@ -18073,31 +18076,39 @@ impl MuxelApp {
         typed: u64,
         sent: chrono::DateTime<chrono::Utc>,
         cx: &App,
-    ) {
+    ) -> bool {
         if self.is_closing(iid) || Self::keys_and_clicks(session) != typed {
-            return;
+            return true;
         }
         let Some(auto) = self.auto.get(&iid) else {
-            return;
+            return true;
         };
         // Switched off and on again, Auto knows nothing of the message.
         let Some((message, _)) = auto.last_message().filter(|(_, at)| *at == sent) else {
-            return;
+            return true;
         };
         let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
-            return;
+            return true;
         };
-        // The menu of commands takes away what muxel knows Codex's prompt by.
-        let command =
-            message.starts_with('/') && view.prompt_got(&message) && !view.asks_for_a_choice();
-        let asks = view.status() == AgentStatus::Blocked
-            || session.output_unparsed()
-            || (!command && Self::may_ask(auto, view, &view.visible_text()));
-        if !Arc::ptr_eq(view.session(), session) || view.exited() || asks || session.shell_waits() {
-            return;
+        if !Arc::ptr_eq(view.session(), session)
+            || view.exited()
+            || view.status() == AgentStatus::Blocked
+            || view.asks_for_a_choice()
+        {
+            return true;
         }
-        session.mark_prompt_submitted();
-        session.write_input(b"\r");
+        // The menu of commands takes away what muxel knows Codex's prompt by.
+        let command = message.starts_with('/') && view.prompt_got(&message);
+        if session.output_unparsed()
+            || (!command && Self::may_ask(auto, view, &view.visible_text()))
+        {
+            return false;
+        }
+        if !session.shell_waits() {
+            session.mark_prompt_submitted();
+            session.write_input(b"\r");
+        }
+        true
     }
 
     /// What auto-continue types into pane `iid`: the pane's own message if it has
