@@ -2216,22 +2216,29 @@ feature is added or changed, update the matching entry here in the same change**
     new right, aligned, changed rows tinted green/red with line numbers) for quick
     at-a-glance reading. Re-clicking focuses the existing window. Per-file context menu:
     View diff, Stage, Unstage, Discard (with confirmation), Open file. A footer
-    commits **all** changes with a message. A project opened in a folder below
-    its repository's root lists the whole repository's changes, as git does, and
-    every action works on the file listed, inside the folder or not.
+    commits **all** changes with a message, once they are listed. A project opened
+    in a folder below its repository's root lists the whole repository's changes, as
+    git does, and every action works on the file listed, inside the folder or not.
   - **Worktrees** — every worktree of the active project, expandable to its changed
     files (same rows + diff windows): what it committed since leaving the branch it
     was made from (its diffs run from where the two meet; View diff and Open file
-    only), then what it hasn't committed. Per worktree: **Merge into…** any branch
+    only), then what it hasn't committed. For one of a remote project, no
+    files are listed. Per worktree: **Merge into…** any branch
     (checks it out + merges, then offers to remove a local worktree when all of its
     work is in that branch and it has no submodules set up), and **Delete** the
-    worktree + its branch (enabled only when no instance is loaded in it).
+    worktree + its branch (enabled only when no instance is loaded in it). A row says
+    so when git couldn't read its worktree. **Delete** looks for work that isn't in
+    the project yet. When there is some, it asks whether to commit, merge, keep or
+    discard it, as when the last pane closes. Otherwise it asks shortly, and files git
+    ignores go too. When git can't tell, the question gives git's reason. On a host
+    muxel doesn't look, and the question says that.
   Works for local and remote (SSH) projects; panel width persists per workspace.
   While the panel is on screen, docked or as the **Changes** view, its list
   refreshes 1.5 s after the last read, and as soon as it can after a git action in
   muxel or a project switch (for a workflow's commit, at the next one-second check).
   Covered by another view it starts no git, and refreshes as soon as it's shown again.
-  Until that list is there, its rows are only to look at.
+  Until that list is there, its rows are only to look at. A **Discard** that is
+  confirmed after its file's row has changed does nothing, and says so.
 - **Git diff pane** — a simpler read-only pane showing the working-tree diff for a
   directory. From a pane's diff button it opens as a tab beside that pane; from
   the project menu or a worktree's **View changes** it joins the nearest diff
