@@ -1288,7 +1288,8 @@ mod tests {
     /// A submit tmux takes commits what the same submit written to the PTY
     /// does: a prompt's Enter is a prompt submission, which a first provider
     /// binding can take as its initial prompt, and a bare `keys enter` (which
-    /// may pick a resume item) is a plain one.
+    /// may pick a resume item) is a plain one. A title that came through tmux is
+    /// no binding.
     #[test]
     fn a_submit_through_tmux_records_what_a_direct_one_does() {
         let spec = if cfg!(windows) {
@@ -1308,10 +1309,13 @@ mod tests {
                 finish(session.control_write(input.clone())).unwrap();
                 assert!(session.has_submitted_turn(), "{input:?} {how}");
                 session.process_output(b"\x1b]0;019f95d7-db31-7db0-904d-9e08330e0011 | Ready\x07");
-                assert_eq!(session.binding_revision(), 1, "{input:?} {how}");
+                let direct = how == "direct";
                 assert_eq!(
-                    session.initial_unbound_submission(),
-                    prompt,
+                    (
+                        session.binding_revision(),
+                        session.initial_unbound_submission()
+                    ),
+                    (u64::from(direct), direct && prompt),
                     "{input:?} {how}"
                 );
                 session.kill();
