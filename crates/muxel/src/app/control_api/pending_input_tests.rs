@@ -981,6 +981,102 @@ fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out(
     }
 }
 
+/// A pane with Codex in tmux: a client that sends the titles tmux passes on.
+fn add_codex_in_tmux(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Arc<TerminalSession>) {
+    let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
+        Err(std::io::Error::other("nothing is typed here"))
+    });
+    let spec = CommandSpec::program(
+        "cmd.exe",
+        ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
+    )
+    .with_status_program(Some("codex".into()))
+    .with_tmux_input(route);
+    let (pane, session) = add_terminal(cx, window, spec);
+    // The console has a title of its own, which tmux wouldn't pass on. Let it come first.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut settled = 0;
+    while settled < 20 && Instant::now() < deadline {
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+        settled += usize::from(session.title().is_some());
+    }
+    (pane, session)
+}
+
+fn show_title(cx: &mut TestAppContext, session: &TerminalSession, title: &str) {
+    session.process_probe_output(format!("\x1b]0;{title}\x07").as_bytes());
+    cx.run_until_parked();
+}
+
+/// Its pane is gone then, and the split goes on: tmux sends an empty title.
+#[test]
+fn a_codex_that_ends_beside_a_tmux_split_mid_turn_has_not_finished_it() {
+    use ctl::WaitOutcome::{Exited, Finished};
+    let id = "00000000-0000-4000-8000-000000000001";
+    let (ready, working) = (format!("{id} | Ready"), format!("{id} | Working ⠋"));
+    let asking = format!("[ ! ] Action Required | {id}");
+    for (last, outcome) in [
+        (working.as_str(), Exited),
+        (asking.as_str(), Exited),
+        (ready.as_str(), Finished),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let (pane, session) = add_codex_in_tmux(cx, window);
+            show_title(cx, &session, &ready);
+            session.mark_prompt_submitted();
+            for title in [working.as_str(), last, ""] {
+                show_title(cx, &session, title);
+            }
+            let state = window
+                .read_with(cx, |app, cx| {
+                    app.control_state(app.workspace.instance(pane).unwrap(), cx)
+                })
+                .unwrap();
+            assert_eq!(ctl::wait_outcome(state, false), Some(outcome), "{last}");
+        });
+    }
+}
+
+/// Resumed by a restart, Codex says Ready, Starting and Ready, and has done nothing.
+#[test]
+fn a_codex_restored_in_tmux_keeps_the_turn_it_finished_before() {
+    use muxel_core::AgentActivityState::{Done, Working};
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_codex_in_tmux(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+                activity.observe(None, Working, 100);
+                activity.observe(Some(Working), Done, 200);
+            })
+            .unwrap();
+        for state in ["Ready", "Starting ⠼", "Ready"] {
+            let title = format!("00000000-0000-4000-8000-000000000001 | {state}");
+            show_title(cx, &session, &title);
+            window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    let activity = &app.workspace.instance(pane).unwrap().activity;
+                    assert_eq!(
+                        (
+                            activity.work_started_at,
+                            activity.completed_at,
+                            activity.current_state()
+                        ),
+                        (Some(100), Some(200), Some(Done)),
+                        "{state}"
+                    );
+                })
+                .unwrap();
+        }
+    });
+}
+
 #[test]
 fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
     with_app_drawing(true, |cx, window| {
