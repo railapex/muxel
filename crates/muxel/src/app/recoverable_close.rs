@@ -492,6 +492,10 @@ impl MuxelApp {
             return;
         }
         self.settle_worktree_answers(&steps);
+        self.closing_together = steps
+            .iter()
+            .filter_map(|(iid, step)| (*step != AcceptedClose::Stays).then_some(*iid))
+            .collect();
         let mut holds = Vec::new();
         for (iid, step) in steps {
             match step {
@@ -501,6 +505,7 @@ impl MuxelApp {
             }
         }
         self.hold_closes_with_facts(holds, None, cx);
+        self.closing_together.clear();
     }
 
     /// A file answer covers a close only if that close takes every pane it counted.
@@ -942,6 +947,7 @@ impl MuxelApp {
             return;
         }
         let (focus, restored) = self.release_close_group(index, cx);
+        self.others_left(cx);
         self.show_close_list = false;
         if let Some(iid) = focus {
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
@@ -1341,6 +1347,8 @@ impl MuxelApp {
         let had_closes = !self.close_groups.is_empty();
         let was_preserving = self.preserve_close_worktrees;
         self.preserve_close_worktrees = true;
+        // Those are listed already, and nothing is removed on the way out.
+        self.waits_for_others.clear();
         let groups: Vec<_> = self
             .close_groups
             .iter()
@@ -1573,11 +1581,14 @@ impl MuxelApp {
             return (!now.is_empty()).then_some(now);
         }
         let selected: HashSet<_> = ids.iter().copied().collect();
+        let mut seen = HashSet::new();
         let worktrees: Vec<_> = ids
             .iter()
             .filter(|iid| !uncaptured.contains(iid))
             .filter_map(|iid| self.workspace.instance(*iid)?.worktree_id)
+            .filter(|wid| seen.insert(*wid))
             .collect();
+        let mut places = HashMap::new();
         for wid in worktrees {
             let members = self.workspace.instances_using(wid);
             let member_ids: HashSet<_> = members.iter().copied().collect();
@@ -1585,6 +1596,12 @@ impl MuxelApp {
                 .iter()
                 .all(|iid| selected.contains(iid) || self.is_closing(*iid))
             {
+                continue;
+            }
+            // It stays while others work in its folder, so there is nothing to ask.
+            let others = self.others_among(&mut places, wid, cx);
+            let mut others = others.into_iter().map(|other| other.iid);
+            if others.any(|iid| !selected.contains(&iid) && !self.is_closing(iid)) {
                 continue;
             }
             let Some(worktree) = self.workspace.worktree(wid) else {

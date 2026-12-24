@@ -5,11 +5,18 @@ use super::diff_refresh_tests::{
     Fixture, Main, WorktreeOfA, dock_changes, with_app, worktree_of_a, worktree_on,
 };
 use super::merge_into_tests::set_up_submodule;
-use super::{GitDiffTab, GitSource, MuxelApp, UpdateState, WorktreeDispose, WorktreeDisposeAction};
+use super::recoverable_close::CloseAdmission;
+use super::{
+    GitDiffTab, GitSource, MuxelApp, UpdateState, WorktreeDispose, WorktreeDisposeAction,
+    claude_test_home,
+};
 use crate::test_support::git_out;
 use crate::update::RelaunchPlan;
 use gpui::{Context, TestAppContext, VisualTestContext, Window};
-use muxel_core::{Instance, RemoteHost, RemoteRef};
+use muxel_core::control::AgentState;
+use muxel_core::recoverable_close::CloseEvidence;
+use muxel_core::{AgentPreset, Instance, PaneNode, RemoteHost, RemoteRef};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -629,7 +636,7 @@ fn git_does_what_was_answered_after_the_window_is_free_again() {
 #[test]
 fn a_worktree_git_is_at_work_on_is_left_alone() {
     type Action = fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>);
-    let others: [(&str, Action); 7] = [
+    let others: [(&str, Action); 8] = [
         ("Resolve", |app, wid, _, cx| app.review_worktree(wid, cx)),
         ("Delete", |app, wid, _, cx| app.ask_delete_worktree(wid, cx)),
         ("Discard worktree", |app, wid, _, cx| {
@@ -640,6 +647,12 @@ fn a_worktree_git_is_at_work_on_is_left_alone() {
         }),
         ("New agent here", |app, wid, window, cx| {
             app.spawn_into_worktree(wid, window, cx)
+        }),
+        ("Open terminal here", |app, wid, window, cx| {
+            let dir = app.workspace.worktree(wid).unwrap().path.join("src");
+            let panes = app.workspace.instances.len();
+            app.open_terminal_at(dir, window, cx);
+            assert_eq!(app.workspace.instances.len(), panes);
         }),
         ("Review", |app, wid, window, cx| {
             app.run_runner_in_worktree(app.runners[0].id, wid, window, cx)
@@ -933,4 +946,267 @@ fn the_changes_panel_reads_nothing_while_a_worktree_is_removed() {
         assert!(!wt.path.exists());
         assert!(!listed(cx), "it goes on once the folder is gone");
     });
+}
+
+/// A worktree whose branch the project already has all of.
+fn landed(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> WorktreeOfA {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+    wt
+}
+
+/// Add a terminal that belongs to the worktree `wid`, or to none.
+fn terminal(
+    cx: &mut TestAppContext,
+    main: &Main,
+    wid: Option<Uuid>,
+    dir: Option<&Path>,
+    mut pane: Instance,
+) -> Uuid {
+    pane.custom_name = Some("Helper".into());
+    pane.worktree_id = wid;
+    pane.launch_dir = dir.map(Path::to_path_buf);
+    let iid = pane.id;
+    main.update(cx, |app, _, _| {
+        // Undo would start it otherwise.
+        app.failed_launches.insert(iid, String::new());
+        app.workspace.add_instance(pane)
+    });
+    iid
+}
+
+fn own_pane(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> Uuid {
+    terminal(cx, main, Some(wt.wid), None, Instance::shell(fx.pid))
+}
+
+/// As `ctl new --cwd` opens one in `dir`.
+fn helper_in(cx: &mut TestAppContext, main: &Main, fx: &Fixture, dir: &Path) -> Uuid {
+    terminal(cx, main, None, Some(dir), Instance::shell(fx.pid))
+}
+
+fn gone(cx: &mut TestAppContext, main: &Main, pane: Uuid) {
+    main.update(cx, |app, _, _| app.workspace.remove_instance_meta(pane));
+}
+
+const HELPER_KEEPS_IT: &str = "Worktree kept: Helper is working in fixture.";
+
+#[test]
+fn a_worktree_stays_while_another_agent_works_in_its_folder() {
+    let delete: Step =
+        |cx, main, wt| main.update(cx, |app, _, cx| app.ask_delete_worktree(wt.wid, cx));
+    for look in LOOKS.into_iter().chain([delete]) {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let helper = helper_in(cx, main, fx, &wt.path);
+            look(cx, main, &wt);
+            assert_eq!(asked(cx, main), None);
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+            gone(cx, main, helper);
+            review(cx, main, &wt);
+            assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+        });
+    }
+}
+
+#[test]
+fn what_would_close_a_worktrees_panes_closes_none_while_another_agent_works_there() {
+    let removals: [Step; 3] = [
+        |cx, main, wt| main.update(cx, |app, _, cx| app.discard_worktree(wt.wid, cx)),
+        |cx, main, wt| {
+            main.update(cx, |app, _, cx| {
+                app.remove_merged_worktree(wt.wid, "main".into(), cx)
+            })
+        },
+        |cx, main, wt| {
+            let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+            assert!(!gone);
+        },
+    ];
+    for remove in removals {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let own = own_pane(cx, main, fx, &wt);
+            helper_in(cx, main, fx, &wt.path);
+            remove(cx, main, &wt);
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+            main.update(cx, |app, _, _| {
+                assert!(app.workspace.instance(own).is_some())
+            });
+        });
+    }
+}
+
+/// Another way to the folder `dir`.
+fn link_to(dir: &Path) -> PathBuf {
+    let link = crate::test_support::short_temp_path();
+    #[cfg(windows)]
+    {
+        let mut junction = std::process::Command::new("cmd");
+        junction.args(["/c", "mklink", "/J"]).arg(&link).arg(dir);
+        assert!(junction.output().unwrap().status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir, &link).unwrap();
+    link
+}
+
+#[test]
+fn the_folder_is_the_same_however_it_is_written() {
+    with_app(|cx, main, fx| {
+        let wt = landed(cx, main, fx);
+        let below = wt.path.join("empty");
+        std::fs::create_dir(&below).unwrap();
+        let link = link_to(&wt.path);
+        let mut ways = vec![below, wt.path.join("deleted"), link.clone()];
+        if cfg!(windows) {
+            let path = wt.path.to_string_lossy().replace('\\', "/");
+            ways.push(path.to_uppercase().into());
+        }
+        for way in ways {
+            let helper = helper_in(cx, main, fx, &way);
+            review(cx, main, &wt);
+            assert!(wt.path.join("notes.txt").exists(), "{way:?}");
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT, "{way:?}");
+            gone(cx, main, helper);
+        }
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+
+        // Neither of these is in it.
+        let beside = PathBuf::from(format!("{}2", wt.path.display()));
+        std::fs::create_dir(&beside).unwrap();
+        helper_in(cx, main, fx, &beside);
+        helper_in(cx, main, fx, Path::new("/nowhere/at/all"));
+        review(cx, main, &wt);
+        std::fs::remove_dir(&beside).unwrap();
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+    });
+}
+
+/// It stays anyway, so what happens to the files in it isn't asked.
+#[test]
+fn closing_the_last_pane_asks_nothing_while_another_agent_works_there() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let own = own_pane(cx, main, fx, &wt);
+        let helper = helper_in(cx, main, fx, &wt.path);
+        let close = |cx: &mut TestAppContext, panes: Vec<Uuid>| {
+            main.update(cx, |app, _, cx| app.preflight_close_worktrees(panes, cx))
+        };
+        assert_eq!(close(cx, vec![own]), Some(vec![own]));
+        assert_eq!(asked(cx, main), None);
+        assert_eq!(close(cx, vec![own, helper]), None, "both go");
+        assert_eq!(asked(cx, main), Some((0, 1)));
+    });
+}
+
+#[test]
+fn an_agent_that_is_there_after_the_commit_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        helper_in(cx, main, fx, &wt.path);
+        cx.run_until_parked();
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+    });
+}
+
+/// It began to close later, so it can still be brought back when the last own pane is gone.
+#[test]
+fn a_worktree_goes_once_the_other_agent_has_closed_as_well() {
+    for (at_once, then) in [
+        (false, "it closes"),
+        (false, "it comes back"),
+        (false, "a peer closes it"),
+        (true, "it closes"),
+        (true, "it comes back"),
+    ] {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let own = own_pane(cx, main, fx, &wt);
+            let helper = helper_in(cx, main, fx, &wt.path);
+            let later = main.update(cx, |app, _, cx| {
+                // With tmux on this machine, a close waits for the shared layout.
+                app.use_tmux = false;
+                app.workspace.project_mut(fx.pid).unwrap().layout = Some(PaneNode::leaf(helper));
+                if at_once {
+                    // The own pane's program has exited, so that one has no Undo.
+                    let all = vec![own, helper];
+                    app.admit_close_with_facts(
+                        all,
+                        CloseAdmission::Confirmed,
+                        cx,
+                        |app, iid, cx| {
+                            let mut facts = app.close_facts(iid, cx);
+                            facts.attributable = true;
+                            (facts.status, facts.evidence) = if iid == own {
+                                (AgentState::Exited, CloseEvidence::Process)
+                            } else {
+                                (AgentState::Working, CloseEvidence::Title)
+                            };
+                            facts
+                        },
+                    );
+                    assert!(app.workspace.instance(own).is_none());
+                    return app.close_groups[0].id;
+                }
+                let [first, later] =
+                    [own, helper].map(|pane| app.hold_closes(vec![(pane, true)], None, cx));
+                app.finalize_close_group(first.unwrap(), cx);
+                later.unwrap()
+            });
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            assert_eq!(last_notice(cx, main), "");
+            main.update(cx, |app, window, cx| match then {
+                "it closes" => app.finalize_close_group(later, cx),
+                "it comes back" => app.undo_close(later, window, cx),
+                _ => {
+                    let mut peer = app.sync_capture(fx.pid, 1).unwrap();
+                    peer.instances.retain(|pane| pane.id != helper);
+                    assert!(muxel_core::remove(&mut peer.layout, helper));
+                    app.adopt_peer_layout(fx.pid, peer, window, cx);
+                }
+            });
+            let brought_back = then == "it comes back";
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [brought_back; 3], "{then}");
+            let said = if brought_back { HELPER_KEEPS_IT } else { "" };
+            assert_eq!(last_notice(cx, main), said);
+        });
+    }
+}
+
+/// Claude moved there by itself, and that is where muxel wakes it. Its transcript moves
+/// along, which muxel may not know yet.
+#[test]
+fn a_sleeping_agent_keeps_the_worktree_its_conversation_is_in() {
+    for known in [true, false] {
+        with_app(|cx, main, fx| {
+            let wt = landed(cx, main, fx);
+            let home = crate::test_support::short_temp_path();
+            let _home = claude_test_home(Some(home.clone()));
+            let id = Uuid::new_v4().to_string();
+            let transcript = muxel_core::claude_session_path(&home, &wt.path, &id);
+            let before = muxel_core::claude_session_path(&home, fx.a.path(), &id);
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            let entry = serde_json::json!({ "cwd": wt.path }).to_string();
+            std::fs::write(&transcript, entry + "\n").unwrap();
+            let mut claude = Instance::from_preset(fx.pid, &AgentPreset::claude());
+            claude.session_id = Some(id);
+            claude.session_path = Some(if known { transcript } else { before });
+            terminal(cx, main, None, None, claude);
+            last_pane_closed(cx, main, &wt);
+            std::fs::remove_dir_all(&home).unwrap();
+            assert_eq!(there(cx, main, fx, &wt), [true; 3], "known: {known}");
+            assert_eq!(last_notice(cx, main), HELPER_KEEPS_IT);
+        });
+    }
 }
