@@ -2517,7 +2517,9 @@ feature is added or changed, update the matching entry here in the same change**
   its place across retry ticks; an attempt still pending after 60 seconds yields
   to a new attempt so a hung worker cannot stall recovery forever. A pane whose
   `ssh` first asks something, such as a key's passphrase, is still reconnecting
-  until that is answered.
+  until that is answered. Windows 10's own console can hide whether it was, so a
+  muxel without the console that its releases bring takes such a pane for
+  reconnected after a minute.
   The notification feed reports an outage once per host, not per pane:
   one entry counts the panes still reconnecting and turns into "reconnected" when
   they're all back, so waking with a dozen agents running is one line, not two dozen

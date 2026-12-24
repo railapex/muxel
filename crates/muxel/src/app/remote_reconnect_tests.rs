@@ -180,6 +180,41 @@ fn wait_until(
     }
 }
 
+/// Land the terminal of the try that is under way, `secs` old.
+fn land_client(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    iid: Uuid,
+    client: &str,
+    secs: u64,
+) {
+    window
+        .update(cx, |app, window, cx| {
+            let meta = TerminalSpawnMeta {
+                instance_id: iid,
+                token: app.terminal_launching[&iid].token,
+                program: "cmd.exe".into(),
+                cwd: String::new(),
+                was_resume: false,
+                task_launch_hash: None,
+                started: Instant::now(),
+            };
+            let args = ["/d", "/q", "/c", client];
+            let command = CommandSpec::program("cmd.exe", args.map(String::from).to_vec())
+                .with_markers(vec!["still working".into()], Vec::new());
+            let launch = TerminalLaunch::spawn_for_instance(command, (80, 24), iid).unwrap();
+            app.finish_terminal_spawn(meta, Ok(launch), window, cx);
+            assert_eq!(
+                status(app, iid, cx),
+                Some(AgentState::Starting),
+                "it could drop again at once"
+            );
+            let at = Instant::now() - Duration::from_secs(secs);
+            app.terminal_launches.insert(iid, (at, false));
+        })
+        .unwrap();
+}
+
 fn status(app: &MuxelApp, pane: Uuid, cx: &App) -> Option<AgentState> {
     app.control_info_of(pane, 0, cx).unwrap().status
 }
@@ -217,33 +252,9 @@ fn a_dropped_connection_in_the_middle_of_a_turn_does_not_end_a_wait() {
         // The next try gets through to the agent.
         tick(cx);
         assert_eq!(probes.count(), 2);
-        window
-            .update(cx, |app, window, cx| {
-                let meta = TerminalSpawnMeta {
-                    instance_id: iid,
-                    token: app.terminal_launching[&iid].token,
-                    program: "cmd.exe".into(),
-                    cwd: String::new(),
-                    was_resume: false,
-                    task_launch_hash: None,
-                    started: Instant::now(),
-                };
-                // ssh asks for a key's passphrase, then tmux takes the terminal.
-                let attach = "set /p key=Enter passphrase: & echo \x1b[?1049hstill working& more";
-                let args = ["/d", "/q", "/c", attach];
-                let command = CommandSpec::program("cmd.exe", args.map(String::from).to_vec())
-                    .with_markers(vec!["still working".into()], Vec::new());
-                let launch = TerminalLaunch::spawn_for_instance(command, (80, 24), iid).unwrap();
-                app.finish_terminal_spawn(meta, Ok(launch), window, cx);
-            })
-            .unwrap();
-        assert_eq!(look(cx), starting, "it could drop again at once");
-        window
-            .update(cx, |app, _, _| {
-                let settled = Instant::now() - Duration::from_secs(5);
-                app.terminal_launches.insert(iid, (settled, false));
-            })
-            .unwrap();
+        // ssh asks for a key's passphrase, then the agent's screen comes.
+        let client = "set /p key=Enter passphrase: & echo still working& more";
+        land_client(cx, window, iid, client, 5);
         wait_until(cx, window, "ssh to ask", |app, cx| {
             app.terminals[&iid].read(cx).screen_has("Enter passphrase")
         });
@@ -258,6 +269,15 @@ fn a_dropped_connection_in_the_middle_of_a_turn_does_not_end_a_wait() {
         wait_until(cx, window, "tmux to attach", |app, cx| {
             app.terminals[&iid].read(cx).screen_has("still working")
         });
+        tick(cx);
+        assert_eq!(look(cx), starting, "muxel can't tell that it's tmux");
+        window
+            .read_with(cx, |app, cx| {
+                // Not through the console, which can keep it to itself.
+                let session = app.terminals[&iid].read(cx).session();
+                session.process_probe_output(b"\x1b[?1h");
+            })
+            .unwrap();
         tick(cx);
         wait_until(cx, window, "the agent's turn", |app, cx| {
             status(app, iid, cx) == Some(AgentState::Working)
@@ -274,6 +294,30 @@ fn a_dropped_connection_in_the_middle_of_a_turn_does_not_end_a_wait() {
             status(app, iid, cx) != Some(AgentState::Working)
         });
         assert_eq!(look(cx).1, Some(WaitOutcome::Finished));
+    });
+}
+
+/// Windows' own console can keep the modes that tmux sets to itself. The pane
+/// would say that it reconnects for as long as its agent lives.
+#[test]
+fn a_reconnect_whose_modes_never_come_is_done_after_a_minute() {
+    with_app(|cx, window, _| {
+        let iid = exited_pane(cx, window, 37);
+        let tick = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |app, window, cx| app.tick(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        tick(cx);
+        land_client(cx, window, iid, "echo still working& more", 60);
+        wait_until(cx, window, "the agent's screen", |app, cx| {
+            app.terminals[&iid].read(cx).screen_has("still working")
+        });
+        tick(cx);
+        wait_until(cx, window, "the agent's turn", |app, cx| {
+            status(app, iid, cx) == Some(AgentState::Working)
+        });
     });
 }
 

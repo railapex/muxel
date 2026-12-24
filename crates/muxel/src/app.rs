@@ -736,6 +736,9 @@ const TERMINAL_LAUNCH_DEADLINE: Duration = Duration::from_secs(20);
 /// the exited view it will replace. A hung worker eventually yields ownership
 /// so recovery cannot stall forever. This is separate from restore admission.
 const REATTACH_PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a client runs before it counts as attached to tmux where muxel can't
+/// see it. Only a question of `ssh` that nobody answers takes longer.
+const UNSEEN_TMUX: Duration = Duration::from_secs(60);
 /// How long after its launch a program that hasn't drawn anything still counts
 /// as starting. One that never draws reads as itself after this.
 const STARTUP_WINDOW: Duration = Duration::from_secs(60);
@@ -17068,7 +17071,9 @@ impl MuxelApp {
     }
 
     /// Whether `ssh` got a pane through to tmux on its host. It can stop before
-    /// that at a question of its own, such as a key's passphrase.
+    /// that at a question of its own, such as a key's passphrase. tmux shows in
+    /// the modes it sets. Where the console may hide those, a client that has run
+    /// for [`UNSEEN_TMUX`] counts as through too, or it would never be.
     fn through_to_tmux(&self, iid: Uuid, cx: &App) -> bool {
         let prefers = self.workspace.instance(iid).is_some_and(|i| i.use_tmux);
         let in_tmux = |host: &RemoteHost| host.use_tmux(prefers);
@@ -17080,6 +17085,10 @@ impl MuxelApp {
                 .terminals
                 .get(&iid)
                 .is_some_and(|view| view.read(cx).session().has_set_modes())
+            || TerminalSession::console_may_hide_modes()
+                && self
+                    .launch_elapsed(iid)
+                    .is_some_and(|ran| ran >= UNSEEN_TMUX)
     }
 
     fn should_recover_expired_resume(
