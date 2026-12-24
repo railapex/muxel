@@ -13063,21 +13063,25 @@ impl MuxelApp {
     /// shows it, go on there in the pane last used, also if that was picked while
     /// it connected. The host may no longer have that one: then it's the pane
     /// [`Project::preferred_instance`] names. But if somebody was typing in it,
-    /// another one doesn't get the rest (see [`Self::pane_to_go_on_in`]).
+    /// another one doesn't get the rest (see [`Self::pane_to_go_on_in`]), nor if
+    /// that has a window of its own by now.
     fn land_after_connect(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_pid(window) != Some(pid) {
             return;
         }
         let here = window.window_handle().window_id();
-        let project = self.workspace.project(pid);
         let last = self.keyboard_panes.get(&here);
-        let there = last.is_some_and(|last| {
-            project.is_some_and(|project| project.instances().contains(&last.iid))
-        });
-        let cut_off =
-            self.typing_has_no_pane(here) && last.is_some_and(|last| last.focus.is_some());
+        let ours = last
+            .and_then(|last| self.workspace.instance(last.iid))
+            .is_some_and(|instance| instance.project_id == pid);
+        if ours && last.is_some_and(|last| self.popouts.contains_key(&last.iid)) {
+            return;
+        }
+        let gone = self.typing_has_no_pane(here);
+        let cut_off = gone && last.is_some_and(|last| last.focus.is_some());
+        let project = self.workspace.project(pid);
         let next = project.and_then(|project| project.preferred_instance());
-        if !there
+        if (gone || !ours)
             && !cut_off
             && let Some(iid) = next
         {
@@ -14228,6 +14232,9 @@ impl MuxelApp {
 
     fn spawn_project_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let _phase = ui_profile::phase("activation", "spawn-project-pane", Some(iid));
+        let has_view =
+            |app: &Self| app.editors.contains_key(&iid) || app.browsers.contains_key(&iid);
+        let had_view = has_view(self);
         // A workspace can change while a deferred activation task is yielding.
         // UUIDs from the old document must become no-ops, never fallback shells.
         let Some((kind, pid)) = self.workspace.instance(iid).map(|i| (i.kind, i.project_id)) else {
@@ -14308,6 +14315,10 @@ impl MuxelApp {
                     self.browsers.insert(iid, view);
                 }
             }
+        }
+        if !had_view && has_view(self) {
+            // As for a terminal once that is launched.
+            self.focus_launched(iid, false, window, cx);
         }
     }
 
@@ -14531,6 +14542,8 @@ impl MuxelApp {
         self.show_accomplishments = false;
         self.reminders.reset();
         self.maximized = None;
+        self.keyboard_panes.clear();
+        self.keyboard_waits.clear();
         self.workspace = Workspace::default();
         self.active_instance = None;
 
@@ -15336,7 +15349,12 @@ impl MuxelApp {
         }
         let attend = attend && active == Some(iid);
         self.focus_instance_with_attendance(iid, attend, window, cx);
-        self.active_instance = active.or(Some(iid));
+        // As in `give_keyboard`, nothing behind another window becomes the active one.
+        let here = window.window_handle();
+        let behind = self.window_in_front().is_some_and(|front| front != here);
+        if active.is_some() || behind {
+            self.active_instance = active;
+        }
     }
 
     /// The key context of a window's root. While the active pane has no terminal
@@ -24071,15 +24089,13 @@ impl MuxelApp {
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
         // At startup every host's projects are connected, and most aren't on screen.
-        // Close pane and the like act on the active one.
-        let active = self.active_instance;
-        if active.is_none_or(|iid| self.workspace.instance(iid).is_none())
+        // Close pane and the like act on the active one, so that stays a pane the
+        // window in front shows.
+        if self.window_in_front() == Some(window.window_handle())
             && self.window_pid(window) == Some(pid)
+            && !self.active_pane_in_use(window)
         {
-            self.active_instance = self
-                .workspace
-                .project(pid)
-                .and_then(|p| p.preferred_instance());
+            self.active_instance = self.pane_to_type_in(window);
         }
         self.persist();
         self.add_event(

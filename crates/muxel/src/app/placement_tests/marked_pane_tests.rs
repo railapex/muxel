@@ -351,26 +351,32 @@ fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_ther
     });
 }
 
+/// Open a page and a file beside pane `name`.
+fn page_and_file(cx: &mut TestAppContext, panes: &Panes, name: &str) -> [Uuid; 2] {
+    let on = panes.get(name);
+    let opened = cx
+        .update_window(on.window, |_, window, cx| {
+            panes.app.update(cx, |app, cx| {
+                let (pid, near) = (on.pid, ResourceOrigin::Pane(on.iid));
+                let url = "https://example.test/first".to_string();
+                let focus = OpenFocus::Focus;
+                let page = app.open_browser_in_project(pid, url, near, None, focus, window, cx);
+                let path = Some(text_file(app, pid, "notes.txt"));
+                let file = app.open_editor_at(pid, path, near, focus, window, cx);
+                [page.unwrap(), file.unwrap()]
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    opened
+}
+
 /// You go on in the box you were in, not in the text or the page beside it.
 #[test]
 fn a_box_in_a_pane_is_typed_in_again_after_the_palette() {
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-        let two = panes.get("two");
         let app = panes.app.clone();
-        let (page, file) = cx
-            .update_window(main, |_, window, cx| {
-                app.update(cx, |app, cx| {
-                    let (pid, near) = (two.pid, ResourceOrigin::Pane(two.iid));
-                    let url = "https://example.test/first".to_string();
-                    let focus = OpenFocus::Focus;
-                    let page = app.open_browser_in_project(pid, url, near, None, focus, window, cx);
-                    let path = Some(text_file(app, pid, "notes.txt"));
-                    let file = app.open_editor_at(pid, path, near, focus, window, cx);
-                    (page.unwrap(), file.unwrap())
-                })
-            })
-            .unwrap();
-        cx.run_until_parked();
+        let [page, file] = page_and_file(cx, panes, "two");
         for iid in [page, file] {
             cx.update_window(main, |_, window, cx| {
                 app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
@@ -1174,6 +1180,84 @@ fn a_project_that_lost_a_pane_on_its_host_is_typed_in_unless_you_were_typing_in_
     }
 }
 
+/// You clicked the toolbar and popped "two" out. Then the project connects again.
+#[test]
+fn a_project_that_connected_after_the_pane_typed_in_popped_out_types_in_no_other_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        click_beside_the_panes(cx, main, panes);
+        pop_out(cx, &panes.app, main, panes.get("two").iid);
+        to_front(cx, main);
+        connected(cx, main, panes);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
+}
+
+/// You were typing in "two" and went to another workspace. A project there gets its
+/// first pane from its host.
+#[test]
+fn a_project_that_connected_in_another_workspace_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.enter_workspace(Uuid::new_v4(), window, cx);
+                assert!(app.terminals.is_empty(), "it's still in the old one");
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let keyboard = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let pid = add_project(app, main, "on a host");
+                    let (iid, view) = live_terminal(app, pid, window, cx);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    app.land_after_connect(pid, window, cx);
+                    view.read(cx).focus_handle(cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(focused(cx, main), Some(keyboard));
+    });
+}
+
+/// You used a page or a file last. At a start it's made a moment after its project
+/// connected.
+#[test]
+fn a_page_or_a_file_made_after_its_project_connected_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, pid) = (panes.app.clone(), panes.get("two").pid);
+        let both = page_and_file(cx, panes, "two");
+        for last in both {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.browsers.clear();
+                    app.editors.clear();
+                    app.focus_instance(last, window, cx);
+                    app.ensure_project_terminals_deferred(pid, window, cx);
+                    app.land_after_connect(pid, window, cx);
+                })
+            })
+            .unwrap();
+            wait_until(cx, panes, |app, _| {
+                let made =
+                    |iid: &Uuid| app.browsers.contains_key(iid) || app.editors.contains_key(iid);
+                both.iter().all(made)
+            });
+            cx.run_until_parked();
+            let keyboard = app.read_with(cx, |app, cx| match app.editors.get(&last) {
+                Some(file) => file.read(cx).focus_handle(cx),
+                None => app.browsers[&last].read(cx).focus_handle(cx),
+            });
+            assert_eq!(focused(cx, main), Some(keyboard));
+        }
+    });
+}
+
 /// An agent still runs on the host of a project that connects, and no pane shows
 /// it. It gets one, in the project you look at or in another one.
 #[test]
@@ -1243,6 +1327,54 @@ fn close_pane_closes_none_of_a_project_that_connected_behind_the_one_on_screen()
             "active: one, typed in: one, closed: two"
         );
     });
+}
+
+/// The window in front shows a project without a pane. The one in the window behind
+/// it gets a newer layout from its host, or its pane is launched again.
+#[test]
+fn close_pane_closes_none_of_a_project_in_the_window_behind_an_empty_one() {
+    for launched in [false, true] {
+        in_its_own_window(|cx, own, panes| {
+            let (app, four) = (panes.app.clone(), panes.get("four"));
+            let main = panes.get("one").window;
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let empty = add_project(app, main, "no pane");
+                    app.select_project(empty, window, cx);
+                })
+            })
+            .unwrap();
+            to_front(cx, main);
+            if launched {
+                app.update(cx, |app, cx| {
+                    four.session.kill();
+                    app.terminals.remove(&four.iid);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            cx.update_window(own, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    if launched {
+                        reconnect_to_its_host(app, four.iid, window, cx);
+                        return;
+                    }
+                    let [local, remote] = [1, 2].map(|at| app.sync_capture(four.pid, at).unwrap());
+                    app.pull_remote_layout(four.pid, local, remote, window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            if launched {
+                wait_until_launched(cx, panes, "four");
+            }
+            cx.simulate_keystrokes(main, CLOSE_PANE);
+            assert_eq!(
+                panes.look(cx, main),
+                "active: none, typed in: none, closed: "
+            );
+        });
+    }
 }
 
 /// "two" is restarted on its host, which takes a while. You go on in "one"
