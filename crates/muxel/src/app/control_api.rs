@@ -588,7 +588,7 @@ impl MuxelApp {
             && let Some(startup) = &turn.startup
             && !(startup.with_the_agent() && self.terminal_view(iid).is_some())
         {
-            startup.cancel();
+            startup.withhold();
         }
     }
     /// Start or stop the control server to match the setting. Idempotent; called
@@ -2346,7 +2346,13 @@ impl MuxelApp {
             .and_then(|turn| turn.startup.as_ref())
             .is_some_and(ctl::StartupTurn::may_still_begin);
         if may_still_begin && self.agent_may_live_in_tmux(iid) {
-            self.cancel_control_startup(iid);
+            if let Some(startup) = self
+                .control_turns
+                .get(&iid)
+                .and_then(|turn| turn.startup.as_ref())
+            {
+                startup.withhold();
+            }
         } else {
             self.retire_control_startup(iid);
         }

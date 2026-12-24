@@ -304,6 +304,84 @@ fn a_turn_between_two_heartbeats_closes_its_exit_pane_and_frees_the_next_fire() 
     });
 }
 
+/// Undo brings the agent back without the task muxel had still to type. Nothing
+/// can finish that run, so a person has to be able to start another.
+#[test]
+fn undoing_a_close_before_the_task_is_typed_gives_the_run_up() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        window
+            .update(cx, |app, _, _| {
+                let row = app.workspace.instance_mut(pane).unwrap();
+                row.injection = InjectionMode::TypeIn;
+                row.system_prompt = Some("the loop's task".into());
+            })
+            .unwrap();
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        heartbeat(cx, window);
+        assert!(
+            session.pending_startup_input(),
+            "the task is still to be typed"
+        );
+
+        window
+            .update(cx, |app, window, cx| {
+                let group = app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                app.undo_close(group, window, cx);
+            })
+            .unwrap();
+        // Its agent idles there now. The schedule would only add another pane.
+        next_due_tick(cx, window, idx);
+        assert_eq!(panes(cx, window, pid), 1);
+        window
+            .update(cx, |app, window, cx| {
+                app.run_loop_now(idx, window, cx);
+                let mut rows = app.workspace.instances.iter();
+                let next = rows
+                    .find(|i| i.project_id == pid && i.id != pane)
+                    .map(|i| i.id)
+                    .expect("Run now was refused as still running");
+                // Stop the next run's launch before it starts a real agent.
+                app.close_instance_inner(next, "test", cx);
+            })
+            .unwrap();
+        assert!(!session.has_submitted_turn(), "the task went in after all");
+    });
+}
+
+/// The launch Undo makes has the task, so the run goes on with it. Dropped, the
+/// loop could start another one beside it.
+#[test]
+fn a_run_closed_before_it_has_a_terminal_goes_on_after_undo() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        window
+            .update(cx, |app, window, cx| {
+                let group = app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                app.undo_close(group, window, cx);
+            })
+            .unwrap();
+        heartbeat(cx, window);
+        assert!(tracked(cx, window, pane), "the run was dropped");
+
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        run_turn(cx, window, pane, &session, |cx| status_tick(cx, window));
+        heartbeat(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                assert!(
+                    app.workspace.instance(pane).is_none(),
+                    "an Exit loop left its pane open after its turn"
+                );
+            })
+            .unwrap();
+    });
+}
+
 #[test]
 fn a_startup_done_seen_after_the_submission_does_not_finish_the_run() {
     with_app(|cx, window| {
@@ -478,7 +556,7 @@ fn a_failed_launchs_fallback_shell_holds_the_loop_until_the_cap() {
 /// which the run adopts and holds until the cap, as an immediate launch's.
 #[test]
 fn a_claude_loop_run_adopts_only_what_its_own_launch_installs() {
-    for case in ["superseded", "failed"] {
+    for case in ["superseded", "superseded, closed and undone", "failed"] {
         with_app(|cx, window| {
             let (pid, idx, _home) = claude_loop(cx, window);
             let program = match case {
@@ -486,10 +564,17 @@ fn a_claude_loop_run_adopts_only_what_its_own_launch_installs() {
                 _ => "cmd.exe",
             };
             let pane = fire(cx, window, pid, idx, program, &["/d", "/q", "/c", "more"]);
-            if case == "superseded" {
-                // Relaunching the pane replaces the loop's launch with a new one.
+            if case != "failed" {
+                // Relaunching the pane replaces the loop's launch with a new one,
+                // which Undo makes again.
                 window
-                    .update(cx, |app, window, cx| app.spawn_terminal(pane, window, cx))
+                    .update(cx, |app, window, cx| {
+                        app.spawn_terminal(pane, window, cx);
+                        if case != "superseded" {
+                            let group = app.hold_closes(vec![(pane, false)], None, cx).unwrap();
+                            app.undo_close(group, window, cx);
+                        }
+                    })
                     .unwrap();
             }
             wait_for(cx, window, "the launch to finish", |app, _| {

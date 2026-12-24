@@ -949,7 +949,9 @@ feature is added or changed, update the matching entry here in the same change**
   wasn't started. Answer it, close that pane, then run the task again. A loop
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
-  closes panes after a run. Any
+  closes panes after a run. The same goes for a loop's pane that is closed
+  before its task is typed and then brought back with Undo: the task isn't
+  typed any more, and a notification says so. Any
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
@@ -1019,8 +1021,10 @@ feature is added or changed, update the matching entry here in the same change**
   pane ends the wait, since the next agent never had the task. Reconnecting to an
   agent that kept running in tmux doesn't. On a remote host muxel can't tell, so it
   takes the agent for the same one until you restart the pane. A task still to be
-  typed when its pane restarts or reconnects isn't sent, and the wait ends as
-  `submission_failed`. Providers without
+  typed when its pane closes, restarts or reconnects isn't sent, even if Undo
+  brings the pane back, and the wait ends as `submission_failed`. One whose Enter
+  was already in when the pane closed or lost its connection counts as unconfirmed,
+  as after those sixty seconds. Providers without
   a verified input/acceptance protocol (including Muse) refuse controller
   startup tasks without typing.
   A task's input stops if the pane is replaced, someone types, the writer fails,
@@ -1029,7 +1033,8 @@ feature is added or changed, update the matching entry here in the same change**
   turn (with a max-runtime safety cap). A still-running loop won't stack a second
   copy. A loop whose agent starts through a deferred launch (Claude's launch
   check) is tracked from the moment it fires and adopts only the terminal that
-  launch installs; if the pane is relaunched first or the launch starts
+  launch installs, or, if the pane is closed first and brought back with Undo,
+  the one that opens then; if the pane is relaunched first or the launch starts
   nothing, the run ends without closing anything. A launch that fails and
   leaves a fallback shell showing the error holds the loop until the runtime
   cap, so a missing program can't open a pane at every fire. A run finishes

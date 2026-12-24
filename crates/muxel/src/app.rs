@@ -5506,9 +5506,10 @@ impl LoopRun {
         }
     }
 
-    /// The agent asked whether to trust the folder, so its task was never typed.
+    /// Its task was never typed: the agent asked whether to trust the folder, or
+    /// the pane was closed first and then brought back.
     /// What happens in the pane from here is the person's, and isn't closed after
-    /// their first turn. The run still holds the schedule, which would only meet
+    /// their first turn. The run still holds the schedule, which could only meet
     /// the same question again, but not a person asking for another run.
     fn give_up(&mut self) {
         self.given_up = true;

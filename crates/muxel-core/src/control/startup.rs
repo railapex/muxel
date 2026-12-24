@@ -145,6 +145,22 @@ impl StartupTurn {
         }
     }
 
+    /// The pane is closing, or its terminal is gone. Its agent can live on and come
+    /// back, but not with a task that muxel had still to submit. One whose Enter is
+    /// in may have reached the agent, which nobody checks from here on.
+    pub fn withhold(&self) {
+        let mut tracked = self.lock();
+        if tracked.state.is_pending() || tracked.state == StartupTurnState::Cancelled {
+            tracked.blocker = None;
+            if tracked.entered {
+                tracked.state = StartupTurnState::Failed(StartupFailure::NotAccepted);
+            } else {
+                tracked.state = StartupTurnState::Cancelled;
+                tracked.retired = true;
+            }
+        }
+    }
+
     /// Whether the task's Enter went in and no turn has been seen for it. An
     /// agent that lives on without its pane can still begin it.
     pub fn may_still_begin(&self) -> bool {
@@ -257,7 +273,7 @@ impl StartupTurn {
             }
             (StartupTurnState::Failed(reason), _) => Some(reason.message().to_owned()),
             (StartupTurnState::Cancelled, _) if tracked.retired => Some(
-                "The pane was restarted or reconnected before muxel submitted the startup task. Look at the pane before sending the task again.".into()
+                "The pane was closed, restarted or reconnected before muxel submitted the startup task. Look at the pane before sending the task again.".into()
             ),
             _ => None,
         }
@@ -576,6 +592,41 @@ mod tests {
             withheld.delivery("pane", false).outcome,
             Some(PromptOutcome::NotDelivered)
         );
+    }
+
+    /// Undo brings the pane back with an idle agent, which a wait would read as
+    /// the finished task.
+    #[test]
+    fn a_task_still_to_be_typed_when_its_pane_closes_is_an_error() {
+        // Its launch can already have let go of it.
+        for released in [false, true] {
+            let turn = StartupTurn::default();
+            let owner = turn.claim().unwrap();
+            if released {
+                drop(owner);
+            }
+            turn.withhold();
+            let error = turn.startup_error().expect("the task never ran");
+            assert!(error.contains("closed"), "{error}");
+        }
+        // The agent may have this one, so a turn it is seen to run still counts.
+        for released in [false, true] {
+            let entered = StartupTurn::default();
+            let owner = entered.claim().unwrap();
+            owner.record_paste(true);
+            owner.enter_admitted(1);
+            if released {
+                drop(owner);
+            }
+            entered.withhold();
+            assert_eq!(entered.failure(), Some(StartupFailure::NotAccepted));
+            let delivery = entered.delivery("pane", false);
+            assert_eq!(
+                delivery.outcome,
+                Some(crate::control::PromptOutcome::Unconfirmed)
+            );
+            assert!(delivery.enter_admitted);
+        }
     }
 
     #[test]
