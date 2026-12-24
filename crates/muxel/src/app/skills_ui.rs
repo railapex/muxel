@@ -76,6 +76,21 @@ impl SkillsPage {
             SkillsJob::Change(keys) => self.busy.retain(|key| !keys.contains(key)),
         }
     }
+
+    /// Tick every skill of `fetched` that isn't installed where the page is. Installing
+    /// one that is would replace it.
+    fn tick_new_skills(&mut self) {
+        let Some(fetched) = &self.fetched else {
+            return;
+        };
+        let snapshot = self.snapshot.as_ref();
+        let installed = |name: &str| snapshot.is_some_and(|s| s.row(name).is_some());
+        let skills = fetched.skills.iter().enumerate();
+        self.picks = skills
+            .filter(|(_, c)| !installed(&c.name))
+            .map(|(i, _)| i)
+            .collect();
+    }
 }
 
 /// A finished skills job.
@@ -380,27 +395,20 @@ impl MuxelApp {
     fn skills_apply(&mut self, outcome: SkillsOutcome, cx: &mut Context<Self>) {
         let page = &mut self.skills_page;
         match outcome {
-            SkillsOutcome::Scanned(Ok(snap)) => page.snapshot = Some(snap),
+            SkillsOutcome::Scanned(Ok(snap)) => {
+                // Later scans leave a person's ticks alone.
+                if page.snapshot.replace(snap).is_none() {
+                    page.tick_new_skills();
+                }
+            }
             SkillsOutcome::Scanned(Err(e)) => page.scan_error = Some(e),
             SkillsOutcome::Fetched(Ok(f)) => {
-                // Tick everything that isn't already installed.
-                let installed = |name: &str| {
-                    page.snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.row(name).is_some())
-                };
-                page.picks = f
-                    .skills
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| !installed(&c.name))
-                    .map(|(i, _)| i)
-                    .collect();
                 if f.skills.is_empty() {
                     page.fetch_error =
                         Some(t("No skills were found in that repository.").to_string());
                 }
                 release(page.fetched.replace(Arc::new(f)));
+                page.tick_new_skills();
             }
             SkillsOutcome::Fetched(Err(e)) => page.fetch_error = Some(e),
             SkillsOutcome::Changed {
@@ -1457,9 +1465,15 @@ impl MuxelApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{MuxelApp, SkillsJob, SkillsPage};
+    use super::{MuxelApp, SkillsJob, SkillsOutcome, SkillsPage, sk, skills_work_dir};
     use crate::app::remote_editor_tests::with_app;
+    use crate::integrations::GitEnv;
+    use crate::test_support::{TestRepo, file_url};
     use gpui::{TestAppContext, WindowHandle};
+    use muxel_core::RemoteOs;
+    use muxel_core::skills::{Scope, SkillHome};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn runs(page: &SkillsPage) -> bool {
@@ -1493,6 +1507,50 @@ mod tests {
             window
                 .read_with(cx, |app, _| {
                     assert!(app.skills_page.fetch_error.is_some(), "its result is lost");
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_skill_that_the_new_host_has_is_not_ticked() {
+        with_app(|cx, window| {
+            let [alpha, beta] = ["alpha", "beta"]
+                .map(|name| format!("---\nname: {name}\ndescription: The {name} skill.\n---\n"));
+            let repo = TestRepo::init();
+            repo.commit(
+                &[
+                    ("skills/alpha/SKILL.md", &alpha),
+                    ("skills/beta/SKILL.md", &beta),
+                ],
+                "skills",
+            );
+            let env = Arc::new(GitEnv::for_tests());
+            let work = skills_work_dir().unwrap();
+            let fetched = sk::fetch(&env, &work, &file_url(repo.path())).unwrap();
+
+            let home = muxel_store::data_dir().unwrap().join("home");
+            let has = home.join(".claude/skills/alpha");
+            std::fs::create_dir_all(&has).unwrap();
+            std::fs::write(has.join("SKILL.md"), alpha).unwrap();
+            let os = if cfg!(windows) {
+                RemoteOs::Windows
+            } else {
+                RemoteOs::Unix
+            };
+            let host =
+                sk::connect_local_with(SkillHome::new(home.to_string_lossy(), os), &|_| false);
+            let scan = || SkillsOutcome::Scanned(sk::scan(&host, &Scope::User));
+
+            window
+                .update(cx, |app, _, cx| {
+                    app.skills_apply(SkillsOutcome::Fetched(Ok(fetched)), cx);
+                    app.skills_apply(scan(), cx);
+                    assert_eq!(app.skills_page.picks, BTreeSet::from([1]), "only beta");
+                    // Reading the same page again leaves a person's ticks alone.
+                    app.skills_page.picks = BTreeSet::from([0]);
+                    app.skills_apply(scan(), cx);
+                    assert_eq!(app.skills_page.picks, BTreeSet::from([0]));
                 })
                 .unwrap();
         });
