@@ -28,7 +28,10 @@ feature is added or changed, update the matching entry here in the same change**
   space returns to the pane it came from, so every other pane is left exactly as
   it was. A pane dragged next to another pane takes half of that pane the same way.
   A pane from a layout saved before this existed gives its space to the pane before
-  it (or after it, if it was first).
+  it (or after it, if it was first). You go on typing in the next tab of a pane you
+  close, or in another pane of that window. If a pane goes by itself, as when its
+  program ends, no other pane gets what you type until you click one. The same pane
+  keeps the keyboard when its program is started again after a lost connection.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.
@@ -87,13 +90,15 @@ feature is added or changed, update the matching entry here in the same change**
   nothing you type or paste reaches the program. Editors, diffs and browsers open
   without waiting on terminals, and switching projects cancels the old project's
   pending waves.
-- **Maximize** — temporarily expand one pane to fill the work area. The whole tab
+- **Maximize** — temporarily expand one pane to fill the work area. It becomes the
+  active one, so you type in the pane you see. The whole tab
   group comes along: every tab stays in the tab bar and switching tabs keeps the
   pane maximized, as does closing or popping out the tab being shown while others
-  remain. While a pane is maximized, selecting another agent (sidebar,
-  notification, tray, `Ctrl+Shift+A`) moves the maximize to it, so that agent
-  comes up full-size instead of hiding behind. A file, diff or page that opens in
-  another pane ends the maximize, so it shows beside the pane that opened it.
+  remain. The maximize moves to a pane you open or go to (new agent, split,
+  sidebar, notification, tray, `Ctrl+Shift+A`, `Ctrl+Alt+arrow`, Next pane), so
+  that one comes up full-size instead of hiding behind. A file, diff or page
+  that opens in another pane ends the maximize, so it shows beside the pane that
+  opened it.
 - **Pane cards** — rounded "card" panes with an accent ring + glow on the active
   pane, hover highlight, and a configurable border style.
 

@@ -7380,8 +7380,12 @@ pub struct MuxelApp {
     /// [`Self::give_up_keyboard`]. Every window draws it, empty, so its
     /// shortcuts still work.
     given_up_focus: FocusHandle,
-    /// What had it there, for each window that gave it up.
-    gave_up: HashMap<WindowId, WeakFocusHandle>,
+    /// The pane last typed in, or picked for that, in each window. If the person
+    /// closes it, the window forgets it.
+    keyboard_panes: HashMap<WindowId, KeyboardPane>,
+    /// Windows whose root has the keyboard until the pane it's for can: see
+    /// [`Self::pass_keyboard_on`].
+    keyboard_waits: HashSet<WindowId>,
     /// Periodically refreshes status indicators + fires notifications.
     _status_timer: Task<()>,
     /// Periodically checks scheduled Loops (fire when due + post-run cleanup).
@@ -8132,6 +8136,14 @@ impl PopoutView {
     }
 }
 
+/// See [`MuxelApp::keyboard_panes`].
+struct KeyboardPane {
+    iid: Uuid,
+    /// What in it had the keyboard: the pane's own, or a box in it, such as a
+    /// page's address bar. None if the pane was only picked so far.
+    focus: Option<WeakFocusHandle>,
+}
+
 /// The app-side record of one secondary (per-monitor) workspace window.
 struct SecondaryWindow {
     /// The project this window currently shows (exactly one window per project).
@@ -8141,6 +8153,9 @@ struct SecondaryWindow {
     handle: AnyWindowHandle,
     window_id: WindowId,
     view: Entity<WorkspaceWindow>,
+    /// Its root's focus handle. Kept here because `view` can't be read while it
+    /// calls into the app, as it does to draw or when it comes to the front.
+    focus_handle: FocusHandle,
     /// Whether this OS window is focused (notification "attended" + PTY focus).
     active: bool,
 }
@@ -8179,6 +8194,12 @@ impl WorkspaceWindow {
                 });
             }
             cx.notify();
+        })
+        .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            if let Some(app) = this.app.upgrade() {
+                app.update(cx, |app, cx| app.keyboard_lost(window, cx));
+            }
         })
         .detach();
         // Persist this window's geometry into the workspace document (debounced),
@@ -9689,15 +9710,15 @@ impl MuxelApp {
         cx.set_global(MuxelHandle(weak));
 
         // GPUI calls this when its selected handle is absent from the newly
-        // rendered dispatch tree. That is the exact failure behind a terminal
-        // appearing active while key routing has stopped. Keep the observer and
-        // all owner scans entirely behind the opt-in profiler gate.
-        if ui_profile::is_enabled() {
-            cx.on_focus_lost(window, |this, window, cx| {
+        // rendered dispatch tree. Keep the owner scans entirely behind the opt-in
+        // profiler gate.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if ui_profile::is_enabled() {
                 this.profile_focus_path_lost(window, cx);
-            })
-            .detach();
-        }
+            }
+            this.keyboard_lost(window, cx);
+        })
+        .detach();
 
         // Persist the window geometry (debounced) on resize/move.
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -10353,7 +10374,8 @@ impl MuxelApp {
             deferred_activation_generation: HashMap::new(),
             focus_handle: cx.focus_handle(),
             given_up_focus: cx.focus_handle(),
-            gave_up: HashMap::new(),
+            keyboard_panes: HashMap::new(),
+            keyboard_waits: HashSet::new(),
             settings,
             _status_timer: status_timer,
             _loop_timer: loop_timer,
@@ -13813,12 +13835,7 @@ impl MuxelApp {
                 let mut preparations = Vec::new();
                 let mut order = Vec::new();
                 let mut cancelled = false;
-                for (index, iid) in instances[wave_start..wave_end]
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(offset, iid)| (wave_start + offset, iid))
-                {
+                for iid in instances[wave_start..wave_end].iter().copied() {
                     Self::await_codex_restore_lookup(&this, iid, cx).await;
                     let prepared = Self::restore_step(&this, pid, cx, |this, window, cx| {
                         let _phase = ui_profile::phase("activation", "prepare-pane", Some(iid));
@@ -13841,7 +13858,7 @@ impl MuxelApp {
                     };
                     if let Some(prepared) = prepared {
                         owned_tokens.push((iid, prepared.meta.token));
-                        order.push((index, iid));
+                        order.push(iid);
                         preparations.push(prepared);
                     }
                 }
@@ -13849,14 +13866,14 @@ impl MuxelApp {
                 let launches = order
                     .into_iter()
                     .zip(preparations)
-                    .map(|((index, iid), prepared)| {
+                    .map(|(iid, prepared)| {
                         let token = prepared.meta.token;
                         let started = prepared.meta.started;
                         let this = this.clone();
                         let task = cx.spawn(async move |cx| {
                             Self::run_terminal_preparation(&this, prepared, cx).await
                         });
-                        (index, iid, token, started, task)
+                        (iid, token, started, task)
                     })
                     .collect::<Vec<_>>();
                 // The wave's workers are already running. Await every one, even
@@ -13864,7 +13881,7 @@ impl MuxelApp {
                 // stop ConPTY creation, it only frees the pane to be started a
                 // second time beside it. Awaiting in pane order controls
                 // admission/focus order, not concurrency.
-                for (index, iid, token, started, task) in launches {
+                for (iid, token, started, task) in launches {
                     let remaining = TERMINAL_LAUNCH_DEADLINE.saturating_sub(started.elapsed());
                     // Boxed so the handle can move to a task of its own if the
                     // deadline passes first.
@@ -13881,14 +13898,7 @@ impl MuxelApp {
                         let this = this.clone();
                         cx.spawn(async move |cx| {
                             if let Some((meta, result)) = task.await {
-                                Self::land_restored_launch(
-                                    &this,
-                                    pid,
-                                    index == 0,
-                                    meta,
-                                    result,
-                                    cx,
-                                );
+                                Self::land_restored_launch(&this, pid, meta, result, cx);
                             }
                         })
                         .detach();
@@ -13897,14 +13907,12 @@ impl MuxelApp {
                     let Some((meta, result)) = result else {
                         continue;
                     };
-                    let current =
-                        Self::land_restored_launch(&this, pid, index == 0, meta, result, cx)
-                            && this
-                                .read_with(cx, |this, _| {
-                                    this.deferred_activation_generation.get(&pid)
-                                        == Some(&generation)
-                                })
-                                .unwrap_or(false);
+                    let current = Self::land_restored_launch(&this, pid, meta, result, cx)
+                        && this
+                            .read_with(cx, |this, _| {
+                                this.deferred_activation_generation.get(&pid) == Some(&generation)
+                            })
+                            .unwrap_or(false);
                     cancelled |= !current;
                 }
                 if cancelled {
@@ -14083,7 +14091,6 @@ impl MuxelApp {
     fn land_restored_launch(
         this: &WeakEntity<Self>,
         pid: Uuid,
-        first: bool,
         meta: TerminalSpawnMeta,
         result: anyhow::Result<TerminalLaunch>,
         cx: &mut impl AppContext,
@@ -14091,7 +14098,7 @@ impl MuxelApp {
         let (iid, token) = (meta.instance_id, meta.token);
         if let ProjectRoute::Run(window) = project_route(Self::shown_window(this, pid, cx), false)
             && Self::update_in_window(this, window, cx, |this, window, cx| {
-                this.install_restored_launch(first, meta, result, window, cx)
+                this.install_restored_launch(meta, result, window, cx)
             })
             .is_some()
         {
@@ -14130,7 +14137,6 @@ impl MuxelApp {
     /// showing its project.
     fn install_restored_launch(
         &mut self,
-        first: bool,
         meta: TerminalSpawnMeta,
         result: anyhow::Result<TerminalLaunch>,
         window: &mut Window,
@@ -14141,10 +14147,10 @@ impl MuxelApp {
         // A re-activation of the shown project adopts the result. The token
         // check inside still drops one a restart or a closed pane superseded.
         self.finish_terminal_spawn(meta, result, window, cx);
-        // `focus_instance` puts a not-yet-created pane on the app root. Focus
-        // the first visible pane only if that neutral focus is still present; a
+        // `focus_instance` puts a not-yet-created pane on the app root. The one
+        // picked gets the keyboard only if that neutral focus is still present; a
         // modal/input wins.
-        if first && self.focus_handle.is_focused(window) {
+        if self.focus_handle.is_focused(window) {
             // Restoring keyboard focus is not user attendance. Keep an unseen
             // completion and its age latched.
             self.focus_launched(iid, false, window, cx);
@@ -15249,6 +15255,10 @@ impl MuxelApp {
             // leaving keyboard input on a now-hidden pane from the old project.
             window.focus(&self.focus_handle, cx);
         }
+        let here = window.window_handle().window_id();
+        self.keyboard_waits.remove(&here);
+        self.keyboard_panes
+            .insert(here, KeyboardPane { iid, focus: None });
         cx.notify();
     }
 
@@ -15263,6 +15273,18 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let here = window.window_handle().window_id();
+        if self.typing_has_no_pane(here) {
+            return;
+        }
+        // The pane last typed in here can have a window of its own by now. The one
+        // that is active since then wasn't picked.
+        let pid = self.window_pid(window);
+        let last = self.keyboard_panes.get(&here).map(|last| last.iid);
+        let last = last.filter(|last| self.workspace.instance(*last).map(|i| i.project_id) == pid);
+        if last.is_some_and(|last| last != iid) {
+            return;
+        }
         let active = self.active_instance;
         // With the palette open there, the keyboard is in its search box.
         let picked = active == Some(iid)
@@ -17079,10 +17101,11 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let address_focused = view.read(cx).address_focused(window, cx);
-        if self.active_instance == Some(iid) && !address_focused {
+        let picked = self.is_picked(iid, window);
+        if picked && !address_focused {
             return;
         }
-        if self.active_instance != Some(iid) {
+        if !picked {
             self.focus_instance(iid, window, cx);
         } else {
             let handle = view.read(cx).focus_handle(cx);
@@ -17452,7 +17475,12 @@ impl MuxelApp {
             // it cannot reappear as unseen after restart.
             let pane_active = Some(iid) == focused;
             let owning_window_active = self.instance_window_active(iid);
-            let attended = owning_window_active && pane_active;
+            // It isn't being watched if it's only the active one because the pane
+            // you were in went by itself.
+            let shown_in = self.workspace.instance(iid).map(|i| i.project_id);
+            let shown_in = shown_in.and_then(|pid| self.window_showing(pid));
+            let unpicked = shown_in.is_some_and(|w| self.typing_has_no_pane(w.window_id()));
+            let attended = owning_window_active && pane_active && !unpicked;
             let (preserve_restored, keep_restore_guard) =
                 restored_activity_sample(restoring, submitted_turn, raw_status);
             if !keep_restore_guard {
@@ -19169,6 +19197,7 @@ impl MuxelApp {
             ),
         }
         if focus {
+            self.move_maximize_to(iid);
             self.focus_instance(iid, window, cx);
         }
         self.persist();
@@ -19994,8 +20023,20 @@ impl MuxelApp {
 
     /// Any overlay that draws above the pane area. The native browser webviews
     /// float above ALL gpui content, so they must hide beneath these.
-    /// NOTE: every new modal/palette/menu flag MUST be added here (see CLAUDE.md).
+    /// NOTE: every new modal/palette/menu flag MUST be added here (see CLAUDE.md),
+    /// or to [`Self::overlay_holds_keyboard`].
     fn any_overlay_open(&self, cx: &App) -> bool {
+        self.overlay_holds_keyboard()
+            || self.broadcasting
+            || self.stt_state != SttState::Idle
+            || !self.open_tab_menus.is_empty()
+            || self.term_search.is_some()
+            || cx.has_active_drag()
+    }
+
+    /// Any of them that a pane of the main window must not be typed in behind:
+    /// all but a bar or a menu, beside which you go on in the panes.
+    fn overlay_holds_keyboard(&self) -> bool {
         // Floating in its own window, Settings covers nothing here.
         (self.show_settings && !self.settings.settings_floating)
             || !self.control_approvals.is_empty()
@@ -20010,8 +20051,6 @@ impl MuxelApp {
             || self.show_new_remote
             || self.import.is_some()
             || self.show_run_dialog
-            || self.broadcasting
-            || self.stt_state != SttState::Idle
             || self.git_modal.is_some()
             || self.password_prompt.is_some()
             || self.auto_message_popup.is_some()
@@ -20020,15 +20059,12 @@ impl MuxelApp {
             || self.show_close_list
             || self.place_menu.is_some()
             || self.project_color_picker.is_some()
-            || !self.open_tab_menus.is_empty()
             || self.runners_menu.is_some()
             || self.loops_menu.is_some()
             || self.workflow_template_menu.is_some()
             || self.snippets_menu.is_some()
             || self.library_dialog.is_some()
-            || self.term_search.is_some()
             || !self.pending_worktree_dispose.is_empty()
-            || cx.has_active_drag()
     }
 
     /// Whether the main window draws none of its panes: a hotbar view, the
@@ -22572,14 +22608,26 @@ impl MuxelApp {
         self.last_status.remove(&iid);
         self.failed_launches.remove(&iid);
 
-        // If the closed tab was active, retarget to its pane's surviving tab if
-        // the pane lives on, else the active project's first instance.
         if self.active_instance == Some(iid) {
-            self.active_instance =
-                survivor.or_else(|| self.workspace.active().and_then(|p| p.first_instance()));
+            self.active_instance = self.active_after_close(pid, survivor);
         }
         self.persist();
         cx.notify();
+    }
+
+    /// The active pane once the one that was it closed: the tab left in its place
+    /// (`survivor`), else what the window with its project `pid` shows. If no
+    /// window shows that, it's a pane of the main one.
+    fn active_after_close(&self, pid: Option<Uuid>, survivor: Option<Uuid>) -> Option<Uuid> {
+        if survivor.is_some() {
+            return survivor;
+        }
+        let pid = pid.filter(|pid| self.window_showing(*pid).is_some());
+        let project = self
+            .workspace
+            .project(pid.or(self.workspace.active_project)?)?;
+        let shown = project.layout.as_ref()?.shown_tabs(None, self.maximized);
+        shown.first().copied()
     }
 
     /// When `wid`'s last instance has closed: silently remove a fully-landed
@@ -25279,10 +25327,14 @@ impl MuxelApp {
     }
 
     /// Toggle the pane holding `iid` filling the pane area, its whole tab group
-    /// included (transient; not persisted).
-    fn toggle_maximize(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+    /// included (transient; not persisted). It covers the others, so it becomes
+    /// the active one.
+    fn toggle_maximize(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let unmaximize = self.maximized_group().contains(&iid);
         self.maximized = (!unmaximize).then_some(iid);
+        if !unmaximize && !self.is_picked(iid, window) {
+            self.focus_instance(iid, window, cx);
+        }
         cx.notify();
     }
 
@@ -25384,37 +25436,29 @@ impl MuxelApp {
     /// may, and what is typed next is then not for the pane left in front.
     /// [`Self::take_back_keyboard`] gives it back.
     fn give_up_keyboard(&mut self, window: &mut Window, cx: &mut App) {
-        if self.pane_with_keyboard(window, cx).is_some()
-            && let Some(focus) = window.focused(cx)
-        {
-            let here = window.window_handle().window_id();
-            self.gave_up.insert(here, focus.downgrade());
+        if let Some(iid) = self.pane_with_keyboard(window, cx) {
+            self.note_typing_in(iid, window, cx);
             window.focus(&self.given_up_focus, cx);
         }
     }
 
     /// If `window` gave up its keyboard, put it back where it was: in a pane,
     /// or in a box inside one, such as a page's address bar. If that is no longer
-    /// shown, the pane used last there gets it. The active pane stays as it is.
+    /// shown, [`Self::pass_keyboard_on`] decides. The active pane stays as it is.
     fn take_back_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.given_up_focus.is_focused(window) {
             return;
         }
-        let gave_up = self.gave_up.remove(&window.window_handle().window_id());
-        if let Some(focus) = gave_up.and_then(|focus| focus.upgrade()) {
+        let last = self.keyboard_panes.get(&window.window_handle().window_id());
+        if let Some(focus) = last.and_then(|last| last.focus.as_ref()?.upgrade()) {
             window.focus(&focus, cx);
             if self.pane_with_keyboard(window, cx).is_some() {
                 return;
             }
         }
-        match self.project_pane(self.window_pid(window)) {
-            Some(iid) => {
-                let active = self.active_instance;
-                self.focus_instance_with_attendance(iid, false, window, cx);
-                self.active_instance = active;
-            }
-            None => window.focus(&self.given_up_focus, cx),
-        }
+        let active = self.active_instance;
+        self.pass_keyboard_on(window, cx);
+        self.active_instance = active;
     }
 
     /// Per-window activation bookkeeping for a secondary window (notification
@@ -25460,6 +25504,171 @@ impl MuxelApp {
     fn active_pane_in_use(&self, window: &Window) -> bool {
         self.stt_state == SttState::Recording
             || (self.is_main_window(window) && (self.show_search_palette || self.show_find_panel))
+    }
+
+    /// `window` draws nothing any more that has its keyboard: the pane closed or
+    /// was launched again, or a box went. No key works there then, not even a
+    /// shortcut.
+    fn keyboard_lost(&self, window: &Window, cx: &mut Context<Self>) {
+        let (lost, here) = (window.focused(cx), window.window_handle());
+        let this = cx.weak_entity();
+        // Deferred: gpui says so while it draws, and ignores a notify until then.
+        cx.defer(move |cx| {
+            Self::update_in_window(&this, here, cx, |this, window, cx| {
+                if window.focused(cx) == lost {
+                    this.pass_keyboard_on(window, cx);
+                }
+            });
+        });
+    }
+
+    /// Nothing in `window` has its keyboard. The pane it's for gets it. Until that
+    /// can have it, and if there is none, the root does: shortcuts work there, and
+    /// letters go nowhere.
+    fn pass_keyboard_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to = self.pane_to_go_on_in(window);
+        if let Some(iid) = to
+            && self.can_have_keyboard(iid, window)
+        {
+            self.give_keyboard(iid, window, cx);
+            return;
+        }
+        if to.is_some() {
+            self.keyboard_waits
+                .insert(window.window_handle().window_id());
+        }
+        let root = self.window_root(window).clone();
+        window.focus(&root, cx);
+        cx.notify();
+    }
+
+    /// The pane that `window`'s keyboard is for, whatever had it in between: the
+    /// one last typed in there, also when its program was launched again. If the
+    /// person closed that one, it's the next pane. But a pane can go by itself in
+    /// the middle of a sentence, and the rest must not land in another agent. Then
+    /// it's none, until the person picks one.
+    fn pane_to_go_on_in(&self, window: &Window) -> Option<Uuid> {
+        let here = window.window_handle().window_id();
+        let layout = self.window_pid(window);
+        let layout = layout.and_then(|pid| self.workspace.project(pid)?.layout.as_ref());
+        let last = self.keyboard_panes.get(&here).map(|last| last.iid);
+        let last = last.filter(|iid| layout.is_some_and(|l| l.leaf_containing(*iid).is_some()));
+        if last.is_some() || self.typing_has_no_pane(here) {
+            return last;
+        }
+        self.pane_to_type_in(window)
+    }
+
+    /// Whether the pane last typed in in `window` went by itself, and nobody has
+    /// picked another one there since.
+    fn typing_has_no_pane(&self, window: WindowId) -> bool {
+        let last = self.keyboard_panes.get(&window).map(|last| last.iid);
+        last.is_some_and(|iid| self.is_closing(iid) || self.workspace.instance(iid).is_none())
+    }
+
+    /// Whether pane `iid` is the active one because it was picked, and not only
+    /// because the one typed in in `window` went by itself.
+    fn is_picked(&self, iid: Uuid, window: &Window) -> bool {
+        self.active_instance == Some(iid)
+            && !self.typing_has_no_pane(window.window_handle().window_id())
+    }
+
+    /// Nothing was picked, so nothing is marked as seen.
+    fn give_keyboard(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_instance;
+        let here = window.window_handle();
+        let last = self.keyboard_panes.get(&here.window_id());
+        let last = last.filter(|last| last.iid == iid);
+        let within = last.and_then(|last| last.focus.as_ref()?.upgrade());
+        self.focus_instance_with_attendance(iid, false, window, cx);
+        // A box in it gets it back while that is there.
+        let pane = window.focused(cx);
+        if let Some(within) = within.filter(|w| pane.is_some_and(|pane| pane.contains(w, window))) {
+            window.focus(&within, cx);
+        }
+        // Behind another window, it's the active one when that comes forward.
+        if self.window_in_front().is_some_and(|front| front != here) {
+            self.active_instance = active;
+        }
+    }
+
+    /// The person closes pane `iid`, and goes on in the next one.
+    fn done_typing_in(&mut self, iid: Uuid) {
+        self.keyboard_panes.retain(|_, last| last.iid != iid);
+    }
+
+    /// The tabs in front in `window`'s panes, also while something covers those.
+    fn panes_shown_in(&self, window: &Window) -> Vec<Uuid> {
+        let here = Some(window.window_handle());
+        let pid = self.window_pid(window);
+        pid.filter(|pid| self.window_showing(*pid) == here)
+            .and_then(|pid| self.workspace.project(pid)?.layout.as_ref())
+            .map(|layout| layout.shown_tabs(self.active_instance, self.maximized))
+            .unwrap_or_default()
+    }
+
+    /// The pane `window` is on, or another one it shows if that isn't in front.
+    fn pane_to_type_in(&self, window: &Window) -> Option<Uuid> {
+        let shown = self.panes_shown_in(window);
+        self.project_pane(self.window_pid(window))
+            .filter(|iid| shown.contains(iid))
+            .or_else(|| shown.first().copied())
+    }
+
+    /// Whether `window` shows pane `iid`, and nothing else has to be done first.
+    fn can_have_keyboard(&self, iid: Uuid, window: &Window) -> bool {
+        let covered = if self.is_main_window(window) {
+            self.main_panes_covered() || self.overlay_holds_keyboard()
+        } else {
+            let message = self.auto_message_window_pid();
+            self.confirm_in(window)
+                || (message.is_some() && message == self.secondary_pid_for(window))
+        };
+        // Open in any window, these still have to act on the active pane.
+        let in_use = self.stt_state == SttState::Recording
+            || self.show_search_palette
+            || self.show_find_panel;
+        !covered
+            && (!in_use || self.active_instance == Some(iid))
+            && self.panes_shown_in(window).contains(&iid)
+    }
+
+    /// As `window` is drawn: note the pane that has its keyboard, and give it to
+    /// the one it's for once that can have it.
+    fn note_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        let here = handle.window_id();
+        if let Some(iid) = self.pane_with_keyboard(window, cx) {
+            self.note_typing_in(iid, window, cx);
+        }
+        if !self.keyboard_waits.contains(&here) {
+            return;
+        }
+        let to = self.pane_to_go_on_in(window);
+        // With no pane to wait for, the next one here is started by something else,
+        // such as a loop.
+        if to.is_none() || !self.window_root(window).is_focused(window) {
+            self.keyboard_waits.remove(&here);
+        } else if to.is_some_and(|iid| self.can_have_keyboard(iid, window)) {
+            self.keyboard_waits.remove(&here);
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                Self::update_in_window(&this, handle, cx, |this, window, cx| {
+                    if this.window_root(window).is_focused(window) {
+                        this.pass_keyboard_on(window, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Pane `iid` has `window`'s keyboard, or a box in it does.
+    fn note_typing_in(&mut self, iid: Uuid, window: &Window, cx: &App) {
+        let focus = window.focused(cx).map(|focus| focus.downgrade());
+        self.keyboard_panes.insert(
+            window.window_handle().window_id(),
+            KeyboardPane { iid, focus },
+        );
     }
 
     /// The pane that has the keyboard in `window`. Only the tabs on screen are
@@ -25618,6 +25827,7 @@ impl MuxelApp {
                             display_uuid,
                             window_id: any.window_id(),
                             handle: any,
+                            focus_handle: view.read(cx).focus_handle.clone(),
                             view,
                             active: true,
                         });
@@ -25708,6 +25918,15 @@ impl MuxelApp {
         self.active_instance = self.workspace.active().and_then(|p| p.preferred_instance());
         self.persist();
         if let Some(main) = self.main_window {
+            // The person goes on in the pane that came home, whatever became of
+            // the one typed in here before.
+            let here = main.window_id();
+            self.keyboard_panes.remove(&here);
+            if let Some(iid) = self.active_instance {
+                self.keyboard_panes
+                    .insert(here, KeyboardPane { iid, focus: None });
+                self.keyboard_waits.insert(here);
+            }
             let app = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = main.update(cx, |_, window, cx| {
@@ -26043,6 +26262,7 @@ impl MuxelApp {
         };
 
         self.focus_root_for_dialog(root_focus, window, cx);
+        self.note_keyboard(window, cx);
         let root = div()
             .size_full()
             .flex()
@@ -26232,7 +26452,7 @@ impl MuxelApp {
                         if let Some(next) = next {
                             self.focus_instance_with_attendance(next, false, window, cx);
                         } else {
-                            let root = self.window_root(window, cx).clone();
+                            let root = self.window_root(window).clone();
                             window.focus(&root, cx);
                         }
                     }
@@ -26368,7 +26588,7 @@ impl MuxelApp {
                     || this.show_search_palette
                     || this.show_find_panel;
                 let others = in_use && active.is_some_and(|active| active != iid);
-                let root = this.window_root(window, cx);
+                let root = this.window_root(window);
                 if others && window.focused(cx).is_some_and(|focus| focus != *root) {
                     return;
                 }
@@ -26405,17 +26625,17 @@ impl MuxelApp {
             return page.is_some_and(|page| page.read(cx).address_focused(window, cx))
                 || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx));
         }
-        let root = self.window_root(window, cx);
+        let root = self.window_root(window);
         window.focused(cx).is_some_and(|focus| {
             ![root, &self.given_up_focus].contains(&&focus) && root.contains(&focus, window)
         })
     }
 
     /// Where `window`'s keyboard is when it's on nothing in it. Its shortcuts work.
-    fn window_root<'a>(&'a self, window: &Window, cx: &'a App) -> &'a FocusHandle {
+    fn window_root(&self, window: &Window) -> &FocusHandle {
         let id = window.window_handle().window_id();
         let own = self.secondary_windows.iter().find(|s| s.window_id == id);
-        own.map_or(&self.focus_handle, |s| &s.view.read(cx).focus_handle)
+        own.map_or(&self.focus_handle, |s| &s.focus_handle)
     }
 
     /// When a popped-out window closes, terminate its terminal and drop the
@@ -26782,6 +27002,14 @@ impl MuxelApp {
         let Some(pending) = self.confirm.take() else {
             return;
         };
+        // The panes in a worktree go with it.
+        if let ConfirmAction::DiscardWorktree(wid)
+        | ConfirmAction::RemoveMergedWorktree { wid, .. } = &pending.action
+        {
+            for iid in self.workspace.instances_using(*wid) {
+                self.done_typing_in(iid);
+            }
+        }
         match pending.action {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(id, cx),
             ConfirmAction::DeletePreset(idx) => self.delete_preset(idx, cx),
@@ -28750,6 +28978,7 @@ impl MuxelApp {
             .and_then(|p| p.layout.as_ref())
             .and_then(|root| focus_in_direction(root, active, dir));
         if let Some(iid) = target {
+            self.move_maximize_to(iid);
             self.focus_instance(iid, window, cx);
         }
     }
@@ -31024,7 +31253,9 @@ impl MuxelApp {
                             t("Maximize"),
                         )
                         .on_click(
-                            cx.listener(move |this, _e, _w, cx| this.toggle_maximize(iid, cx)),
+                            cx.listener(move |this, _e, window, cx| {
+                                this.toggle_maximize(iid, window, cx)
+                            }),
                         ),
                     )
                     .child(
@@ -31530,6 +31761,13 @@ impl MuxelApp {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .cursor_pointer()
+                    // A press here picks no pane, so it leaves the keyboard where it
+                    // is. A name being edited is done with it.
+                    .on_any_mouse_down(cx.listener(|this, _, window, _| {
+                        if this.rename.is_none() {
+                            window.prevent_default();
+                        }
+                    }))
                     // Drag the title bar to move the whole pane (→ swap on drop).
                     .on_drag(DragPane { anchor }, move |_, offset, _, cx| {
                         let label = strip_ghost.clone();
@@ -34241,11 +34479,20 @@ impl MuxelApp {
                     .on_click(cx.listener(|this, _ev, window, cx| this.restart_active(window, cx))),
             )
             .child(
-                Button::new("close")
-                    .ghost()
-                    .icon(IconName::Close)
-                    .tooltip(t("Close pane"))
-                    .on_click(cx.listener(|this, _ev, window, cx| this.close_active(window, cx))),
+                div()
+                    .debug_selector(|| "toolbar-close".into())
+                    // The pane keeps the keyboard until it closes, so the next one
+                    // gets it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("close")
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip(t("Close pane"))
+                            .on_click(
+                                cx.listener(|this, _ev, window, cx| this.close_active(window, cx)),
+                            ),
+                    ),
             )
             .child(
                 Button::new("speech-to-text")
@@ -36639,6 +36886,7 @@ impl MuxelApp {
                 Some(instances[idx])
             });
         if let Some(next) = next {
+            self.move_maximize_to(next);
             self.focus_instance(next, window, cx);
         }
     }
@@ -39354,6 +39602,7 @@ impl Render for MuxelApp {
         };
 
         self.focus_root_for_dialog(&self.focus_handle, window, cx);
+        self.note_keyboard(window, cx);
         let root = div()
             .size_full()
             .flex()
