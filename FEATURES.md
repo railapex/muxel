@@ -142,7 +142,9 @@ feature is added or changed, update the matching entry here in the same change**
   local or remote, then relaunches in place in a fresh session. A host doesn't need
   tmux for that. A resume-capable
   agent comes back on its saved conversation, so an updated harness binary takes
-  effect without losing it; a shell or other program starts over. On Windows,
+  effect without losing it; a shell or other program starts over. A pane that was
+  detached from its tmux session attaches to it again instead, and nothing in it is
+  stopped. On Windows,
   a Grok restart first saves any newly discovered conversation. If that save
   fails, the pane keeps running and reports the error.
 - **Tab cycling** — keyboard shortcuts cycle to the next/previous tab.
@@ -2075,7 +2077,12 @@ feature is added or changed, update the matching entry here in the same change**
   a "process exited — code N" banner, fires an error in the NOTIFICATIONS feed
   (plus a desktop notification when unattended), and Restart relaunches in place
   (resuming a resume-capable agent's conversation).
-  Only a clean exit (code 0) qualifies for auto-close. A process that was *killed*
+  Only a clean exit (code 0) qualifies for auto-close. A tmux client ends that way
+  too when somebody presses tmux's detach key, or takes the session over with
+  `attach -d`. So a pane in tmux closes only once tmux has said that its session
+  is gone. If that runs on, or nothing answers, the pane stays and says so, and
+  Restart attaches to it again. A pane that closes by itself never ends a tmux
+  session. A process that was *killed*
   is named as such — "process killed — signal Hangup/Killed/Terminated" — instead
   of being reported as a crash, since the OS gives a signalled child no exit code
   of its own and it would otherwise be indistinguishable from `exit(1)`.
