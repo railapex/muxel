@@ -987,15 +987,29 @@ fn add_codex_in_tmux(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
 ) -> (Uuid, Arc<TerminalSession>) {
-    let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
+    add_agent_in_tmux(cx, window, "codex", Some("own:"), |_| {
         Err(std::io::Error::other("nothing is typed here"))
-    });
+    })
+}
+
+fn add_agent_in_tmux(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    program: &str,
+    title_mark: Option<&str>,
+    tmux: impl Fn(&[String]) -> std::io::Result<std::process::Output> + Send + Sync + 'static,
+) -> (Uuid, Arc<TerminalSession>) {
+    let route = TmuxInputRoute::new(
+        "muxel_fixture",
+        true,
+        move |args: &[String], _: Option<&[u8]>| tmux(args),
+    );
     let spec = CommandSpec::program(
         "cmd.exe",
         ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
     )
-    .with_status_program(Some("codex".into()))
-    .with_title_mark(Some("own:".into()))
+    .with_status_program(Some(program.into()))
+    .with_title_mark(title_mark.map(String::from))
     .with_tmux_input(route);
     add_terminal(cx, window, spec)
 }
@@ -1082,6 +1096,102 @@ fn closing_a_codex_in_tmux_asks_whatever_its_title_says() {
                     assert_eq!(decide(facts, true), CloseDecision::Ask, "{title}");
                 })
                 .unwrap();
+        }
+    });
+}
+
+/// Muxel has tmux pass on Codex's titles alone. Where somebody's own tmux.conf passes
+/// Grok's on, they count as they do without tmux.
+#[test]
+fn closing_a_grok_in_tmux_goes_by_its_title() {
+    use muxel_core::recoverable_close::{CloseDecision, decide};
+    with_app_drawing(true, |cx, window| {
+        let (pane, session) = add_agent_in_tmux(cx, window, "grok", None, |_| {
+            Err(std::io::Error::other("nothing is typed here"))
+        });
+        for (title, decision) in [
+            ("grok", CloseDecision::Hold { forced: false }),
+            ("/ - Thinking - grok", CloseDecision::Ask),
+        ] {
+            show_title(cx, &session, title);
+            window
+                .read_with(cx, |app, cx| {
+                    assert_eq!(decide(app.close_facts(pane, cx), true), decision, "{title}");
+                })
+                .unwrap();
+        }
+    });
+}
+
+/// What a caller reads once `command` is done.
+fn answer_to(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    command: Command,
+) -> serde_json::Value {
+    let answered = ask(cx, window, command);
+    let mut response = None;
+    poll_app(cx, |_| {
+        response = answered.try_recv().ok();
+        response.is_some()
+    });
+    serde_json::to_value(response.unwrap()).unwrap()
+}
+
+/// Another tmux window is in front of Codex's and asks something of its own. The title says
+/// that Codex asks too, and the key would go to Codex.
+#[test]
+fn a_question_in_another_tmux_window_is_neither_shown_nor_answered() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    with_app_drawing(true, |cx, window| {
+        let (in_front, typed) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (front, keys) = (in_front.clone(), typed.clone());
+        let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own:"), move |args| {
+            let line = args.join(" ");
+            let stdout = if line.starts_with("list-panes") {
+                let front = u8::from(front.load(SeqCst));
+                format!("muxel_fixture:%7:1:%7:3.4:1:{front}:0:1\n")
+            } else {
+                keys.fetch_add(usize::from(line.contains("send-keys")), SeqCst);
+                String::new()
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+            })
+        });
+        let id = "00000000-0000-4000-8000-000000000001";
+        let question = "Continue?\r\n  1. Yes\r\n  2. No\r\n";
+        for (screen, front, option, refusal) in [
+            (question, false, "1", Some("tmux_pane_hidden")),
+            // Not that it can't read the question, or has no such option.
+            ("make: done\r\n", false, "1", Some("tmux_pane_hidden")),
+            (question, false, "3", Some("tmux_pane_hidden")),
+            (question, true, "1", None),
+        ] {
+            in_front.store(front, SeqCst);
+            session.process_probe_output(format!("\x1b[2J\x1b[H{screen}").as_bytes());
+            show_title(cx, &session, &format!("own:[ ! ] Action Required | {id}"));
+            let agent = pane.to_string();
+            let show = Command::Show {
+                agent: agent.clone(),
+                full: false,
+            };
+            let shown = answer_to(cx, window, show);
+            assert_eq!(shown["result"]["agent"]["status"], "blocked", "{shown}");
+            assert_eq!(shown["result"]["question"].is_null(), !front, "{shown}");
+            let answer = Command::Answer {
+                agent,
+                option: option.into(),
+                force: false,
+            };
+            let answered = answer_to(cx, window, answer);
+            assert_eq!(answered["code"].as_str(), refusal, "{answered}");
+            assert_eq!(typed.load(SeqCst), usize::from(front), "{answered}");
         }
     });
 }

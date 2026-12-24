@@ -481,23 +481,17 @@ impl RuntimeStatusState {
         let settle_deadline = evidence
             .settles_at
             .map(|at| now + at.duration_since(wall).unwrap_or_default() + Duration::from_millis(1));
-        let (mut title_events, title_overflowed) = (evidence.titles, evidence.overflowed);
+        let (title_events, title_overflowed) = (evidence.titles, evidence.overflowed);
         let (_, title_text) = session.title_snapshot();
         // Codex says Starting while it boots, also into a resumed conversation that nobody
         // has asked anything. It shows as work, but Ready after it finishes no turn, also
-        // none that a Codex left open which crashed in this terminal before.
+        // none that a Codex left open which crashed in this terminal before. What that one
+        // had finished still counts.
         let starting = |title: Option<&str>| {
             title_provider == TitleProvider::Codex
                 && title_status(title_provider, title, None) == Some(AgentStatus::Working)
                 && title.is_some_and(codex_title_starting)
         };
-        if let Some(boot) = title_events
-            .iter()
-            .rposition(|title| starting(title.as_deref()))
-        {
-            title_events.drain(..=boot);
-            self.prev_raw = None;
-        }
         let is_starting = starting(title_text.as_deref());
         let muse_cwd_label = self.muse_cwd_label.as_deref();
         let observed_title = if title_provider == TitleProvider::Muse {
@@ -532,29 +526,36 @@ impl RuntimeStatusState {
         let mut working_to_nonworking = false;
         let mut title_completions = 0_u64;
         if !title_overflowed {
-            let statuses = title_status_trace(title_provider, muse_cwd_label, &title_events);
-            working_to_nonworking = has_working_to_nonworking_edge(&statuses);
             let (mut previous, mut latched, mut armed) =
                 (self.prev_raw, self.done_latch, self.completion_armed);
-            for status in statuses {
-                // Observe the existing latch rules over each ordered edge,
-                // without changing the reducer's level/debounce decisions.
-                let (_, next_latch, next_armed) = latch_done_after_readiness(
-                    previous,
-                    status,
-                    latched,
-                    true,
-                    armed,
-                    submitted_turn,
-                );
-                title_completions += u64::from(next_latch && !latched);
-                (previous, latched, armed) = (Some(status), next_latch, next_armed);
-                self.provider_settled = provider_settled_after_title(
-                    self.provider_settled,
-                    Some(status),
-                    submitted_turn,
-                );
-                self.semantic_title_status = Some(status);
+            for run in title_events.split_inclusive(|title| starting(title.as_deref())) {
+                let statuses = title_status_trace(title_provider, muse_cwd_label, run);
+                working_to_nonworking = has_working_to_nonworking_edge(&statuses);
+                for status in statuses {
+                    // Observe the existing latch rules over each ordered edge,
+                    // without changing the reducer's level/debounce decisions.
+                    let (_, next_latch, next_armed) = latch_done_after_readiness(
+                        previous,
+                        status,
+                        latched,
+                        true,
+                        armed,
+                        submitted_turn,
+                    );
+                    title_completions += u64::from(next_latch && !latched);
+                    (previous, latched, armed) = (Some(status), next_latch, next_armed);
+                    self.provider_settled = provider_settled_after_title(
+                        self.provider_settled,
+                        Some(status),
+                        submitted_turn,
+                    );
+                    self.semantic_title_status = Some(status);
+                }
+                if run.last().is_some_and(|title| starting(title.as_deref())) {
+                    working_to_nonworking = false;
+                    previous = None;
+                    (self.prev_raw, self.done_latch) = (None, false);
+                }
             }
         }
         let fresh_title = observed_title.filter(|_| !settling);
@@ -587,7 +588,7 @@ impl RuntimeStatusState {
         {
             self.semantic_title_status = None;
             self.prev_raw = None;
-            self.ended_mid_turn = session.delivers_through_tmux();
+            self.ended_mid_turn = session.titles_are_marked();
         }
         let mut title = sticky_title_status(self.semantic_title_status, observed_title);
 
@@ -2906,7 +2907,7 @@ fn ctl_title_can_confirm(
 }
 
 /// A ctl receipt is either a turn starting after an idle pane, which needs a
-/// provider status title muxel can read (one through tmux doesn't count) or a launch
+/// provider status title muxel can read (a marked one doesn't count) or a launch
 /// that reports its turns through OSC 7501 (`reports`; tmux drops those too),
 /// or a fresh transcript row beside an empty composer. Those readers stop at
 /// the first blank line, so only a prompt without one can match; a row
@@ -6136,13 +6137,21 @@ mod working_report_receipt_tests {
 
     /// In tmux a Working title can be another session's, or of a turn that somebody else
     /// began before the Enter. The prompt has a blank line, so no transcript row can match.
+    /// That is for the titles muxel has tmux pass on. Grok's come through only where
+    /// somebody's own tmux.conf passes them on, and count as they always have.
     #[test]
     fn a_working_title_confirms_no_ctl_prompt_in_tmux() {
-        let seen = [false, true].map(|in_tmux| {
-            let mark = if in_tmux { "codex:" } else { "" };
-            let title = |state: &str| {
-                format!("\x1b]0;{mark}00000000-0000-4000-8000-000000000001 | {state}\x07")
-                    .into_bytes()
+        let codex =
+            ["Ready", "Working"].map(|s| format!("00000000-0000-4000-8000-000000000001 | {s}"));
+        let grok = ["grok", "/ - Thinking - grok"].map(String::from);
+        let seen = [
+            ("codex", &codex, None, false),
+            ("codex", &codex, Some("codex:"), true),
+            ("grok", &grok, None, true),
+        ]
+        .map(|(program, [ready, working], mark, in_tmux)| {
+            let title = |title: &str| {
+                format!("\x1b]0;{}{title}\x07", mark.unwrap_or_default()).into_bytes()
             };
             #[cfg(windows)]
             let spec = CommandSpec::program(
@@ -6151,13 +6160,17 @@ mod working_report_receipt_tests {
             );
             #[cfg(unix)]
             let spec = CommandSpec::program("/bin/cat", vec![]);
-            let mut spec = spec.with_status_program(Some("codex".into()));
+            let mut spec = spec
+                .with_status_program(Some(program.into()))
+                .with_title_mark(mark.map(String::from));
             if in_tmux {
-                spec = spec.with_title_mark(Some(mark.into())).with_tmux_input(
-                    crate::TmuxInputRoute::new("codex", true, |_: &[String], _: Option<&[u8]>| {
+                spec = spec.with_tmux_input(crate::TmuxInputRoute::new(
+                    program,
+                    true,
+                    |_: &[String], _: Option<&[u8]>| {
                         Err(std::io::Error::other("nothing is typed here"))
-                    }),
-                );
+                    },
+                ));
             }
             let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn fixture");
             let mut cx = TestAppContext::single();
@@ -6168,12 +6181,12 @@ mod working_report_receipt_tests {
             window
                 .update(&mut cx, |view, _, cx| {
                     let session = view.session().clone();
-                    session.process_output(&title("Ready"));
+                    session.process_output(&title(ready));
                     view.update_runtime(cx);
                     let mut submission = view
                         .begin_prompt_submission("first paragraph\n\nsecond paragraph")
-                        .expect("Codex takes ctl prompts");
-                    session.process_output(&title("Working"));
+                        .expect("Codex and Grok take ctl prompts");
+                    session.process_output(&title(working));
                     submission.enter_pressed();
                     view.update_runtime(cx);
                     let state = view.observe_prompt_submission(&submission);
@@ -6192,6 +6205,7 @@ mod working_report_receipt_tests {
                     PromptSubmissionState::Unconfirmed,
                     AgentStatus::Working
                 ),
+                (true, PromptSubmissionState::Accepted, AgentStatus::Working),
             ]
         );
     }
@@ -13682,10 +13696,11 @@ mod provider_switch_tests {
             "Ready",
         ]
         .map(|state| format!("\x1b]0;00000000-0000-4000-8000-000000000001 | {state}\x07"));
-        for batches in [
-            titles.to_vec(),
-            vec![titles[..4].concat(), titles[4..].concat()],
-        ] {
+        // One read can end after any of them, also after the last.
+        let cuts = (1..=titles.len())
+            .map(|cut| vec![titles[..cut].concat(), titles[cut..].concat()])
+            .chain([titles.to_vec()]);
+        for batches in cuts {
             let (session, _receiver) = fixture();
             let mut viewer = Viewer::new(TitleProvider::Codex);
             let mut last = AgentStatus::Idle;
@@ -13693,8 +13708,8 @@ mod provider_switch_tests {
                 session.process_output(batch.as_bytes());
                 last = viewer.sample(&session).0;
             }
-            assert_eq!(last, AgentStatus::Idle);
-            assert_eq!(viewer.runtime.launch_completion_revision, 1);
+            assert_eq!(last, AgentStatus::Idle, "{batches:?}");
+            assert_eq!(viewer.runtime.launch_completion_revision, 1, "{batches:?}");
             session.kill();
         }
     }

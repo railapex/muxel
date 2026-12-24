@@ -1478,6 +1478,38 @@ pub fn parse_control_pane(session: &str, out: &str, with_command: bool) -> Optio
     (started || !with_command).then(|| format!("%{id}"))
 }
 
+/// [`control_pane_args`], with what says of each pane whether a client of the session has it
+/// in view. Read it with [`control_pane_shown`]. The values stay apart because tmux before 2.4
+/// can't nest conditions.
+pub fn control_pane_shown_args(session: &str) -> Vec<String> {
+    let mut args = control_pane_args(session);
+    if let Some(format) = args.last_mut() {
+        format
+            .push_str(":#{session_attached}:#{window_active}:#{window_zoomed_flag}:#{pane_active}");
+    }
+    args
+}
+
+/// Whether the client of `session` shows the pane ctl input goes to: its window is the one in
+/// front, and no other pane is zoomed over it. A pane that was moved to another session isn't
+/// shown. `None` when `out` doesn't say.
+pub fn control_pane_shown(session: &str, out: &str, with_command: bool) -> Option<bool> {
+    let pane = parse_control_pane(session, out, with_command)?;
+    let Some(rest) = out.lines().find_map(|line| {
+        line.strip_prefix(session)?
+            .strip_prefix(':')?
+            .strip_prefix(pane.as_str())?
+            .strip_prefix(':')
+    }) else {
+        return Some(false);
+    };
+    // Behind the start command, the recorded pane and the version.
+    let mut values = rest.trim_end_matches('\r').split(':').skip(3);
+    let mut holds = || values.next().filter(|v| !v.is_empty()).map(|v| v != "0");
+    let (attached, in_front, zoomed, focused) = (holds()?, holds()?, holds()?, holds()?);
+    Some(attached && in_front && (!zoomed || focused))
+}
+
 fn valid_control_pane(pane: &str) -> bool {
     pane.strip_prefix('%').is_some_and(|digits| {
         !digits.is_empty()
@@ -1560,6 +1592,19 @@ pub fn control_mode_guard_args(pane: &str, args: &[String]) -> Vec<String> {
         "display-message -p muxel-ctl-pane-in-mode".into(),
         args.join(" "),
     ]
+}
+
+/// [`control_mode_guard_args`] for an answer to the question on the client's screen, which is
+/// the agent's only while its pane is in view: the check and the key share the queue, so no
+/// window can come to the front between them. A pane that has gone is left for the write to
+/// report. The nested conditions need tmux 2.4, as that guard does.
+pub fn control_shown_guard_args(pane: &str, args: &[String]) -> Vec<String> {
+    let mut guarded = control_mode_guard_args(pane, args);
+    guarded[4] = "#{?pane_in_mode,1,#{?pane_id,#{?session_attached,#{?window_active,#{?window_zoomed_flag,#{?pane_active,0,1},0},1},1},0}}".into();
+    guarded[5] = format!(
+        "display-message -p -t {pane} '#{{?pane_in_mode,muxel-ctl-pane-in-mode,muxel-ctl-pane-hidden}}'"
+    );
+    guarded
 }
 
 /// Legacy servers check mode before each write. Keep this read-only: tmux
@@ -1822,6 +1867,32 @@ mod tests {
         ] {
             assert_eq!(parse_control_pane("muxel_p_1", out, false), None, "{out:?}");
         }
+    }
+
+    /// Each line ends in what tmux says of the pane: clients on its session, its window in
+    /// front, a pane of that window zoomed, and the pane the active one.
+    #[test]
+    fn the_agent_pane_is_shown_unless_a_window_or_a_zoomed_split_covers_it() {
+        for (values, shown) in [
+            ("1:1:0:1", Some(true)),
+            ("1:1:0:0", Some(true)),
+            ("2:1:1:1", Some(true)),
+            ("1:1:1:0", Some(false)),
+            ("1:0:0:1", Some(false)),
+            ("0:1:0:1", Some(false)),
+            ("", None),
+            (":::", None),
+        ] {
+            let out = format!("agent:%9:0:%7:3.4:1:1:0:1\nagent:%7:1:%7:3.4:{values}\r\n");
+            assert_eq!(control_pane_shown("agent", &out, true), shown, "{values}");
+        }
+        // It was moved to another session.
+        let moved = "agent:%9:0:%7:3.4:1:1:0:1\n";
+        assert_eq!(control_pane_shown("agent", moved, true), Some(false));
+        assert_eq!(control_pane_shown("agent", "", true), None);
+        // A session from before muxel noted the pane, on a server that gives no version.
+        let old = "agent:%9:0:::1:1:0:1\nagent:%7:1:::1:0:0:1\n";
+        assert_eq!(control_pane_shown("agent", old, true), Some(false));
     }
 
     #[test]

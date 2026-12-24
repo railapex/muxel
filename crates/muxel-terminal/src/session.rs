@@ -2156,6 +2156,7 @@ pub struct TerminalSession {
     /// The tmux route for outside-control input, when this terminal's program
     /// is a tmux client (see [`crate::control_input`]).
     tmux_input: Option<crate::control_input::TmuxInput>,
+    titles_are_marked: bool,
     pending_startup: Arc<crate::startup::InputState>,
     /// The job this pane's local process tree runs in, when it has a memory
     /// limit (see [`crate::pane_job`]). Dropped after the child is killed;
@@ -2707,7 +2708,6 @@ impl TerminalSession {
             bell: bell.clone(),
             clipboard_store: clipboard_store.clone(),
             suppress_title_events: suppress_title_events.clone(),
-            through_tmux: spec.tmux_input.is_some(),
             title_mark: spec.title_mark.clone(),
         };
 
@@ -2806,6 +2806,7 @@ impl TerminalSession {
                 .tmux_input
                 .clone()
                 .map(|route| crate::control_input::TmuxInput::new(route, input_gate.clone())),
+            titles_are_marked: spec.title_mark.is_some(),
             pending_startup: Arc::default(),
             #[cfg(windows)]
             pane_job,
@@ -2926,7 +2927,7 @@ impl TerminalSession {
             let Some(event) = observer.advance_at(byte, fresh, generation) else {
                 continue;
             };
-            if !self.delivers_through_tmux()
+            if !self.titles_are_marked()
                 && let ProgramStatusEvent::Title(ref title) = event
                 && let Some(thread) = session_thread_field(title)
                 && let Some(key) = ThreadKey::from_field(thread)
@@ -3305,7 +3306,7 @@ impl TerminalSession {
     /// move as for a PTY write, and a submit's facts are committed only once it
     /// is admitted (for tmux, on the worker before reporting delivery).
     pub fn control_write(self: &Arc<Self>, input: crate::ControlInput) -> crate::ControlWrite {
-        self.control_write_inner(input, false)
+        self.control_write_inner(input, false, false)
     }
 
     /// Write as part of an operation that is already listed as pending input.
@@ -3313,13 +3314,20 @@ impl TerminalSession {
         self: &Arc<Self>,
         input: crate::ControlInput,
     ) -> crate::ControlWrite {
-        self.control_write_inner(input, true)
+        self.control_write_inner(input, true, false)
+    }
+
+    /// [`Self::control_write_tracked`] of an answer to the question this terminal shows. A
+    /// tmux pane gets it only while it is in view: another window's question isn't the agent's.
+    pub fn control_answer(self: &Arc<Self>, input: crate::ControlInput) -> crate::ControlWrite {
+        self.control_write_inner(input, true, true)
     }
 
     fn control_write_inner(
         self: &Arc<Self>,
         input: crate::ControlInput,
         tracked: bool,
+        in_view: bool,
     ) -> crate::ControlWrite {
         use crate::{ControlInput, ControlWrite, ControlWriteError};
         let Some(tmux) = &self.tmux_input else {
@@ -3359,7 +3367,7 @@ impl TerminalSession {
                 true
             }
         };
-        match tmux.deliver(input, epoch, submit, tracked, || {
+        match tmux.deliver(input, epoch, submit, tracked, in_view, || {
             if submitted {
                 self.scroll_input_to_bottom();
                 self.submission_pending.store(false, Ordering::Release);
@@ -3421,6 +3429,22 @@ impl TerminalSession {
     /// Whether outside-control input reaches this terminal through tmux.
     pub fn delivers_through_tmux(&self) -> bool {
         self.tmux_input.is_some()
+    }
+
+    /// Whether what this terminal shows can be the agent's: [`crate::ControlWriteError::Hidden`]
+    /// when tmux says that another window or pane is in front of it. Runs tmux, so never on
+    /// the UI thread.
+    pub fn check_agent_pane_shown(&self) -> Result<(), crate::ControlWriteError> {
+        self.tmux_input
+            .as_ref()
+            .map_or(Ok(()), |tmux| tmux.check_shown())
+    }
+
+    /// Whether this is a tmux client that muxel has pass on its agent's titles. It can show
+    /// another session, and then the last title of its own gets old. So such a title only
+    /// tells what to show as the status: it proves nothing and names no conversation.
+    pub fn titles_are_marked(&self) -> bool {
+        self.titles_are_marked
     }
 
     pub fn task_tmux_target(&self) -> Option<&Arc<crate::TmuxTaskTarget>> {
@@ -4401,11 +4425,10 @@ impl TerminalSession {
         )
     }
 
-    /// [`Self::title_snapshot`] as proof of what the agent did, and nothing for a title
-    /// that came through tmux. Its client can show another session, and then the last title
-    /// of this one gets old, so there a title only tells what to show as the status.
+    /// [`Self::title_snapshot`] as proof of what the agent did, which a marked title is not
+    /// ([`Self::titles_are_marked`]).
     pub(crate) fn title_as_proof(&self) -> (u64, Option<String>) {
-        if self.delivers_through_tmux() {
+        if self.titles_are_marked() {
             return (0, None);
         }
         self.title_snapshot()

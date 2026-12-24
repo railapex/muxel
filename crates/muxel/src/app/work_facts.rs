@@ -22,10 +22,7 @@ fn report_source(
         TerminalStatusReason::ProgramStatus(_) => CloseEvidence::Program,
         TerminalStatusReason::ProgramStatusError => CloseEvidence::ProviderError,
         TerminalStatusReason::ProviderHook => CloseEvidence::Hook,
-        // The client can show another session, and then the last title gets old.
-        TerminalStatusReason::ProviderTitle if session.delivers_through_tmux() => {
-            CloseEvidence::Quiet
-        }
+        TerminalStatusReason::ProviderTitle if session.titles_are_marked() => CloseEvidence::Quiet,
         TerminalStatusReason::ProviderTitle => CloseEvidence::Title,
         TerminalStatusReason::ProviderScreen => CloseEvidence::Screen,
         TerminalStatusReason::BackgroundWork => CloseEvidence::Background,

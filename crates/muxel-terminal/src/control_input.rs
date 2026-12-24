@@ -155,6 +155,9 @@ pub enum ControlWriteError {
     Unresolved(String),
     /// A pane mode (such as copy mode) is open. Nothing was typed.
     InMode(String),
+    /// The agent's tmux pane isn't in view, so the question answered may not be its own.
+    /// Nothing was typed.
+    Hidden(String),
     /// tmux refused the command, or it couldn't be started. Nothing was typed.
     Refused(String),
     /// The command started, but no answer came back in time or its connection
@@ -179,7 +182,7 @@ impl std::fmt::Display for ControlWriteError {
             Self::Closed(why) => write!(f, "the terminal's input is closed ({why})"),
             Self::Departing => write!(f, "muxel is quitting or restarting; nothing was typed"),
             Self::Unresolved(why) => write!(f, "{why}"),
-            Self::InMode(why) => write!(f, "{why}"),
+            Self::InMode(why) | Self::Hidden(why) => write!(f, "{why}"),
             Self::Refused(why) => write!(f, "tmux refused it ({why}), so nothing was typed"),
             Self::Unknown(why) => write!(
                 f,
@@ -388,6 +391,7 @@ impl Drop for PendingWrite {
 
 struct Job {
     input: ControlInput,
+    in_view: bool,
     epoch: u64,
     done: async_channel::Sender<Delivered>,
     submit: Option<Submission>,
@@ -434,6 +438,12 @@ impl TmuxInput {
         self.shared.pin.lock().as_ref().map(|pane| pane.id.clone())
     }
 
+    /// [`ControlWriteError::Hidden`] when tmux says that the agent's pane isn't in view, and
+    /// nothing when it doesn't say. Runs tmux, so never on the UI thread.
+    pub(crate) fn check_shown(&self) -> Delivered {
+        check_shown(&self.route)
+    }
+
     pub(crate) fn task_target(&self) -> Option<&Arc<TmuxTaskTarget>> {
         self.route.task_target.as_ref()
     }
@@ -462,13 +472,15 @@ impl TmuxInput {
     }
 
     /// Queue `input`, admitted in input `epoch`, for the agent's pane, which
-    /// the first write looks up.
+    /// the first write looks up. With `in_view` the pane gets it only while the
+    /// client shows it.
     pub(crate) fn deliver(
         &self,
         input: ControlInput,
         epoch: u64,
         submit: Option<Submission>,
         tracked: bool,
+        in_view: bool,
         queued: impl FnOnce(),
     ) -> Result<ControlWrite, ControlWriteError> {
         let mut worker = self.worker.lock();
@@ -511,6 +523,7 @@ impl TmuxInput {
             .expect("worker started above")
             .send(Work::Write(Job {
                 input,
+                in_view,
                 epoch,
                 done: tx,
                 submit,
@@ -569,6 +582,7 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Work>) {
     while let Ok(work) = jobs.recv() {
         let Job {
             input,
+            in_view,
             epoch,
             done,
             submit,
@@ -596,8 +610,16 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Work>) {
             // brought back, after this write was queued.
             Err(ControlWriteError::Closed("terminal is closing".into()))
         } else {
-            pinned_pane(route, shared, Instant::now())
-                .and_then(|pane| deliver(&route.run, &pane.id, &input, pane.atomic_mode_guard))
+            pinned_pane(route, shared, Instant::now()).and_then(|pane| {
+                if in_view {
+                    check_shown(route)?;
+                }
+                let guard = Guard {
+                    atomic: pane.atomic_mode_guard,
+                    in_view,
+                };
+                deliver(&route.run, &pane.id, &input, guard)
+            })
         };
         if result.is_ok()
             && let Some((session, at, prompt)) = submit
@@ -672,11 +694,34 @@ fn pinned_pane(
     Err(unresolved(&why))
 }
 
+/// What tmux checks before a write.
+#[derive(Clone, Copy)]
+struct Guard {
+    /// In the command that writes, rather than in one of its own before it.
+    atomic: bool,
+    /// Not only that the pane has no mode open, but that it is in view.
+    in_view: bool,
+}
+
+fn check_shown(route: &TmuxInputRoute) -> Delivered {
+    let shown = (route.run)(&tmux::control_pane_shown_args(&route.session), None)
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let panes = String::from_utf8_lossy(&out.stdout);
+            tmux::control_pane_shown(&route.session, &panes, route.with_command)
+        });
+    if shown == Some(false) {
+        return Err(hidden());
+    }
+    Ok(())
+}
+
 /// Deliver `input` to `pane`. A refusal from a pane that has since gone is
 /// reported as unresolved: the agent's pane is no more, and no other takes its
 /// place.
-fn deliver(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool) -> Delivered {
-    match deliver_once(run, pane, input, atomic) {
+fn deliver(run: &TmuxRunner, pane: &str, input: &ControlInput, guard: Guard) -> Delivered {
+    match deliver_once(run, pane, input, guard) {
         Err(ControlWriteError::Refused(why)) if pane_gone(run, pane) => {
             Err(ControlWriteError::Unresolved(format!(
                 "the agent's tmux pane {pane} is gone ({why}); ctl input to a tmux pane never goes through its client"
@@ -705,10 +750,10 @@ fn pane_gone(run: &TmuxRunner, pane: &str) -> bool {
         .is_ok_and(|out| !out.status.success() || tmux_answer(&out.stdout) != pane)
 }
 
-fn deliver_once(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool) -> Delivered {
+fn deliver_once(run: &TmuxRunner, pane: &str, input: &ControlInput, guard: Guard) -> Delivered {
     match input {
         ControlInput::Paste(text) => {
-            paste(run, pane, &tmux::control_paste_input(text), true, atomic)
+            paste(run, pane, &tmux::control_paste_input(text), true, guard)
         }
         ControlInput::Keys { keys, .. } => {
             for (i, key_step) in tmux::control_key_steps(keys).into_iter().enumerate() {
@@ -718,9 +763,9 @@ fn deliver_once(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool
                         pane,
                         &tmux::control_keys_args(pane, &keys),
                         None,
-                        atomic,
+                        guard,
                     ),
-                    tmux::KeyStep::Paste(text) => paste(run, pane, text.as_bytes(), false, atomic),
+                    tmux::KeyStep::Paste(text) => paste(run, pane, text.as_bytes(), false, guard),
                 };
                 match pressed {
                     Ok(()) => {}
@@ -736,7 +781,7 @@ fn deliver_once(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool
             pane,
             &tmux::control_keys_args(pane, &[Key::Enter]),
             None,
-            atomic,
+            guard,
         ),
     }
 }
@@ -746,7 +791,8 @@ fn partial(error: ControlWriteError) -> ControlWriteError {
     ControlWriteError::Partial(match error {
         ControlWriteError::Refused(why)
         | ControlWriteError::Unresolved(why)
-        | ControlWriteError::InMode(why) => {
+        | ControlWriteError::InMode(why)
+        | ControlWriteError::Hidden(why) => {
             format!("tmux refused the rest ({why})")
         }
         ControlWriteError::Unknown(why) => format!("tmux didn't answer for the rest ({why})"),
@@ -759,19 +805,21 @@ fn partial(error: ControlWriteError) -> ControlWriteError {
 
 /// Paste `bytes` as they are from a buffer of its own, bracketed (`-p`) only
 /// when `bracket` and the pane asked for it.
-fn paste(run: &TmuxRunner, pane: &str, bytes: &[u8], bracket: bool, atomic: bool) -> Delivered {
+fn paste(run: &TmuxRunner, pane: &str, bytes: &[u8], bracket: bool, guard: Guard) -> Delivered {
     let buffer = tmux::control_buffer_name(uuid::Uuid::new_v4());
     let pasted = step(
         run,
         pane,
         &tmux::control_paste_args(&buffer, pane, bracket),
         Some(bytes),
-        atomic,
+        guard,
     );
-    if pasted
-        .as_ref()
-        .is_err_and(|error| !matches!(error, ControlWriteError::InMode(_)))
-    {
+    if pasted.as_ref().is_err_and(|error| {
+        !matches!(
+            error,
+            ControlWriteError::InMode(_) | ControlWriteError::Hidden(_)
+        )
+    }) {
         // A failed paste leaves its buffer behind.
         let _ = run(&tmux::delete_buffer_args(&buffer), None);
     }
@@ -783,9 +831,10 @@ fn step(
     pane: &str,
     args: &[String],
     stdin: Option<&[u8]>,
-    atomic: bool,
+    guard: Guard,
 ) -> Delivered {
-    if !atomic {
+    // Whether the pane is in view was checked before the first key then.
+    if !guard.atomic {
         let out = run(&tmux::control_pane_mode_args(pane), None).map_err(|error| {
             ControlWriteError::Refused(format!("couldn't check copy mode: {error}"))
         })?;
@@ -802,17 +851,25 @@ fn step(
             }
         }
     }
-    let guarded = atomic.then(|| tmux::control_mode_guard_args(pane, args));
-    match run(guarded.as_deref().unwrap_or(args), stdin) {
-        Ok(out)
-            if out.status.success()
-                && String::from_utf8_lossy(&out.stdout)
-                    .trim_end()
-                    .ends_with("muxel-ctl-pane-in-mode") =>
-        {
-            Err(in_mode(pane))
+    let guarded = guard.atomic.then(|| {
+        if guard.in_view {
+            tmux::control_shown_guard_args(pane, args)
+        } else {
+            tmux::control_mode_guard_args(pane, args)
         }
-        Ok(out) if out.status.success() => Ok(()),
+    });
+    match run(guarded.as_deref().unwrap_or(args), stdin) {
+        Ok(out) if out.status.success() => {
+            let answer = String::from_utf8_lossy(&out.stdout);
+            let answer = answer.trim_end();
+            if answer.ends_with("muxel-ctl-pane-in-mode") {
+                Err(in_mode(pane))
+            } else if answer.ends_with("muxel-ctl-pane-hidden") {
+                Err(hidden())
+            } else {
+                Ok(())
+            }
+        }
         Ok(out) => Err(ControlWriteError::Refused(stderr_line(&out))),
         Err(error)
             if matches!(
@@ -830,6 +887,12 @@ fn in_mode(pane: &str) -> ControlWriteError {
     ControlWriteError::InMode(format!(
         "the agent's tmux pane {pane} has a mode open (such as copy mode); leave it before retrying"
     ))
+}
+
+fn hidden() -> ControlWriteError {
+    ControlWriteError::Hidden(
+        "the agent's tmux pane isn't in view (another window or a zoomed split is in front of it), so a question on the screen isn't the agent's; bring its pane to the front before answering".into(),
+    )
 }
 
 fn stderr_line(out: &Output) -> String {
@@ -931,7 +994,7 @@ mod tests {
     }
 
     fn deliver(input: &TmuxInput, write: ControlInput) -> Result<(), ControlWriteError> {
-        finish(input.deliver(write, 0, None, false, || {})?)
+        finish(input.deliver(write, 0, None, false, false, || {})?)
     }
 
     /// Drive a write to its end, as the app's foreground task awaits it.
@@ -1288,8 +1351,7 @@ mod tests {
     /// A submit tmux takes commits what the same submit written to the PTY
     /// does: a prompt's Enter is a prompt submission, which a first provider
     /// binding can take as its initial prompt, and a bare `keys enter` (which
-    /// may pick a resume item) is a plain one. A title that came through tmux is
-    /// no binding.
+    /// may pick a resume item) is a plain one.
     #[test]
     fn a_submit_through_tmux_records_what_a_direct_one_does() {
         let spec = if cfg!(windows) {
@@ -1309,13 +1371,10 @@ mod tests {
                 finish(session.control_write(input.clone())).unwrap();
                 assert!(session.has_submitted_turn(), "{input:?} {how}");
                 session.process_output(b"\x1b]0;019f95d7-db31-7db0-904d-9e08330e0011 | Ready\x07");
-                let direct = how == "direct";
+                assert_eq!(session.binding_revision(), 1, "{input:?} {how}");
                 assert_eq!(
-                    (
-                        session.binding_revision(),
-                        session.initial_unbound_submission()
-                    ),
-                    (u64::from(direct), direct && prompt),
+                    session.initial_unbound_submission(),
+                    prompt,
                     "{input:?} {how}"
                 );
                 session.kill();
@@ -1442,12 +1501,12 @@ mod tests {
         let input = TmuxInput::new(route, gate.clone());
         let epoch = gate.epoch();
         let first = input
-            .deliver(ControlInput::Submit, epoch, None, false, || {})
+            .deliver(ControlInput::Submit, epoch, None, false, false, || {})
             .unwrap();
         start.recv_timeout(Duration::from_secs(5)).unwrap();
         let (_, fence) = input.fence_after(|| gate.hold_departure());
         let fence = fence.unwrap();
-        let refused = input.deliver(ControlInput::Submit, epoch, None, false, || {
+        let refused = input.deliver(ControlInput::Submit, epoch, None, false, false, || {
             panic!("a held write must commit no admission facts");
         });
         assert!(matches!(refused, Err(ControlWriteError::Closed(_))));
@@ -1462,11 +1521,11 @@ mod tests {
 
         gate.release_departure();
         let second = input
-            .deliver(ControlInput::Submit, epoch, None, false, || {})
+            .deliver(ControlInput::Submit, epoch, None, false, false, || {})
             .unwrap();
         start.recv_timeout(Duration::from_secs(5)).unwrap();
         let cancelled = input
-            .deliver(ControlInput::Submit, epoch, None, false, || {})
+            .deliver(ControlInput::Submit, epoch, None, false, false, || {})
             .unwrap();
         gate.hold();
         gate.resume();
@@ -1501,11 +1560,25 @@ mod tests {
         let gate = Arc::new(crate::session::InputGate::default());
         let input = TmuxInput::new(route, gate.clone());
         let write = input
-            .deliver(ControlInput::Submit, gate.epoch(), None, false, || {})
+            .deliver(
+                ControlInput::Submit,
+                gate.epoch(),
+                None,
+                false,
+                false,
+                || {},
+            )
             .unwrap();
         start.recv_timeout(Duration::from_secs(5)).unwrap();
         let queued = input
-            .deliver(ControlInput::Submit, gate.epoch(), None, false, || {})
+            .deliver(
+                ControlInput::Submit,
+                gate.epoch(),
+                None,
+                false,
+                false,
+                || {},
+            )
             .unwrap();
         let (_, fence) = input.fence_after(|| gate.hold_departure());
         let fence = fence.unwrap();
@@ -1530,7 +1603,14 @@ mod tests {
         );
         gate.release_departure();
         assert!(matches!(
-            input.deliver(ControlInput::Submit, gate.epoch(), None, false, || {}),
+            input.deliver(
+                ControlInput::Submit,
+                gate.epoch(),
+                None,
+                false,
+                false,
+                || {}
+            ),
             Err(ControlWriteError::Refused(_))
         ));
     }
@@ -2348,6 +2428,68 @@ mod real_tmux_tests {
             agent.write(ControlInput::Paste("yes".into())).unwrap();
             agent.write(ControlInput::Submit).unwrap();
             agent.until_received(b"\x1b[200~yes\x1b[201~\r");
+        }
+    }
+
+    /// The option of an answer is read off the client's screen, which another window's
+    /// question can fill.
+    #[test]
+    fn an_answer_goes_in_only_while_the_agents_pane_is_in_view() {
+        for legacy in [false, true] {
+            let Some(agent) = Agent::start_with_guard(Mode::Plain, legacy) else {
+                return;
+            };
+            let (pane, window) = (agent.format("#{pane_id}"), agent.format("#{window_id}"));
+            let mut typed = Vec::new();
+            let mut answer = |shown: bool, when: &str| {
+                let checked = agent.session.check_agent_pane_shown();
+                let answered = finish(agent.session.control_answer(ControlInput::Keys {
+                    keys: vec![Key::Char('1')],
+                    app_cursor: false,
+                }));
+                if shown {
+                    assert_eq!((checked, answered), (Ok(()), Ok(())), "{when}");
+                    typed.push(b'1');
+                } else {
+                    for refused in [checked.unwrap_err(), answered.unwrap_err()] {
+                        assert!(
+                            matches!(refused, ControlWriteError::Hidden(_)),
+                            "{when}: {refused:?}"
+                        );
+                        assert!(!refused.may_have_typed());
+                    }
+                    // The command that types refuses by itself, whatever was seen before it.
+                    let keys = tmux::control_keys_args(&pane, &[Key::Char('2')]);
+                    let guarded = tmux::control_shown_guard_args(&pane, &keys);
+                    let out = run(&agent.socket, &guarded, None).unwrap();
+                    assert_eq!(
+                        String::from_utf8_lossy(&out.stdout).trim_end(),
+                        "muxel-ctl-pane-hidden",
+                        "{when}"
+                    );
+                }
+                agent.until_received(&typed);
+            };
+            answer(true, "alone");
+            agent.split_shell("split");
+            answer(true, "beside a split that has the focus");
+            agent.tmux(&["resize-pane", "-Z", "-t", &agent.format("#{pane_id}")]);
+            answer(false, "behind the zoomed split");
+            agent.tmux(&["select-pane", "-t", &pane]);
+            agent.tmux(&["resize-pane", "-Z", "-t", &pane]);
+            assert_eq!(
+                agent.format("#{window_zoomed_flag}#{pane_id}"),
+                format!("1{pane}")
+            );
+            answer(true, "zoomed itself");
+            agent.open("new-window", "other", Mode::Plain);
+            answer(false, "behind another window");
+            agent.tmux(&["select-window", "-t", &window]);
+            answer(true, "in front again");
+            let other = format!("{}_other", agent.name);
+            agent.tmux(&["new-session", "-d", "-s", &other, "sleep 60"]);
+            agent.tmux(&["join-pane", "-d", "-s", &pane, "-t", &format!("={other}:")]);
+            answer(false, "moved to another session");
         }
     }
 
