@@ -17545,8 +17545,12 @@ impl MuxelApp {
                 to_read_aloud.push(iid);
             }
             // The pane you're looking at has no alert, but set to always, its
-            // finish chimes.
-            let seen = attended && effect.completed && self.settings.done_chime_always();
+            // finish chimes. The terminal says itself that a turn finished: a new
+            // conversation still shows the last one's Done, and any exit is Done.
+            let finished =
+                !exited && (raw_status == AgentStatus::Done || effect.program_completion);
+            let seen =
+                attended && effect.completed && finished && self.settings.done_chime_always();
             let alert = effect.notify.or(seen.then_some(NotifKind::Done));
             // A workflow run's own panes finish a turn at every step, and the
             // workflow reports once when it ends: their Done alerts are dropped.
