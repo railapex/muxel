@@ -570,6 +570,8 @@ fn a_new_conversation_in_the_pane_you_look_at_rings_no_done_chime() {
         {
             view.read_with(cx, |view, _| {
                 view.session().process_probe_output(output.as_bytes());
+                // The view reads it now, as it does with output from the PTY.
+                view.session().clear_bell();
             });
             assert_eq!(done_chime_at(cx, main, step as u64 + 1), rings, "{output:?}");
         }
@@ -585,6 +587,7 @@ fn an_agent_that_ends_in_the_pane_you_look_at_rings_no_done_chime() {
         view.read_with(cx, |view, _| {
             view.session()
                 .process_probe_output(b"\x1b]7501;state=working\x07");
+            view.session().clear_bell();
         });
         assert!(!done_chime_at(cx, main, 1));
         child.session.write_input(b"\r");
