@@ -3,7 +3,10 @@
 
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{focused_pane, with_visual_app};
-use super::{ImportState, MuxelApp, PlacementMode, RemoteRestartCompletion, UpdateState};
+use super::{
+    ImportState, MuxelApp, PasswordAction, PlacementMode, RemoteRestartCompletion, SSH_CHECKS,
+    UpdateState,
+};
 use gpui::{
     Context, Entity, EntityInputHandler, Focusable as _, Keystroke, VisualTestContext, Window,
 };
@@ -88,6 +91,20 @@ fn password(app: &Entity<MuxelApp>, cx: &VisualTestContext) -> String {
     })
 }
 
+/// A project's host needs its password.
+fn ask_password(app: &Entity<MuxelApp>, project: Uuid, cx: &mut VisualTestContext) {
+    in_app(app, cx, |app, window, cx| {
+        let action = PasswordAction::Connect(project);
+        app.prompt_password(Uuid::new_v4(), action, window, cx);
+    });
+}
+
+fn cancel_password(app: &Entity<MuxelApp>, cx: &mut VisualTestContext) {
+    in_app(app, cx, |app, window, cx| {
+        app.close_password_prompt(window, cx)
+    });
+}
+
 /// Opens the message box of the pane's Auto button, empty.
 fn open_message_box(app: &Entity<MuxelApp>, pane: Uuid, cx: &mut VisualTestContext) {
     in_app(app, cx, |app, window, cx| {
@@ -126,9 +143,7 @@ fn a_password_goes_to_the_prompt_when_another_window_asked() {
         );
 
         // Cancelled, it leaves the window its shortcuts.
-        in_app(&app, cx, |app, window, cx| {
-            app.close_password_prompt(window, cx)
-        });
+        cancel_password(&app, cx);
         cx.simulate_keystrokes("ctrl-shift-,");
         assert!(app.read_with(cx, |app, _| app.show_settings));
     });
@@ -155,6 +170,136 @@ fn a_new_pane_leaves_the_keyboard_in_the_password_prompt() {
         });
         cx.simulate_keystrokes("p w");
         assert_eq!(password(&app, cx), "pw");
+    });
+}
+
+/// The broadcast bar under the prompt shows what is typed into it, and Enter
+/// there sends that to every agent.
+#[test]
+fn tab_does_not_leave_the_password_prompt() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        agent_in(&app, project, cx);
+        cx.simulate_keystrokes("ctrl-shift-i");
+        assert!(app.read_with(cx, |app, _| app.broadcasting));
+        ask_password(&app, project, cx);
+        for keys in ["tab", "shift-tab"] {
+            let before = password(&app, cx);
+            for _ in 0..6 {
+                cx.simulate_keystrokes(keys);
+                cx.simulate_keystrokes("s");
+                let shown = app.read_with(cx, |app, cx| app.broadcast_input.read(cx).value());
+                assert_eq!(shown.as_str(), "", "the broadcast bar after {keys}");
+            }
+            let after = password(&app, cx);
+            assert_ne!(after, before, "{keys} never came back to the box");
+        }
+    });
+}
+
+/// The message box of the Auto button used to be drawn over the prompt, with the
+/// keyboard in the password box under it.
+#[test]
+fn the_password_prompt_is_in_front_of_the_message_box() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (pane, _) = agent_in(&app, project, cx);
+        open_message_box(&app, pane, cx);
+        cx.simulate_keystrokes("a");
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("p w");
+        assert_eq!(
+            (password(&app, cx).as_str(), message(&app, cx).as_str()),
+            ("pw", "a")
+        );
+        cancel_password(&app, cx);
+        cx.simulate_keystrokes("b");
+        assert_eq!(message(&app, cx), "ab");
+    });
+}
+
+#[test]
+fn the_password_prompt_gives_the_keyboard_back() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (other, _) = agent_in(&app, project, cx);
+        let (pane, agent) = agent_in(&app, project, cx);
+        in_app(&app, cx, |app, window, cx| {
+            let layout = &mut app.workspace.project_mut(project).unwrap().layout;
+            let beside = muxel_core::SplitDirection::Horizontal;
+            assert!(muxel_core::split(layout, pane, beside, other));
+            app.focus_instance(pane, window, cx);
+        });
+        let agent = session(&agent, cx);
+        let before = agent.input_rev();
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("p");
+        assert_eq!(agent.input_rev(), before, "the agent got the password");
+        cancel_password(&app, cx);
+        cx.simulate_keystrokes("x");
+        assert_ne!(
+            agent.input_rev(),
+            before,
+            "the agent has the keyboard again"
+        );
+
+        // A pane picked meanwhile gets it instead.
+        let keyboard = |cx: &mut VisualTestContext| {
+            in_app(&app, cx, |app, window, cx| {
+                (app.pane_with_keyboard(window, cx), app.active_instance)
+            })
+        };
+        ask_password(&app, project, cx);
+        in_app(&app, cx, |app, window, cx| {
+            app.focus_instance(other, window, cx)
+        });
+        cx.simulate_keystrokes("p");
+        assert_eq!(password(&app, cx), "p");
+        cancel_password(&app, cx);
+        assert_eq!(keyboard(cx), (Some(other), Some(other)));
+
+        // What had it is gone. The workspace has it until a pane starts.
+        open_message_box(&app, pane, cx);
+        ask_password(&app, project, cx);
+        in_app(&app, cx, |app, _, cx| app.close_auto_message_popup(cx));
+        cancel_password(&app, cx);
+        cx.update(|window, cx| assert!(app.read(cx).focus_handle.is_focused(window)));
+        let started = in_app(&app, cx, |app, window, cx| {
+            let started = app.active_instance;
+            app.focus_launched(started.unwrap(), true, window, cx);
+            started
+        });
+        assert_eq!(keyboard(cx), (started, started));
+    });
+}
+
+/// Hosts can be deleted in floating Settings while the prompt waits.
+#[test]
+fn a_test_sends_the_password_to_no_other_host() {
+    with_visual_app(|app, cx| {
+        shown_project(&app, cx);
+        let hosts = ["first", "tested", "last"].map(|name| {
+            let mut host = RemoteHost::new(name, "unused.invalid");
+            host.auth = SshAuth::Password;
+            host
+        });
+        let tested = hosts[1].id;
+        app.update(cx, |app, _| app.remotes.extend(hosts));
+
+        in_app(&app, cx, |app, window, cx| {
+            app.test_remote_connection(1, window, cx)
+        });
+        app.update(cx, |app, _| app.remotes.remove(0));
+        cx.simulate_keystrokes("p w enter");
+        assert_eq!(SSH_CHECKS.take(), [(tested, Some("pw".to_string()))]);
+
+        in_app(&app, cx, |app, window, cx| {
+            app.test_remote_connection(0, window, cx)
+        });
+        app.update(cx, |app, _| app.remotes.remove(0));
+        cx.simulate_keystrokes("p w enter");
+        assert!(SSH_CHECKS.take().is_empty(), "the tested host was deleted");
+        assert!(app.read_with(cx, |app, _| app.password_prompt.is_none()));
     });
 }
 

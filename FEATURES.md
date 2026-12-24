@@ -2472,7 +2472,9 @@ feature is added or changed, update the matching entry here in the same change**
   and fed to ssh via `sshpass`. Password auth requires `sshpass` (Linux/macOS only;
   the panel warns when it's missing) — Windows uses key-file or ssh-agent auth,
   which work everywhere. muxel asks for a password that isn't saved in its main
-  window, with the keyboard in the box, whichever of its windows needs it.
+  window, with the keyboard in the box, whichever of its windows needs it. Only
+  the question about an outside terminal can be in front of it, Tab stays in it,
+  and once it closes the keyboard is back where it was.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. A host's panes share multiplexed SSH connections across all

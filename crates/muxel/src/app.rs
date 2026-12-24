@@ -7773,6 +7773,10 @@ pub struct MuxelApp {
     /// Active password prompt (host without a saved password), + its input.
     password_prompt: Option<PasswordPrompt>,
     password_prompt_input: Entity<InputState>,
+    /// What draws the prompt. While that shows, the keyboard is in here.
+    password_prompt_focus: FocusHandle,
+    /// What had the main window's keyboard before the prompt.
+    password_prompt_return: Option<WeakFocusHandle>,
     /// Pane whose Auto button was right-clicked: the popup editing that pane's own
     /// auto-continue message is open. + its input.
     auto_message_popup: Option<Uuid>,
@@ -8159,6 +8163,8 @@ impl PopoutAppState {
 thread_local! {
     static POPOUT_TEST_RENDERS: std::cell::RefCell<HashMap<Uuid, usize>> = Default::default();
     static MAIN_TEST_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The hosts that got a connection test, with the password sent.
+    static SSH_CHECKS: std::cell::RefCell<Vec<(Uuid, Option<String>)>> = Default::default();
 }
 
 impl PopoutView {
@@ -8600,10 +8606,10 @@ enum SshRetry {
     None,
     /// Re-run the project connect pre-flight (spawns its panes on success).
     ConnectProject(Uuid),
-    /// Re-run the settings "Test connection" for host `idx` (the one-shot verify
+    /// Re-run the settings "Test connection" for the host (the one-shot verify
     /// password rides along in memory, same trust level as `session_passwords`).
     VerifyHost {
-        idx: usize,
+        host_id: Uuid,
         password: Option<String>,
     },
     /// Re-run the remote-project wizard's directory verify.
@@ -8707,8 +8713,8 @@ struct PasswordPrompt {
 enum PasswordAction {
     /// Store the password for the session, then spawn this project's terminals.
     Connect(Uuid),
-    /// Test the host at this index once, without storing the password.
-    Verify(usize),
+    /// Test the host once, without storing the password.
+    Verify,
 }
 
 /// A file answer waiting on its worktree's panes. It runs only once the close it
@@ -10456,6 +10462,8 @@ impl MuxelApp {
             session_passwords: HashMap::new(),
             password_prompt: None,
             password_prompt_input,
+            password_prompt_focus: cx.focus_handle(),
+            password_prompt_return: None,
             auto_message_popup: None,
             auto_message_input,
             runners_menu: None,
@@ -11116,9 +11124,46 @@ impl MuxelApp {
         });
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        let handle = self.password_prompt_input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
+        self.focus_password_prompt(window, cx);
         cx.notify();
+    }
+
+    /// Whether the password prompt has the main window's keyboard: its box, or
+    /// one of its buttons.
+    fn password_prompt_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        // The box is asked for itself: GPUI knows what is inside the prompt only
+        // once that has drawn.
+        let input = self.password_prompt_input.read(cx).focus_handle(cx);
+        self.password_prompt.is_some()
+            && (input.is_focused(window) || self.password_prompt_focus.contains_focused(window, cx))
+    }
+
+    /// Put the keyboard in the password prompt's box, and keep where it was for
+    /// [`Self::leave_password_prompt`].
+    fn focus_password_prompt(&mut self, window: &mut Window, cx: &mut App) {
+        if !self.password_prompt_has_keyboard(window, cx) {
+            self.password_prompt_return = window.focused(cx).map(|focus| focus.downgrade());
+        }
+        let input = self.password_prompt_input.read(cx).focus_handle(cx);
+        window.focus(&input, cx);
+    }
+
+    /// The password prompt is closing: give the keyboard back to what had it, or
+    /// to the workspace if that isn't shown any more. From there it goes to the
+    /// first pane that starts.
+    fn leave_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self
+            .password_prompt_return
+            .take()
+            .and_then(|focus| focus.upgrade())
+            .filter(|focus| self.focus_handle.contains(focus, window));
+        window.focus(back.as_ref().unwrap_or(&self.focus_handle), cx);
+        self.take_back_keyboard(window, cx);
+        if !self.active_pane_in_use(window)
+            && let Some(iid) = self.pane_with_keyboard(window, cx)
+        {
+            self.active_instance = Some(iid);
+        }
     }
 
     fn close_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -11126,8 +11171,7 @@ impl MuxelApp {
         // Don't leave the typed password sitting in the input widget.
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        // Nor the keyboard, which does nothing in a box that isn't drawn.
-        window.focus(&self.focus_handle, cx);
+        self.leave_password_prompt(window, cx);
         cx.notify();
     }
 
@@ -11143,8 +11187,12 @@ impl MuxelApp {
         }
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        // On the workspace, the keyboard goes to the first pane that starts.
-        window.focus(&self.focus_handle, cx);
+        self.leave_password_prompt(window, cx);
+        cx.notify();
+        // The host may have been deleted meanwhile, in floating Settings.
+        if !self.remotes.iter().any(|host| host.id == p.host_id) {
+            return;
+        }
         match p.action {
             PasswordAction::Connect(pid) => {
                 // Hold the password in memory for the session (keyed by the secret
@@ -11152,12 +11200,11 @@ impl MuxelApp {
                 self.session_passwords.insert(p.owner_id, pw);
                 self.ensure_project_terminals_deferred(pid, window, cx);
             }
-            PasswordAction::Verify(idx) => {
+            PasswordAction::Verify => {
                 // Test once with the entered password; do not store it.
-                self.run_ssh_check(idx, Some(pw), window, cx);
+                self.run_ssh_check(p.host_id, Some(pw), window, cx);
             }
         }
-        cx.notify();
     }
 
     /// Build the launch command for an instance (program/args + system-prompt
@@ -15405,12 +15452,6 @@ impl MuxelApp {
         if attend && let Some(view) = self.terminals.get(&iid) {
             // Attendance clears notification emphasis, not lifecycle state.
             view.read(cx).session().clear_bell();
-        }
-        // The password prompt covers the panes, so its box keeps the keyboard
-        // whichever is picked.
-        if self.password_prompt.is_some() && self.is_main_window(window) {
-            cx.notify();
-            return;
         }
         if let Some(view) = self.terminals.get(&iid) {
             let handle = view.read(cx).focus_handle(cx);
@@ -25067,7 +25108,7 @@ impl MuxelApp {
                 t("Connect"),
                 t("Kept in memory for this session only — not saved to the keychain."),
             ),
-            PasswordAction::Verify(_) => (t("Test"), t("Used once to test, then forgotten.")),
+            PasswordAction::Verify => (t("Test"), t("Used once to test, then forgotten.")),
         };
         modal_backdrop()
             .on_mouse_down(
@@ -25117,7 +25158,10 @@ impl MuxelApp {
                                     this.confirm_password_prompt(window, cx)
                                 }),
                             )),
-                    ),
+                    )
+                    // Tab stays in here: a letter typed anywhere else would show,
+                    // and from the broadcast bar it goes to every agent.
+                    .focus_trap("password-prompt", &self.password_prompt_focus),
             )
             .into_any_element()
     }
@@ -26789,14 +26833,17 @@ impl MuxelApp {
     }
 
     /// Whether an input `window` draws above its dialog holds the keyboard, so
-    /// the keys are that input's. The auto-message editor draws above either
-    /// dialog. The main window draws its other overlays with a text field (the
-    /// SSH password prompt, the git, remote-project, worktree-dispose and run
-    /// dialogs, and the terminal search and broadcast bars) above the Quit
+    /// the keys are that input's. The SSH password prompt, with its buttons, and
+    /// the auto-message editor draw above either dialog. The main window draws its
+    /// other overlays with a text field (the git, remote-project, worktree-dispose
+    /// and run dialogs, and the terminal search and broadcast bars) above the Quit
     /// question but below the confirm. Each counts only while it is drawn.
     fn input_above_dialog(&self, window: &Window, cx: &App) -> bool {
         let holds = |input: &Entity<InputState>| input.read(cx).focus_handle(cx).is_focused(window);
         let main = self.is_main_window(window) && !self.show_terms && !self.show_workspace_selector;
+        if main && self.password_prompt_has_keyboard(window, cx) {
+            return true;
+        }
         let auto_message_here = match self.auto_message_window_pid() {
             Some(pid) => self.secondary_pid_for(window) == Some(pid),
             None => main,
@@ -26815,7 +26862,6 @@ impl MuxelApp {
         let run_field = self.show_run_dialog && self.run_dialog_content().is_some();
         main && !self.main_draws_confirm()
             && [
-                (self.password_prompt.is_some(), &self.password_prompt_input),
                 (self.git_modal.is_some(), &self.git_action_input),
                 (remote_fields, &self.nr_dir),
                 (remote_fields, &self.nr_name),
@@ -27013,7 +27059,9 @@ impl MuxelApp {
             SshRetry::ConnectProject(pid) => {
                 self.ensure_project_terminals_deferred(pid, window, cx)
             }
-            SshRetry::VerifyHost { idx, password } => self.run_ssh_check(idx, password, window, cx),
+            SshRetry::VerifyHost { host_id, password } => {
+                self.run_ssh_check(host_id, password, window, cx)
+            }
             SshRetry::VerifyRemoteDir => self.verify_remote_dir(window, cx),
             SshRetry::ScanRemoteDirs => self.scan_remote_dirs(window, cx),
         }
@@ -36277,24 +36325,27 @@ impl MuxelApp {
         // Password auth: always prompt for a password to test with (forgotten
         // afterward), so a connection can be verified before saving anything.
         if host.auth == SshAuth::Password {
-            self.prompt_password(host.id, PasswordAction::Verify(idx), window, cx);
+            self.prompt_password(host.id, PasswordAction::Verify, window, cx);
         } else {
-            self.run_ssh_check(idx, None, window, cx);
+            self.run_ssh_check(host.id, None, window, cx);
         }
     }
 
-    /// Run the connection test for host `idx` with an optional password (used once
-    /// for the test — not stored).
+    /// Run the connection test for a host with an optional password (used once
+    /// for the test — not stored). By id: the list can change before the password
+    /// is entered, and another host must not get it.
     fn run_ssh_check(
         &mut self,
-        idx: usize,
+        host_id: Uuid,
         password: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.remotes.get(idx).cloned() else {
+        let Some(host) = self.remotes.iter().find(|h| h.id == host_id).cloned() else {
             return;
         };
+        #[cfg(test)]
+        SSH_CHECKS.with_borrow_mut(|checks| checks.push((host_id, password.clone())));
         // Inline result in the editor (not a toast). A fresh, auth-forcing check
         // (`ssh_verify`) so a warm ControlMaster / a working key can't make a bad
         // password report success.
@@ -36313,7 +36364,7 @@ impl MuxelApp {
                     Err(e) => {
                         let msg = format!("{e}");
                         let retry = SshRetry::VerifyHost {
-                            idx,
+                            host_id,
                             password: password_retry,
                         };
                         if this.handle_ssh_error(&msg, Some(&host_for_err), retry, cx) {
@@ -39465,6 +39516,11 @@ impl Render for MuxelApp {
             body
         };
 
+        // The prompt draws over everything here, so whatever else took the keyboard
+        // meanwhile, such as a pane that was picked, gets it once the prompt closes.
+        if self.password_prompt.is_some() && !self.password_prompt_has_keyboard(window, cx) {
+            self.focus_password_prompt(window, cx);
+        }
         self.focus_root_for_dialog(&self.focus_handle, window, cx);
         let root = div()
             .size_full()
@@ -39532,11 +39588,6 @@ impl Render for MuxelApp {
                 self.import
                     .is_some()
                     .then(|| ov(|| self.render_import_modal(cx))),
-            )
-            .children(
-                self.password_prompt
-                    .is_some()
-                    .then(|| ov(|| self.render_password_prompt(cx))),
             )
             .children(self.show_keys.then(|| ov(|| self.render_keys_overlay(cx))))
             .children(
@@ -39611,6 +39662,14 @@ impl Render for MuxelApp {
                     .popup
                     .then(|| ov(|| self.render_reminder_popup(cx))),
             )
+            // Above everything that could cover it.
+            .children(
+                self.password_prompt
+                    .is_some()
+                    .then(|| ov(|| self.render_password_prompt(cx))),
+            )
+            // Only this card is in front of the prompt. It takes no keys, runs out,
+            // and arms its buttons from when it is drawn, so it has to be seen.
             .children(
                 {
                     let _scope = ui_profile::region_scope(ui_profile::Region::Overlay);
