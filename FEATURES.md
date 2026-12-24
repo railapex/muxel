@@ -1969,7 +1969,8 @@ feature is added or changed, update the matching entry here in the same change**
   choice picks the mouse copy/paste style: **right-click copy/paste** (default —
   right-click copies the selection, or pastes when nothing is selected), a
   **right-click Copy/Paste menu**, or **copy on select** (selecting copies
-  immediately; right-click pastes). **Paste**: plain `Ctrl+V` is host-side smart
+  immediately; right-click pastes). A right- or middle-click also makes its pane
+  the active one, unless it opens a menu or a link. **Paste**: plain `Ctrl+V` is host-side smart
   paste — text and file paths go into the PTY; an image is forwarded as raw
   Ctrl+V (`0x16`) so agents that read the OS clipboard (Grok) can attach it.
   Claude Code on Windows uses `Alt+V` (sent as `ESC v`) for images.

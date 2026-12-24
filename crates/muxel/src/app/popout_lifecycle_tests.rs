@@ -64,7 +64,7 @@ pub(super) fn with_app_drawing(
     draw: bool,
     run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
 ) {
-    in_a_test_app(draw, |cx| cx.add_window(MuxelApp::new), run);
+    in_a_test_app(draw, |cx| cx.add_window(MuxelApp::new), drop, run);
 }
 
 /// The test's main window: the app as its root view, or inside a
@@ -123,6 +123,13 @@ impl MainWindow for InRoot {
 
 /// [`with_app_drawing`], drawing, with the main window inside a `Root`.
 fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
+    with_app_in_root_ending(drop, run);
+}
+
+/// [`with_app_in_root`], its app given to `end`: `std::mem::forget` for a test that
+/// right-clicks a terminal. gpui-component never lets go of a menu it built, so
+/// gpui's leak check would fail the test when the app is dropped.
+fn with_app_in_root_ending(end: fn(TestAppContext), run: impl FnOnce(&mut TestAppContext, InRoot)) {
     let open = |cx: &mut TestAppContext| {
         let mut app = None;
         let window = cx.add_window(|window, cx| {
@@ -135,11 +142,19 @@ fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
             app: app.unwrap(),
         }
     };
-    in_a_test_app(true, open, run);
+    in_a_test_app(true, open, end, run);
 }
 
 pub(super) fn with_visual_app(run: impl FnOnce(Entity<MuxelApp>, &mut gpui::VisualTestContext)) {
-    with_app_in_root(|cx, main| {
+    with_visual_app_ending(drop, run);
+}
+
+/// [`with_visual_app`], its app given to `end`, as [`with_app_in_root_ending`] explains.
+pub(super) fn with_visual_app_ending(
+    end: fn(TestAppContext),
+    run: impl FnOnce(Entity<MuxelApp>, &mut gpui::VisualTestContext),
+) {
+    with_app_in_root_ending(end, |cx, main| {
         cx.update(|cx| super::install_keybindings(&muxel_core::Settings::default(), cx));
         let mut visual = gpui::VisualTestContext::from_window(main.window.into(), cx);
         run(main.app, &mut visual);
@@ -149,6 +164,7 @@ pub(super) fn with_visual_app(run: impl FnOnce(Entity<MuxelApp>, &mut gpui::Visu
 fn in_a_test_app<W: MainWindow>(
     draw: bool,
     open: impl FnOnce(&mut TestAppContext) -> W,
+    end: fn(TestAppContext),
     run: impl FnOnce(&mut TestAppContext, W),
 ) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -187,7 +203,7 @@ fn in_a_test_app<W: MainWindow>(
         }
     }));
     drop(window);
-    drop(cx);
+    end(cx);
     if let Err(panic) = result.and(stopped) {
         std::panic::resume_unwind(panic);
     }

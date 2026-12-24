@@ -6,7 +6,9 @@
 mod editor_owner_window_tests;
 
 use super::hotbar::MainView;
-use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
+use super::popout_lifecycle_tests::{
+    with_app, with_app_drawing, with_visual_app, with_visual_app_ending,
+};
 use super::{
     AgentPreset, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView, Project,
     ResourceOrigin, SecondaryWindow, SttState, WorkspaceWindow,
@@ -2400,6 +2402,169 @@ fn clear_terminal_stays_in_its_window_after_a_click_on_the_toolbar() {
         to_front(cx, main.into());
         cx.simulate_keystrokes(main.into(), "ctrl-shift-k");
         assert_eq!(have_history(&windows), [false, true]);
+    });
+}
+
+/// Two live terminals in the main window, the second beside the first and active.
+fn beside_each_other(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    main: AnyWindowHandle,
+) -> [OnTerminal; 2] {
+    let pid = app.update(cx, |app, _| add_project(app, main, "main window"));
+    let made = cx
+        .update_window(main, |_, window, cx| {
+            window.activate_window();
+            app.update(cx, |app, cx| {
+                app.settings.confirm_close_terminal = false;
+                let made = [(); 2].map(|()| live_terminal(app, pid, window, cx));
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                *layout = Some(PaneNode::leaf(made[0].0));
+                let right = SplitDirection::Horizontal;
+                assert!(split(layout, made[0].0, right, made[1].0));
+                app.focus_instance(made[1].0, window, cx);
+                made
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    made.map(|(iid, view)| {
+        let (keyboard, session) = view.read_with(cx, |view, cx| {
+            (view.focus_handle(cx), view.session().clone())
+        });
+        OnTerminal {
+            window: main,
+            pid,
+            iid,
+            keyboard,
+            session,
+        }
+    })
+}
+
+/// Press `button` in the pane that shows `iid`, `down` pixels below its tab.
+fn press_in(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    iid: Uuid,
+    down: f32,
+    button: gpui::MouseButton,
+) {
+    let mut visual = gpui::VisualTestContext::from_window(window, cx);
+    let tab = visual
+        .debug_bounds(format!("tab-{}", iid.simple()).leak())
+        .expect("the pane's tab is drawn");
+    let at = tab.bottom_left() + gpui::point(gpui::px(200.), gpui::px(down));
+    let none = gpui::Modifiers::none();
+    visual.simulate_mouse_move(at, None::<gpui::MouseButton>, none);
+    visual.simulate_mouse_down(at, button, none);
+}
+
+/// Whatever button it's clicked with, the pane that gets what is typed next is
+/// also the one that Close pane closes.
+#[test]
+fn a_pane_clicked_with_another_button_than_the_left_is_the_active_one() {
+    use gpui::MouseButton::{Middle, Right};
+    // Whether the agent uses the mouse itself, and whether the click gets to it.
+    for (button, uses_mouse, reaches) in [
+        (Right, false, true),
+        (Right, true, true),
+        (Middle, false, false),
+    ] {
+        with_visual_app_ending(std::mem::forget, |app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let panes = beside_each_other(cx, &app, main);
+            if uses_mouse {
+                let report = b"\x1b[?1000h\x1b[?1006h";
+                panes[0].session.process_probe_output(report);
+            } else {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".into()));
+            }
+            let received = || panes.each_ref().map(|on| on.session.input_rev());
+            let before = received();
+            press_in(cx, main, panes[0].iid, 150., button);
+            let clicked = received();
+            cx.simulate_input(main, "y");
+            let typed = received();
+            cx.simulate_keystrokes(main, "ctrl-shift-w");
+            let closing = app.read_with(cx, |app, _| {
+                panes.each_ref().map(|on| app.is_closing(on.iid))
+            });
+            assert_eq!(
+                [
+                    [0, 1].map(|i| clicked[i] != before[i]),
+                    [0, 1].map(|i| typed[i] != clicked[i]),
+                    closing,
+                ],
+                [[reaches, false], [true, false], [true, false]],
+                "{button:?}, uses the mouse: {uses_mouse}"
+            );
+        });
+    }
+}
+
+/// The menu gives the keyboard back to the pane that had it.
+#[test]
+fn a_menu_opened_in_another_pane_leaves_the_active_one_as_it_is() {
+    with_visual_app_ending(std::mem::forget, |app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = beside_each_other(cx, &app, main);
+        app.update(cx, |app, cx| {
+            let menu = muxel_terminal::TerminalMouseMode::RightClickMenu;
+            app.terminals[&panes[0].iid].update(cx, |view, _| view.set_mouse_mode(menu));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        press_in(cx, main, panes[0].iid, 150., gpui::MouseButton::Right);
+        cx.run_until_parked();
+        let in_the_menu = focused(cx, main);
+        assert!(
+            panes
+                .iter()
+                .all(|on| in_the_menu.as_ref() != Some(&on.keyboard))
+        );
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(focused(cx, main), Some(panes[1].keyboard.clone()));
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(panes[1].iid));
+    });
+}
+
+/// Where its Paste belongs.
+#[test]
+fn a_page_right_clicked_in_its_address_bar_is_active_and_leaves_the_bar_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = beside_each_other(cx, &app, main);
+        let page = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let url = "https://example.test/first".to_string();
+                    let near = ResourceOrigin::Pane(panes[1].iid);
+                    // Beside a terminal in the same pane it would be hidden behind it.
+                    let beside = Some(super::PlacementMode::Split(SplitDirection::Horizontal));
+                    let focus = OpenFocus::Focus;
+                    let page = app
+                        .open_browser_in_project(panes[1].pid, url, near, beside, focus, window, cx)
+                        .unwrap();
+                    app.focus_instance(panes[0].iid, window, cx);
+                    page
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        press_in(cx, main, page, 20., gpui::MouseButton::Right);
+        let in_the_bar = cx
+            .update_window(main, |_, window, cx| {
+                let view = app.read(cx).browsers[&page].clone();
+                view.read(cx).address_focused(window, cx)
+            })
+            .unwrap();
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!((in_the_bar, active), (true, Some(page)));
     });
 }
 
