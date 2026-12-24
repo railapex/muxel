@@ -936,7 +936,7 @@ fn a_dropped_remote_pane_checks_the_shared_layout_and_goes_once_it_is_unlisted()
 /// tab would get the host's name that way.
 #[test]
 fn only_codex_in_a_local_tmux_has_its_titles_passed_on() {
-    with_app(|cx, window, _, iid| {
+    with_app(|cx, window, pid, iid| {
         window
             .update(cx, |app, _, _| {
                 for (program, passed) in [
@@ -954,7 +954,29 @@ fn only_codex_in_a_local_tmux_has_its_titles_passed_on() {
                     let new = command.args.iter().position(|arg| arg == "new-session");
                     let titles = command.args.iter().position(|arg| arg == "set-titles");
                     assert_eq!(titles > new, passed, "{program:?}: {:?}", command.args);
+                    // And muxel knows them by what tmux puts in front.
+                    let marked = command.title_mark.as_ref().is_some_and(|mark| {
+                        command.args.iter().any(|arg| {
+                            arg.strip_prefix(mark.as_str())
+                                .is_some_and(|rest| rest.starts_with("#{"))
+                        })
+                    });
+                    assert_eq!(marked, passed, "{program:?}: {:?}", command.args);
                 }
+
+                let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
+                app.workspace.project_mut(pid).unwrap().remote = Some(muxel_core::RemoteRef {
+                    host_id: host.id,
+                    remote_root: "/srv/app/".into(),
+                });
+                app.remotes.push(host);
+                let pane = app.workspace.instance_mut(iid).unwrap();
+                pane.program = Some("codex".into());
+                pane.use_tmux = true;
+                let (command, _) = app.command_for(iid, None).unwrap();
+                let title = format!("set-titles-string '{}#{{", command.title_mark.unwrap());
+                let remote = command.args.last().unwrap();
+                assert!(remote.contains(&title), "{remote}");
             })
             .unwrap();
     });

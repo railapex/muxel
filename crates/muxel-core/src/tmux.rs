@@ -1093,6 +1093,23 @@ pub fn launch_session_args_with_command(
 /// expanded or run.
 const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control_pane}},#{!=:#{pane_dead},1}},#{pane_title},}}}";
 
+/// What the titles start with that tmux passes on for `program` in `session`. A client can
+/// be switched to another session and sends that one's titles then, which don't start so.
+///
+/// It must be plain text to tmux in a format, so every character that could be more is
+/// written as its code behind a `.`. No session name has a `.` or a `:`, so no two names
+/// give the same, and none starts another.
+pub fn agent_title_mark(session: &str, program: Option<&str>) -> Option<String> {
+    if !program.is_some_and(crate::agent::is_codex_program) {
+        return None;
+    }
+    let plain = |byte: u8| match byte {
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => char::from(byte).to_string(),
+        _ => format!(".{byte:02x}"),
+    };
+    Some(session.bytes().map(plain).collect::<String>() + ":")
+}
+
 /// Commands to put last behind `new-session`, so that tmux passes `program`'s titles on
 /// to its clients: `set-titles`, for this session alone. Only for Codex, which tells in
 /// its title and nowhere else that it works or asks. A shell's tab would get the host's
@@ -1101,18 +1118,16 @@ const AGENT_PANE_TITLE: &str = "#{W:#{P:#{?#{&&:#{==:#{pane_id},#{@muxel_control
 /// They run on every attach, so a session from an older muxel gets them too. With `-q` an
 /// option or a session that isn't there is no error, which would show in the pane.
 pub fn agent_title_args(session: &str, program: Option<&str>) -> Vec<String> {
-    if !program.is_some_and(crate::agent::is_codex_program) {
+    let Some(mark) = agent_title_mark(session, program) else {
         return Vec::new();
-    }
+    };
     let target = format!("={session}:");
-    [
-        ("set-titles", "on"),
-        ("set-titles-string", AGENT_PANE_TITLE),
-    ]
-    .into_iter()
-    .flat_map(|(option, value)| [";", "set", "-q", "-t", &target, option, value])
-    .map(String::from)
-    .collect()
+    let title = format!("{mark}{AGENT_PANE_TITLE}");
+    [("set-titles", "on"), ("set-titles-string", title.as_str())]
+        .into_iter()
+        .flat_map(|(option, value)| [";", "set", "-q", "-t", &target, option, value])
+        .map(String::from)
+        .collect()
 }
 
 /// Whether the tmux that printed `version` (`tmux -V`: `tmux 3.4`, `tmux 3.2a`,
@@ -2113,6 +2128,15 @@ mod tests {
                 "v1|x"
             ]
         );
+    }
+
+    #[test]
+    fn a_title_mark_is_plain_text_to_tmux() {
+        let mark = |session| agent_title_mark(session, Some("codex")).unwrap();
+        assert_eq!(mark("muxel_app-1"), "muxel_app-1:");
+        // An imported session can have any name.
+        assert_eq!(mark("a #{x},%H"), "a.20.23.7bx.7d.2c.25H:");
+        assert_eq!(agent_title_mark("muxel_app-1", Some("claude")), None);
     }
 
     #[test]

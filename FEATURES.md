@@ -787,10 +787,12 @@ feature is added or changed, update the matching entry here in the same change**
   muxel turns `set-titles` on for a Codex pane's own tmux session, locally and on a
   host, and **working**, **blocked** and **done** show there as they do without tmux.
   It's always the title of the pane Codex runs in, also while a split has the focus.
-  No other session's options change. Such a title only sets what you see: it doesn't
-  confirm a `ctl send`, and muxel doesn't take the conversation from it. If Codex ends
-  beside a split in the middle of a turn, the pane reads **idle** and `ctl wait` ends
-  with `exited`. Local Codex `/rename` values are read
+  No other session's options change. The session's name goes in front, so that muxel
+  knows whose title it is: if you switch that tmux client to another session, the pane
+  keeps the state it had until you switch back. Such a title only sets what you see: it
+  doesn't confirm a `ctl send`, muxel doesn't take the conversation from it, and closing
+  the pane asks whatever it says. If Codex ends beside a split in the middle of a turn,
+  the pane reads **idle** and `ctl` calls it `exited`. Local Codex `/rename` values are read
   from its session index by the pane's captured session UUID. The index is checked
   for changes and reread in full when it changes; truncating it rebuilds the names. Child commands
   such as `npm` cannot replace the session name or forge a title-derived state

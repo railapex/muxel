@@ -479,6 +479,8 @@ pub(crate) struct MuxelListener {
     /// This terminal is a tmux client. The titles it sends are those of whatever session
     /// it shows, so they name no conversation.
     pub through_tmux: bool,
+    /// See [`crate::CommandSpec::title_mark`].
+    pub title_mark: Option<String>,
 }
 
 pub(crate) fn session_thread_field(title: &str) -> Option<&str> {
@@ -515,6 +517,15 @@ impl EventListener for MuxelListener {
                 if self.suppress_title_events.load(Ordering::Relaxed) {
                     return;
                 }
+                let title = match &self.title_mark {
+                    Some(mark) => match title.strip_prefix(mark.as_str()) {
+                        Some(own) => own.to_string(),
+                        // Of another session, or not from tmux. What the own session said
+                        // before still holds.
+                        None => return,
+                    },
+                    None => title,
+                };
                 let mut hint = self.session_id_hint.lock();
                 let mut evidence = self.evidence.lock();
                 let at = evidence.output_time();
@@ -605,6 +616,7 @@ mod tests {
             clipboard_store: Arc::new(Mutex::new(Vec::new())),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
             through_tmux: false,
+            title_mark: None,
         };
         let first = "019f95d7-db31-7db0-904d-9e08330e0000";
         let resumed = "019f95d7-db31-7db0-904d-9e08330e0001";
@@ -655,6 +667,7 @@ mod tests {
             clipboard_store: Arc::new(Mutex::new(Vec::new())),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
             through_tmux: false,
+            title_mark: None,
         }
     }
 
