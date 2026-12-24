@@ -8156,6 +8156,20 @@ impl KeyboardPane {
     }
 }
 
+/// See [`MuxelApp::keyboard_place`].
+struct KeyboardPlace {
+    front: Option<WindowId>,
+    focus: HashMap<WindowId, Option<FocusHandle>>,
+}
+
+impl KeyboardPlace {
+    /// Whether the person went somewhere else since it was `self`. In another app
+    /// they still come back to it.
+    fn left_for(&self, now: &Self) -> bool {
+        self.focus != now.focus || (now.front.is_some() && self.front != now.front)
+    }
+}
+
 /// The app-side record of one secondary (per-monitor) workspace window.
 struct SecondaryWindow {
     /// The project this window currently shows (exactly one window per project).
@@ -8775,8 +8789,8 @@ struct Notification {
     title: String,
     /// Secondary line: for agents "{label} · {project}"; for events, a detail.
     subtitle: String,
-    /// Dictated words that found no agent, shown instead of the subtitle, with a
-    /// Copy button. Only here: the subtitle also goes to the tray menu and, for an
+    /// Dictated words that no agent got, shown instead of the subtitle, with a Copy
+    /// button. Only here: the subtitle also goes to the tray menu and, for an
     /// error, to the developer console.
     words: Option<SharedString>,
 }
@@ -25609,6 +25623,16 @@ impl MuxelApp {
         Some(if title.is_empty() { t("Agent") } else { title })
     }
 
+    /// Where the keyboard is: the main or project window in front, and what has it
+    /// in each window.
+    fn keyboard_place(&self, window: &Window, cx: &mut App) -> KeyboardPlace {
+        let focus = window_focus(window, cx).into_iter();
+        KeyboardPlace {
+            front: self.window_in_front().map(|front| front.window_id()),
+            focus: focus.map(|(w, focus)| (w.window_id(), focus)).collect(),
+        }
+    }
+
     /// Whether pane `iid` is the active one because it was picked, and not only
     /// because the one typed in in `window` went by itself.
     fn is_picked(&self, iid: Uuid, window: &Window) -> bool {
@@ -28157,6 +28181,7 @@ impl MuxelApp {
                 .find(|window| self.typing_has_no_pane(*window)),
         };
         let target = active.filter(|_| ended.is_none());
+        // Its title. None if no agent was active, as while you're in a file.
         let agent = match ended {
             Some(window) => self.last_pane_title(window, cx),
             None => target
@@ -28191,6 +28216,7 @@ impl MuxelApp {
         });
         // The words have their agent, which may be in another window.
         self.follow_window_keyboard(window, cx);
+        let keyboard = self.keyboard_place(window, cx);
         cx.notify();
 
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
@@ -28254,12 +28280,22 @@ impl MuxelApp {
                         if wake_command && muxel_core::stt::matches_wake_phrase(&text, &wake_phrase)
                         {
                             this.wake_all_panes(wake_targets, workspace, window, cx);
-                        } else if let Some(agent) = agent
-                            && !this.reads_words(target.as_ref(), cx)
-                        {
-                            this.keep_words(&agent, text);
+                        } else if let Some(target) = target.filter(|t| this.reads_words(t, cx)) {
+                            // You went on somewhere else, and so does what you type.
+                            if keyboard.left_for(&this.keyboard_place(window, cx)) {
+                                this.paste_transcript(&target, &text, autosubmit, cx);
+                            } else {
+                                this.insert_transcript(Some(target), &text, autosubmit, window, cx);
+                            }
                         } else {
-                            this.insert_transcript(target, &text, autosubmit, window, cx);
+                            let title = match &agent {
+                                Some(agent) => tf(
+                                    "{title} ended before your words got there",
+                                    &[("title", agent)],
+                                ),
+                                None => t("No agent was active for your words").to_string(),
+                            };
+                            this.keep_words(title, t("Dictation").to_string(), text);
                         }
                     }
                     Ok(_) => this.stt_state = SttState::Idle,
@@ -28894,30 +28930,53 @@ impl MuxelApp {
 
     /// Whether the agent a dictation was for is still there. Its pane can outlive
     /// it, and takes text then that nobody reads.
-    fn reads_words(&self, target: Option<&TerminalInputAdmission>, cx: &App) -> bool {
-        target.is_some_and(|target| {
-            let view = self.terminal_view(target.iid);
-            self.admitted_terminal(target, cx).is_some()
-                && view.is_some_and(|view| !view.read(cx).exited())
-        })
+    fn reads_words(&self, target: &TerminalInputAdmission, cx: &App) -> bool {
+        let view = self.terminal_view(target.iid);
+        self.admitted_terminal(target, cx).is_some()
+            && view.is_some_and(|view| !view.read(cx).exited())
     }
 
-    /// Keep dictated `words` in the feed, to be copied from there. `agent` ended
-    /// before it got them, and no other one does.
-    fn keep_words(&mut self, agent: &str, words: String) {
-        let title = tf(
-            "{title} ended before your words got there",
-            &[("title", agent)],
-        );
-        self.add_event(NotifKind::Error, title, t("Dictation"));
+    /// Keep dictated `words` that no agent got in the feed, to be copied from
+    /// there. The `title` says why.
+    fn keep_words(&mut self, title: String, detail: String, words: String) {
+        self.add_event(NotifKind::Error, title, detail);
         if let Some(entry) = self.notifications.last_mut() {
             entry.words = Some(words.into());
         }
     }
 
     /// Paste a transcript into its original prompt (bracketed paste, so it lands
-    /// unsubmitted for review — mirrors `send_snippet_to`), and focus that agent
-    /// in its own window, if one shows it and you aren't typing in a text box.
+    /// unsubmitted for review — mirrors `send_snippet_to`). False if it isn't
+    /// there.
+    fn paste_transcript(
+        &mut self,
+        target: &TerminalInputAdmission,
+        text: &str,
+        submit: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.admitted_terminal(target, cx) else {
+            return false;
+        };
+        if let Err(error) = session.try_paste(text) {
+            let title = self.instance_title(target.iid, cx);
+            self.keep_words(
+                tf("{title} couldn't take your words", &[("title", &title)]),
+                error.to_string(),
+                text.to_string(),
+            );
+            cx.notify();
+            return false;
+        }
+        if submit {
+            session.mark_prompt_submitted();
+            session.write_input(b"\r");
+        }
+        true
+    }
+
+    /// [`Self::paste_transcript`], and focus that agent in its own window, if one
+    /// shows it.
     fn insert_transcript(
         &mut self,
         target: Option<TerminalInputAdmission>,
@@ -28927,21 +28986,8 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let Some(target) = target else { return };
-        let Some(session) = self.admitted_terminal(&target, cx) else {
+        if !self.paste_transcript(&target, text, submit, cx) {
             return;
-        };
-        if let Err(error) = session.try_paste(text) {
-            self.add_event(
-                NotifKind::Error,
-                t("Couldn't paste this text"),
-                error.to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        if submit {
-            session.mark_prompt_submitted();
-            session.write_input(b"\r");
         }
         // From the window in front, which raises the agent's. With none in front,
         // you are in another app by now, which stays there, or in a popped-out
@@ -28960,21 +29006,16 @@ impl MuxelApp {
             let shown = self.workspace.instance(iid)?;
             self.project_window(shown.project_id)
         });
-        let focus = move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            // A search, an address, a file: the rest of it isn't for the agent.
-            let boxed = window.context_stack().iter().any(|c| c.contains("Input"));
-            if !boxed {
-                app.focus_resource(iid, OpenFocus::Focus, window, cx);
-            }
-        };
         match from.filter(|from| from.window_id() != window.window_handle().window_id()) {
             Some(from) => {
                 let app = cx.weak_entity();
                 cx.defer(move |cx| {
-                    Self::update_in_window(&app, from, cx, focus);
+                    Self::update_in_window(&app, from, cx, |app, window, cx| {
+                        app.focus_resource(iid, OpenFocus::Focus, window, cx)
+                    });
                 });
             }
-            None => focus(self, window, cx),
+            None => self.focus_resource(iid, OpenFocus::Focus, window, cx),
         }
     }
 

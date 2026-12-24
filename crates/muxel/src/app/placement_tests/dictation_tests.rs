@@ -1,9 +1,10 @@
 //! What you dictate is for the agent you were in, or for another one you picked
-//! while you spoke. If that one ends first, no other gets the words. They wait in
+//! while you spoke. If that one can't get the words, no other does. They wait in
 //! the feed.
 
 use super::super::popout_lifecycle_tests::with_visual_app;
-use super::{MuxelApp, OnTerminal, SttState, focused, pop_out, side_by_side, to_front};
+use super::super::{OpenFocus, ResourceOrigin};
+use super::{MuxelApp, OnTerminal, SttState, focused, pop_out, side_by_side, text_file, to_front};
 use gpui::{AnyWindowHandle, ClipboardItem, Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::time::{Duration, Instant};
 
@@ -177,32 +178,69 @@ fn what_you_say_to_a_pane_whose_program_ended_waits_in_the_feed() {
     });
 }
 
-/// You look for something while the words are on their way, and type on there.
+/// You went on to a file, and that isn't an agent.
 #[test]
-fn what_you_say_leaves_the_keyboard_to_the_text_box_you_type_in() {
+fn what_you_say_while_no_agent_is_active_waits_in_the_feed() {
     with_visual_app(|app, cx| {
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
-        let [_, yours] = side_by_side(cx, &app, main);
-        let before = yours.session.input_rev();
-        dictate(
-            cx,
-            &app,
-            main,
-            |_| {},
-            |cx| cx.simulate_keystrokes(main, "ctrl-shift-f"),
-        );
-        let words = yours.session.input_rev();
-        assert_ne!(words, before, "the words went nowhere");
-        cx.simulate_keystrokes(main, "x enter");
-        assert_eq!(
-            yours.session.input_rev(),
-            words,
-            "it got what you typed in the box"
-        );
-        let typed = app.read_with(cx, |app, cx| {
-            app.term_search_input.read(cx).value().to_string()
+        let panes = side_by_side(cx, &app, main);
+        let received = || panes.each_ref().map(|on| on.session.input_rev());
+        let before = received();
+        let read_a_file = |cx: &mut TestAppContext| {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let path = Some(text_file(app, panes[1].pid, "notes.txt"));
+                    let beside = ResourceOrigin::Pane(panes[1].iid);
+                    let focus = OpenFocus::Focus;
+                    app.open_editor_at(panes[1].pid, path, beside, focus, window, cx)
+                })
+            })
+            .unwrap()
+            .expect("the file opens");
+        };
+        dictate(cx, &app, main, read_a_file, |_| {});
+        assert_eq!(received(), before, "an agent got them");
+        let title = app.read_with(cx, |app, _| {
+            app.notifications.last().map(|n| n.title.clone())
         });
-        assert_eq!(typed, "x");
+        assert_eq!(title.as_deref(), Some("No agent was active for your words"));
+        click_in_feed(cx, &app, main, "notification copy");
+        assert_eq!(clipboard(cx).as_deref(), Some(SAID));
     });
+}
+
+/// You went on somewhere else while the words were on their way, and type there:
+/// in a search, or in the agent beside it.
+#[test]
+fn what_you_say_leaves_the_keyboard_where_you_went_meanwhile() {
+    let mut took = Vec::new();
+    for place in ["a search", "another agent"] {
+        with_visual_app(|app, cx| {
+            let main = cx.update(|window, _| window.window_handle());
+            let cx: &mut TestAppContext = cx;
+            let [other, yours] = side_by_side(cx, &app, main);
+            let received = || [&other, &yours].map(|on| on.session.input_rev());
+            let before = received();
+            let go = |cx: &mut TestAppContext| {
+                if place == "a search" {
+                    cx.simulate_keystrokes(main, "ctrl-shift-f");
+                } else {
+                    cx.update_window(main, |_, window, cx| {
+                        app.update(cx, |app, cx| app.focus_instance(other.iid, window, cx))
+                    })
+                    .unwrap();
+                }
+            };
+            dictate(cx, &app, main, |_| {}, go);
+            let words = received();
+            assert_eq!(words[0], before[0], "another agent got the words");
+            assert_ne!(words[1], before[1], "the words went nowhere");
+            cx.simulate_keystrokes(main, "x enter");
+            if received()[1] != words[1] {
+                took.push(place);
+            }
+        });
+    }
+    assert!(took.is_empty(), "the agent got what was typed in {took:?}");
 }

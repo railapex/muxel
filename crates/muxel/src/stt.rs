@@ -151,10 +151,9 @@ impl Recording {
     /// A recording in which someone said `words`, without a microphone.
     #[cfg(all(test, windows))]
     pub fn saying(words: &'static str) -> Self {
-        Self {
-            said: Some(words),
-            ..Self::silent()
-        }
+        let mut recording = Self::silent();
+        recording.said = Some(words);
+        recording
     }
 
     /// Stop capture and return `(samples, source_rate, channels)`.
