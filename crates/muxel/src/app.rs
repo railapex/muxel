@@ -7386,6 +7386,9 @@ pub struct MuxelApp {
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
+    /// The popped-out pane you typed in went by itself just now, until the next window
+    /// comes to the front, or the task is over: see [`Self::note_typing_left`].
+    typing_left: Option<(Uuid, Task<()>)>,
     /// Periodically refreshes status indicators + fires notifications.
     _status_timer: Task<()>,
     /// Periodically checks scheduled Loops (fire when due + post-run cleanup).
@@ -8043,6 +8046,13 @@ impl PopoutView {
             });
         }
         ui_profile::register_profile_window(ui_profile::ProfileWindowKind::Popout, window);
+        // Deferred: the app may be what opens or raises this window.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                cx.defer_in(window, |this, window, cx| this.came_forward(window, cx));
+            }
+        })
+        .detach();
         cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify())
             .detach();
         let profile_status = if ui_profile::is_enabled() {
@@ -8102,6 +8112,18 @@ impl PopoutView {
             profile_status,
             profile_window_active,
             shown: DisplayEpoch::default(),
+        }
+    }
+
+    /// This window came to the front. If another pane's went by itself while you typed
+    /// in it, this one gets nothing of that, until you click it or come back to it.
+    fn came_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.try_global::<MuxelHandle>();
+        let app = app.and_then(|handle| handle.0.upgrade());
+        if app.is_some_and(|app| app.update(cx, |app, _| app.typing_left.take().is_some())) {
+            window.blur();
+        } else if window.focused(cx).is_none() {
+            window.focus(&self.view.focus_handle(cx), cx);
         }
     }
 
@@ -10376,6 +10398,7 @@ impl MuxelApp {
             given_up_focus: cx.focus_handle(),
             keyboard_panes: HashMap::new(),
             keyboard_waits: HashSet::new(),
+            typing_left: None,
             settings,
             _status_timer: status_timer,
             _loop_timer: loop_timer,
@@ -18278,7 +18301,7 @@ impl MuxelApp {
         );
         self.running_loops.extend(held);
         for iid in close {
-            self.close_instance_inner(iid, "loop post-run", cx);
+            self.close_finished(iid, "loop post-run", cx);
         }
     }
 
@@ -22523,6 +22546,29 @@ impl MuxelApp {
         self.close_instance_inner(iid, "close", cx);
     }
 
+    /// Close pane `iid`, whose work is done, without anybody asking for it.
+    fn close_finished(&mut self, iid: Uuid, reason: &'static str, cx: &mut Context<Self>) {
+        self.note_typing_left(iid, cx);
+        self.close_instance_inner(iid, reason, cx);
+    }
+
+    /// Pane `iid` is about to go by itself. You can be typing in the window it's popped
+    /// out in. Then another one comes to the front, and [`Self::stop_typing_left`]
+    /// keeps the rest from the pane there.
+    fn note_typing_left(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        let front = cx.active_window();
+        let popout = self.popouts.get(&iid);
+        if popout.is_some_and(|popout| front == Some(popout.window.into())) {
+            // None of them comes forward if you go on in another app. Back from
+            // there, you type as usual.
+            let over = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |this, _| this.typing_left = None);
+            });
+            self.typing_left = Some((iid, over));
+        }
+    }
+
     /// Close an instance: drop its pane, kill the process, and tear down its tmux
     /// session — local, or remote via [`Self::reap_remote_session`]. `reason` is the
     /// word that lands in the event log.
@@ -25487,6 +25533,7 @@ impl MuxelApp {
         let active = window.is_window_active();
         if active {
             self.take_back_keyboard(window, cx);
+            self.stop_typing_left(window, cx);
         }
         let keyboard = self.pane_with_keyboard(window, cx);
         if active && !self.active_pane_in_use(window) {
@@ -25495,6 +25542,23 @@ impl MuxelApp {
         if let Some(view) = keyboard.and_then(|iid| self.terminals.get(&iid)) {
             view.read(cx).session().report_focus(active);
         }
+    }
+
+    /// `window` came forward because the popped-out pane you typed in went by itself.
+    /// None of its panes gets the rest until you pick one, but a text box does.
+    fn stop_typing_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((iid, _)) = self.typing_left.take() else {
+            return;
+        };
+        if self.typing_in_a_box(window, cx) {
+            return;
+        }
+        let here = window.window_handle().window_id();
+        self.keyboard_waits.remove(&here);
+        self.keyboard_panes
+            .insert(here, KeyboardPane { iid, focus: None });
+        let root = self.window_root(window).clone();
+        window.focus(&root, cx);
     }
 
     /// Whether something open still has to act on the active pane, so `window`

@@ -30,8 +30,9 @@ feature is added or changed, update the matching entry here in the same change**
   A pane from a layout saved before this existed gives its space to the pane before
   it (or after it, if it was first). You go on typing in the next tab of a pane you
   close, or in another pane of that window. If a pane goes by itself, as when its
-  program ends, no other pane gets what you type until you click one. The same pane
-  keeps the keyboard when its program is started again after a lost connection.
+  program ends, no other pane gets what you type until you click one. That holds for
+  a popped-out one too, whose window closes and leaves you in the next one. The same
+  pane keeps the keyboard when its program is started again after a lost connection.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.
