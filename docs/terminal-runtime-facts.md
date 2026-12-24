@@ -440,6 +440,12 @@ small race if the user enters copy mode between the check and Enter. Stock
 server, not a client binary that may have been upgraded while it kept running.
 The existing pane lookup also reads the server version. Muxel caches that
 capability with the pinned pane without another version round trip.
+The question a blocked agent asks is read off the client's screen, and `answer` types
+into the agent's own pane. So `answer` is refused (`tmux_pane_hidden`) and `show` has no
+question unless that pane is in view: its window in front, and no other pane zoomed over
+it. A server of 2.4 or newer checks this again in the command that types. If the client was
+switched to another session while a second client still shows the agent's, tmux says the
+pane is in view, and the question can be the other session's.
 An unanswered Enter may already have started a turn, so ctl sets its
 local `just_submitted` guard before releasing the send's in-flight marker.
 

@@ -485,10 +485,7 @@ pub(crate) struct MuxelListener {
     /// emitted by `alacritty_terminal::Term::set_options` when updating
     /// non-title config like the default cursor shape.
     pub suppress_title_events: Arc<AtomicBool>,
-    /// This terminal is a tmux client. The titles it sends are those of whatever session
-    /// it shows, so they name no conversation.
-    pub through_tmux: bool,
-    /// See [`crate::CommandSpec::title_mark`].
+    /// See [`crate::CommandSpec::title_mark`]. A title that needs one names no conversation.
     pub title_mark: Option<String>,
 }
 
@@ -539,7 +536,7 @@ impl EventListener for MuxelListener {
                 let mut evidence = self.evidence.lock();
                 let at = evidence.output_time();
                 let seq = evidence.record_title(Some(title.clone()), at);
-                if !self.through_tmux
+                if self.title_mark.is_none()
                     && evidence.output_is_fresh(at)
                     && let Some(next) = session_thread_field(&title)
                 {
@@ -624,7 +621,6 @@ mod tests {
             bell: Arc::new(AtomicBool::new(false)),
             clipboard_store: Arc::new(Mutex::new(Vec::new())),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
-            through_tmux: false,
             title_mark: None,
         };
         let first = "019f95d7-db31-7db0-904d-9e08330e0000";
@@ -675,7 +671,6 @@ mod tests {
             bell: Arc::new(AtomicBool::new(false)),
             clipboard_store: Arc::new(Mutex::new(Vec::new())),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
-            through_tmux: false,
             title_mark: None,
         }
     }

@@ -384,6 +384,8 @@ enum Input {
     Keys {
         presses: Vec<(Vec<ctl::Key>, bool)>,
         app_cursor: bool,
+        /// They pick an option of the question on the terminal's screen.
+        answer: bool,
     },
 }
 
@@ -1354,10 +1356,10 @@ impl MuxelApp {
                 agent,
                 option,
                 force,
-            } => typed(
-                self.control_resolve_for_typing(&agent, caller_instance_id, force)
-                    .and_then(|iid| self.control_answer(iid, &option, force, cx)),
-            ),
+            } => self
+                .control_resolve_for_typing(&agent, caller_instance_id, force)
+                .and_then(|iid| self.control_answer(iid, &option, force, cx))
+                .unwrap_or_else(|error| Answer::Now(Err(error))),
             Command::Keys { agent, keys, force } => typed(
                 self.control_resolve_for_typing(&agent, caller_instance_id, force)
                     .and_then(|iid| self.control_keys(iid, &keys, force, cx)),
@@ -1731,10 +1733,9 @@ impl MuxelApp {
                 "question": null,
             })));
         };
-        let visible = self
-            .terminal_view(iid)
-            .map(|view| view.read(cx).visible_text())
-            .unwrap_or_default();
+        let view = self.terminal_view(iid).map(|view| view.read(cx));
+        let visible = view.map(|view| view.visible_text()).unwrap_or_default();
+        let session = view.map(|view| view.session().clone());
         let scope = if full {
             ReadAloudScope::WholeTurn
         } else {
@@ -1748,12 +1749,18 @@ impl MuxelApp {
         let conversations = self.conversations(&agents, cx);
         // What the agent said in an earlier conversation can still be on its
         // screen, and the prompt muxel sent last can be from an earlier launch.
-        let session = self.terminal_view(iid).map(|view| view.read(cx).session());
-        let on_screen = session.is_some_and(|session| session.in_first_conversation());
-        let sent_here =
-            on_screen && prompt.and_then(SentPrompt::launch) == session.map(|session| session.id);
+        let on_screen = session
+            .as_ref()
+            .is_some_and(|session| session.in_first_conversation());
+        let launch = session.as_ref().map(|session| session.id);
+        let sent_here = on_screen && prompt.and_then(SentPrompt::launch) == launch;
         Answer::Sessions(Box::new(move || {
             let mut value = show_value(&agents[0], source, &visible, sent, scope);
+            if !value["question"].is_null()
+                && session.is_some_and(|session| session.check_agent_pane_shown().is_err())
+            {
+                value["question"] = Value::Null;
+            }
             value["controller"] = site
                 .as_ref()
                 .and_then(read_claim)
@@ -2035,8 +2042,8 @@ impl MuxelApp {
         option: &str,
         force: bool,
         cx: &mut Context<Self>,
-    ) -> CtlResult<Typing> {
-        self.control_writable(iid, cx)?;
+    ) -> CtlResult<Answer> {
+        let session = self.control_writable(iid, cx)?;
         self.control_trust_guard(iid, force, cx)?;
         let state = self
             .workspace
@@ -2059,21 +2066,19 @@ impl MuxelApp {
             .terminal_view(iid)
             .map(|view| view.read(cx).visible_text())
             .unwrap_or_default();
-        let question = ctl::pending_question(&screen).ok_or("couldn't read the question")?;
         let key = option.trim().trim_end_matches(['.', ')']);
-        let Some(picked) = question.options.iter().find(|o| o.key == key) else {
-            return Err(if question.options.is_empty() {
-                "the question has no numbered options: see `show` or `screen`, and use \
-                 `keys` (for example `keys AGENT y`)"
-                    .into()
-            } else {
-                let keys: Vec<&str> = question.options.iter().map(|o| o.key.as_str()).collect();
-                format!(
-                    "there is no option '{key}': pick one of {}",
-                    keys.join(", ")
-                )
-                .into()
-            });
+        let picked = match pick_option(&screen, key) {
+            Ok(picked) => picked,
+            Err(error) if session.delivers_through_tmux() => {
+                // Another tmux window in front is the reason to give then.
+                return Ok(Answer::Later(Box::new(move || {
+                    session
+                        .check_agent_pane_shown()
+                        .map_err(|hidden| keys_failed(hidden, 0))?;
+                    Err(error)
+                })));
+            }
+            Err(error) => return Err(error),
         };
         let reply = json!({
             "answered": picked.key,
@@ -2088,8 +2093,16 @@ impl MuxelApp {
         let input = Input::Keys {
             presses: vec![(key.chars().map(ctl::Key::Char).collect(), false)],
             app_cursor: false,
+            answer: true,
         };
-        self.control_typing(iid, input, Some(turn), false, reply, cx)
+        Ok(typed(self.control_typing(
+            iid,
+            input,
+            Some(turn),
+            false,
+            reply,
+            cx,
+        )))
     }
 
     fn control_keys(
@@ -2141,6 +2154,7 @@ impl MuxelApp {
         let input = Input::Keys {
             presses,
             app_cursor,
+            answer: false,
         };
         self.control_typing(iid, input, turn, false, reply, cx)
     }
@@ -2394,6 +2408,7 @@ impl MuxelApp {
             Input::Keys {
                 presses,
                 app_cursor,
+                answer,
             } => {
                 debug_assert!(deferred.is_none(), "only forced prompts can defer a claim");
                 let total = presses.len();
@@ -2435,7 +2450,11 @@ impl MuxelApp {
                                 } else {
                                     ControlInput::Keys { keys, app_cursor }
                                 };
-                                let write = session.control_write_tracked(input);
+                                let write = if answer {
+                                    session.control_answer(input)
+                                } else {
+                                    session.control_write_tracked(input)
+                                };
                                 if let Some(progress) = write.queued_progress() {
                                     let receipt = receipt.clone();
                                     pending.on_interrupt_with(move || {
@@ -2914,6 +2933,7 @@ fn paste_failed(error: ControlWriteError) -> ctl::Error {
             format!("{why}. Nothing was typed"),
         ),
         ControlWriteError::InMode(why) => ctl::Error::new(ErrorCode::TmuxPaneInMode, why),
+        ControlWriteError::Hidden(why) => ctl::Error::new(ErrorCode::TmuxPaneHidden, why),
         ControlWriteError::Refused(_) => ctl::Error::new(
             ErrorCode::TmuxRefused,
             format!("couldn't paste the prompt through tmux: {error}"),
@@ -2935,7 +2955,10 @@ fn enter_failed(error: ControlWriteError) -> ctl::Error {
         ControlWriteError::Closed(why) => {
             format!("the prompt was pasted but Enter couldn't be admitted ({why}): check its `screen`")
         }
-        ControlWriteError::Unresolved(why) | ControlWriteError::Refused(why) | ControlWriteError::InMode(why) => {
+        ControlWriteError::Unresolved(why)
+        | ControlWriteError::Refused(why)
+        | ControlWriteError::InMode(why)
+        | ControlWriteError::Hidden(why) => {
             format!("the prompt was pasted but tmux didn't press Enter ({why}): check its `screen`")
         }
         ControlWriteError::Unknown(why) | ControlWriteError::Partial(why) => format!(
@@ -2989,7 +3012,8 @@ fn keys_failed(error: ControlWriteError, pressed_before: usize) -> ctl::Error {
             ControlWriteError::InvalidInput(why) => why,
             ControlWriteError::Refused(why)
             | ControlWriteError::Unresolved(why)
-            | ControlWriteError::InMode(why) => {
+            | ControlWriteError::InMode(why)
+            | ControlWriteError::Hidden(why) => {
                 format!("tmux refused the next ({why})")
             }
             ControlWriteError::Unknown(why) => format!(
@@ -3010,6 +3034,7 @@ fn keys_failed(error: ControlWriteError, pressed_before: usize) -> ctl::Error {
                 ctl::Error::new(ErrorCode::TmuxPaneUnresolved, why)
             }
             ControlWriteError::InMode(why) => ctl::Error::new(ErrorCode::TmuxPaneInMode, why),
+            ControlWriteError::Hidden(why) => ctl::Error::new(ErrorCode::TmuxPaneHidden, why),
             ControlWriteError::Refused(_) => ctl::Error::new(
                 ErrorCode::TmuxRefused,
                 format!("couldn't press a key through tmux: {error}"),
@@ -3404,6 +3429,25 @@ fn controller_value(claim: &ctl::Claim, shown: &Value, activity: &AgentActivity)
     })
 }
 
+/// The option `key` of the question at the bottom of `screen`.
+fn pick_option(screen: &str, key: &str) -> CtlResult<ctl::QuestionOption> {
+    let question = ctl::pending_question(screen).ok_or("couldn't read the question")?;
+    if question.options.is_empty() {
+        return Err(
+            "the question has no numbered options: see `show` or `screen`, and use \
+             `keys` (for example `keys AGENT y`)"
+                .into(),
+        );
+    }
+    let keys: Vec<&str> = question.options.iter().map(|o| o.key.as_str()).collect();
+    let none = format!(
+        "there is no option '{key}': pick one of {}",
+        keys.join(", ")
+    );
+    let picked = question.options.into_iter().find(|o| o.key == key);
+    picked.ok_or_else(|| none.into())
+}
+
 /// `show`'s reply, built off the UI thread: the last prompt and reply — from
 /// Claude's transcript while it is the conversation on screen, otherwise from the
 /// pane's text — and, for a blocked agent, the question on its screen.
@@ -3695,6 +3739,7 @@ mod prompt_submission_tests {
         let kinds = || {
             [
                 ControlWriteError::InMode("copy mode".into()),
+                ControlWriteError::Hidden("another window".into()),
                 ControlWriteError::Closed("writer gone".into()),
                 ControlWriteError::Unresolved("pane gone".into()),
                 ControlWriteError::Refused("lost server".into()),

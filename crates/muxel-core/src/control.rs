@@ -438,6 +438,9 @@ pub enum ErrorCode {
     TmuxPaneUnresolved,
     /// A tmux pane mode is open. Leave it before retrying; nothing was typed.
     TmuxPaneInMode,
+    /// Another tmux window or a zoomed split is in front of the agent's pane, so the question
+    /// on the screen isn't the agent's. Bring its pane to the front; nothing was typed.
+    TmuxPaneHidden,
     /// tmux refused the input, or couldn't be run. Nothing was typed.
     TmuxRefused,
     /// Some of a `keys` request's keys were pressed, then the rest failed.
@@ -2431,7 +2434,10 @@ Newly created agents record their pane id before the program starts. That
 record survives pane moves and splits; reattaches preserve it. Older or adopted
 sessions use the lowest-pane lookup. Copy mode refuses input with
 `tmux_pane_in_mode`, leaving the user's scroll position intact. Leave copy mode
-before retrying. If the prompt was already pasted before Enter was refused,
+before retrying. The question an agent asks is read off the screen, so while
+another tmux window or a zoomed split is in front of its pane, `show` has no
+`question` and `answer` is refused with `tmux_pane_hidden`.
+If the prompt was already pasted before Enter was refused,
 the failure has `pasted: true`: inspect `screen` before resending. An unanswered
 Enter also guards the turn as just submitted, because it may have landed.
 Servers reporting version 2.4+ check mode and write in one tmux command queue.
@@ -2563,6 +2569,9 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
   `screen` before pressing any again.
 - `tmux_pane_in_mode` - the pane is in copy mode; nothing was typed. Leave
   copy mode before retrying. A failure after a paste instead has `pasted: true`.
+- `tmux_pane_hidden` - `answer` only: another tmux window or a zoomed split is in
+  front of the agent's pane, so the question on the screen isn't the agent's.
+  Nothing was typed. The user has to bring the agent's pane to the front.
 - `tmux_refused` - tmux refused the input or couldn't be run; nothing was
   typed. Check `screen` before retrying.
 - `self_target` - this command would type into its caller's own pane; select a
@@ -3150,6 +3159,7 @@ mod tests {
             (ErrorCode::InputChanged, "input_changed"),
             (ErrorCode::TmuxPaneUnresolved, "tmux_pane_unresolved"),
             (ErrorCode::TmuxPaneInMode, "tmux_pane_in_mode"),
+            (ErrorCode::TmuxPaneHidden, "tmux_pane_hidden"),
             (ErrorCode::TmuxRefused, "tmux_refused"),
             (ErrorCode::KeysPartlyPressed, "keys_partly_pressed"),
             (ErrorCode::SelfTarget, "self_target"),
