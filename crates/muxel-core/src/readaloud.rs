@@ -363,6 +363,37 @@ pub fn prompt_from_screen(screen: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// How the agent's last words begin: the text at its last bullet after the last prompt
+/// that was sent. An error can also hang from that prompt, with no bullet in between.
+pub(crate) fn last_words(screen: &str) -> Option<String> {
+    fn glyph(line: &str) -> Option<char> {
+        line.trim_start().chars().next()
+    }
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let end = composer_start(&lines);
+    let prompt = lines[..end].iter().rposition(|line| prompt_line(line));
+    let turn = &lines[prompt.map_or(0, |prompt| prompt + 1)..end];
+    let speaks = |line: &&str| {
+        !line.starts_with(char::is_whitespace)
+            && glyph(line).is_some_and(|c| !STATUS_GLYPHS.contains(&c) && !is_box_char(c))
+            && !crate::autopilot::has_pending_tasks(line)
+    };
+    let hangs = |line: &&str| glyph(line).is_some_and(|c| TOOL_OUTPUT.contains(&c));
+    let at = turn
+        .iter()
+        .rposition(speaks)
+        .or_else(|| turn.iter().position(hangs))?;
+    Some(first_words(&turn[at..]))
+}
+
+/// How the text in `lines` begins, without what's drawn in front of it. A narrow pane can
+/// wrap it, so that's two lines.
+pub(crate) fn first_words(lines: &[&str]) -> String {
+    let words = lines.iter().take(2);
+    let words = words.map(|line| line.trim_start_matches(|c: char| !c.is_alphanumeric()));
+    words.collect::<Vec<_>>().join(" ")
+}
+
 /// The lines of the last turn: after the last prompt that was sent, up to the
 /// composer. Either end may be missing — no composer in view, or a turn so long its
 /// prompt scrolled out of the buffer — and then the turn runs to that edge.

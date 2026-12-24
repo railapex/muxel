@@ -2679,6 +2679,7 @@ fn auto_continue_withholds_delayed_enter_while_a_close_is_held() {
         window
             .update(cx, |app, _, cx| {
                 app._status_timer = gpui::Task::ready(());
+                app.toggle_auto_continue(iid, cx);
                 app.send_continue(iid, cx);
                 request_quiet_departure_close(app, iid, cx);
             })

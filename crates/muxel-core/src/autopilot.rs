@@ -10,6 +10,8 @@
 //! to [`AutoContinue::step`], and acts on the returned [`AutoAction`]. No timers,
 //! no I/O, no agent-specific coupling beyond the todo-list heuristics below.
 
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -55,18 +57,15 @@ pub fn has_own_auto_continue_message(pane: Option<&str>, default: &str) -> bool 
     pane.is_some_and(|message| auto_continue_message(message) != auto_continue_message(default))
 }
 
-/// How many times in a row `continue` may fire without the screen changing at all
-/// before auto-continue gives up and hands the pane back to the user. This is the
-/// guard against a dead loop — e.g. an agent that errors out the instant it
-/// resumes, re-pausing on the very same screen, forever. A responsive agent that
-/// keeps answering with fresh text never trips it, even if no todo item completes.
-pub const MAX_NO_PROGRESS_CONTINUES: u32 = 3;
+/// How many ticks (the app samples about once a second) Auto's messages are at least apart
+/// while the agent does no work after them. Once they've all passed in vain, Auto stands
+/// down: the agent has finished and left tasks open, or fails for a reason that muxel
+/// doesn't know.
+pub const WAITS: [u32; 4] = [5, 30, 120, 600];
 
-/// Ticks (the app samples ~once a second) to wait before nudging the *same*
-/// unchanged screen again — grace for the agent to react to the last nudge before
-/// we conclude it did nothing. A nudge is never delayed when the todo list has
-/// actually moved; the cooldown only paces retries against a frozen screen.
-pub const COOLDOWN_TICKS: u32 = 5;
+/// How long a limit or a lost connection is waited out, from the first message that met it.
+/// Both pass by themselves, and a message that meets them costs nothing.
+pub const HELD_TICKS: u32 = 24 * 60 * 60;
 
 /// How many consecutive ticks the *whole visible screen* must be unchanged before
 /// the pane counts as genuinely idle rather than mid-work.
@@ -101,6 +100,20 @@ pub enum PaneActivity {
     Drafted,
 }
 
+/// What an agent did after Auto's last message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// It used a tool. That's work if the screen has changed, too.
+    Worked,
+    /// It answered, and that was all.
+    Idle,
+    /// It has reached a limit or has no connection, so it can't go on for now.
+    Held,
+    /// muxel can't tell. That it recognised no work never means that there was none, so
+    /// any change on the screen counts as work.
+    Unknown,
+}
+
 /// What the app should do with a pane this tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoAction {
@@ -108,11 +121,17 @@ pub enum AutoAction {
     None,
     /// Type [`AUTO_CONTINUE_MESSAGE`] and press Enter.
     Continue,
+    /// Find out what the agent did after the last message, and say so with
+    /// [`AutoContinue::judge`]. The number stands for the screen that it's about.
+    Look(u64),
+    /// The last messages brought no work, so the next ones come further apart. Still on.
+    /// The app tells the user, once until the agent works again.
+    Slowing,
     /// It would type now, and has waited for a while on a person's text in the prompt.
     /// Still on. The app tells the user, once for each wait.
     Waiting,
-    /// Auto-continue disarmed itself: `continue` fired repeatedly against a screen
-    /// that never changed — a dead loop. The app tells the user and clears the toggle.
+    /// Auto-continue disarmed itself: message after message brought no work. The app
+    /// tells the user and clears the toggle.
     StopStalled,
     /// Auto-continue disarmed itself: the agent says it has finished / has nothing
     /// left it can do. Nudging further just produces another "nothing to do" reply,
@@ -130,17 +149,24 @@ pub struct AutoContinue {
     last_screen: Option<u64>,
     /// Consecutive ticks the screen has been unchanged (see [`STABLE_TICKS_REQUIRED`]).
     stable_ticks: u32,
-    /// Ticks left before the same unchanged screen may be nudged again.
-    cooldown: u32,
-    /// The screen digest at the last nudge. A *change* from this means the agent
-    /// produced something new — progress — and earns an immediate re-nudge; an
-    /// unchanged one only re-nudges after the cooldown, and counts toward the stall
-    /// guard. Using the whole screen (not just the todo counts) is deliberate: an
-    /// agent that keeps answering with fresh analysis is making progress even when
-    /// no checkbox moves, while a true dead loop repeats itself verbatim.
+    /// The screen digest at the last nudge. Only a *change* from this can be work: an
+    /// agent that repeats itself verbatim is getting nowhere, whatever it does.
     last_nudge_screen: Option<u64>,
-    /// Consecutive nudges fired against an unchanged screen.
-    no_progress: u32,
+    /// How many messages the agent has got since it last worked.
+    sent: u32,
+    /// Ticks since the last of them, and since the first.
+    since_last: u32,
+    since_first: u32,
+    /// The last message, and when it was typed.
+    message: Option<(String, DateTime<Utc>)>,
+    /// The settled screen that the app was asked about ([`AutoAction::Look`]).
+    looking: Option<u64>,
+    /// What it found there, and at which tick after the message.
+    seen: Option<(u64, u32, Turn)>,
+    /// Whether the agent can't go on for now ([`Turn::Held`]).
+    held: bool,
+    /// Whether the user knows that the messages come further apart.
+    told_slowing: bool,
     /// Whether the user knows that it waits for the text in the prompt.
     told_waiting: bool,
     /// How many keys had gone into the pane last tick (see [`Self::note_keys`]).
@@ -163,12 +189,12 @@ impl AutoContinue {
         *self = Self::default();
     }
 
-    /// Drop the per-screen tracking (stillness, cooldown, last-nudge screen, stall
-    /// count) while leaving the on/off state untouched.
+    /// Drop everything known about the agent and its screen, while leaving the on/off
+    /// state untouched.
     ///
     /// Call this whenever the pane's terminal is replaced under it — a restart, or
     /// a remote reattach that replays the old scrollback. Without it, the fresh
-    /// screen is compared against the dead terminal's and cooldown, so `continue`
+    /// screen is compared against the dead terminal's, so `continue`
     /// can fire again for work the agent already did. After it, the new
     /// terminal is judged from scratch: it must settle, then it nudges at most once
     /// for the current state.
@@ -197,8 +223,47 @@ impl AutoContinue {
         self.ended_screen = screen;
     }
 
+    /// Note what the app types for [`AutoAction::Continue`], and when.
+    pub fn note_message(&mut self, message: &str, at: DateTime<Utc>) {
+        self.message = Some((message.to_owned(), at));
+    }
+
+    /// The last message that was typed, and when.
+    pub fn last_message(&self) -> Option<(String, DateTime<Utc>)> {
+        self.message.clone()
+    }
+
+    /// Whether the agent can't go on for now.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Say what the agent did, as [`AutoAction::Look`] asked for `screen`. Ignored once
+    /// that's no longer what's asked.
+    pub fn judge(&mut self, screen: u64, turn: Turn) {
+        if self.looking != Some(screen) {
+            return;
+        }
+        self.looking = None;
+        self.seen = Some((screen, self.since_last, turn));
+        let held = turn == Turn::Held;
+        if self.held && !held {
+            // The limit is over. The messages that met it say nothing about the agent.
+            self.sent = 1;
+            self.since_first = self.since_last;
+        }
+        self.held = held;
+    }
+
+    /// The agent has worked, so the messages come as quickly as at first.
+    fn start_over(&mut self) {
+        self.sent = 0;
+        self.held = false;
+        self.told_slowing = false;
+    }
+
     /// Decide what to do with the pane this tick, given what it's doing and the
-    /// text on its screen. Advances the internal state (stability, cooldown, stall).
+    /// text on its screen. Advances the internal state (stillness, waits).
     ///
     /// Two ideas do the work, neither leaning on a status marker being recognized:
     ///
@@ -206,16 +271,19 @@ impl AutoContinue {
     ///   [`STABLE_TICKS_REQUIRED`] ticks. A working agent repaints (spinner,
     ///   elapsed counter) every tick, so it never settles; this is what keeps a
     ///   nudge from landing on a busy agent even when muxel misreads its status.
-    /// - **Should it nudge again?** — re-firing keys off the settled screen
-    ///   *changing* since the last nudge: a responsive agent answers with something
-    ///   new (progress), a dead loop repeats itself (stall). This also survives the
-    ///   fast bounces (an agent that errors out and re-pauses in under a tick) that
-    ///   slip through the sampling.
+    /// - **Should it nudge again?** — at once if the agent worked after the last
+    ///   message ([`Turn`]). If it didn't, the messages come further and further apart
+    ///   ([`WAITS`]) and end, unless a limit or a lost connection holds it up. The app
+    ///   looks that up only once the pane has settled, so an agent that errors out and
+    ///   re-pauses in under a tick is noticed as well.
     pub fn step(&mut self, activity: PaneActivity, screen: &str) -> AutoAction {
         if !self.enabled {
             return AutoAction::None;
         }
-        self.cooldown = self.cooldown.saturating_sub(1);
+        if self.sent > 0 {
+            self.since_last = self.since_last.saturating_add(1);
+            self.since_first = self.since_first.saturating_add(1);
+        }
 
         if activity != PaneActivity::Drafted {
             self.told_waiting = false;
@@ -265,29 +333,143 @@ impl AutoContinue {
             return AutoAction::None; // the plan looks done and it isn't asking
         }
 
-        // Progress = the settled screen differs from the one we last nudged at, i.e.
-        // the agent answered with something new. A verbatim repeat is a dead loop.
-        let progressed = self.last_nudge_screen != Some(digest);
-        // Same screen as the last nudge, still cooling down → give the agent more
-        // time to react before trying again.
-        if !progressed && self.cooldown > 0 {
-            return AutoAction::None;
-        }
-        if progressed {
-            self.no_progress = 0;
-        } else {
-            self.no_progress += 1;
-            // Nudged repeatedly and the screen never budged — it's achieving
-            // nothing. Stand down and let the user look.
-            if self.no_progress > MAX_NO_PROGRESS_CONTINUES {
-                self.disable();
-                return AutoAction::StopStalled;
-            }
+        if let Some(action) = self.after_the_last_message(digest) {
+            return action;
         }
         self.last_nudge_screen = Some(digest);
-        self.cooldown = COOLDOWN_TICKS;
+        // The agent gets a moment to answer, even if nothing on the screen changes.
+        self.stable_ticks = 0;
+        self.seen = None;
+        self.looking = None;
+        self.since_last = 0;
+        if self.sent == 0 {
+            self.since_first = 0;
+        }
+        self.sent += 1;
         AutoAction::Continue
     }
+
+    /// What there is to do before the next message, on the settled screen `digest`.
+    /// `None` once it's due.
+    fn after_the_last_message(&mut self, digest: u64) -> Option<AutoAction> {
+        let last = self.sent.checked_sub(1)?;
+        let wait = WAITS[(last as usize).min(WAITS.len() - 1)];
+        let due = self.since_last >= wait;
+        let turn = match self.seen {
+            // Before the next message it looks again, in case the agent has worked since.
+            Some((screen, at, turn))
+                if screen == digest && (!due || self.since_last - at <= WAITS[0]) =>
+            {
+                turn
+            }
+            _ if self.looking == Some(digest) => return Some(AutoAction::None),
+            _ => {
+                self.looking = Some(digest);
+                return Some(AutoAction::Look(digest));
+            }
+        };
+        // An agent can use the same tool each time and get nowhere.
+        let changed = self.last_nudge_screen != Some(digest);
+        if changed && matches!(turn, Turn::Worked | Turn::Unknown) {
+            self.start_over();
+            return None;
+        }
+        // It's getting nowhere. Stand down and let the user look.
+        let over = if self.held {
+            self.since_first >= HELD_TICKS
+        } else {
+            self.sent as usize > WAITS.len() && self.since_last >= WAITS[1]
+        };
+        if over {
+            self.disable();
+            return Some(AutoAction::StopStalled);
+        }
+        if wait >= WAITS[2] && !self.told_slowing {
+            self.told_slowing = true;
+            return Some(AutoAction::Slowing);
+        }
+        (!due).then_some(AutoAction::None)
+    }
+}
+
+/// Whether `words` begin like the lines in which Claude and Codex say that a limit has
+/// been reached or that Claude has no connection. Only the beginning counts: an agent
+/// can also quote them.
+fn says_held(words: &str) -> bool {
+    let words = words.replace('’', "'");
+    words
+        .strip_prefix("You've hit your ")
+        .is_some_and(|rest| rest.contains("limit"))
+        || words.starts_with("API Error: Can't reach the API server")
+}
+
+/// What Claude did after `message`, which was typed at `since`, from its session file
+/// (or the end of it). `None` if the file has no trace of that message or of an answer:
+/// it's an old conversation, or so much has come since that the message is further up.
+pub fn turn_in_claude_transcript(jsonl: &str, message: &str, since: DateTime<Utc>) -> Option<Turn> {
+    // A slash command is kept as its name.
+    let command = format!(
+        "<command-name>{}</command-name>",
+        message.split_whitespace().next()?
+    );
+    let is_message = |text: &str| text.trim() == message.trim() || text.contains(&command);
+    let mut found = false;
+    let mut turn = None;
+    for line in jsonl.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let flag = |name: &str| entry[name].as_bool() == Some(true);
+        if flag("isSidechain") || flag("isMeta") {
+            continue;
+        }
+        let content = &entry["message"]["content"];
+        let blocks = || content.as_array().into_iter().flatten();
+        match entry["type"].as_str() {
+            Some("user") if !found => {
+                let typed = entry["timestamp"]
+                    .as_str()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .is_some_and(|at| at >= since);
+                found = typed
+                    && (content.as_str().is_some_and(is_message)
+                        || blocks().any(|block| block["text"].as_str().is_some_and(is_message)));
+            }
+            Some("assistant") if found => {
+                for block in blocks() {
+                    match block["type"].as_str() {
+                        Some("tool_use" | "server_tool_use") => return Some(Turn::Worked),
+                        Some("text") => {
+                            let held = flag("isApiErrorMessage")
+                                && block["text"].as_str().is_some_and(says_held);
+                            turn = Some(if held { Turn::Held } else { Turn::Idle });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turn
+}
+
+/// What an agent did after the last message, as far as its screen (or the end of its
+/// buffer) tells.
+pub fn turn_on_screen(screen: &str) -> Turn {
+    if crate::readaloud::last_words(screen).is_some_and(|words| says_held(&words)) {
+        Turn::Held
+    } else {
+        Turn::Unknown
+    }
+}
+
+/// Whether a line on `screen` says that a limit has been reached or that Claude has no
+/// connection. Without an input box beside it, there can be a choice about it, such as to
+/// buy more, which Auto must never answer.
+pub fn limit_on_screen(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    (0..lines.len()).any(|at| says_held(&crate::readaloud::first_words(&lines[at..])))
 }
 
 /// Hash the screen — for both stillness and progress — **ignoring ASCII digits**.
@@ -405,10 +587,13 @@ fn count_before(hay: &str, word: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_CONTINUE_MESSAGE, AutoAction, AutoContinue, PaneActivity, auto_continue_message,
-        has_own_auto_continue_message, has_pending_tasks, is_checkpoint_pause, looks_finished,
-        pane_auto_continue_message,
+        AUTO_CONTINUE_MESSAGE, AutoAction, AutoContinue, HELD_TICKS, PaneActivity, Turn, WAITS,
+        auto_continue_message, has_own_auto_continue_message, has_pending_tasks,
+        is_checkpoint_pause, limit_on_screen, looks_finished, pane_auto_continue_message,
+        turn_in_claude_transcript, turn_on_screen,
     };
+    use chrono::{DateTime, Duration, Utc};
+    use serde_json::{Value, json};
 
     #[test]
     fn only_a_pane_message_unlike_the_default_counts_as_its_own() {
@@ -500,11 +685,13 @@ Wrapped up.
     }
 
     /// Hold the pane paused on one unchanging screen until it acts (clearing the
-    /// stillness gate), or `None` if it never does within a generous window.
+    /// stillness gate), or `None` if it never does within a generous window. Nothing but
+    /// the screen tells what the agent did.
     fn nudge_after_settling(a: &mut AutoContinue, screen: &str) -> AutoAction {
-        for _ in 0..super::STABLE_TICKS_REQUIRED + 1 {
+        for _ in 0..2 * (super::STABLE_TICKS_REQUIRED + 1) {
             match a.step(PaneActivity::Paused, screen) {
                 AutoAction::None => {}
+                AutoAction::Look(screen) => a.judge(screen, Turn::Unknown),
                 act => return act,
             }
         }
@@ -693,7 +880,7 @@ Wrapped up.
     fn rebaseline_re_arms_a_replaced_terminal_without_flipping_the_toggle() {
         let mut a = AutoContinue::default();
         a.enable();
-        // Settle and fire once, leaving it mid-cooldown with a remembered fingerprint.
+        // Settle and fire once, leaving it waiting with a remembered fingerprint.
         assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
 
         // The terminal is replaced (a remote reattach). Re-baseline: it must forget
@@ -723,30 +910,255 @@ Wrapped up.
         }
     }
 
-    #[test]
-    fn a_frozen_list_disarms_after_the_stall_limit() {
-        let mut a = AutoContinue::default();
-        a.enable();
-        // A hung agent: the same unfinished screen, unchanging, forever. It settles,
-        // nudges a bounded number of times (paced by the cooldown), then gives up.
-        let mut continues = 0;
-        let mut stopped = false;
-        for _ in 0..1000 {
-            match a.step(PaneActivity::Paused, MID_PLAN) {
-                AutoAction::Continue => continues += 1,
-                AutoAction::StopStalled => {
-                    stopped = true;
-                    break;
+    /// Run Auto for `ticks` beside an agent that answers every message at once and then
+    /// did `turn`, given the tick. Work changes its screen. The ticks of the messages, of
+    /// the notice that they come further apart, and of the end.
+    fn run(
+        a: &mut AutoContinue,
+        ticks: u32,
+        turn: impl Fn(u32) -> Turn,
+    ) -> (Vec<u32>, Vec<u32>, Option<u32>) {
+        let (mut sent, mut told) = (Vec::new(), Vec::new());
+        let mut other = false;
+        for tick in 0..ticks {
+            let screen = if other { PROGRESSED } else { MID_PLAN };
+            match a.step(PaneActivity::Paused, screen) {
+                AutoAction::None => {}
+                AutoAction::Continue => {
+                    sent.push(tick);
+                    other ^= turn(tick) == Turn::Worked;
                 }
-                AutoAction::None => {} // settling or cooling down
-                other => panic!("{other:?} for a frozen list"),
+                AutoAction::Look(screen) => a.judge(screen, turn(tick)),
+                AutoAction::Slowing => told.push(tick),
+                AutoAction::StopStalled => return (sent, told, Some(tick)),
+                action => panic!("{action:?}"),
             }
         }
-        assert!(stopped, "auto-continue never gave up on a frozen list");
-        // One initial nudge (progress unknown) + MAX_NO_PROGRESS_CONTINUES that saw
-        // no movement, then it stops.
-        assert_eq!(continues, 1 + super::MAX_NO_PROGRESS_CONTINUES);
-        assert!(!a.enabled, "it should turn itself off when it gives up");
+        (sent, told, None)
+    }
+
+    #[test]
+    fn messages_that_bring_no_work_come_further_apart_and_end() {
+        // It answers without using a tool, or hangs on the same screen.
+        for turn in [Turn::Idle, Turn::Unknown] {
+            let mut a = AutoContinue::default();
+            a.enable();
+            let (sent, told, end) = run(&mut a, 2000, |_| turn);
+            let apart: Vec<u32> = sent.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert_eq!(apart.len(), WAITS.len(), "{turn:?}: {sent:?}");
+            for (apart, wait) in apart.iter().zip(WAITS) {
+                assert!((wait..wait + 5).contains(apart), "{turn:?}: {sent:?}");
+            }
+            assert_eq!(told.len(), 1, "{turn:?}: {told:?}");
+            assert!(sent[2] < told[0] && told[0] < sent[3], "{turn:?}: {told:?}");
+            let end = end.expect("it never stood down");
+            assert!(end - sent[4] < 60, "{turn:?}: {end}");
+            assert!(!a.enabled, "it should turn itself off when it gives up");
+        }
+    }
+
+    #[test]
+    fn a_limit_is_waited_out_for_a_day_and_the_next_one_too() {
+        const HOUR: u32 = 60 * 60;
+        let mut a = AutoContinue::default();
+        a.enable();
+        // Two limits of 20 hours, with work in between, and a third that lasts.
+        let working = [20 * HOUR..21 * HOUR, 41 * HOUR..42 * HOUR];
+        let turn = |tick: u32| match working.iter().any(|hour| hour.contains(&tick)) {
+            true => Turn::Worked,
+            false => Turn::Held,
+        };
+        let (sent, told, end) = run(&mut a, 100 * HOUR, turn);
+        let in_hour = |hour: u32| {
+            let sent = sent.iter().filter(|&&tick| tick / HOUR == hour);
+            sent.count()
+        };
+        assert!((5..=6).contains(&in_hour(10)), "{}", in_hour(10));
+        assert!(in_hour(20) > 300, "{}", in_hour(20));
+        assert_eq!(told.len(), 3, "once for each limit: {told:?}");
+        let end = end.expect("it never stood down");
+        let day = 42 * HOUR + HELD_TICKS;
+        assert!((day - 60..day + HOUR).contains(&end), "{end}");
+    }
+
+    #[test]
+    fn an_agent_that_has_finished_when_the_limit_resets_gets_all_its_messages() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let (sent, _, end) = run(&mut a, 20_000, |tick| match tick < 10_000 {
+            true => Turn::Held,
+            false => Turn::Idle,
+        });
+        let after = sent.iter().filter(|&&tick| tick >= 10_000).count();
+        assert!(after >= WAITS.len(), "{sent:?}");
+        assert!(end.is_some());
+    }
+
+    fn at(minutes: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minutes)
+    }
+
+    fn entry(kind: &str, minutes: i64, content: Value) -> Value {
+        json!({ "type": kind, "timestamp": at(minutes).to_rfc3339(), "message": { "content": content } })
+    }
+
+    fn said(minutes: i64, text: &str) -> Value {
+        entry(
+            "assistant",
+            minutes,
+            json!([{ "type": "text", "text": text }]),
+        )
+    }
+
+    const LIMIT: &str = "You've hit your weekly limit · resets Dec 30, 1pm (America/Phoenix)";
+
+    #[test]
+    fn claudes_session_file_says_what_it_did_after_the_message() {
+        let turn = |entries: &[Value]| {
+            let lines: Vec<String> = entries.iter().map(Value::to_string).collect();
+            turn_in_claude_transcript(&lines.join("\n"), "continue", at(0))
+        };
+        let message = entry("user", 0, json!("continue"));
+        let tool = entry(
+            "assistant",
+            1,
+            json!([{ "type": "tool_use", "name": "Read", "input": {} }]),
+        );
+        let result = entry(
+            "user",
+            1,
+            json!([{ "type": "tool_result", "content": "ok" }]),
+        );
+        let error = |text: &str| {
+            let mut error = said(1, text);
+            error["isApiErrorMessage"] = json!(true);
+            error
+        };
+        let mut subagent = tool.clone();
+        subagent["isSidechain"] = json!(true);
+        let no_connection =
+            "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)";
+        for (what, entries, expected) in [
+            (
+                "a tool, then a last word",
+                vec![message.clone(), tool.clone(), result, said(2, "Done.")],
+                Some(Turn::Worked),
+            ),
+            (
+                "only an answer",
+                vec![message.clone(), said(1, "Nothing to add.")],
+                Some(Turn::Idle),
+            ),
+            (
+                "a limit",
+                vec![message.clone(), error(LIMIT)],
+                Some(Turn::Held),
+            ),
+            (
+                "no connection",
+                vec![message.clone(), error(no_connection)],
+                Some(Turn::Held),
+            ),
+            (
+                "an error that muxel doesn't know",
+                vec![message.clone(), error("API Error: something else")],
+                Some(Turn::Idle),
+            ),
+            (
+                "an answer that quotes a limit",
+                vec![message.clone(), said(1, LIMIT)],
+                Some(Turn::Idle),
+            ),
+            (
+                "a tool from before the message, or of a subagent",
+                vec![tool.clone(), message.clone(), subagent, said(2, "Waiting.")],
+                Some(Turn::Idle),
+            ),
+            ("no answer yet", vec![message.clone()], None),
+            (
+                "the same message in an old conversation",
+                vec![
+                    entry("user", -60, json!("continue")),
+                    said(-59, "Nothing to add."),
+                ],
+                None,
+            ),
+            (
+                "another conversation",
+                vec![entry("user", 1, json!("fix the tests")), tool.clone()],
+                None,
+            ),
+            (
+                "a message in blocks",
+                vec![
+                    entry("user", 0, json!([{ "type": "text", "text": "continue" }])),
+                    tool.clone(),
+                ],
+                Some(Turn::Worked),
+            ),
+        ] {
+            assert_eq!(turn(&entries), expected, "{what}");
+        }
+        // Torn at the start, as the end of a longer file is.
+        let torn = format!("ontent\":1}}\n{message}\n{tool}");
+        assert_eq!(
+            turn_in_claude_transcript(&torn, "continue", at(0)),
+            Some(Turn::Worked)
+        );
+        let command = "<command-message>next</command-message>\n<command-name>/next</command-name>";
+        let command = format!("{}\n{tool}", entry("user", 0, json!(command)));
+        assert_eq!(
+            turn_in_claude_transcript(&command, "/next phase", at(0)),
+            Some(Turn::Worked)
+        );
+    }
+
+    #[test]
+    fn a_limit_counts_on_screen_only_as_the_agents_last_words() {
+        let rule = "─".repeat(40);
+        let claude = |turn: &str| {
+            format!(
+                "❯ fix it\n\n● Done.\n\n❯ continue\n{turn}\n\n  ☐ Phase 2\n\n{rule}\n❯\n{rule}\n  ⏵⏵ auto mode on\n"
+            )
+        };
+        let codex = "› continue\n\n■ You’ve hit your usage limit. Visit https://example.com to purchase more credits or try again at 1:15 PM.\n\n› Ask Codex to do anything\n\n  98% context left\n";
+        let screens = [
+            (
+                claude(&format!("\n● {LIMIT}\n\n✻ Worked for 1s")),
+                Turn::Held,
+            ),
+            (claude(&format!("  ⎿  {LIMIT}")), Turn::Held),
+            (
+                claude("\n● You've hit your weekly\n  limit · resets 1pm"),
+                Turn::Held,
+            ),
+            (codex.to_string(), Turn::Held),
+            (claude("\n● Phase 2 is next."), Turn::Unknown),
+            // It says so itself, or the log that it reads does.
+            (
+                claude(&format!("\n● The log says:\n  {LIMIT}")),
+                Turn::Unknown,
+            ),
+            (
+                claude(&format!(
+                    "\n● Bash(tail log)\n  ⎿  {LIMIT}\n\n● That was it."
+                )),
+                Turn::Unknown,
+            ),
+            // Before the message, or in advance.
+            (
+                format!("❯ fix it\n\n● {LIMIT}\n\n❯ continue\n\n● On it.\n\n{rule}\n❯\n{rule}\n"),
+                Turn::Unknown,
+            ),
+            (
+                claude("\n● You've used 89% of your weekly limit"),
+                Turn::Unknown,
+            ),
+        ];
+        for (screen, turn) in screens {
+            assert_eq!(turn_on_screen(&screen), turn, "{screen}");
+            assert!(turn != Turn::Held || limit_on_screen(&screen), "{screen}");
+        }
     }
 
     #[test]
@@ -768,7 +1180,7 @@ Wrapped up.
         a.enable();
         assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
         // Once for each wait, and the waits are no stall.
-        for _ in 0..2 * super::MAX_NO_PROGRESS_CONTINUES {
+        for _ in 0..2 * WAITS.len() {
             let screen = |_: u32| format!("{MID_PLAN}\n> half a prompt");
             assert_eq!(waited(&mut a, &screen), [super::WAITING_TICKS]);
         }
@@ -793,18 +1205,18 @@ Wrapped up.
             assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::None);
         }
         assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
-        // Its own message and Enter are keys, too. The stall is still noticed.
-        for nudge in 1..=super::MAX_NO_PROGRESS_CONTINUES {
-            a.note_keys(100 + u64::from(nudge));
-            for _ in 0..super::COOLDOWN_TICKS - 1 {
-                assert_eq!(a.step(PaneActivity::Paused, MID_PLAN), AutoAction::None);
+        // Its own message and Enter are keys, too. That it's getting nowhere is still noticed.
+        let mut keys = 100;
+        for _ in 0..1000 {
+            a.note_keys(keys);
+            match a.step(PaneActivity::Paused, MID_PLAN) {
+                AutoAction::Continue => keys += 2,
+                AutoAction::Look(screen) => a.judge(screen, Turn::Unknown),
+                _ => {}
             }
-            assert_eq!(nudge_after_settling(&mut a, MID_PLAN), AutoAction::Continue);
-        }
-        for _ in 0..super::COOLDOWN_TICKS {
-            a.step(PaneActivity::Paused, MID_PLAN);
         }
         assert!(!a.enabled);
+        assert_eq!(keys, 100 + 2 * WAITS.len() as u64);
     }
 
     #[test]
