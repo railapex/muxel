@@ -65,6 +65,8 @@ use uuid::Uuid;
 mod accomplishments_ui;
 #[cfg(windows)]
 mod antigravity;
+#[cfg(all(test, not(target_os = "macos")))]
+mod auto_shell_tests;
 mod chat_ui;
 #[cfg(all(test, windows))]
 mod claude_capture_tests;
