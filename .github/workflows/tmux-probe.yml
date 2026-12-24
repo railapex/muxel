@@ -1,0 +1,46 @@
+name: tmux-probe
+on:
+  push:
+    branches: ['probe/tmux-32a*']
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    steps:
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq tmux
+      - name: questions
+        shell: bash
+        run: |
+          tmux -V
+          T="tmux -L probe -f /dev/null"
+          pid() { $T display-message -p '#{pid}' 2>&1; }
+          fresh() { $T kill-server 2>/dev/null; sleep 0.5; $T new-session -d -s one 'sleep 600'; echo "server $(pid)"; }
+          ask() { echo "--- $*"; "$@"; echo "exit $?, server $(pid)"; }
+          fresh
+          ask $T display-message -p -t '=one:' '%s #{session_created}'
+          ask $T display-message -p -t '=missing:' '%s #{session_created}'
+          fresh
+          ask $T display-message -p -t '=missing:' 'plain'
+          fresh
+          ask $T display-message -p -t '=missing:' '#{session_created}'
+          fresh
+          ask $T display-message -p -t '=missing:' '%s'
+          fresh
+          ask $T display-message -p -t '=missing' '%s #{session_created}'
+          fresh
+          ask $T list-sessions -F '#{session_name} #{session_created}'
+          ask $T has-session -t '=missing'
+          echo "=== with a client attached, as in the test"
+          fresh
+          script -qfc "$T attach -t one" /dev/null </dev/zero >/dev/null 2>&1 &
+          sleep 1
+          ask $T display-message -p -t '=one:' 'attached #{session_attached}'
+          sleep 4
+          ask $T display-message -p -t '=one:' '%s #{session_created}'
+          ask $T display-message -p -t '=missing:' '%s #{session_created}'
+          ask $T display-message -p -t '=one:' 'attached #{session_attached}'
+          script -qfc "env -u TMUX $T new-session -A -s one -- sleep 600" /dev/null </dev/zero >/dev/null 2>&1 &
+          sleep 1
+          ask $T display-message -p -t '=one:' 'attached #{session_attached}'
+          ask $T list-clients
+          $T kill-server || true
