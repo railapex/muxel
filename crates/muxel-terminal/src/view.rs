@@ -311,6 +311,8 @@ struct RuntimeStatusState {
     working_after_submission: bool,
     provider_settled: bool,
     completion_ready: bool,
+    /// Whether there was unsent text when the agent's question came. It's no answer.
+    draft_before_question: bool,
     semantic_title_status: Option<AgentStatus>,
     grok_blocked_at: Option<Instant>,
     grok_screen_working_at: Option<Instant>,
@@ -362,6 +364,7 @@ impl RuntimeStatusState {
             working_after_submission: false,
             provider_settled: false,
             completion_ready: false,
+            draft_before_question: false,
             semantic_title_status: None,
             grok_blocked_at: None,
             grok_screen_working_at: None,
@@ -1006,8 +1009,13 @@ impl RuntimeStatusState {
             (AgentStatus::Working, _) => self.working_after_submission,
             _ => session.first_submission_at().is_some(),
         };
-        if self.status == AgentStatus::Blocked && status != AgentStatus::Blocked {
-            session.question_answered();
+        match (self.status, status) {
+            (AgentStatus::Blocked, AgentStatus::Blocked) => {}
+            (_, AgentStatus::Blocked) => self.draft_before_question = session.typed().1,
+            (AgentStatus::Blocked, _) if !self.draft_before_question => {
+                session.question_answered();
+            }
+            _ => {}
         }
         self.status = status;
         self.background = background;
@@ -12055,17 +12063,19 @@ mod provider_switch_tests {
         let mut report = |state: &str| {
             session.test_program_status(format!("\x1b]7501;state={state}\x07").as_bytes());
             let now = Instant::now();
-            runtime.reconcile(&session, TitleProvider::Other, &[], &[], false, now);
+            runtime.reconcile(&session, TitleProvider::Grok, &[], &[], false, now);
             runtime.snapshot(&session).status
         };
         assert_eq!(report("blocked"), AgentStatus::Blocked);
         session.write_input(b"y");
         assert!(session.typed().1);
-        assert_ne!(report("working"), AgentStatus::Blocked);
+        assert_eq!(report("working"), AgentStatus::Working);
         assert!(!session.typed().1);
-        // Written while it works, it's one.
+        // Written before a question, it's still one after the answer.
         session.write_input(b"half a prompt");
-        assert_ne!(report("idle"), AgentStatus::Blocked);
+        assert_eq!(report("blocked"), AgentStatus::Blocked);
+        session.write_input(b"y");
+        assert_eq!(report("working"), AgentStatus::Working);
         assert!(session.typed().1);
         session.kill();
     }
