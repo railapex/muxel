@@ -827,7 +827,7 @@ feature is added or changed, update the matching entry here in the same change**
   and presses Enter for you. Enter follows the text after a short pause, so an
   agent that reads text and Enter arriving together as a paste (pi under Windows'
   console, for one) still submits it. If you type into the pane in that pause,
-  Enter is held back, in tmux also if you click. It types nothing while there's text of
+  or the agent asks something, Enter is held back, in tmux also if you click. It types nothing while there's text of
   yours in the prompt that you haven't sent, and goes on once you've sent or deleted
   it; after a minute a notification says that it's waiting. In Claude and Codex muxel
   reads the prompt for that. For other agents it goes by what was typed, so after

@@ -369,6 +369,53 @@ fn auto_continue_withholds_enter_when_the_user_types_first() {
     });
 }
 
+/// The Enter would pick an answer.
+#[test]
+fn auto_continue_withholds_enter_when_the_agent_asks_something() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        window
+            .update(cx, |app, _, cx| app.tick_auto_continue(cx))
+            .unwrap();
+        assert_eq!(session.typed(), (1, true), "the message was not typed");
+        session.process_probe_output(b"\x1b]7501;state=blocked:kind=question\x07");
+        session.clear_bell();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, cx| {
+                let view = app.terminals.values().next().unwrap().read(cx);
+                assert_eq!(view.status(), AgentStatus::Blocked);
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(Duration::from_millis(super::control_api::SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        assert_eq!(session.typed(), (1, true), "Enter answered the question");
+        assert!(!session.has_submitted_turn());
+    });
+}
+
+/// Its last screen can still show unfinished tasks.
+#[test]
+fn auto_continue_leaves_a_pane_alone_whose_program_has_exited() {
+    with_app_drawing(false, |cx, window| {
+        let session = armed_auto_pane(cx, window);
+        let view = window
+            .read_with(cx, |app, _| app.terminals.values().next().unwrap().clone())
+            .unwrap();
+        session.kill();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !view.read_with(cx, |view, _| view.exited()) {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.process_probe_output(b"\x1b[2J\x1b[H3 pending, 1 completed\r\n");
+        assert_eq!(run_auto(cx, window, &session), (0, false));
+    });
+}
+
 /// Its text would stay in the prompt, and it would wait for that. In tmux the click
 /// may have moved the focus to another split, which would get the Enter.
 #[test]

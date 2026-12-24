@@ -17968,11 +17968,12 @@ impl MuxelApp {
     }
 
     /// Press Enter on the auto-continue message typed into `session` — unless
-    /// the pane was replaced, exited or is closing, muxel is quitting, or
-    /// anything else was typed into it since ([`Self::keys_and_clicks`] moved past
-    /// `typed`). Withholding leaves the text in the agent's input box rather
-    /// than submitting something the user is in the middle of. Auto-continue then
-    /// waits for that text, so outside tmux a click withholds nothing.
+    /// the pane was replaced, exited or is closing, muxel is quitting, the agent
+    /// asks something by now, which Enter would answer, or anything else was typed
+    /// into it since ([`Self::keys_and_clicks`] moved past `typed`). Withholding
+    /// leaves the text in the agent's input box rather than submitting something
+    /// the user is in the middle of. Auto-continue then waits for that text, so
+    /// outside tmux a click withholds nothing.
     fn press_continue_enter(
         &self,
         iid: Uuid,
@@ -17986,7 +17987,8 @@ impl MuxelApp {
         let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
             return;
         };
-        if !Arc::ptr_eq(view.session(), session) || view.exited() {
+        let asks = view.status() == AgentStatus::Blocked;
+        if !Arc::ptr_eq(view.session(), session) || view.exited() || asks {
             return;
         }
         session.mark_prompt_submitted();
@@ -18130,6 +18132,9 @@ impl MuxelApp {
             .filter(|(iid, a)| a.enabled && !self.is_closing(**iid))
             .filter_map(|(iid, _)| {
                 let v = self.terminals.get(iid)?.read(cx);
+                if v.exited() {
+                    return None;
+                }
                 let activity = match v.status() {
                     AgentStatus::Working => PaneActivity::Working,
                     AgentStatus::Blocked => PaneActivity::Blocked,
