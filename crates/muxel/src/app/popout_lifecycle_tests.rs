@@ -491,6 +491,8 @@ fn a_new_conversation_is_no_finish_of_the_last_one() {
         let mut told = |watched: bool, output: String| {
             view.read_with(cx, |view, _| {
                 view.session().process_probe_output(output.as_bytes());
+                // The view reads it now, as it does with output from the PTY.
+                view.session().clear_bell();
             });
             cx.run_until_parked();
             main.update(cx, |app, window, cx| {
