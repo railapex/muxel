@@ -385,6 +385,17 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
         reset();
         window
             .update(cx, |app, _, cx| {
+                app.reconnecting.insert(pane, 1);
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx);
+        assert!(count(pane) > 0, "its strip must say that it's reconnecting");
+        assert_eq!(count(other), 0);
+
+        reset();
+        window
+            .update(cx, |app, _, cx| {
                 app.confirm = Some(super::PendingConfirm {
                     title: "Close pane?".into(),
                     message: "Running".into(),
