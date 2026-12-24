@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use super::popout_lifecycle_tests::with_app;
+use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
 use super::{
     ConfirmAction, EditorSnapshot, Instance, MuxelApp, NotifKind, Project, SaveTarget, Workspace,
     WorkspaceMeta,
@@ -267,7 +267,7 @@ fn restart_now_checks_the_start_before_finishing_a_close() {
     };
 
     let update = Path::new(&receipt).with_extension("exe");
-    super::popout_lifecycle_tests::with_app_drawing(true, |cx, window| {
+    with_app_drawing_in(in_order, true, |cx, window| {
         let pid = project(cx, window);
         window
             .update(cx, |app, _, _| {
@@ -1780,6 +1780,9 @@ fn held_panes_allow_ctl_reads_but_refuse_input_with_current_close_state() {
                         }
                         super::control_api::Answer::Later(read) => {
                             read().unwrap();
+                        }
+                        super::control_api::Answer::Sessions(read) => {
+                            app.answer_sessions(read(), cx);
                         }
                         _ => panic!("read requested an input operation"),
                     }

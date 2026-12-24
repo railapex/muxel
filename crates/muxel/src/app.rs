@@ -85,6 +85,7 @@ use diff_panes::{CHANGES_FILES, CHANGES_WORKTREES};
 mod diff_refresh_tests;
 #[cfg(test)]
 mod editor_save_tests;
+mod failed_launches;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
@@ -142,6 +143,8 @@ mod restart_guard;
 mod restart_pending;
 #[cfg(all(test, windows))]
 mod restart_refused_launch_tests;
+#[cfg(all(test, windows))]
+mod restart_retry_tests;
 use restart_pending::RestartPhase;
 #[cfg(all(test, not(target_os = "macos")))]
 mod project_window_tests;
@@ -189,6 +192,7 @@ mod workflows_ui;
 #[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
 
+use failed_launches::FailedLaunches;
 use popout_lifecycle::loop_heartbeat;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
@@ -739,15 +743,18 @@ fn restore_startup_holds_admission(
 /// How long a running launch holds restore admission for the other panes. The
 /// deadline only stops one slow launch from holding back the others: past it
 /// the launch keeps running, its pane keeps showing that it is starting, and
-/// its result is installed when it lands. Restart, closing the pane or leaving
-/// the project supersedes it immediately; recovery of a dead view has its own
-/// longer timeout for an unresponsive launch.
+/// its result is installed when it lands. Closing the pane or leaving the project
+/// supersedes it immediately, and Restart once it is past the deadline; recovery
+/// of a dead view has its own longer timeout for an unresponsive launch.
 const TERMINAL_LAUNCH_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Ticks must let an in-flight owner probe or PTY launch land before retrying
 /// the exited view it will replace. A hung worker eventually yields ownership
 /// so recovery cannot stall forever. This is separate from restore admission.
 const REATTACH_PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a client runs before it counts as attached to tmux where muxel can't
+/// see it. Only a question of `ssh` that nobody answers takes longer.
+const UNSEEN_TMUX: Duration = Duration::from_secs(60);
 /// How long after its launch a program that hasn't drawn anything still counts
 /// as starting. One that never draws reads as itself after this.
 const STARTUP_WINDOW: Duration = Duration::from_secs(60);
@@ -828,7 +835,7 @@ fn release_launch_token(
 /// adopted peer layout, a wake) should start this pane now. A pane with a live
 /// view is not missing, and neither is one whose launch is in flight: starting
 /// it again would drop that launch's result and kill the child it started.
-/// Explicit Restart supersedes a running launch on purpose and does not ask.
+/// Restart doesn't ask: it supersedes a launch that hangs.
 fn needs_immediate_spawn(live: bool, launching: bool) -> bool {
     !live && !launching
 }
@@ -2017,10 +2024,6 @@ fn apply_popout_status_sample(
             now,
         );
     }
-    // Popout sampling records activity and attendance; alert/audio delivery
-    // remains with the docked pipeline.
-    effect.notify = None;
-    effect.completed = false;
     effect
 }
 
@@ -4647,9 +4650,12 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         .collect();
     // Tab / Shift+Tab go to the focused terminal (the "Terminal" key context is
     // deeper than gpui-component Root's, so these shadow Root's focus-nav). These
-    // are fixed PTY routing, not rebindable commands.
-    bindings.push(KeyBinding::new("tab", SendTab, Some("Terminal")));
-    bindings.push(KeyBinding::new("shift-tab", SendBackTab, Some("Terminal")));
+    // are fixed PTY routing, not rebindable commands. A pane whose terminal isn't
+    // there yet keeps them as well ("Launching", see `MuxelApp::root_context`).
+    for context in ["Terminal", "Launching"] {
+        bindings.push(KeyBinding::new("tab", SendTab, Some(context)));
+        bindings.push(KeyBinding::new("shift-tab", SendBackTab, Some(context)));
+    }
     // Ctrl+P opens the command palette too, but ONLY when no terminal is focused —
     // so a focused agent (e.g. opencode, which uses Ctrl+P) receives it, while
     // deselecting a pane (or focusing the sidebar/editor) routes Ctrl+P to muxel.
@@ -4962,6 +4968,13 @@ fn is_codex_program(program: Option<&str>) -> bool {
         name.to_ascii_lowercase().as_str(),
         "codex" | "codex.exe" | "codex.cmd"
     )
+}
+
+/// Whether a Claude's arguments name settings of the user's own, which muxel's
+/// `SessionStart` hook would have to replace.
+fn passes_own_settings(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
 }
 
 fn is_claude_program(program: Option<&str>) -> bool {
@@ -7142,9 +7155,9 @@ pub struct MuxelApp {
     /// Keep live identity even when a workspace write is rolled back.
     #[cfg(windows)]
     grok_observations: HashMap<Uuid, session_discovery::GrokObservation>,
-    /// Per pane, the PTY launch and receipt identity of the last Claude hook
-    /// record read (the same identity `Instance::claude_hook_record` persists).
-    claude_hook_seen: HashMap<Uuid, (Uuid, String)>,
+    /// Per pane, the PTY launch and the last Claude hook record read from it
+    /// (`Instance::claude_hook_record` persists the same identity).
+    claude_hook_seen: HashMap<Uuid, (Uuid, crate::session_binding::HandledClaudeRecord)>,
     /// Each restored Codex pane's one pre-launch history lookup (runtime only).
     codex_restore_lookups: muxel_core::session_discovery::CodexRestoreLookups,
     /// Panes whose latest launch is armed by `arms_tmux_resume_recovery`
@@ -7356,8 +7369,8 @@ pub struct MuxelApp {
     terminal_restarts: PendingRestarts,
     /// Instances whose launch failed *completely* (even the fallback shell
     /// couldn't spawn), with the error. The pane shows it in place; Restart
-    /// retries. Runtime-only, cleared on success / teardown.
-    failed_launches: HashMap<Uuid, String>,
+    /// retries.
+    failed_launches: FailedLaunches,
     /// Local save failures already reported (per target), so a persistent
     /// failure (disk full, read-only config dir) notifies once per cause
     /// instead of on every autosave. Cleared when that target saves again.
@@ -7676,6 +7689,8 @@ pub struct MuxelApp {
     active_runner: Option<ActiveRunner>,
     /// Whether the run-dialog (collect details) is shown.
     show_run_dialog: bool,
+    /// The name and prompt of the runner whose details `runner_input` holds.
+    run_details_for: Option<(String, String)>,
     /// Detail-text editor for the run-dialog (main window).
     runner_input: Entity<InputState>,
     /// Whether the first-run Terms acceptance screen is shown.
@@ -10380,6 +10395,7 @@ impl MuxelApp {
             snippets_menu_scroll: ScrollHandle::new(),
             active_runner: None,
             show_run_dialog: false,
+            run_details_for: None,
             runner_input,
             notifications_enabled: settings.notifications_enabled,
             notifications: Vec::new(),
@@ -10403,7 +10419,7 @@ impl MuxelApp {
             restart_refused_launches: HashMap::new(),
             next_terminal_launch_token: 0,
             terminal_restarts: PendingRestarts::default(),
-            failed_launches: HashMap::new(),
+            failed_launches: FailedLaunches::default(),
             save_errors: HashMap::new(),
             split_resize_notify_task: None,
             memory_ensured: HashSet::new(),
@@ -11416,18 +11432,24 @@ impl MuxelApp {
         // nor replaces user/project hooks, and remote agents never receive a path to
         // this local executable. Respect an explicit custom `--settings` argument
         // instead of guessing how to merge an arbitrary file.
-        let has_custom_settings = resolved
-            .args
-            .iter()
-            .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
+        let has_custom_settings = passes_own_settings(&resolved.args);
         let local_claude = is_claude_program(agent_program.as_deref())
             && inst.is_none_or(|i| !i.literal_argv)
             && project.is_some_and(|project| project.remote.is_none());
+        // Only a Claude that muxel runs directly can be confirmed in the
+        // conversation it started (see `control_api::conversation`).
+        let direct = inst.is_none_or(|i| i.tmux_session.is_none());
+        if local_claude
+            && direct
+            && let Some(data_dir) = muxel_store::data_dir()
+        {
+            crate::session_binding::clear_claude_startup(&data_dir, instance_id);
+        }
         // The hook finds its pane through `MUXEL_INSTANCE_ID`. Direct launches
         // get it below; new tmux sessions get it when tmux supports `-e`.
         if local_claude
             && !has_custom_settings
-            && let Some(settings_path) = crate::session_binding::claude_hook_settings()
+            && let Some(settings_path) = crate::session_binding::claude_hook_settings(direct)
         {
             resolved.args.push("--settings".to_string());
             resolved.args.push(settings_path);
@@ -11856,13 +11878,14 @@ impl MuxelApp {
             cx.notify();
             return;
         }
-        let (spec, task_launch_hash) = match self.command_for(instance_id, None) {
+        let (mut spec, task_launch_hash) = match self.command_for(instance_id, None) {
             Ok(spec) => spec,
             Err(error) => {
                 self.refuse_terminal_launch(instance_id, error.to_string(), cx);
                 return;
             }
         };
+        spec.relaunched = reason.is_relaunch();
         // Capture program + cwd before `spec` moves into the launch, so a failed
         // launch can be reported with the path it tried.
         let prog = spec.program.clone();
@@ -12320,13 +12343,14 @@ impl MuxelApp {
         // Owner discovery retains a ticket without owning the first task. Claim
         // it only after preparation succeeds, without re-reserving the launch.
         self.claim_reserved_control_startup(instance_id, token);
-        let (spec, task_launch_hash) = match self.command_for(instance_id, resume_cwd) {
+        let (mut spec, task_launch_hash) = match self.command_for(instance_id, resume_cwd) {
             Ok(spec) => spec,
             Err(error) => {
                 self.refuse_terminal_launch(instance_id, error.to_string(), cx);
                 return None;
             }
         };
+        spec.relaunched = reason.is_relaunch();
         let ticket = self.terminal_launching.get_mut(&instance_id)?;
         ticket.pending_startup = Some(
             spec.startup_input.is_some()
@@ -14566,6 +14590,9 @@ impl MuxelApp {
             }
         }
         self.last_status.clear();
+        // An agent's entry leads to its pane, and that one is gone. What muxel
+        // reported stays: some of it is about leaving.
+        self.notifications.retain(|n| n.instance.is_none());
         // The log cache is per project; open overviews reload for the new set.
         self.accomplishment_logs.clear();
         self.memory_upkeep = upkeep::Upkeep::default();
@@ -15351,6 +15378,20 @@ impl MuxelApp {
             let attend = attend && active == Some(iid);
             self.focus_instance_with_attendance(iid, attend, window, cx);
             self.active_instance = active.or(Some(iid));
+        }
+    }
+
+    /// The key context of a window's root. While the active pane has no terminal
+    /// yet, the root has the keyboard for it. Tab must not take it on to a button
+    /// then, which the next Enter would press. All other keys work as ever.
+    fn root_context(&self, window: &Window) -> &'static str {
+        let launching = self
+            .active_instance
+            .is_some_and(|iid| self.terminal_launching.contains_key(&iid));
+        if launching && self.focus_handle.is_focused(window) {
+            "muxel Launching"
+        } else {
+            "muxel"
         }
     }
 
@@ -17038,7 +17079,7 @@ impl MuxelApp {
             .claude_hook_seen
             .get(&iid)
             .filter(|(seen_launch, _)| Some(*seen_launch) == launch)
-            .map(|(_, identity)| identity.as_str());
+            .map(|(_, handled)| handled.identity.as_str());
         let bound = self
             .workspace
             .instance(iid)
@@ -17049,6 +17090,7 @@ impl MuxelApp {
             && crate::session_binding::claude_record_switches(
                 &binding, &receipt, seen, bound, false,
             );
+        let handled = crate::session_binding::HandledClaudeRecord::new(receipt.clone(), &binding);
         let Some(instance) = self.workspace.instance_mut(iid) else {
             return Ok((Handled, cwd));
         };
@@ -17063,12 +17105,12 @@ impl MuxelApp {
             instance.session_started = true;
             instance.auto_name = None;
         }
-        instance.claude_hook_record = Some(receipt.clone());
+        instance.claude_hook_record = Some(receipt);
         if switches {
             self.bump_session_binding_generation(iid);
         }
         if self.try_persist() {
-            self.remember_claude_hook(iid, launch, receipt);
+            self.remember_claude_hook(iid, launch, handled);
             Ok((Handled, cwd))
         } else {
             // The claimed record stays; the next claim retries it before any
@@ -17136,14 +17178,17 @@ impl MuxelApp {
         }
     }
 
-    /// Remember the receipt identity ([`ClaimedClaudeRecord::identity`]) of a hook
-    /// record this launch has handled, so the same record read again (deleting it
-    /// failed) isn't another switch.
-    ///
-    /// [`ClaimedClaudeRecord::identity`]: crate::session_binding::ClaimedClaudeRecord::identity
-    fn remember_claude_hook(&mut self, iid: Uuid, launch: Option<Uuid>, identity: String) {
+    /// Remember the hook record this launch has handled, so the same record read
+    /// again (deleting it failed) isn't another switch, and so ctl knows which
+    /// conversation the hook last named.
+    fn remember_claude_hook(
+        &mut self,
+        iid: Uuid,
+        launch: Option<Uuid>,
+        handled: crate::session_binding::HandledClaudeRecord,
+    ) {
         if let Some(launch) = launch {
-            self.claude_hook_seen.insert(iid, (launch, identity));
+            self.claude_hook_seen.insert(iid, (launch, handled));
         }
     }
 
@@ -17677,55 +17722,14 @@ impl MuxelApp {
             if effect.completed && self.auto_read_wanted(iid, pane_active) {
                 to_read_aloud.push(iid);
             }
-            // A workflow run's own panes finish a turn at every step, and the
-            // workflow reports once when it ends: their Done alerts are dropped.
-            // Their Blocked alerts go through as for any other pane.
-            let alert = effect.notify.filter(|kind| {
-                *kind != NotifKind::Done
-                    || !self
-                        .workflow_engine
-                        .as_ref()
-                        .is_some_and(|engine| engine.owns_pane(iid))
-            });
-            // Chimes are for agents: a shell "finishes" every command it runs.
-            let agent = self
-                .workspace
-                .instance(iid)
-                .is_some_and(|i| muxel_core::readaloud::is_agent_program(i.program.as_deref()));
-            let chime = alert
-                .and_then(notif_alert_sound)
-                .filter(|sound| agent && sound.enabled(&self.settings));
-            if agent {
-                if attended {
-                    // Set to always, the pane you're looking at rings for
-                    // Done too; Blocked there never does.
-                    if self.settings.done_chime_always() {
-                        self.alert_gate.attended_ringing(iid, AlertSound::Done);
-                    } else {
-                        self.alert_gate.attended(iid);
-                    }
-                }
-                if let Some(sound) = chime {
-                    self.alert_gate.arm(iid, sound, alert_now);
-                }
-                alert_states.insert(iid, status_alert_sound(status));
-            }
-            if let Some(kind) = alert {
-                // Collect the in-app entry regardless of the desktop toggle;
-                // only the OS popup respects `notifications_enabled`.
-                self.add_notification(iid, kind, &title, &project);
-                // Skip the OS popup while the window is focused — no point
-                // raising a desktop toast over the app you're already looking
-                // at; the in-app feed already records it.
-                if self.notifications_enabled && !self.window_active {
-                    notify_with(
-                        format!("{title} {}", kind.label()),
-                        project.clone(),
-                        Some(iid),
-                        chime.is_some(),
-                    );
-                }
-            }
+            self.raise_alert(
+                iid,
+                status,
+                effect.notify,
+                attended,
+                &mut alert_states,
+                alert_now,
+            );
             let tmux_session = self
                 .workspace
                 .instance(iid)
@@ -17844,6 +17848,10 @@ impl MuxelApp {
                 dirty = true;
             }
         }
+        let popout_activity =
+            self.sync_popout_activity(now_epoch, &mut alert_states, alert_now, cx);
+        activity_changed |= popout_activity.persist;
+        dirty |= popout_activity.redraw;
         if let Some(sound) = self
             .alert_gate
             .due(|pane| alert_states.get(&pane).copied().flatten(), alert_now)
@@ -17974,9 +17982,6 @@ impl MuxelApp {
         self.poll_memory(cx);
         self.poll_reminders(window, cx);
 
-        let popout_activity = self.sync_popout_activity(now_epoch, cx);
-        activity_changed |= popout_activity.persist;
-        dirty |= popout_activity.redraw;
         if activity_changed {
             // A new turn can end in the state it began in. What a pane needs of a
             // person has changed all the same.
@@ -18520,8 +18525,8 @@ impl MuxelApp {
             }
         }
         self.workspace.add_instance(instance);
-        // `spawn_terminal` does NOT focus (focus is a separate step we skip here).
-        self.spawn_terminal(iid, window, cx);
+        // This does NOT focus (focus is a separate step we skip here).
+        self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
         cx.notify();
         Some(iid)
@@ -19216,6 +19221,8 @@ impl MuxelApp {
         let empty = self.workspace.project(pid).is_some_and(|p| p.is_empty());
         let placed_target = if empty { None } else { target };
 
+        // A pane for a session that runs already, whose agent isn't new.
+        let joins = !instance.literal_argv && instance.tmux_session.is_some();
         // tmux sessions and worktrees are terminal-only concerns — a browser pane
         // gets neither.
         if kind == InstanceKind::Terminal {
@@ -19298,12 +19305,14 @@ impl MuxelApp {
                 let view = cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
                 self.browsers.insert(iid, view);
             }
-            _ => self.spawn_terminal_deferred(
-                iid,
-                muxel_core::TerminalLaunchReason::NewPane,
-                window,
-                cx,
-            ),
+            _ => {
+                let reason = if joins {
+                    muxel_core::TerminalLaunchReason::Restore
+                } else {
+                    muxel_core::TerminalLaunchReason::NewPane
+                };
+                self.spawn_terminal_deferred(iid, reason, window, cx)
+            }
         }
         if focus {
             self.focus_instance(iid, window, cx);
@@ -21742,19 +21751,58 @@ impl MuxelApp {
     }
 
     /// Open the run-dialog for a runner (collect details before launching).
-    fn open_run_dialog(&mut self, idx: usize, cx: &mut Context<Self>) {
+    fn open_run_dialog(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(runner) = self.runners.get(idx) {
-            self.show_details_dialog(ActiveRunner::Local(runner.id), cx);
+            self.show_details_dialog(ActiveRunner::Local(runner.id), window, cx);
         } else {
             self.runners_menu = None;
         }
     }
 
-    /// Show the "Run task" details dialog for `runner`.
-    fn show_details_dialog(&mut self, runner: ActiveRunner, cx: &mut Context<Self>) {
+    /// Show the "Run task" details dialog for `runner`, with the keyboard in its
+    /// field.
+    fn show_details_dialog(
+        &mut self,
+        runner: ActiveRunner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.runners_menu = None;
         self.active_runner = Some(runner);
         self.show_run_dialog = true;
+        // Details left here by Cancel are only for the runner they were typed for.
+        let runner = self
+            .run_dialog_content()
+            .map(|(name, prompt)| (name.to_owned(), prompt.to_owned()));
+        if self.run_details_for != runner {
+            self.run_details_for = runner;
+            self.runner_input
+                .update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        let field = self.runner_input.read(cx).focus_handle(cx);
+        window.focus(&field, cx);
+        cx.notify();
+    }
+
+    /// Take the run-dialog down. If its field still has the keyboard, the pane in
+    /// use gets it back: the press on the toolbar took it from there.
+    fn close_run_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_run_dialog = false;
+        self.active_runner = None;
+        if self
+            .runner_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            let pane = (!self.main_panes_covered())
+                .then(|| self.project_pane(self.workspace.active_project))
+                .flatten();
+            match pane {
+                Some(iid) => self.focus_instance_with_attendance(iid, false, window, cx),
+                None => window.focus(&self.focus_handle, cx),
+            }
+        }
         cx.notify();
     }
 
@@ -21766,7 +21814,7 @@ impl MuxelApp {
         let details = self.runner_input.read(cx).value().trim().to_string();
         self.runner_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.show_run_dialog = false;
+        self.close_run_dialog(window, cx);
         match active {
             ActiveRunner::Local(id) => self.run_runner(id, details, window, cx),
             ActiveRunner::Library { key, .. } => self.run_library_runner(&key, details, window, cx),
@@ -26252,8 +26300,11 @@ impl MuxelApp {
             .flex()
             .flex_col()
             .relative()
-            .key_context("muxel")
+            .key_context(self.root_context(window))
             .track_focus(root_focus)
+            // The main window's root has the keyboard for a pane that has no
+            // terminal yet, and after a click on the toolbar, here as well.
+            .child(div().absolute().track_focus(&self.focus_handle))
             .child(div().absolute().track_focus(&self.given_up_focus))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
@@ -26309,8 +26360,9 @@ impl MuxelApp {
         .into_any_element()
     }
 
-    /// Detach a pane into its own OS window (kept alive). Closing that window
-    /// re-docks it (see `redock_popout`).
+    /// Detach a pane into its own OS window (kept alive). The Dock button there
+    /// brings it back ([`Self::redock_popout`]), and closing that window closes
+    /// the pane.
     fn pop_out_instance(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
             return;
@@ -26320,6 +26372,7 @@ impl MuxelApp {
             &self.workspace.project(pid).and_then(|p| p.layout.clone()),
             iid,
         );
+        let had_keyboard = self.pane_with_keyboard(window, cx) == Some(iid);
         // Remove from the pane tree but KEEP the instance metadata + the view.
         // The maximize's tab group is read first: a groupmate may inherit it.
         let max_group = self.maximized_group();
@@ -26342,9 +26395,6 @@ impl MuxelApp {
             return;
         };
         self.maximized = maximize_anchor_after_leave(self.maximized, &max_group, &[iid]);
-        if self.active_instance == Some(iid) {
-            self.active_instance = self.workspace.active().and_then(|p| p.first_instance());
-        }
 
         let title = self
             .workspace
@@ -26415,6 +26465,31 @@ impl MuxelApp {
                         },
                     );
                 }
+                let was_active = self.active_instance == Some(iid);
+                if was_active || had_keyboard {
+                    let layout = self.workspace.project(pid).and_then(|p| p.layout.as_ref());
+                    let next = layout.and_then(|l| {
+                        let shown = l.shown_tabs(None, self.maximized);
+                        shown.first().copied()
+                    });
+                    // What is being dictated goes to the active pane when it stops.
+                    let dictating = self.stt_state == SttState::Recording;
+                    let active = if was_active && !dictating {
+                        next
+                    } else {
+                        self.active_instance
+                    };
+                    // Left on the pane that went, this window's keys go nowhere.
+                    if had_keyboard {
+                        if let Some(next) = next {
+                            self.focus_instance_with_attendance(next, false, window, cx);
+                        } else {
+                            let root = self.window_root(window, cx).clone();
+                            window.focus(&root, cx);
+                        }
+                    }
+                    self.active_instance = active;
+                }
                 self.persist();
                 cx.notify();
             }
@@ -26464,6 +26539,7 @@ impl MuxelApp {
                 }
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
+                    self.focus_docked(iid, pid, cx);
                 }
             }
             PaneView::Editor(ed) => {
@@ -26504,6 +26580,7 @@ impl MuxelApp {
             self.editors.insert(iid, ed);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                 self.redock_into_layout(iid, pid, redock, cx);
+                self.focus_docked(iid, pid, cx);
             }
         }
         true
@@ -26520,8 +26597,77 @@ impl MuxelApp {
                 let bv = rebuilt_page(iid, pid, url, requested, window, cx);
                 self.browsers.insert(iid, bv);
                 self.redock_into_layout(iid, pid, redock, cx);
+                self.focus_docked(iid, pid, cx);
             }
         }
+    }
+
+    /// Pane `iid` was docked: go on typing in it, in the window that shows its
+    /// project, if it's on screen there. A box that has the keyboard keeps it, and so
+    /// does every pane while the active one is dictated to or a palette acts on it.
+    /// Then it only gets a keyboard that is on nothing, and isn't the active one.
+    fn focus_docked(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+        let Some(target) = self.window_showing(pid) else {
+            return;
+        };
+        let this = cx.weak_entity();
+        // Deferred: this comes from the pop-out's window, or from a render.
+        cx.defer(move |cx| {
+            Self::update_in_window(&this, target, cx, |this, window, cx| {
+                let active = this.active_instance;
+                // Open in any window, these still have to act on the active pane.
+                let in_use = this.stt_state == SttState::Recording
+                    || this.show_search_palette
+                    || this.show_find_panel;
+                let others = in_use && active.is_some_and(|active| active != iid);
+                let root = this.window_root(window, cx);
+                if others && window.focused(cx).is_some_and(|focus| focus != *root) {
+                    return;
+                }
+                let covered = this.is_main_window(window) && this.main_panes_covered();
+                let layout = this.workspace.project(pid).and_then(|p| p.layout.as_ref());
+                let shown = !covered
+                    && layout
+                        .is_some_and(|l| l.shown_tabs(Some(iid), this.maximized).contains(&iid));
+                if !shown {
+                    return;
+                }
+                // It can have been in a box when something else took over.
+                if !in_use {
+                    this.take_back_keyboard(window, cx);
+                }
+                if this.typing_in_a_box(window, cx) {
+                    return;
+                }
+                this.focus_instance_with_attendance(iid, false, window, cx);
+                // Behind another window, it's the active one when that comes forward.
+                if others || this.window_in_front().is_some_and(|front| front != target) {
+                    this.active_instance = active;
+                }
+            });
+        });
+    }
+
+    /// Whether `window`'s keyboard is in a text box or a dialog. A page's address
+    /// bar and a file's find bar are such boxes, though they are in a pane.
+    fn typing_in_a_box(&self, window: &Window, cx: &App) -> bool {
+        if let Some(iid) = self.pane_with_keyboard(window, cx) {
+            let page = self.browsers.get(&iid);
+            let file = self.editors.get(&iid);
+            return page.is_some_and(|page| page.read(cx).address_focused(window, cx))
+                || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx));
+        }
+        let root = self.window_root(window, cx);
+        window.focused(cx).is_some_and(|focus| {
+            ![root, &self.given_up_focus].contains(&&focus) && root.contains(&focus, window)
+        })
+    }
+
+    /// Where `window`'s keyboard is when it's on nothing in it. Its shortcuts work.
+    fn window_root<'a>(&'a self, window: &Window, cx: &'a App) -> &'a FocusHandle {
+        let id = window.window_handle().window_id();
+        let own = self.secondary_windows.iter().find(|s| s.window_id == id);
+        own.map_or(&self.focus_handle, |s| &s.view.read(cx).focus_handle)
     }
 
     /// When a popped-out window closes, terminate its terminal and drop the
@@ -26619,9 +26765,8 @@ impl MuxelApp {
             }
             // No anchor (or it's gone): split the active/first pane, or seed.
             _ => {
-                let active_in_proj = self
-                    .active_instance
-                    .filter(|a| self.workspace.instance(*a).map(|i| i.project_id) == Some(pid));
+                // The active one can be popped out itself: nothing docks beside it.
+                let active_in_proj = self.active_instance.filter(|a| alive(self, *a));
                 if let Some(p) = self.workspace.project_mut(pid) {
                     match active_in_proj.or_else(|| p.first_instance()) {
                         Some(target) => {
@@ -27218,6 +27363,8 @@ impl MuxelApp {
     /// old process — then relaunch, so `new-session -A` starts a fresh session and
     /// a resume-capable agent comes back on its saved conversation (e.g. to pick
     /// up an updated harness binary). Other programs (shells, …) start over.
+    /// Only the session this pane's own terminal is in: any other may have an agent
+    /// at work that nobody here sees ([`Self::launch_again`]).
     fn restart_agent(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_in_progress() {
             return;
@@ -27241,6 +27388,18 @@ impl MuxelApp {
         // Editors, diffs and browsers have no process (respawning would put a
         // shell over them).
         if !inst.permits_launch(muxel_core::TerminalLaunchReason::Restart) {
+            return;
+        }
+        // Whether the terminal is in the session on record. `ssh` can fail or ask
+        // something first, and a shell can be there because tmux wasn't found.
+        let ends_its_own = self.terminal_view(iid).is_some_and(|view| {
+            let view = view.read(cx);
+            inst.tmux_session.is_none()
+                || view.session().delivers_through_tmux() && self.shows_tmux(iid, view)
+        });
+        // A Restart that failed still has to end the session.
+        if !ends_its_own && !self.failed_launches.restart_failed(&iid) {
+            self.launch_again(iid, window, cx);
             return;
         }
         let owner_generation = self.terminal_restarts.owner_generation(iid);
@@ -27269,6 +27428,10 @@ impl MuxelApp {
         let Some(host) = remote_host else {
             let restarted = (|| -> anyhow::Result<()> {
                 if let Some(session) = recorded_session {
+                    #[cfg(all(test, windows))]
+                    if restart_retry_tests::ends_session() {
+                        return Ok(());
+                    }
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let (session, next) =
                         integrations::restart_local_tmux(&session, deadline, |owner| {
@@ -27427,9 +27590,50 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Whether tmux has `view`, the terminal of pane `iid`. It shows in the modes it
+    /// sets as it attaches. Where the console may hide those, a client that has run
+    /// for [`UNSEEN_TMUX`] counts too, or it would never be.
+    fn shows_tmux(&self, iid: Uuid, view: &TerminalView) -> bool {
+        view.session().has_set_modes()
+            || TerminalSession::console_may_hide_modes()
+                && !view.exited()
+                && self
+                    .launch_elapsed(iid)
+                    .is_some_and(|ran| ran >= UNSEEN_TMUX)
+    }
+
+    /// Restart in a pane whose terminal isn't in the session on record, if it has a
+    /// terminal at all. Launching attaches to that session, or starts one. A launch
+    /// still on its way is the one asked for, so it goes on unless it hangs.
+    fn launch_again(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pid) = self.workspace.instance(iid).map(|inst| inst.project_id) else {
+            return;
+        };
+        let launch = self.terminal_launching.get(&iid);
+        if launch.is_some_and(|launch| launch_holds_admission(launch, Instant::now())) {
+            return;
+        }
+        self.redock_for_restart(iid, cx);
+        self.terminal_launching.remove(&iid);
+        self.failed_launches.remove(&iid);
+        if let Some(view) = self.terminals.remove(&iid) {
+            view.read(cx).session().kill();
+        }
+        // Connecting its project launches the pane, and the others that wait for it.
+        if self.remote_connecting.contains(&pid) || self.remote_connect_failed.contains_key(&pid) {
+            self.reconnect_project(pid, window, cx);
+            return;
+        }
+        // Off this thread: after a launch that hung, this one may hang as well.
+        let reason = muxel_core::TerminalLaunchReason::Restart;
+        self.spawn_terminal_deferred(iid, reason, window, cx);
+        self.focus_instance(iid, window, cx);
+        cx.notify();
+    }
+
     fn fail_restart(&mut self, iid: Uuid, title: impl Into<String>, error: &str) {
         let message = tf("The pane was not restarted: {err}", &[("err", error)]);
-        self.failed_launches.insert(iid, message.clone());
+        self.failed_launches.insert_restart(iid, message.clone());
         self.add_event(NotifKind::Error, title, message);
     }
 
@@ -27602,6 +27806,12 @@ impl MuxelApp {
             inst.tmux_socket = Some(integrations::profile_tmux_socket());
         }
         let new_iid = inst.id;
+        // The copy of a literal command waits for Run again.
+        let reason = if inst.literal_argv {
+            muxel_core::TerminalLaunchReason::Recovery
+        } else {
+            muxel_core::TerminalLaunchReason::NewPane
+        };
         // Insert the copy as a tab right after the original.
         let after = self
             .workspace
@@ -27622,7 +27832,7 @@ impl MuxelApp {
         self.workspace.add_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
-        self.spawn_terminal(new_iid, window, cx);
+        self.spawn_terminal_for(new_iid, reason, window, cx);
         self.focus_instance(new_iid, window, cx);
         self.persist();
         cx.notify();
@@ -27981,6 +28191,11 @@ impl MuxelApp {
         self.stt_hold_check = None;
         if self.stt_recording.take().is_some() {
             self.stt_state = SttState::Idle;
+            // It kept its pane the active one, also popped out.
+            let active = self.active_instance;
+            if active.is_some_and(|iid| self.popouts.contains_key(&iid)) {
+                self.active_instance = self.project_pane(self.workspace.active_project);
+            }
         }
     }
 
@@ -28375,21 +28590,30 @@ impl MuxelApp {
         }
     }
 
-    /// Observe popout lifecycle for ctl and durable status, without entering the
-    /// docked notification, audio, exit-log or recovery/auto-close pipeline.
-    fn sync_popout_activity(&mut self, now: i64, cx: &mut Context<Self>) -> ActivityUpdates {
+    /// Follow the popped-out terminals: their status for ctl, their durable
+    /// activity and their alerts. The exit log, recovery, auto-close, auto-read and
+    /// what follows a finished turn are for docked ones only.
+    fn sync_popout_activity(
+        &mut self,
+        now: i64,
+        alert_states: &mut HashMap<Uuid, Option<AlertSound>>,
+        alert_now: Instant,
+        cx: &mut Context<Self>,
+    ) -> ActivityUpdates {
         let samples: Vec<_> =
             popout_terminal_views(&self.terminals, &self.popouts, PopOut::terminal_view)
                 .map(|(iid, popout, view)| {
+                    let view = view.read(cx);
                     (
                         *iid,
-                        self.terminal_activity_sample(*iid, view.read(cx)),
+                        self.terminal_activity_sample(*iid, view),
+                        view.exited() && view.exit_code() != Some(0),
                         popout.window,
                     )
                 })
                 .collect();
         let mut updates = ActivityUpdates::default();
-        for (iid, sample, window) in samples {
+        for (iid, sample, failed, window) in samples {
             let attended = window
                 .update(cx, |_, window, _| window.is_window_active())
                 .unwrap_or(false);
@@ -28431,9 +28655,92 @@ impl MuxelApp {
                 updates.redraw |= previous_label.as_ref() != Some(&label);
             }
             updates.redraw |= effect.changed;
+            let status = sample.status;
+            if attended && self.notifications.iter().any(|n| n.instance == Some(iid)) {
+                // It's all there is in that window, so in front it has been seen.
+                self.clear_notifications_for(iid);
+                updates.redraw = true;
+            } else if effect.changed {
+                clear_stale_agent_notification(&mut self.notifications, iid, status);
+            }
+            // Any exit reads as Done. A crash or a lost connection is no finish,
+            // and what it was is said once the pane is docked.
+            let notify = effect.notify.filter(|_| !failed);
+            self.raise_alert(iid, status, notify, attended, alert_states, alert_now);
         }
         updates.redraw |= updates.persist;
         updates
+    }
+
+    /// Alert about one status sample of pane `iid`, docked or popped out: its card,
+    /// the desktop notification and the chime. `states` collects each agent pane's
+    /// present alert state, for the sound gate.
+    fn raise_alert(
+        &mut self,
+        iid: Uuid,
+        status: AgentStatus,
+        notify: Option<NotifKind>,
+        attended: bool,
+        states: &mut HashMap<Uuid, Option<AlertSound>>,
+        now: Instant,
+    ) {
+        // A workflow run's own panes finish a turn at every step, and the
+        // workflow reports once when it ends: their Done alerts are dropped.
+        // Their Blocked alerts go through as for any other pane.
+        let alert = notify.filter(|kind| {
+            *kind != NotifKind::Done
+                || !self
+                    .workflow_engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.owns_pane(iid))
+        });
+        // Chimes are for agents: a shell "finishes" every command it runs.
+        let agent = self
+            .workspace
+            .instance(iid)
+            .is_some_and(|i| muxel_core::readaloud::is_agent_program(i.program.as_deref()));
+        let chime = alert
+            .and_then(notif_alert_sound)
+            .filter(|sound| agent && sound.enabled(&self.settings));
+        if agent {
+            if attended {
+                // Set to always, the pane you're looking at rings for
+                // Done too; Blocked there never does.
+                if self.settings.done_chime_always() {
+                    self.alert_gate.attended_ringing(iid, AlertSound::Done);
+                } else {
+                    self.alert_gate.attended(iid);
+                }
+            }
+            if let Some(sound) = chime {
+                self.alert_gate.arm(iid, sound, now);
+            }
+            states.insert(iid, status_alert_sound(status));
+        }
+        if let Some(kind) = alert {
+            let inst = self.workspace.instance(iid);
+            let title = inst
+                .map(|i| i.display_name().to_string())
+                .unwrap_or_default();
+            let project = inst
+                .and_then(|i| self.workspace.project(i.project_id))
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            // Collect the in-app entry regardless of the desktop toggle;
+            // only the OS popup respects `notifications_enabled`.
+            self.add_notification(iid, kind, &title, &project);
+            // Skip the OS popup while the window is focused — no point
+            // raising a desktop toast over the app you're already looking
+            // at; the in-app feed already records it.
+            if self.notifications_enabled && !self.window_active {
+                notify_with(
+                    format!("{title} {}", kind.label()),
+                    project,
+                    Some(iid),
+                    chime.is_some(),
+                );
+            }
+        }
     }
 
     /// What `iid`'s last reply can be found in: the terminal's buffer, the tmux
@@ -30721,7 +31028,7 @@ impl MuxelApp {
     fn terminal_starting(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
         // gpui-component defaults to ease-in-out, which visibly accelerates and
         // decelerates every 800 ms. Terminal startup wants a steady activity cue.
-        div()
+        let cue = div()
             .id(format!("terminal-loading-{iid}"))
             .size_full()
             .flex()
@@ -30731,7 +31038,17 @@ impl MuxelApp {
             .gap_2()
             .text_color(cx.theme().muted_foreground)
             .child(Spinner::new().small().ease(linear))
-            .child(t("Starting terminal…"))
+            .child(t("Starting terminal…"));
+        // Drawn in place of a terminal, it holds that one's keyboard: with it on
+        // nothing in the window, no shortcut works. Typing, Tab and a paste stop
+        // here, since nobody can see yet what they would answer.
+        let Some(view) = self.terminals.get(&iid) else {
+            return cue.into_any_element();
+        };
+        cue.track_focus(&view.read(cx).focus_handle(cx))
+            .key_context("Terminal")
+            .on_action(|_: &SendTab, _, _| {})
+            .on_action(|_: &SendBackTab, _, _| {})
             .into_any_element()
     }
 
@@ -34414,6 +34731,7 @@ impl MuxelApp {
         bar.child(div().w(px(6.0)))
             .child(
                 Button::new("run-task")
+                    .debug_selector(|| "run-task".into())
                     .ghost()
                     .small()
                     .icon(IconName::Play)
@@ -37334,6 +37652,7 @@ impl MuxelApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("runner-item-{idx}")))
+                            .debug_selector(move || format!("runner-item-{idx}"))
                             .flex()
                             .flex_1()
                             .min_w_0()
@@ -37344,9 +37663,9 @@ impl MuxelApp {
                             .rounded(cx.theme().radius)
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().accent))
-                            .on_click(
-                                cx.listener(move |this, _e, _w, cx| this.open_run_dialog(idx, cx)),
-                            )
+                            .on_click(cx.listener(move |this, _e, window, cx| {
+                                this.open_run_dialog(idx, window, cx)
+                            }))
                             .child(agent_icon(
                                 program.as_deref(),
                                 px(15.0),
@@ -37660,11 +37979,7 @@ impl MuxelApp {
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.show_run_dialog = false;
-                    this.active_runner = None;
-                    cx.notify();
-                }),
+                cx.listener(|this, _ev, window, cx| this.close_run_dialog(window, cx)),
             )
             .child(
                 div()
@@ -37679,6 +37994,11 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.close_run_dialog(window, cx);
+                        }
+                    }))
                     .child(div().text_lg().font_semibold().child(title))
                     .child(
                         div()
@@ -37697,12 +38017,11 @@ impl MuxelApp {
                             .pt_2()
                             .child(
                                 Button::new("run-cancel")
+                                    .debug_selector(|| "run-cancel".into())
                                     .ghost()
                                     .label(t("Cancel"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.show_run_dialog = false;
-                                        this.active_runner = None;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.close_run_dialog(window, cx)
                                     })),
                             )
                             .child(Button::new("run-go").primary().label(t("Run")).on_click(
@@ -39701,7 +40020,7 @@ impl Render for MuxelApp {
             .flex()
             .flex_col()
             .relative()
-            .key_context("muxel")
+            .key_context(self.root_context(window))
             // Focus target for "deselect pane": focusing this (a non-Terminal
             // context) routes muxel shortcuts (incl. Ctrl+P) to the root handlers.
             .track_focus(&self.focus_handle)
@@ -41513,7 +41832,7 @@ mod terminal_lookup_tests {
 #[cfg(test)]
 mod popout_activity_tests {
     use super::{
-        SeenStatus, StatusBinding, StatusSample, apply_popout_status_sample,
+        NotifKind, SeenStatus, StatusBinding, StatusSample, apply_popout_status_sample,
         observe_popout_activity, popout_terminal_views, terminal_view_in,
     };
     use muxel_core::control::{
@@ -41568,7 +41887,7 @@ mod popout_activity_tests {
     }
 
     #[test]
-    fn new_popout_binding_records_completion_and_later_attendance_without_alerts() {
+    fn new_popout_binding_records_completion_and_later_attendance_and_alerts_once() {
         let binding = StatusBinding {
             launch: Uuid::new_v4(),
             rev: 1,
@@ -41599,12 +41918,10 @@ mod popout_activity_tests {
         };
         let completed = apply_popout_status_sample(&mut record, Some(&mut activity), sample, 300);
         assert!(completed.changed && completed.activity_changed);
-        assert!(completed.notify.is_none() && !completed.completed);
+        assert_eq!(completed.notify, Some(NotifKind::Done));
         assert_eq!(activity.completed_at, Some(300));
-        assert!(
-            !apply_popout_status_sample(&mut record, Some(&mut activity), sample, 400)
-                .activity_changed
-        );
+        let repeated = apply_popout_status_sample(&mut record, Some(&mut activity), sample, 400);
+        assert!(!repeated.activity_changed && repeated.notify.is_none());
         let attended = StatusSample {
             attended: true,
             ..sample

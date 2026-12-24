@@ -2537,6 +2537,9 @@ pub struct TerminalView {
     /// Latched when the child first draws non-whitespace content. Kept here so
     /// an animated loading overlay does not rescan the terminal grid every frame.
     has_visible_content: bool,
+    /// Until the terminal is first drawn: whether its pane has the keyboard,
+    /// which something else can hold for it meanwhile.
+    undrawn_focus: Option<bool>,
     /// On-screen markers that classify the agent's status (per-agent).
     working_markers: Vec<String>,
     blocked_markers: Vec<String>,
@@ -3197,6 +3200,42 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     question.is_none()
 }
 
+/// Whether a pane's program started with this launch. Not if its tmux session ran
+/// already, and no answer counts as that: an agent takes these keys for a person's.
+async fn program_is_new(
+    session: &Arc<TerminalSession>,
+    input_epoch: u64,
+    executor: &gpui::BackgroundExecutor,
+) -> bool {
+    if !session.delivers_through_tmux() {
+        return true;
+    }
+    let asking = async {
+        let mut wait = 1;
+        loop {
+            executor.timer(Duration::from_secs(wait)).await;
+            if !session.accepts_input_epoch(input_epoch) {
+                return false;
+            }
+            let asked = session.clone();
+            let answer = executor.spawn(async move { asked.made_its_tmux_session() });
+            if let Some(new) = answer.await {
+                return new;
+            }
+            // Its session may not be there yet, and to a host each question can be a login.
+            wait = (wait * 2).min(8);
+        }
+    };
+    let limit = Duration::from_millis(STARTUP_MAX_WAIT_MS);
+    asking
+        .with_timeout(limit, executor)
+        .await
+        .unwrap_or_else(|_| {
+            log::warn!("startup input not typed: no answer whether the tmux session is new");
+            false
+        })
+}
+
 /// Startup automation for runners, TypeIn presets and loops — everything but a
 /// controller task, which has its own verified protocol.
 ///
@@ -3365,9 +3404,9 @@ fn observe_startup_argument(
     match step {
         ArgumentStep::Wait => {}
         ArgumentStep::Started if codex => {
-            owner.argument_accepted(receipt.began_at.unwrap_or_else(startup_now_ms));
+            owner.argument_accepted(receipt.began_at.unwrap_or_else(startup_now_ms), session.id);
         }
-        ArgumentStep::Started => owner.submitted(startup_now_ms()),
+        ArgumentStep::Started => owner.submitted(startup_now_ms(), session.id),
         ArgumentStep::Unconfirmed => {
             owner.fail(muxel_core::control::StartupFailure::ArgumentUnconfirmed);
         }
@@ -3809,6 +3848,7 @@ impl TerminalView {
             .as_ref()
             .map(muxel_core::control::StartupTurnOwner::signal);
         let auto_mode_presses = spec.auto_mode_presses;
+        let relaunched = spec.relaunched;
         let startup_delay_ms = spec.startup_delay_ms;
         let submit = spec.submit;
         let working_markers = spec.working_markers.clone();
@@ -3842,7 +3882,7 @@ impl TerminalView {
             if let Some(observer) = focus_observer {
                 observer(instance_id, true, window, cx);
             }
-            view.session.report_focus(true);
+            view.report_focus(true);
         })
         .detach();
         cx.on_focus_out(&focus_handle, window, move |view, _ev, window, cx| {
@@ -3850,7 +3890,7 @@ impl TerminalView {
             if let Some(observer) = focus_observer {
                 observer(instance_id, false, window, cx);
             }
-            view.session.report_focus(false);
+            view.report_focus(false);
         })
         .detach();
 
@@ -4174,6 +4214,9 @@ impl TerminalView {
             };
             cx.spawn(async move |_view: WeakEntity<Self>, cx| {
                 let executor = cx.background_executor().clone();
+                if relaunched && !program_is_new(&session, input_epoch, &executor).await {
+                    return;
+                }
                 quiet_startup(
                     &*session,
                     input_epoch,
@@ -4240,7 +4283,11 @@ impl TerminalView {
 
                 // Coalesce before taking the UI lock: bg agents always; focused
                 // stream bursts too (interaction priority is decided after parsing).
-                let focused_hint = transport.session.is_focused();
+                // A pane that was just resized is read like a focused one: Windows'
+                // console tells the program of the size once muxel has answered it,
+                // and not at all if the size is gone by then.
+                let focused_hint =
+                    transport.session.is_focused() || transport.session.just_resized();
                 if exit.is_none() && output.len() < MAX_BYTES_PER_TURN {
                     let wait = if !focused_hint {
                         Some(BACKGROUND_PAINT_INTERVAL)
@@ -4251,7 +4298,8 @@ impl TerminalView {
                     };
                     if let Some(d) = wait {
                         transport.session.hold_output();
-                        cx.background_executor().timer(d).await;
+                        let resized = transport.session.resized().recv();
+                        let _ = resized.with_timeout(d, cx.background_executor()).await;
                         coalesce_pending(&transport.rx, instance_id, &mut output, &mut exit);
                     }
                 }
@@ -4380,6 +4428,7 @@ impl TerminalView {
             exit_read_error: None,
             launch_error,
             has_visible_content: false,
+            undrawn_focus: Some(false),
             working_markers,
             blocked_markers,
             title_provider,
@@ -4405,6 +4454,16 @@ impl TerminalView {
 
     pub fn session(&self) -> &Arc<TerminalSession> {
         &self.session
+    }
+
+    /// Tell the program, if it asked, whether its pane has the keyboard. A pane
+    /// that gets it before its terminal is drawn says so with the first draw:
+    /// what the program prints by then is what asks.
+    fn report_focus(&mut self, focused: bool) {
+        match &mut self.undrawn_focus {
+            Some(waiting) => *waiting = focused,
+            None => self.session.report_focus(focused),
+        }
     }
 
     /// Snapshot evidence before the caller pastes. This never marks a turn as
@@ -5143,6 +5202,9 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bind_ime_window(window, cx);
+        if self.undrawn_focus.take() == Some(true) {
+            self.session.report_focus(true);
+        }
         div()
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
@@ -5582,6 +5644,51 @@ sleep 30
         ));
         drop(probe);
         session.kill();
+    }
+}
+
+#[cfg(test)]
+mod resize_read_tests {
+    use super::{TerminalLaunch, TerminalView};
+    use crate::session::CommandSpec;
+    use gpui::TestAppContext;
+    use std::time::{Duration, Instant};
+
+    /// The clock stands still here, so whatever waits out a background pane's
+    /// delay is never read.
+    #[test]
+    fn a_new_size_makes_a_pane_without_focus_read_at_once() {
+        #[cfg(windows)]
+        let spec = CommandSpec::program("cmd.exe", vec!["/d".into(), "/q".into(), "/k".into()]);
+        #[cfg(unix)]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let launch = TerminalLaunch::spawn(spec, (80, 24)).expect("spawn echo fixture");
+        let session = launch.session.clone();
+        let mut cx = TestAppContext::single();
+        cx.skip_drawing();
+        let _window = cx.add_window(|window, cx| {
+            TerminalView::new(launch, uuid::Uuid::new_v4(), Instant::now(), window, cx)
+        });
+        session.write_input(b"echoed");
+        let mut cols = 80;
+        let mut read = false;
+        // Few sizes, since the console may draw its screen again for each one and
+        // stands still once too much of that is left unread.
+        for _ in 0..20 {
+            cols = if cols == 80 { 81 } else { 80 };
+            session.apply_test_resize(cols, 24);
+            let end = Instant::now() + Duration::from_millis(400);
+            while !read && Instant::now() < end {
+                cx.run_until_parked();
+                read = session.visible_text().contains("echoed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if read {
+                break;
+            }
+        }
+        session.kill();
+        assert!(read, "the pane left its output unread after a new size");
     }
 }
 

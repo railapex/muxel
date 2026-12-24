@@ -83,7 +83,8 @@ feature is added or changed, update the matching entry here in the same change**
   process comes up, or until Restart, closing the pane or leaving the project
   supersedes it. Once the process is up, a terminal that has printed nothing
   keeps the spinner for at most a minute and then shows its blank screen, so a
-  silent program can't keep the window redrawing. Editors, diffs and browsers open
+  silent program can't keep the window redrawing. Shortcuts work meanwhile, but
+  nothing you type or paste reaches the program. Editors, diffs and browsers open
   without waiting on terminals, and switching projects cancels the old project's
   pending waves.
 - **Maximize** — temporarily expand one pane to fill the work area. The whole tab
@@ -141,7 +142,10 @@ feature is added or changed, update the matching entry here in the same change**
   palette's *Restart agent*) stops the pane's process *and* its tmux session,
   local or remote, then relaunches in place in a fresh session. A resume-capable
   agent comes back on its saved conversation, so an updated harness binary takes
-  effect without losing it; a shell or other program starts over. On Windows,
+  effect without losing it; a shell or other program starts over. It ends
+  only the session that the pane's terminal is in. In a pane that isn't connected
+  yet or shows a launch error, it only launches again, so an agent still working
+  in the pane's tmux session is there again. On Windows,
   a Grok restart first saves any newly discovered conversation. If that save
   fails, the pane keeps running and reports the error.
 - **Tab cycling** — keyboard shortcuts cycle to the next/previous tab.
@@ -157,9 +161,13 @@ feature is added or changed, update the matching entry here in the same change**
 - **Independent refresh** — popouts follow their own pane's title, status and
   content, theme changes, and their own close state. Unrelated app updates,
   including sidebar and other panes' activity, do not request a popout render.
+- **Alerts** — an agent in its own window calls you as a docked one does, with a
+  card, a desktop notification and a chime. Bringing its window to the front takes
+  the card away, and nothing alerts while that window is in front.
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
-  button returns it to its original location. Re-docking a working agent clears
-  that pane's stale finished or needs-input card.
+  button returns it to its original location, and what you type goes on there if
+  it's in view. Re-docking a working agent clears that pane's stale finished or
+  needs-input card.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
@@ -903,7 +911,10 @@ feature is added or changed, update the matching entry here in the same change**
 
 - **One-click task launchers** — predefined runners (e.g. Review, Security Review)
   spawn an agent that auto-types a task prompt. The toolbar "Run task" dropdown
-  lists them; click to run, or the pencil to edit one in Settings → Runners.
+  lists them; click to run, or the pencil to edit one in Settings → Runners. The
+  dialog's details field has the keyboard: Enter runs the task, and Esc closes the
+  dialog and gives the keyboard back to the pane you were in. Details you cancelled
+  are still there when you open the same task again.
 - **Built-in reviews that don't edit unasked** — the built-in Review and Security
   Review prompts tell the agent not to edit, stage, or commit; cover staged,
   unstaged, and untracked work (or the branch's own commits when the tree is
@@ -915,7 +926,7 @@ feature is added or changed, update the matching entry here in the same change**
 - **Auto mode** — send a configurable number of Shift+Tab presses (then Enter) at
   startup to reach auto-accept mode.
 - **Ephemeral + restore-safe** — on app restore a runner re-types its prompt but
-  does not auto-submit.
+  does not auto-submit. An agent that tmux kept running gets nothing typed.
 - **Shared runners** — runners from a team library appear in their own section of
   the "Run task" dropdown (see *Team libraries*).
 
@@ -960,6 +971,9 @@ feature is added or changed, update the matching entry here in the same change**
   other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
+  When muxel starts a pane again, after a dropped connection or a restart, tmux may
+  still run its agent. That one has had its input, so nothing is typed into it,
+  and nothing either if tmux doesn't say.
   A `ctl new --prompt` task is stricter. A Codex that muxel starts directly on
   this computer gets it as Codex's own prompt argument, whatever its footer or
   status line looks like. It counts as submitted once Codex has saved it in its
@@ -1427,8 +1441,8 @@ feature is added or changed, update the matching entry here in the same change**
   workspace, settings, workspace list, project memory, and layout backups —
   everything that used to be a pop-up toast goes here instead; persistent save
   failures report once per cause, not on every autosave). Agent rows are
-  click-to-navigate (jump to the pane + dismiss); all rows are individually
-  dismissable, with a clear-all. Collected even when desktop notifications are off.
+  click-to-navigate (jump to the pane + dismiss) and go when you switch workspaces;
+  all rows are individually dismissable, with a clear-all. Collected even when desktop notifications are off.
   Each row shows one line of title and one of detail; hovering it shows both in
   full, so a long message (a path in an error) can be read without the developer
   console. Click the NOTIFICATIONS header to collapse the section to one line showing how
@@ -1750,14 +1764,49 @@ feature is added or changed, update the matching entry here in the same change**
   completion or ambiguous drafts are left for inspection. Claude and Grok get no
   automatic retry. Text is never pasted again, and an unconfirmed receipt does
   not authorize resending it.
+- **Sends that stay in one conversation** — `launch_id` stays the same when an
+  agent changes conversation by itself (`/clear`, `/resume`, a new thread), so a
+  script that read one conversation could type into the next. `status`, `panes`
+  and `show` give a `session_id` while muxel can confirm which conversation the
+  agent is in, and `send --session-id ID` types only while it's still that one.
+  muxel checks just before pasting and again before Enter, and `--force` never
+  bypasses it. With `--launch-id` too, both must hold. `show` gives the id only
+  beside a prompt and reply that are sure to be from that conversation, so a send
+  that answers them can be pinned to it. What the agent said before a `/clear` can
+  still be on its screen, or be the last prompt muxel sent it, and stands there
+  without an id. The id is back once `show` has a prompt and a reply from the new
+  conversation; for a Codex that takes a restart and a new prompt. What a refusal
+  says to do next:
+  - `session_mismatch`, `reason` `conversation_unconfirmed` — muxel can't tell
+    yet, as for a moment after the agent changes conversation. Try again in a few
+    seconds.
+  - `session_mismatch`, `reason` `conversation_changed` — the agent is in another
+    conversation. Read `status` and decide. With `pasted: true`, muxel lost track
+    of the conversation after the paste, also if the agent has come back since.
+    Enter is withheld and the text may be in its input box: look at the pane first,
+    then decide.
+  - `parameter_unsupported` — muxel can never tell for this agent. Send without
+    `--session-id`, or don't send.
+
+  Only a Claude or Codex that muxel runs directly on this computer can be
+  confirmed. Any other agent is refused with the `reason` `unsupported_agent`, a
+  remote one with `remote_project` and one kept in tmux with `tmux_delivery`. A
+  Codex names its thread in the window title muxel sets up for it, and a new
+  thread has no `session_id` until its first prompt. A Claude runs muxel's
+  `SessionStart` hook, which also notes a fresh start. One given its own
+  `--settings` doesn't run it (`own_settings`), and one whose hooks are turned
+  off stays unconfirmed, since muxel would never hear it leave. muxel can act only
+  on a change the agent has reported: a prompt sent in the moment around the
+  report can still land in the new conversation's box, and be submitted there.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status` and
-  `send.launch_id`. Those at version 1 aren't listed, so a script should use an
-  option it knows to need a later version only when it is. The list says nothing
-  of what the settings allow or whether an agent is ready. It needs outside
-  control on, but no workspace open, and muxel looks at no pane to answer. A
-  muxel from before this command fails it, and the CLI asks nothing else instead.
+  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
+  and `send.session_id`. Those at version 1 aren't listed, so a script should use
+  an option it knows to need a later version only when it is. A request that uses
+  several carries the highest of their versions. The list says nothing of what
+  the settings allow or whether an agent is ready. It needs outside control on,
+  but no workspace open, and muxel looks at no pane to answer. A muxel from
+  before this command fails it, and the CLI asks nothing else instead.
 - **Requests muxel can't honor in full are refused** — a program may write the
   JSON itself rather than run `muxel ctl`. A command muxel doesn't know, a field
   it doesn't know in or beside one it does (`new`'s options included), or a
@@ -2407,8 +2456,10 @@ feature is added or changed, update the matching entry here in the same change**
   anything to do yet says nothing, rather than filling the row with the agent's own
   name. Anything a pane
   already holds — a session or a conversation — is left out, so importing can never
-  put two panes on one agent. Works for remote projects over their existing SSH
-  connection; Windows hosts have no tmux and no conversations to find.
+  put two panes on one agent. A session's name is read as it is, accents included,
+  even on a host that gives SSH commands no UTF-8 locale. Works for remote projects
+  over their existing SSH connection; Windows hosts have no tmux and no
+  conversations to find.
 
 - **Running agents are picked back up** — opening a remote project looks for muxel
   tmux sessions still alive on the host in that project's tree, and re-attaches a
@@ -2631,7 +2682,8 @@ feature is added or changed, update the matching entry here in the same change**
   question card reads as needs input even though it still shows Grok's `[stop]`
   marker. Antigravity reads working from its `esc to cancel` footer, idle
   between turns despite its periodic repaint, and needs input at its cards. A "working" state left behind when the desktop quit mid-turn expires
-  after 10 minutes with no pane output.
+  after 10 minutes with no pane output. States are also read on a host that gives
+  SSH commands no UTF-8 locale.
 - **Watching projects** — swipe a project to **Watch**/**Unwatch** it, pin it
   to **Auto-watch on launch**, or turn on **Auto-watch working projects** in
   Settings to scan every project at launch and watch the busy ones (**Scan &

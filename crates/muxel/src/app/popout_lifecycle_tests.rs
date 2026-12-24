@@ -1,8 +1,9 @@
 use super::codex_capture_tests::{TempRoot, stop_app_processes};
 use super::{Instance, MuxelApp, Project, Workspace, WorkspaceMeta};
 use crate::theme;
-use gpui::{AppContext, Entity, TestAppContext, WindowHandle};
+use gpui::{AppContext, Entity, TestAppContext, TestDispatcher, WindowHandle};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
+use scheduler::{TestScheduler, TestSchedulerConfig};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,7 +65,31 @@ pub(super) fn with_app_drawing(
     draw: bool,
     run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
 ) {
-    in_a_test_app(draw, |cx| cx.add_window(MuxelApp::new), run);
+    with_app_drawing_in(TestAppContext::single, draw, run);
+}
+
+/// [`with_app_drawing`], in the context that `context` makes.
+pub(super) fn with_app_drawing_in(
+    context: impl FnOnce() -> TestAppContext,
+    draw: bool,
+    run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelApp>),
+) {
+    in_a_test_app(context, draw, |cx| cx.add_window(MuxelApp::new), run);
+}
+
+/// A context that runs its tasks in the order they were woken, for a test that
+/// calls `shutdown` or `quit`.
+///
+/// GPUI's test scheduler otherwise puts each at a random place. Waking a task
+/// then takes the scheduler's state lock and, inside it, the random number lock.
+/// Shutting down takes the two the other way round, so if another thread wakes a
+/// task just as it starts, neither goes on.
+pub(super) fn in_order() -> TestAppContext {
+    let scheduler = TestScheduler::new(TestSchedulerConfig {
+        randomize_order: false,
+        ..TestSchedulerConfig::default()
+    });
+    TestAppContext::build(TestDispatcher::from_scheduler(Arc::new(scheduler)), None)
 }
 
 /// The test's main window: the app as its root view, or inside a
@@ -135,7 +160,7 @@ fn with_app_in_root(run: impl FnOnce(&mut TestAppContext, InRoot)) {
             app: app.unwrap(),
         }
     };
-    in_a_test_app(true, open, run);
+    in_a_test_app(TestAppContext::single, true, open, run);
 }
 
 pub(super) fn with_visual_app(run: impl FnOnce(Entity<MuxelApp>, &mut gpui::VisualTestContext)) {
@@ -147,6 +172,7 @@ pub(super) fn with_visual_app(run: impl FnOnce(Entity<MuxelApp>, &mut gpui::Visu
 }
 
 fn in_a_test_app<W: MainWindow>(
+    context: impl FnOnce() -> TestAppContext,
     draw: bool,
     open: impl FnOnce(&mut TestAppContext) -> W,
     run: impl FnOnce(&mut TestAppContext, W),
@@ -163,7 +189,7 @@ fn in_a_test_app<W: MainWindow>(
     assert_eq!(muxel_store::data_dir(), Some(root.join("data")));
     assert_eq!(muxel_store::config_dir(), Some(root.join("config")));
     // Drop the app and all of its tasks before restoring normal storage paths.
-    let mut cx = TestAppContext::single();
+    let mut cx = context();
     if !draw {
         cx.skip_drawing();
     }
@@ -704,6 +730,184 @@ fn actual_popout_lifecycle_restart_kills_old_pty_and_installs_one_docked_replace
             assert!(Instant::now() < deadline, "replacement was not installed");
             std::thread::sleep(Duration::from_millis(10));
         }
+    });
+}
+
+/// Put the agent in `pane` into `state` and run the status tick: the card it has
+/// after that.
+fn card_after(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    pane: Uuid,
+    view: &Entity<TerminalView>,
+    state: muxel_core::muse::MuseState,
+) -> Option<(Uuid, super::NotifKind)> {
+    view.update(cx, |view, cx| {
+        // Working is what the output says, more than the hook.
+        view.session().process_probe_output(b"\x1b]0;Agent\x07");
+        let metadata = muxel_core::muse::MuseMetadata {
+            state,
+            ..Default::default()
+        };
+        view.set_muse_hook_state(&metadata, cx);
+    });
+    cx.run_until_parked();
+    main.update(cx, |app, window, cx| {
+        app.tick(window, cx);
+        let card = app.notifications.iter().find(|n| n.instance == Some(pane));
+        card.map(|n| (n.id, n.kind))
+    })
+    .unwrap()
+}
+
+/// The chime that is due `after` from now, with every agent asking something.
+fn chime_after(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+    sound: muxel_core::sound_alert::AlertSound,
+    after: Duration,
+) -> Option<muxel_core::sound_alert::AlertSound> {
+    main.update(cx, |app, _, _| {
+        app.alert_gate.due(|_| Some(sound), Instant::now() + after)
+    })
+    .unwrap()
+}
+
+/// A popped-out agent, whose main window is in front, and no tick but the test's.
+fn popped_out_agent(
+    cx: &mut TestAppContext,
+    main: WindowHandle<MuxelApp>,
+) -> (Uuid, Entity<TerminalView>, StopChild) {
+    let (pane, view, child) = popout_fixture_with_status(cx, main, Some("muse"));
+    main.update(cx, |app, window, _| {
+        app._status_timer = gpui::Task::ready(());
+        app.notifications_enabled = false;
+        app.settings.sound_volume = 0;
+        // Not a shell, so it chimes.
+        app.workspace.instance_mut(pane).unwrap().program = Some("agent".into());
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    (pane, view, child)
+}
+
+/// Its own window in front is what counts as looking at it, and not the main one.
+#[test]
+fn a_popped_out_agent_alerts_once_until_its_window_is_in_front() {
+    use super::NotifKind::{Blocked, Done};
+    use muxel_core::muse::MuseState;
+    use muxel_core::sound_alert::AlertSound;
+    with_app(|cx, main| {
+        let (pane, view, _child) = popped_out_agent(cx, main);
+        let to_front = |cx: &mut TestAppContext, popout: bool| {
+            let popout = main
+                .read_with(cx, |app, _| {
+                    popout.then(|| gpui::AnyWindowHandle::from(app.popouts[&pane].window))
+                })
+                .unwrap();
+            cx.update_window(popout.unwrap_or(main.into()), |_, window, _| {
+                window.activate_window()
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        assert_eq!(card_after(cx, main, pane, &view, MuseState::Working), None);
+        let asked = card_after(cx, main, pane, &view, MuseState::Blocked);
+        assert_eq!(asked.map(|(_, kind)| kind), Some(Blocked));
+        let chime = chime_after(cx, main, AlertSound::Blocked, Duration::from_secs(1));
+        assert_eq!(chime, Some(AlertSound::Blocked));
+
+        // The same question, docked and in a window of its own again.
+        main.update(cx, |app, _, cx| app.redock_popout(pane, cx))
+            .unwrap();
+        let docked = card_after(cx, main, pane, &view, MuseState::Blocked);
+        assert_eq!(docked, asked);
+        main.update(cx, |app, window, cx| app.pop_out_instance(pane, window, cx))
+            .unwrap();
+        to_front(cx, false);
+        let again = card_after(cx, main, pane, &view, MuseState::Blocked);
+        assert_eq!(again, asked);
+
+        to_front(cx, true);
+        for state in [MuseState::Blocked, MuseState::Working, MuseState::Blocked] {
+            assert_eq!(card_after(cx, main, pane, &view, state), None, "{state:?}");
+        }
+        let chime = chime_after(cx, main, AlertSound::Blocked, Duration::from_secs(60));
+        assert_eq!(chime, None);
+
+        to_front(cx, false);
+        let mut done = None;
+        for _ in 0..2 {
+            assert_eq!(card_after(cx, main, pane, &view, MuseState::Working), None);
+            done = card_after(cx, main, pane, &view, MuseState::Done);
+            assert_eq!(done.map(|(_, kind)| kind), Some(Done));
+        }
+        let (card, _) = done.unwrap();
+        main.update(cx, |app, window, cx| {
+            app.open_notification(card, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let popout: gpui::AnyWindowHandle = main
+            .read_with(cx, |app, _| app.popouts[&pane].window.into())
+            .unwrap();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
+    });
+}
+
+/// How it failed is said once it's docked.
+#[test]
+fn a_popped_out_program_that_fails_does_not_say_it_finished() {
+    with_app(|cx, main| {
+        let args = ["/d", "/q", "/c", "set /p line=&exit 7"];
+        let (pane, view, child) = popout_fixture_with_args(cx, main, None, &args);
+        main.update(cx, |app, window, _| {
+            app._status_timer = gpui::Task::ready(());
+            app.notifications_enabled = false;
+            window.activate_window();
+        })
+        .unwrap();
+        child.session.write_input(b"\r");
+        wait_for_exit(cx, &child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !view.read_with(cx, |view, _| view.exited()) {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        main.update(cx, |app, window, cx| {
+            let told = |app: &MuxelApp| -> Vec<String> {
+                let cards = app.notifications.iter();
+                cards
+                    .map(|n| format!("{} {}", n.title, n.subtitle))
+                    .collect()
+            };
+            app.tick(window, cx);
+            assert_eq!(told(app), Vec::<String>::new());
+            app.redock_popout(pane, cx);
+            app.tick(window, cx);
+            let told = told(app);
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].contains("exited unexpectedly"), "{told:?}");
+        })
+        .unwrap();
+    });
+}
+
+/// What it was waiting for when muxel ended is no news after the restart.
+#[test]
+fn a_popped_out_agent_that_was_restored_does_not_alert_again() {
+    with_app(|cx, main| {
+        let (pane, view, _child) = popped_out_agent(cx, main);
+        main.update(cx, |app, _, _| {
+            let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+            activity.observe(None, muxel_core::AgentActivityState::Blocked, 1);
+        })
+        .unwrap();
+        let state = muxel_core::muse::MuseState::Blocked;
+        assert_eq!(card_after(cx, main, pane, &view, state), None);
     });
 }
 
@@ -1666,12 +1870,111 @@ fn keys_go_to_what_the_window_draws_on_top() {
     });
 }
 
+/// Click what `selector` marks in `window`.
+fn click_on(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
+    let mut visual = gpui::VisualTestContext::from_window(window, &*cx);
+    let drawn = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} isn't drawn"));
+    visual.simulate_click(drawn.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn a_runner(name: &str) -> muxel_core::Runner {
+    muxel_core::Runner {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        prompt: "Run with {{input}}".into(),
+        preset_id: None,
+        auto_mode_presses: 0,
+    }
+}
+
+/// The Run task dialog has the keyboard in its field when it opens. Escape closes
+/// it, and the terminal has the keyboard again, which the click on the toolbar took.
+#[test]
+fn the_run_dialog_takes_the_keyboard_and_gives_it_back() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        window.update_app(cx, |app, _, cx| {
+            app.runners = vec![a_runner("Review")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        assert!(app.read_with(cx, |app, _| app.show_run_dialog));
+
+        let before = session.input_rev();
+        cx.simulate_keystrokes(main, "x");
+        cx.run_until_parked();
+        window.read_app(cx, |app, cx| {
+            assert_eq!(app.runner_input.read(cx).value().as_str(), "x");
+        });
+        assert_eq!(
+            session.input_rev(),
+            before,
+            "the details went to the terminal"
+        );
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, _| app.show_run_dialog));
+        assert_eq!(types_into(cx, main, &view), DIALOG_KEYS);
+    });
+}
+
+/// Cancelled details are still there when the same task is opened again. They
+/// aren't for another task.
+#[test]
+fn cancelled_run_details_stay_with_their_task() {
+    with_app_in_root(|cx, window| {
+        let main = window.handle();
+        showing_a_project(cx, window.clone());
+        window.update_app(cx, |app, _, cx| {
+            app.runners = vec![a_runner("Review"), a_runner("Release notes")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let details = |cx: &mut TestAppContext| {
+            window.read_app(cx, |app, cx| {
+                assert!(app.show_run_dialog);
+                app.runner_input.read(cx).value().to_string()
+            })
+        };
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        window.update_app(cx, |app, window, cx| {
+            app.runner_input
+                .update(cx, |field, cx| field.set_value("only src", window, cx));
+        });
+        click_on(cx, main, "run-cancel");
+
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-0");
+        assert_eq!(details(cx), "only src");
+        click_on(cx, main, "run-cancel");
+
+        click_on(cx, main, "run-task");
+        click_on(cx, main, "runner-item-1");
+        assert_eq!(details(cx), "");
+    });
+}
+
 #[test]
 fn escape_cancels_quit_after_the_run_details_field_disappears() {
     with_app_in_root(|cx, window| {
         app_keymap(cx);
         showing_a_project(cx, window.clone());
-        window.update_app(cx, |app, _, cx| {
+        window.update_app(cx, |app, window, cx| {
             app.runners = vec![muxel_core::Runner {
                 id: Uuid::new_v4(),
                 name: "Runner".into(),
@@ -1679,7 +1982,7 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
                 preset_id: None,
                 auto_mode_presses: 0,
             }];
-            app.open_run_dialog(0, cx);
+            app.open_run_dialog(0, window, cx);
         });
         cx.run_until_parked();
         let details = window.update_app(cx, |app, window, cx| {

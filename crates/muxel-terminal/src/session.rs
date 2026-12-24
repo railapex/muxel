@@ -7,8 +7,10 @@
 //! so the `Term` is only ever touched from the GPUI thread.
 
 use crate::colors::TerminalPalette;
+use crate::cut_screen::{self, CutScreen};
 use crate::listener::{
     EvidenceRead, LifecycleEvidence, MuxelListener, SharedWriter, session_thread_field,
+    thread_names,
 };
 use crate::profile;
 use crate::program_status::{
@@ -1039,6 +1041,9 @@ pub struct CommandSpec {
     pub tmux_input: Option<crate::TmuxInputRoute>,
     /// Shift+Tab presses to send at startup before typing (runner auto mode).
     pub auto_mode_presses: u8,
+    /// The pane may have run before. An agent that its tmux session still runs has had
+    /// what muxel types at startup, and gets none of it again.
+    pub relaunched: bool,
     /// Press Enter to submit after typing `startup_input` (false = leave it in
     /// the input unsubmitted).
     pub submit: bool,
@@ -1089,6 +1094,7 @@ impl CommandSpec {
             startup_input: None,
             startup_argument: None,
             auto_mode_presses: 0,
+            relaunched: false,
             startup_turn: None,
             title_source: None,
             tmux_input: None,
@@ -1121,6 +1127,7 @@ impl CommandSpec {
             startup_input: None,
             startup_argument: None,
             auto_mode_presses: 0,
+            relaunched: false,
             startup_turn: None,
             title_source: None,
             tmux_input: None,
@@ -1354,6 +1361,10 @@ impl CommandSpec {
 /// into one resize avoids repeated SIGWINCHes that make TUIs redraw (and can
 /// leave duplicated static output, e.g. a reprinted banner).
 const RESIZE_SETTLE: Duration = Duration::from_millis(60);
+
+/// How long Windows' console holds back a new size at most. It first asks where
+/// the cursor is, and tells the program nothing until it has the answer.
+const RESIZE_QUESTION: Duration = Duration::from_millis(500);
 
 /// Sentinel for `mouse_pressed_button` meaning "no button press is outstanding".
 const NO_MOUSE_PRESS: u8 = u8::MAX;
@@ -1804,6 +1815,9 @@ struct ResizeState {
     applied: (u16, u16),
     target: (u16, u16),
     since: Instant,
+    applied_at: Option<Instant>,
+    /// What the applied size cuts off the alternate screen.
+    cut: Option<CutScreen>,
 }
 
 fn draft_after_input(previous: bool, submission_pending: bool, has_bytes: bool) -> bool {
@@ -1989,6 +2003,8 @@ impl OutputReadClock {
 pub struct TerminalSession {
     pub id: Uuid,
     launched_at: SystemTime,
+    /// The same moment, before its program was started, for how long ago that is.
+    launched: Instant,
     launch_resumed: bool,
     launch_work: LaunchWork,
     term: Arc<Mutex<Term<MuxelListener>>>,
@@ -2065,6 +2081,8 @@ pub struct TerminalSession {
     scrollbar_drag: Mutex<Option<f32>>,
     /// Resize debounce state (skips redundant resizes + coalesces bursts).
     resize: Mutex<ResizeState>,
+    /// Holds a signal once a new size was applied; see [`Self::resized`].
+    resize_signal: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// What the reader thread reports for `CSI 18 t`; see [`GridSize`].
     grid_size: Arc<GridSize>,
     /// A resize away and back still invalidates a controller's input-frame proof.
@@ -2342,6 +2360,7 @@ impl TerminalSession {
         tx: PtyChunkSender,
     ) -> Result<Arc<Self>> {
         let launched_at = SystemTime::now();
+        let launched = Instant::now();
         let cols = cols.max(1);
         let rows = rows.max(1);
 
@@ -2710,6 +2729,7 @@ impl TerminalSession {
         let session = Arc::new(Self {
             id: Uuid::new_v4(),
             launched_at,
+            launched,
             launch_resumed: spec.launch_resumed,
             launch_work,
             term: Arc::new(Mutex::new(term)),
@@ -2759,7 +2779,10 @@ impl TerminalSession {
                 applied: (cols, rows),
                 target: (cols, rows),
                 since: Instant::now(),
+                applied_at: None,
+                cut: None,
             }),
+            resize_signal: async_channel::bounded(1),
             resize_revision: AtomicU64::new(0),
             search: Mutex::new(Vec::new()),
             local_paste: Mutex::new(None),
@@ -3178,6 +3201,30 @@ impl TerminalSession {
             .is_some_and(|list| list.content_gen == current)
     }
 
+    /// Whether the program has set a mode that one which only prints and asks
+    /// leaves alone. tmux sets some first thing, its agent's bracketed paste too.
+    /// A console can keep them from muxel ([`Self::console_may_hide_modes`]).
+    pub fn has_set_modes(&self) -> bool {
+        let modes = TermMode::ALT_SCREEN
+            | TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD
+            | TermMode::BRACKETED_PASTE;
+        self.term.lock().mode().intersects(modes)
+    }
+
+    /// Whether the console that panes open in may keep the modes a program sets
+    /// to itself. Windows 10's own does. The one in muxel's releases passes them on.
+    pub fn console_may_hide_modes() -> bool {
+        #[cfg(windows)]
+        {
+            portable_pty::win::uses_system_console()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// Whether the child has produced any output yet.
     pub fn has_output(&self) -> bool {
         self.output_seen.load(Ordering::Relaxed)
@@ -3408,6 +3455,12 @@ impl TerminalSession {
     /// Whether outside-control input reaches this terminal through tmux.
     pub fn delivers_through_tmux(&self) -> bool {
         self.tmux_input.is_some()
+    }
+
+    /// Whether this launch made its tmux session and didn't find it running. `None`
+    /// without an answer, as before the session is there. Blocking.
+    pub(crate) fn made_its_tmux_session(&self) -> Option<bool> {
+        self.tmux_input.as_ref()?.made_since(self.launched)
     }
 
     pub fn task_tmux_target(&self) -> Option<&Arc<crate::TmuxTaskTarget>> {
@@ -3919,6 +3972,18 @@ impl TerminalSession {
         self.resize_revision.load(Ordering::Relaxed)
     }
 
+    /// Receives a signal when this terminal gets a new size, from this call on.
+    pub(crate) fn resized(&self) -> &async_channel::Receiver<()> {
+        let _ = self.resize_signal.1.try_recv();
+        &self.resize_signal.1
+    }
+
+    /// Whether the console may be waiting for an answer about a new size.
+    pub(crate) fn just_resized(&self) -> bool {
+        let applied_at = self.resize.lock().applied_at;
+        applied_at.is_some_and(|at| at.elapsed() < RESIZE_QUESTION)
+    }
+
     /// Resize the PTY and emulator grid, **debounced**: the requested size must
     /// hold steady for [`RESIZE_SETTLE`] before it's applied, so a burst of
     /// changes from a pane close / divider drag collapses into one resize (one
@@ -3932,6 +3997,7 @@ impl TerminalSession {
         let rows = rows.max(1);
         let mut st = self.resize.lock();
         if st.applied == (cols, rows) {
+            st.target = (cols, rows); // drops a size that didn't last
             return false; // already at this size
         }
         if st.target != (cols, rows) {
@@ -3946,23 +4012,34 @@ impl TerminalSession {
         }
         // Settled — apply to the PTY (SIGWINCH) and the grid together.
         self.grid_size.set(cols, rows);
-        if let Some(master) = self.master.inner.lock().as_ref() {
-            let _ = master.resize(PtySize {
+        if let Some(master) = self.master.inner.lock().as_ref()
+            && let Err(error) = master.resize(PtySize {
                 rows,
                 cols,
                 pixel_width: 0,
                 pixel_height: 0,
-            });
+            })
+        {
+            log::warn!("could not resize the PTY to {cols}x{rows}: {error:#}");
         }
         let mut term = self.term.lock();
-        term.resize(TermSize::new(cols as usize, rows as usize));
+        cut_screen::resize(&mut term, &mut st.cut, cols as usize, rows as usize);
         self.settle_prompt_end(&term, &self.processor.lock());
         drop(term);
         st.applied = (cols, rows);
+        st.applied_at = Some(Instant::now());
+        let _ = self.resize_signal.0.try_send(());
         self.resize_revision.fetch_add(1, Ordering::Relaxed);
         self.bump_content();
         self.trigger_runtime();
         false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_resize(&self, cols: u16, rows: u16) {
+        assert!(self.resize(cols, rows), "expected a new resize target");
+        self.resize.lock().since = Instant::now() - RESIZE_SETTLE;
+        assert!(!self.resize(cols, rows), "resize must apply after settling");
     }
 
     /// Clear the scrollback history (keeps the current screen) and snap the view
@@ -4446,9 +4523,27 @@ impl TerminalSession {
         self.codex_sessions.as_deref()
     }
 
+    /// Whether the program is in conversation `id`, by its title, which for Codex
+    /// names the thread it has open. `None` when the title names no thread, or
+    /// is only about to name this one. A title naming another thread counts at
+    /// once, also while a synchronized update still holds it back from
+    /// [`Self::title`]: the program-status observer has read it by then.
+    pub fn title_in_conversation(&self, id: &str) -> Option<bool> {
+        let title = self.title.lock().clone();
+        let titled = thread_names(id, title.as_deref().and_then(session_thread_field)?);
+        let observed = self.program_status.lock().in_conversation(id)?;
+        (titled || !observed).then_some(titled && observed)
+    }
+
     /// Revision of the provider conversation bound to this live PTY launch.
     pub fn binding_revision(&self) -> u64 {
         self.evidence.lock().binding_rev()
+    }
+
+    /// Whether the program has been in no conversation since its launch but the one
+    /// it's in, so that nothing on its screen is from another.
+    pub fn in_first_conversation(&self) -> bool {
+        self.evidence.lock().in_first_conversation()
     }
 
     /// Whether confirmation still observes the conversation that received its paste.
@@ -6381,12 +6476,7 @@ mod ctl_resize_tests {
 
     #[test]
     fn ctl_retry_frame_is_invalidated_by_resize_requests_and_application() {
-        let spec = if cfg!(windows) {
-            CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()])
-        } else {
-            CommandSpec::program("/bin/cat", vec![])
-        };
-        let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn PTY");
+        let (session, _rx) = TerminalSession::spawn(idle_program(), 80, 24).expect("spawn PTY");
         let initial = session.resize_revision();
         let pending = session.resize(81, 24);
         let requested = session.resize_revision();
@@ -6406,6 +6496,49 @@ mod ctl_resize_tests {
             "identical pending requests do not redraw"
         );
         assert!(after_apply > requested && after_away > after_apply);
+    }
+
+    fn idle_program() -> CommandSpec {
+        if cfg!(windows) {
+            CommandSpec::program("cmd.exe", vec!["/D".into(), "/Q".into(), "/K".into()])
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        }
+    }
+
+    #[test]
+    fn rows_are_whole_again_after_a_dip_the_program_missed() {
+        let (session, _rx) = TerminalSession::spawn(idle_program(), 80, 24).expect("spawn PTY");
+        let row = |line: usize| format!("row {line} {} end", "=".repeat(60));
+        let drawn: String = (1..=24)
+            .map(|line| format!("\x1b[{line};1H{}", row(line)))
+            .collect();
+        session.process_output(format!("\x1b[?1049h{drawn}").as_bytes());
+        let before = session.visible_text();
+        assert!(before.contains(&row(24)));
+        for (cols, rows) in [(40, 24), (80, 12), (40, 12)] {
+            session.apply_test_resize(cols, rows);
+            let smaller = session.visible_text();
+            session.apply_test_resize(80, 24);
+            let after = session.visible_text();
+            if (&smaller, &after) == (&before, &before) || after != before {
+                session.kill();
+                panic!("{cols}x{rows} and back:\n{after}");
+            }
+        }
+        session.kill();
+    }
+
+    #[test]
+    fn a_size_that_didnt_last_has_to_settle_again() {
+        let (session, _rx) = TerminalSession::spawn(idle_program(), 80, 24).expect("spawn PTY");
+        let first = session.resize(40, 24);
+        let back = session.resize(80, 24);
+        thread::sleep(RESIZE_SETTLE + Duration::from_millis(10));
+        let again = session.resize(40, 24);
+        session.kill();
+        assert!(first && !back);
+        assert!(again, "a size asked for just now was applied at once");
     }
 }
 
@@ -9720,7 +9853,7 @@ mod clipboard_refusal_tests {
         sync::Arc,
     };
 
-    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+    pub(super) struct RecordingWriter(pub(super) Arc<Mutex<Vec<u8>>>);
     impl Write for RecordingWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0.lock().extend_from_slice(bytes);
@@ -9771,6 +9904,94 @@ mod clipboard_refusal_tests {
             "each refusal must reach the user-facing error handler"
         );
         assert!(refused[0].contains("U+0000"));
+    }
+}
+
+#[cfg(test)]
+mod focus_report_tests {
+    use super::CommandSpec;
+    use super::clipboard_refusal_tests::RecordingWriter;
+    use crate::{TerminalLaunch, TerminalView};
+    use gpui::{
+        AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, Render,
+        TestAppContext, Window, div,
+    };
+    use parking_lot::Mutex;
+    use std::{sync::Arc, time::Instant};
+
+    /// While it is starting, something else in the pane holds its keyboard.
+    struct Pane {
+        terminal: Entity<TerminalView>,
+        starting: bool,
+    }
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.starting {
+                let keyboard = self.terminal.read(cx).focus_handle(cx);
+                div().track_focus(&keyboard).into_any_element()
+            } else {
+                self.terminal.clone().into_any_element()
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_hears_once_that_it_has_the_keyboard_when_its_terminal_shows() {
+        #[cfg(windows)]
+        let spec = CommandSpec::program(
+            "cmd.exe",
+            vec!["/d".into(), "/q".into(), "/c".into(), "more".into()],
+        );
+        #[cfg(not(windows))]
+        let spec = CommandSpec::program("/bin/cat", vec![]);
+        let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|window, cx| {
+            let id = uuid::Uuid::new_v4();
+            let terminal = cx.new(|cx| TerminalView::new(launch, id, Instant::now(), window, cx));
+            Pane {
+                terminal,
+                starting: true,
+            }
+        });
+        let session = window
+            .update(&mut cx, |pane, _, cx| {
+                pane.terminal.read(cx).session().clone()
+            })
+            .unwrap();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        *session.writer.lock() = Box::new(RecordingWriter(written.clone()));
+        // The reports of getting the keyboard and of losing it. The terminal
+        // answers what the program asks, too.
+        let mut heard_after = |act: fn(&mut Pane, &mut Window, &mut Context<Pane>)| {
+            window.update(&mut cx, act).unwrap();
+            cx.run_until_parked();
+            let written = std::mem::take(&mut *written.lock());
+            let written = String::from_utf8_lossy(&written);
+            ["\x1b[I", "\x1b[O"].map(|report| written.matches(report).count())
+        };
+
+        let starting = heard_after(|pane, window, cx| {
+            let keyboard = pane.terminal.read(cx).focus_handle(cx);
+            window.focus(&keyboard, cx);
+            window.activate_window();
+        });
+        session.process_probe_output(b"\x1b[?1004hready");
+        let shown = heard_after(|pane, _, cx| {
+            pane.starting = false;
+            cx.notify();
+        });
+        let drawn_again = heard_after(|_, _, cx| cx.notify());
+        let left = heard_after(|_, window, cx| {
+            let elsewhere = cx.focus_handle();
+            window.focus(&elsewhere, cx);
+        });
+        session.kill();
+        assert_eq!(
+            [starting, shown, drawn_again, left],
+            [[0, 0], [1, 0], [0, 0], [0, 1]]
+        );
     }
 }
 
@@ -9837,6 +10058,52 @@ mod input_rev_tests {
         session.process_probe_output(b"\x1b[?1003l\x1b[?1002h");
         session.report_mouse_motion(2, 0, side_button, false, false, false);
         assert_eq!(session.input_rev(), reported);
+        session.kill();
+    }
+}
+
+#[cfg(test)]
+mod title_conversation_tests {
+    use super::{CommandSpec, TerminalSession};
+
+    #[test]
+    fn a_title_names_its_conversation_until_another_thread_is_named() {
+        let spec = if cfg!(windows) {
+            CommandSpec::program(
+                "cmd.exe",
+                ["/d", "/q", "/c", "more"].map(String::from).to_vec(),
+            )
+        } else {
+            CommandSpec::program("/bin/cat", vec![])
+        };
+        let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn");
+        let a = "01a1543c-9700-7000-8000-00000000000a";
+        let b = "01a1543c-9700-7000-8000-00000000000b";
+        let c = "01a1543c-9700-7000-8111-11111111111c";
+        let title = |text: &str| session.process_output(format!("\x1b]0;{text}\x07").as_bytes());
+        let named = || [a, b, c].map(|id| session.title_in_conversation(id));
+        let [yes, no] = [Some(true), Some(false)];
+
+        assert_eq!(named(), [None; 3], "no title yet");
+        title(&format!("{a} | Ready"));
+        assert_eq!(named(), [yes, no, no]);
+        title(&format!("[ ! ] Action Required | {b} | Ready"));
+        assert_eq!(named(), [no, yes, no]);
+        // Codex shortens the thread; enough is left to tell these two apart.
+        title(&format!("{}... | Ready", &c[..29]));
+        assert_eq!(named(), [no, no, yes]);
+        // Without a thread in it, the title says nothing of the conversation.
+        title("Codex");
+        assert_eq!(named(), [None; 3]);
+
+        // Inside a synchronized update the old title stays up, but the program
+        // has already said that it's in another thread.
+        title(&format!("{a} | Ready"));
+        session.process_output(format!("\x1b[?2026h\x1b]0;{b} | Ready\x07").as_bytes());
+        assert!(session.title().unwrap().contains(a));
+        assert_eq!(named(), [no, None, no]);
+        session.process_output(b"\x1b[?2026l");
+        assert_eq!(named(), [no, yes, no]);
         session.kill();
     }
 }

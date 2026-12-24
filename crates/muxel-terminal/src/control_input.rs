@@ -434,6 +434,14 @@ impl TmuxInput {
         self.shared.pin.lock().as_ref().map(|pane| pane.id.clone())
     }
 
+    /// Whether the session was made since `launched`. `None` without an answer.
+    /// Blocking.
+    pub(crate) fn made_since(&self, launched: Instant) -> Option<bool> {
+        let args = tmux::session_age_args(&self.route.session);
+        let out = (self.route.run)(&args, None).ok()?;
+        tmux::made_since_launch(&tmux_answer(&out.stdout), launched.elapsed())
+    }
+
     pub(crate) fn task_target(&self) -> Option<&Arc<TmuxTaskTarget>> {
         self.route.task_target.as_ref()
     }
@@ -2105,19 +2113,22 @@ mod real_tmux_tests {
         /// shell (here a recorder set as the default shell): the new pane has
         /// no start command, and is active.
         fn split_shell(&self, label: &str) -> PathBuf {
-            use std::os::unix::fs::PermissionsExt as _;
             let recv = self.dir.join(format!("{label}.bin"));
             let shell = self.dir.join(format!("{label}.sh"));
-            std::fs::write(
-                &shell,
-                format!(
+            // A shell writes it. If this process did, a child that another test just
+            // forked could still have it open, and Linux won't run a file that is open
+            // for writing.
+            let written = std::process::Command::new("/bin/sh")
+                .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+                .arg(&shell)
+                .arg(format!(
                     "#!/bin/sh\nexec sh '{}' '{}' '{label}' plain\n",
                     self.script.display(),
                     recv.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+                ))
+                .status()
+                .unwrap();
+            assert!(written.success());
             self.tmux(&[
                 "set-option",
                 "-g",
@@ -2445,6 +2456,28 @@ mod real_tmux_tests {
         agent.until_received(b"\x1b[200~first\x1b[201~\x1b[200~again\x1b[201~\r");
         assert_eq!(again.session.tmux_input_pane(), Some(agent_pane));
         assert!(read(&shell).is_empty(), "{:?}", read(&shell));
+    }
+
+    #[test]
+    fn a_pane_can_tell_whether_its_launch_made_its_session() {
+        let Some(agent) = Agent::start() else { return };
+        assert_eq!(agent.session.made_its_tmux_session(), Some(true));
+        std::thread::sleep(Duration::from_secs(4)); // tmux counts in seconds
+        // A pane started again whose client is still on its way to the host.
+        let on_its_way = |name: &str| {
+            let socket = agent.socket.clone();
+            let run = move |args: &[String], stdin: Option<&[u8]>| run(&socket, args, stdin);
+            let route = TmuxInputRoute::new(name, true, run);
+            let spec = CommandSpec::program("sleep", vec!["60".into()]).with_tmux_input(route);
+            let (session, _rx) = TerminalSession::spawn(spec, 80, 24).expect("spawn sleep");
+            let made = session.made_its_tmux_session();
+            session.kill();
+            made
+        };
+        assert_eq!(on_its_way(&agent.name), Some(false));
+        assert_eq!(on_its_way("not-made-yet"), None);
+        let again = agent.attach_again();
+        assert_eq!(again.session.made_its_tmux_session(), Some(false));
     }
 
     #[test]
