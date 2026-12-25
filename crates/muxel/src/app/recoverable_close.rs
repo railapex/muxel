@@ -1459,10 +1459,12 @@ impl MuxelApp {
             loop {
                 let Ok(ready) = this.update(cx, |app, _| {
                     app.close_tmux_kills.retain(|task| !task.is_ready());
-                    if !app.close_tmux_kills.is_empty()
-                        || (matches!(app.close_departure, Some(CloseDeparture::Quit))
-                            && app.pending_inputs.writing_replies())
-                    {
+                    let waits = match app.close_departure {
+                        Some(CloseDeparture::Quit) => app.pending_inputs.writing_replies(),
+                        Some(CloseDeparture::Workspace(_)) => app.removing_a_worktree(),
+                        None => false,
+                    };
+                    if waits || !app.close_tmux_kills.is_empty() {
                         return None;
                     }
                     if let Some(task) = app.close_departure_task.take() {
@@ -1607,7 +1609,7 @@ impl MuxelApp {
                 // git couldn't say, the worktree is kept once its panes are gone.
                 continue;
             };
-            self.pending_worktree_dispose.push_back(WorktreeDispose {
+            let question = WorktreeDispose {
                 close_rest: ids
                     .iter()
                     .copied()
@@ -1615,7 +1617,8 @@ impl MuxelApp {
                     .collect(),
                 close_after: members,
                 ..question
-            });
+            };
+            self.ask_worktree_dispose(question, cx);
             if let Some(main) = self.main_window {
                 let _ = main.update(cx, |_, window, _| window.activate_window());
             }
@@ -1625,6 +1628,37 @@ impl MuxelApp {
         Some(ids)
     }
 
+    /// Ask `question`, once those before it are answered.
+    pub(super) fn ask_worktree_dispose(
+        &mut self,
+        question: WorktreeDispose,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_worktree_dispose.push_back(question);
+        if self.pending_worktree_dispose.len() == 1 {
+            self.fill_commit_message(cx);
+        }
+    }
+
+    /// Put into the message field what was typed for the worktree that the question in
+    /// front is about. For any other it starts empty, and so it does when the question has
+    /// no commit to make.
+    fn fill_commit_message(&self, cx: &mut Context<Self>) {
+        let Some(main) = self.main_window else {
+            return;
+        };
+        let front = self.pending_worktree_dispose.front();
+        let typed = front.filter(|question| question.changed > 0);
+        let typed = typed.and_then(|question| self.commit_messages.get(&question.wid));
+        let typed = typed.cloned().unwrap_or_default();
+        let field = self.dispose_commit_input.clone();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                field.update(cx, |field, cx| field.set_value(typed, window, cx))
+            });
+        });
+    }
+
     /// A pane opened after the question was shown was never part of its answer.
     /// Re-plan the captured selection rather than touching that pane's worktree.
     pub(super) fn take_worktree_dispose(
@@ -1632,6 +1666,12 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<WorktreeDispose> {
         let choice = self.pending_worktree_dispose.pop_front()?;
+        // Git can refuse the commit, and then it's asked about again.
+        if choice.changed > 0 {
+            let typed = self.dispose_commit_input.read(cx).value().to_string();
+            self.commit_messages.insert(choice.wid, typed);
+        }
+        self.fill_commit_message(cx);
         let captured: HashSet<_> = choice.close_after.iter().copied().collect();
         if self
             .workspace
