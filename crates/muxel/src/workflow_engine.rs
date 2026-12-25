@@ -221,6 +221,8 @@ pub(crate) enum Notice {
         /// A pane the run left open for the person to look at.
         pane: Option<Uuid>,
     },
+    /// Too many kept worktrees hold a workflow back until somebody frees a place.
+    Backlog { workflow: Uuid, name: String },
 }
 
 /// Why [`Engine::start`] did not start a run.
@@ -1533,11 +1535,7 @@ impl Engine {
         match &head {
             Ok(head) => {
                 if unchanged_since_last_run(self.run_file(workflow.id), head) {
-                    let clock = host.now().clock;
-                    self.with_file(workflow.id, |store, file| {
-                        file.note_skip(clock, SkipReason::Unchanged, None);
-                        save(store, file);
-                    });
+                    self.skip(host, workflow, SkipReason::Unchanged, None);
                     return;
                 }
             }
@@ -1564,10 +1562,31 @@ impl Engine {
         };
         log::info!("workflow {} did not start: {refusal:?}", workflow.id);
         if let StartRefusal::Skip(reason) = refusal {
-            let clock = host.now().clock;
-            self.with_file(workflow.id, |store, file| {
-                file.note_skip(clock, reason, None);
-                save(store, file);
+            self.skip(host, workflow, reason, None);
+        }
+    }
+
+    /// Record that a due run did not start. Too many kept worktrees are told about, once
+    /// until a run starts: they skip every run until somebody does something.
+    fn skip(
+        &mut self,
+        host: &mut dyn Host,
+        workflow: &Workflow,
+        reason: SkipReason,
+        chain_run: Option<Uuid>,
+    ) {
+        let clock = host.now().clock;
+        let tell = self.with_file(workflow.id, |store, file| {
+            let tell = reason == SkipReason::Backlog && !file.backlog_told;
+            file.note_skip(clock, reason, chain_run);
+            file.backlog_told |= tell;
+            save(store, file);
+            tell
+        });
+        if tell {
+            host.notify(Notice::Backlog {
+                workflow: workflow.id,
+                name: workflow.name.clone(),
             });
         }
     }
@@ -1715,10 +1734,7 @@ impl Engine {
         match scheduled_decision(workflow, &file, upstream.as_ref(), clock, gates) {
             FireDecision::Idle => {}
             FireDecision::Skip { reason, chain_run } => {
-                self.with_file(id, |store, file| {
-                    file.note_skip(clock, reason, chain_run);
-                    save(store, file);
-                });
+                self.skip(host, workflow, reason, chain_run);
             }
             FireDecision::Fire { trigger, chain_run } => {
                 // The slot is used whatever happens next.
@@ -4900,7 +4916,7 @@ mod tests {
             .into_iter()
             .filter_map(|notice| match notice {
                 Notice::Finished { workflow, .. } => Some(workflow),
-                Notice::Blocked { .. } => None,
+                Notice::Blocked { .. } | Notice::Backlog { .. } => None,
             })
             .collect();
         assert_eq!(finished, vec![b, a]);
@@ -5173,7 +5189,50 @@ mod tests {
             })
         );
         assert_eq!(file.last_fired, Some(now));
-        assert!(rig.host.calls.is_empty());
+        let told = Notice::Backlog {
+            workflow: id,
+            name: rig.workflow.name.clone(),
+        };
+        assert_eq!(rig.host.calls, vec![Call::Notify(told)]);
+    }
+
+    #[test]
+    fn a_full_backlog_is_told_once_until_a_run_starts() {
+        let mut rig = due_rig();
+        let id = rig.id();
+        let fill = |rig: &mut Rig| {
+            rig.host.worktrees.insert(worktree().id);
+            rig.edit_file(id, |file| {
+                for n in 0..MAX_KEPT_WORKTREES {
+                    let mut record = blank_record(Uuid::from_u128(n as u128 + 1));
+                    record.worktree = Some(worktree());
+                    file.push_record(record);
+                }
+            });
+        };
+        // The reason the slot at that minute was skipped for, and how often it was told.
+        let slot = |rig: &mut Rig, minute| {
+            rig.host.set_time(0, 9, minute);
+            rig.tick();
+            let told = |notice: &Notice| matches!(notice, Notice::Backlog { .. });
+            let told = rig.host.notices().into_iter().filter(told).count();
+            (rig.stored().last_skip.map(|skip| skip.reason), told)
+        };
+        let backlog = Some(SkipReason::Backlog);
+        fill(&mut rig);
+        assert_eq!(slot(&mut rig, 0), (backlog, 1));
+        assert_eq!(slot(&mut rig, 10), (backlog, 1));
+        // Another reason in between isn't a run.
+        rig.engine.set_paused(true);
+        assert_eq!(slot(&mut rig, 20), (Some(SkipReason::Paused), 1));
+        rig.engine.set_paused(false);
+        assert_eq!(slot(&mut rig, 30), (backlog, 1));
+
+        rig.host.worktrees.clear();
+        assert_eq!(slot(&mut rig, 40), (None, 1));
+        assert!(rig.stop(), "a run had started");
+        fill(&mut rig);
+        assert_eq!(slot(&mut rig, 50), (backlog, 2));
     }
 
     #[test]
