@@ -71,6 +71,12 @@ impl MuxelApp {
             return;
         }
 
+        // A merge can take longer than a restart waits, and must not be cut off.
+        if let Some(why) = self.git_busy_in(None) {
+            self.show_restart_error(plan, why, &[], cx);
+            return;
+        }
+
         let mut cancelled = self.pending_restart_cancel_rows(cx);
         self.restart_preparing = true;
         self.pause_close_countdowns();
@@ -186,7 +192,7 @@ impl MuxelApp {
                 let ready = this
                     .update(cx, |app, _| {
                         app.close_tmux_kills.retain(|task| !task.is_ready());
-                        if !app.close_tmux_kills.is_empty() {
+                        if !app.close_tmux_kills.is_empty() || !app.worktree_work.is_empty() {
                             return Ok(None);
                         }
                         // Closing a secondary window can queue another editor
