@@ -429,13 +429,6 @@ impl MuxelApp {
                     cx.notify();
                 }),
             )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.show_close_list = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .child(
                 div()
                     .w(px(480.0))

@@ -2864,14 +2864,17 @@ feature is added or changed, update the matching entry here in the same change**
   applies in the main window, project windows, pop-outs, and floating Settings.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
   The shortcut list keeps the main window's keys the same way, and Esc or its own
-  shortcut closes it. If you opened it in that window, the keyboard is back where
-  it was. The question about a worktree's changes keeps them too. Esc there keeps the
-  worktree, like a click beside the question.
-  A text field drawn over the dialog, such as the SSH password prompt, keeps
-  its keys while it has focus, and the window's shortcuts work as usual
-  meanwhile. If nothing has focus, the main and project workspace roots take
-  it so shortcuts work after dismissal. Releasing a push-to-hold dictation
-  chord still ends the recording.
+  shortcut closes it (only Esc, if that shortcut is two key presses in a row). The
+  keyboard is then back where it was. The question about a worktree's changes keeps
+  them too. Esc there keeps the worktree, like a click beside the question. The list
+  of closing terminals keeps them as well, except `Ctrl+Alt+Z`, and Esc closes it.
+  With several of these open, the one in front gets the key. The Quit question is in
+  front of the dialogs you type into, such as *Run task* or the SSH password prompt.
+  If you cancel it, what you typed is still there, and you can go on.
+  A text field of the one in front, such as a commit message, keeps its keys while
+  it has focus, and the window's shortcuts work as usual meanwhile. If nothing has
+  focus, the main and project workspace roots take it so shortcuts work after
+  dismissal. Releasing a push-to-hold dictation chord still ends the recording.
 - **Local tmux by default** — General → "Run in a tmux session" defaults **on**
   whenever `tmux` is installed, so local panes survive a muxel restart and reattach
   (matching remote panes); the toggle greys out and has no effect when tmux isn't
