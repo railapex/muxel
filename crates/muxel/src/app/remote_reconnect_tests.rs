@@ -1,10 +1,13 @@
 use super::{MuxelApp, SessionLeft, SttState, TerminalSpawnMeta, launch_token_current};
 use crate::theme;
-use gpui::{App, Context, Focusable, TestAppContext, Window, WindowHandle};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Context, Focusable, TestAppContext, Window, WindowHandle,
+};
 use muxel_core::ssh::{PANE_NO_TMUX_EXIT, PANE_UNLISTED_EXIT};
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{
-    AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteOs, RemoteRef, SshAuth, add_tab,
+    AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteOs, RemoteRef, SplitDirection,
+    SshAuth, add_tab, split,
 };
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute};
 use std::cell::RefCell;
@@ -1212,6 +1215,51 @@ fn a_layout_from_another_computer_docks_no_popped_out_pane() {
                     let entries = app.workspace.instances.iter();
                     let entries = entries.filter(|instance| instance.id == iid).count();
                     assert_eq!(entries, 1, "at connect: {at_connect}");
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Nobody asked it to dock, so the tab you left there is still in front when you come
+/// back.
+#[test]
+fn a_popped_out_pane_that_cannot_start_docks_behind_the_tab_in_front() {
+    for in_front in [false, true] {
+        with_app(|cx, window, _| {
+            let iid = exited_pane(cx, window, 37);
+            let [tab, beside] = window
+                .update(cx, |app, _, _| {
+                    let pid = app.workspace.instance(iid).unwrap().project_id;
+                    let added = [(); 2].map(|_| {
+                        let instance = Instance::shell(pid);
+                        let added = instance.id;
+                        app.workspace.add_instance(instance);
+                        added
+                    });
+                    let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                    assert!(add_tab(layout, iid, added[0]));
+                    assert!(split(layout, iid, SplitDirection::Horizontal, added[1]));
+                    added
+                })
+                .unwrap();
+            pop_out(cx, window, iid);
+            let own: AnyWindowHandle = window
+                .read_with(cx, |app, _| app.popouts[&iid].window.into())
+                .unwrap();
+            let front = if in_front { own } else { window.into() };
+            cx.update_window(front, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            tick(cx, window);
+            land(cx, window, iid, Err(anyhow::anyhow!("no terminal left")));
+            window
+                .read_with(cx, |app, _| {
+                    let pid = app.workspace.instance(iid).unwrap().project_id;
+                    let layout = app.workspace.project(pid).unwrap().layout.as_ref();
+                    let shown = layout.unwrap().shown_tabs(Some(beside), None);
+                    let docked = if in_front { iid } else { tab };
+                    assert_eq!(shown, [docked, beside], "in front: {in_front}");
                 })
                 .unwrap();
         });
