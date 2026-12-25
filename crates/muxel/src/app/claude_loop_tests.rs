@@ -5,10 +5,12 @@
 //! turn falls between two loop heartbeats.
 
 use super::codex_capture_tests::with_app;
+use super::remote_reconnect_tests::{run_to_its_end, run_until};
+use super::restart_retry_tests::restart;
 use super::{MAX_LOOP_RUNTIME, MuxelApp, SessionLeft, claude_test_home, unix_now};
 use gpui::{Task, TestAppContext, WindowHandle};
 use muxel_core::{AgentPreset, InjectionMode, Loop, PostRunAction, Project};
-use muxel_terminal::{AgentStatus, TerminalSession, TerminalStatusReason};
+use muxel_terminal::{AgentStatus, TerminalSession, TerminalStatusReason, TerminalView};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -35,8 +37,9 @@ fn exit_loop(
             app._loop_timer = Task::ready(());
             app._status_timer = Task::ready(());
             app.notifications_enabled = false;
-            let cwd = muxel_store::data_dir().unwrap().join("loop-project");
-            std::fs::create_dir_all(&cwd).unwrap();
+            // Not in the test root: cmd prints a complaint about its `\\?\` path, and a
+            // client that a test has replaced may still be in there when the root goes.
+            let cwd = std::env::temp_dir();
             let pid = app.workspace.add_project(Project::new("Loops", cwd));
             app.workspace.active_project = Some(pid);
             app.current_workspace = Some(Uuid::new_v4());
@@ -112,12 +115,13 @@ fn fire_cmd_loop(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> (Uu
     let pane = window
         .update(cx, |app, window, cx| {
             app.fire_loop(idx, unix_now(), window, cx);
-            app.workspace
-                .instances
-                .iter()
-                .find(|i| i.project_id == pid)
-                .expect("the loop opened a pane")
-                .id
+            let rows = &mut app.workspace.instances;
+            let row = rows.iter_mut().find(|i| i.project_id == pid);
+            let row = row.expect("the loop opened a pane");
+            // Its next client draws nothing by itself: `more` echoes what muxel types.
+            row.injection = InjectionMode::None;
+            row.system_prompt = None;
+            row.id
         })
         .unwrap();
     (pid, idx, pane)
@@ -323,6 +327,225 @@ fn an_exit_loop_leaves_a_detached_agent_running() {
             assert!(!tracked(cx, window, pane), "the loop can't run again");
             assert_eq!(panes(cx, window, pid), 1);
         }
+    });
+}
+
+/// So does one whose connection was lost.
+#[test]
+fn an_exit_loop_leaves_an_agent_running_whose_connection_was_lost() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        run_turn(cx, window, pane, &session, |cx| heartbeat(cx, window));
+        session.kill();
+        wait_for(cx, window, "the client to end", |app, cx| {
+            app.terminals[&pane].read(cx).exited().then_some(())
+        });
+        window
+            .update(cx, |app, _, _| app.reconnecting.insert(pane, 1))
+            .unwrap();
+        heartbeat(cx, window);
+        assert_eq!(
+            panes(cx, window, pid),
+            1,
+            "closing the pane ends its session"
+        );
+        assert!(tracked(cx, window, pane), "it would run a second time");
+    });
+}
+
+/// Start a new client in `pane`, as when its connection was lost.
+fn reconnect(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uuid) -> Kill {
+    window
+        .update(cx, |app, window, cx| {
+            app.reconnecting.insert(pane, 1);
+            app.spawn_terminal(pane, window, cx);
+        })
+        .unwrap();
+    still_connecting(cx, window, pane);
+    Kill(installed(cx, window, pane))
+}
+
+fn still_connecting(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uuid) {
+    status_tick(cx, window);
+    heartbeat(cx, window);
+    assert!(tracked(cx, window, pane), "it's still connecting");
+}
+
+/// The new client of `pane` gets through. The run of loop `idx` goes on, so the loop doesn't
+/// start another agent.
+fn gets_through(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, idx: usize, pane: Uuid) {
+    // Before that, it has drawn nothing in any case.
+    let (pid, client) = wait_for(cx, window, "the new client to start", |app, cx| {
+        let client = app.terminal_view(pane)?.read(cx).session();
+        let started = client.has_output() && !client.output_unparsed();
+        started.then(|| (app.loops[idx].project_id, client.clone()))
+    });
+    window
+        .update(cx, |app, _, _| {
+            let launch = app.terminal_launches.get_mut(&pane).unwrap();
+            launch.0 = Instant::now() - Duration::from_secs(5);
+        })
+        .unwrap();
+    status_tick(cx, window);
+    let waits = reconnecting(cx, window, pane);
+    let drawn = window
+        .update(cx, |app, _, cx| {
+            app.terminal_view(pane).unwrap().read(cx).visible_text()
+        })
+        .unwrap();
+    assert!(
+        waits,
+        "ssh may still be waiting for its host. On the screen: {drawn:?}"
+    );
+    client.write_input(b"there\r");
+    wait_for(cx, window, "the new client to draw", |app, cx| {
+        let view = app.terminal_view(pane)?.read(cx);
+        view.has_visible_content().then_some(())
+    });
+    status_tick(cx, window);
+    next_due_tick(cx, window, idx);
+    assert_eq!(panes(cx, window, pid), 1, "a second agent started");
+    assert!(tracked(cx, window, pane));
+    assert!(!reconnecting(cx, window, pane), "it's connected");
+}
+
+fn reconnecting(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uuid) -> bool {
+    window
+        .update(cx, |app, _, _| app.reconnecting.contains_key(&pane))
+        .unwrap()
+}
+
+/// End the client in `pane` as ssh does when it can't connect.
+fn lose_connection(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, pane: Uuid) {
+    installed(cx, window, pane).kill();
+    window
+        .update(cx, |app, _, _| app.terminals.remove(&pane))
+        .unwrap();
+    run_to_its_end(cx, window, pane, 255, true);
+}
+
+#[test]
+fn a_run_goes_on_once_its_connection_is_back() {
+    with_app(|cx, window| {
+        let (pid, idx, pane) = fire_cmd_loop(cx, window);
+        // Nothing has recorded that yet. In a window of its own a pane never gets that far.
+        lose_connection(cx, window, pane);
+        next_due_tick(cx, window, idx);
+        assert!(tracked(cx, window, pane), "the run ended with its client");
+        assert_eq!(panes(cx, window, pid), 1);
+        let _kill = reconnect(cx, window, pane);
+        gets_through(cx, window, idx, pane);
+    });
+}
+
+/// Restart takes the old client away and leaves the new one to the project's connect.
+#[test]
+fn a_run_goes_on_while_its_project_connects() {
+    with_app(|cx, window| {
+        let (pid, idx, pane) = fire_cmd_loop(cx, window);
+        lose_connection(cx, window, pane);
+        window
+            .update(cx, |app, window, cx| {
+                app.reconnecting.insert(pane, 1);
+                app.remote_connecting.insert(pid);
+                app.workspace.instance_mut(pane).unwrap().tmux_session = Some("work".into());
+                app.restart_agent(pane, window, cx);
+            })
+            .unwrap();
+        still_connecting(cx, window, pane);
+        window
+            .update(cx, |app, _, _| {
+                let started = !app.terminals.is_empty() || !app.terminal_launching.is_empty();
+                assert!(!started, "it didn't wait for its project");
+                app.remote_connecting.remove(&pid);
+                app.workspace.instance_mut(pane).unwrap().tmux_session = None;
+            })
+            .unwrap();
+        let _kill = reconnect(cx, window, pane);
+        gets_through(cx, window, idx, pane);
+    });
+}
+
+/// ssh came up again and asks for a passphrase, which looks like a connection.
+#[test]
+fn a_run_goes_on_when_somebody_restarts_a_client_that_only_asks() {
+    with_app(|cx, window| {
+        let (pid, idx, pane) = fire_cmd_loop(cx, window);
+        lose_connection(cx, window, pane);
+        window
+            .update(cx, |app, _, _| app.terminals.remove(&pane))
+            .unwrap();
+        let asks = TerminalView::has_visible_content;
+        run_until(cx, window, pane, "/k echo passphrase", true, asks);
+        window
+            .update(cx, |app, window, cx| {
+                app.reconnecting.insert(pane, 1);
+                let launch = app.terminal_launches.get_mut(&pane).unwrap();
+                launch.0 = Instant::now() - Duration::from_secs(5);
+                app.tick(window, cx);
+                assert!(!app.reconnecting.contains_key(&pane), "the fixture is off");
+                // Nothing starts there before its project has connected.
+                app.remote_connecting.insert(pid);
+                app.workspace.instance_mut(pane).unwrap().tmux_session = Some("work".into());
+            })
+            .unwrap();
+        let ended = restart(cx, window, pane);
+        assert!(!ended, "Restart ended a session it isn't in");
+        next_due_tick(cx, window, idx);
+        assert_eq!(panes(cx, window, pid), 1, "a second agent started");
+        assert!(tracked(cx, window, pane));
+    });
+}
+
+/// Popped out before its new client has been there for long.
+#[test]
+fn a_run_goes_on_when_its_pane_pops_out_while_it_reconnects() {
+    with_app(|cx, window| {
+        let (_, idx, pane) = fire_cmd_loop(cx, window);
+        lose_connection(cx, window, pane);
+        let client = reconnect(cx, window, pane);
+        window
+            .update(cx, |app, window, cx| {
+                app.host_outages
+                    .dropped(Uuid::new_v4(), pane, Instant::now());
+                app.pop_out_instance(pane, window, cx)
+            })
+            .unwrap();
+        still_connecting(cx, window, pane);
+        let counted = window
+            .update(cx, |app, _, _| {
+                app.host_outages.reconnected(pane, Instant::now()).is_some()
+            })
+            .unwrap();
+        assert!(counted, "the feed says its host is back");
+        gets_through(cx, window, idx, pane);
+
+        // Nobody tries again there once that one has ended, too.
+        window
+            .update(cx, |app, _, _| app.reconnecting.insert(pane, 1))
+            .unwrap();
+        client.0.kill();
+        wait_for(cx, window, "the client to end", |app, cx| {
+            let view = app.terminal_view(pane).unwrap();
+            view.read(cx).exited().then_some(())
+        });
+        status_tick(cx, window);
+        assert!(!reconnecting(cx, window, pane), "it says so for good");
+    });
+}
+
+/// On this computer, when only the tmux client was killed.
+#[test]
+fn a_run_goes_on_while_its_new_client_waits_for_claudes_launch_check() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let _kill = Kill(installed(cx, window, pane));
+        let _new = reconnect(cx, window, pane);
+        gets_through(cx, window, idx, pane);
     });
 }
 
