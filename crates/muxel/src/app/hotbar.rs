@@ -131,7 +131,10 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.main_view = view;
+        let left = std::mem::replace(&mut self.main_view, view);
+        if left != view {
+            self.left_panel(left, window, cx);
+        }
         let active = self.workspace.active_project;
         match view {
             // Changes refreshes as it comes into view.

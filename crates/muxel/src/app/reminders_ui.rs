@@ -655,6 +655,7 @@ impl MuxelApp {
     ) {
         if self.reminders.show_panel && self.reminders.pid == Some(pid) {
             self.reminders.show_panel = false;
+            self.left_panel(super::hotbar::MainView::Reminders, window, cx);
             cx.notify();
             return;
         }
@@ -1189,8 +1190,9 @@ impl MuxelApp {
                     .xsmall()
                     .icon(IconName::Close)
                     .tooltip(t("Close reminders panel"))
-                    .on_click(cx.listener(|this, _e, _w, cx| {
+                    .on_click(cx.listener(|this, _e, window, cx| {
                         this.reminders.show_panel = false;
+                        this.left_panel(super::hotbar::MainView::Reminders, window, cx);
                         cx.notify();
                     })),
             );

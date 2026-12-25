@@ -326,6 +326,7 @@ impl MuxelApp {
     ) {
         if self.show_accomplishments && self.accomplishments_pid == Some(pid) {
             self.show_accomplishments = false;
+            self.left_panel(super::hotbar::MainView::Accomplishments, window, cx);
             cx.notify();
             return;
         }
@@ -784,8 +785,9 @@ impl MuxelApp {
                     .xsmall()
                     .icon(IconName::Close)
                     .tooltip(t("Close accomplishments panel"))
-                    .on_click(cx.listener(|this, _e, _w, cx| {
+                    .on_click(cx.listener(|this, _e, window, cx| {
                         this.show_accomplishments = false;
+                        this.left_panel(super::hotbar::MainView::Accomplishments, window, cx);
                         cx.notify();
                     })),
             );

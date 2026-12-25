@@ -4153,6 +4153,14 @@ fn open_link_from_menu(
     });
 }
 
+/// Whether the keyboard of `window` is in a text field.
+fn in_a_text_field(window: &mut Window, cx: &mut App) -> bool {
+    // Its root keeps the field, and some windows in tests have another root.
+    let kept = window.root::<gpui_component::Root>().flatten().is_some();
+    let field = kept.then(|| window.focused_input(cx)).flatten();
+    field.is_some_and(|field| field.focus_handle(cx).is_focused(window))
+}
+
 /// Every window's focused handle, this window's first. The handle is the
 /// focused element itself, so an editor's text input or a browser's address
 /// bar counts, not only a pane's own handle.
@@ -7437,6 +7445,9 @@ pub struct MuxelApp {
     /// closes it, it's the next one. Only this one gets the window's keyboard: see
     /// [`Self::picked_pane`].
     keyboard_panes: HashMap<WindowId, KeyboardPane>,
+    /// What had each window's keyboard when it was last in a pane, whichever that was:
+    /// see [`Self::keyboard_lost`].
+    pane_focus: HashMap<WindowId, WeakFocusHandle>,
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
@@ -7474,6 +7485,8 @@ pub struct MuxelApp {
     pane_grids: pane_grid::SharedPaneGrids,
     /// Live state captured on open so the settings Cancel button can revert.
     settings_snapshot: Option<SettingsSnapshot>,
+    /// What had the keyboard when Settings opened.
+    settings_opened_from: Option<WeakFocusHandle>,
     /// The active workspace (None until one is chosen in the selector).
     current_workspace: Option<Uuid>,
     /// All workspaces + the last-used one (for pre-selection).
@@ -9929,7 +9942,11 @@ impl MuxelApp {
                         this.cancel_rename(cx)
                     }
                 }
-                InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
+                InputEvent::Blur => this.commit_rename(window, cx),
+                InputEvent::PressEnter { .. } => {
+                    this.commit_rename(window, cx);
+                    this.left_by_enter(input.clone(), window, cx);
+                }
                 _ => {}
             },
         )
@@ -10052,9 +10069,10 @@ impl MuxelApp {
         cx.subscribe_in(
             &auto_message_input,
             window,
-            |this, _input, ev: &InputEvent, _window, cx| {
+            |this, input, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.save_auto_message_popup(cx);
+                    this.left_by_enter(input.clone(), window, cx);
                 }
             },
         )
@@ -10306,6 +10324,7 @@ impl MuxelApp {
             panes_scroll: HashMap::new(),
             pane_grids: Default::default(),
             settings_snapshot: None,
+            settings_opened_from: None,
             current_workspace: None,
             workspaces,
             show_workspace_selector: true,
@@ -10469,6 +10488,7 @@ impl MuxelApp {
             given_up_focus: cx.focus_handle(),
             gave_up: HashMap::new(),
             keyboard_panes: HashMap::new(),
+            pane_focus: HashMap::new(),
             keyboard_waits: HashSet::new(),
             settings,
             _status_timer: status_timer,
@@ -11064,6 +11084,7 @@ impl MuxelApp {
         // Don't leave the typed password sitting in the input widget.
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.left_field(self.password_prompt_input.clone(), window, cx);
         cx.notify();
     }
 
@@ -11091,6 +11112,7 @@ impl MuxelApp {
                 self.run_ssh_check(*host, Some(pw), window, cx);
             }
         }
+        self.left_field(self.password_prompt_input.clone(), window, cx);
         cx.notify();
     }
 
@@ -14456,6 +14478,7 @@ impl MuxelApp {
             self.cancel_close_departure();
             self.workspace_busy = None;
             self.show_workspace_selector = false;
+            self.left_field(self.workspace_name_input.clone(), window, cx);
             cx.notify();
             return;
         }
@@ -14962,15 +14985,16 @@ impl MuxelApp {
         cx.notify();
     }
 
-    fn close_remote_project_modal(&mut self, cx: &mut Context<Self>) {
+    fn close_remote_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_new_remote = false;
+        self.left_fields(&[self.nr_dir.clone(), self.nr_name.clone()], window, cx);
         cx.notify();
     }
 
     /// From the "New remote project" dialog: jump to Settings → Hosts with a
     /// fresh host editor open, so a host can be added without hunting for it.
     fn open_add_remote_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_remote_project_modal(cx);
+        self.close_remote_project_modal(window, cx);
         if !self.show_settings {
             self.toggle_settings(window, cx);
         }
@@ -15143,6 +15167,7 @@ impl MuxelApp {
         }
         self.show_new_remote = false;
         self.create_remote_project_at(host_id, dir, name, window, cx);
+        self.left_fields(&[self.nr_dir.clone(), self.nr_name.clone()], window, cx);
     }
 
     /// Open a native folder picker, then create a project rooted at the choice.
@@ -15367,6 +15392,9 @@ impl MuxelApp {
         self.keyboard_waits.remove(&here);
         self.keyboard_panes
             .insert(here, KeyboardPane { iid, focus: None });
+        if let Some(focus) = window.focused(cx) {
+            self.pane_focus.insert(here, focus.downgrade());
+        }
         cx.notify();
     }
 
@@ -15580,10 +15608,12 @@ impl MuxelApp {
         cx.notify();
     }
 
-    fn toggle_git_diff(&mut self, cx: &mut Context<Self>) {
+    fn toggle_git_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_git_diff = !self.show_git_diff;
         if self.show_git_diff {
             self.show_tasks = false;
+        } else {
+            self.left_panel(hotbar::MainView::Changes, window, cx);
         }
         cx.notify();
     }
@@ -18186,8 +18216,9 @@ impl MuxelApp {
         cx.notify();
     }
 
-    fn close_auto_message_popup(&mut self, cx: &mut Context<Self>) {
+    fn close_auto_message_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.auto_message_popup = None;
+        self.left_field(self.auto_message_input.clone(), window, cx);
         cx.notify();
     }
 
@@ -18223,7 +18254,7 @@ impl MuxelApp {
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _window, cx| this.close_auto_message_popup(cx)),
+                cx.listener(|this, _ev, window, cx| this.close_auto_message_popup(window, cx)),
             )
             .child(
                 div()
@@ -18238,9 +18269,9 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
-                            this.close_auto_message_popup(cx);
+                            this.close_auto_message_popup(window, cx);
                         }
                     }))
                     .child(div().text_lg().font_semibold().child(tf(
@@ -18264,16 +18295,18 @@ impl MuxelApp {
                                 Button::new("auto-message-cancel")
                                     .ghost()
                                     .label(t("Cancel"))
-                                    .on_click(cx.listener(|this, _e, _window, cx| {
-                                        this.close_auto_message_popup(cx)
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.close_auto_message_popup(window, cx)
                                     })),
                             )
                             .child(
                                 Button::new("auto-message-save")
                                     .primary()
                                     .label(t("Save"))
-                                    .on_click(cx.listener(|this, _e, _window, cx| {
-                                        this.save_auto_message_popup(cx)
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.save_auto_message_popup(cx);
+                                        let field = this.auto_message_input.clone();
+                                        this.left_field(field, window, cx);
                                     })),
                             ),
                     ),
@@ -21025,8 +21058,8 @@ impl MuxelApp {
     }
 
     /// Give the keyboard back to what had it before the palette's `field`, if that
-    /// field still has it: a pane, or a box such as a page's address bar. If that is
-    /// no longer shown, or it was on nothing, [`Self::pass_keyboard_on`] decides. The
+    /// field still has it: a pane, or a box such as a page's address bar. If that pane
+    /// is no longer shown, or it was on nothing, [`Self::pass_keyboard_on`] decides. The
     /// active pane stays as it is, since what was picked can be for one in another
     /// window.
     fn leave_palette(&mut self, field: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
@@ -21034,19 +21067,21 @@ impl MuxelApp {
             return;
         }
         let active = self.active_instance;
-        let before = self
-            .gave_up
-            .remove(&window.window_handle().window_id())
+        let here = window.window_handle().window_id();
+        let before = self.gave_up.remove(&here);
+        let before = before
             .and_then(|focus| focus.upgrade())
-            .filter(|focus| {
-                !self.is_window_root(focus, window)
-                    && self.window_root(window).contains(focus, window)
-            });
+            .filter(|focus| !self.is_window_root(focus, window));
+        let last = self.pane_focus.get(&here);
+        let was_a_pane = last.is_some_and(|focus| focus.upgrade() == before);
         match before {
-            Some(focus) => window.focus(&focus, cx),
-            None => {
+            Some(focus) if self.window_root(window).contains(&focus, window) => {
+                window.focus(&focus, cx)
+            }
+            // A box that went by itself meanwhile.
+            Some(_) if !was_a_pane => self.give_keyboard_to(None, window, cx),
+            _ => {
                 // The pane itself: you were in none of its boxes.
-                let here = window.window_handle().window_id();
                 if let Some(last) = self.keyboard_panes.get_mut(&here) {
                     last.focus = None;
                 }
@@ -23549,6 +23584,11 @@ impl MuxelApp {
         self.choose_worktree_dispose(d, WorktreeDisposeAction::Keep, cx);
     }
 
+    /// The person answered what to do with a worktree.
+    fn left_worktree_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.left_field(self.dispose_commit_input.clone(), window, cx);
+    }
+
     /// Run a (possibly slow) git/gh operation off the main thread, toasting the
     /// result.
     fn run_git_task<F>(
@@ -23679,6 +23719,7 @@ impl MuxelApp {
     fn toggle_memory_panel(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_memory && self.memory_pid == Some(pid) {
             self.show_memory = false;
+            self.left_panel(hotbar::MainView::Memory, window, cx);
             cx.notify();
             return;
         }
@@ -24564,8 +24605,9 @@ impl MuxelApp {
         }
     }
 
-    fn close_git_modal(&mut self, cx: &mut Context<Self>) {
+    fn close_git_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.git_modal = None;
+        self.left_field(self.git_action_input.clone(), window, cx);
         cx.notify();
     }
 
@@ -24605,6 +24647,7 @@ impl MuxelApp {
         };
 
         self.git_modal = None;
+        self.left_field(self.git_action_input.clone(), window, cx);
         match kind {
             GitModalKind::Commit => self.run_project_git(
                 pid,
@@ -24780,9 +24823,9 @@ impl MuxelApp {
                         Button::new("nr-cancel")
                             .ghost()
                             .label(t("Cancel"))
-                            .on_click(
-                                cx.listener(|this, _e, _w, cx| this.close_remote_project_modal(cx)),
-                            ),
+                            .on_click(cx.listener(|this, _e, window, cx| {
+                                this.close_remote_project_modal(window, cx)
+                            })),
                     )
                     .child(
                         Button::new("nr-add-host")
@@ -24941,8 +24984,8 @@ impl MuxelApp {
                             Button::new("nr-cancel")
                                 .ghost()
                                 .label(t("Cancel"))
-                                .on_click(cx.listener(|this, _e, _w, cx| {
-                                    this.close_remote_project_modal(cx)
+                                .on_click(cx.listener(|this, _e, window, cx| {
+                                    this.close_remote_project_modal(window, cx)
                                 })),
                         )
                         .child(
@@ -24959,7 +25002,7 @@ impl MuxelApp {
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| this.close_remote_project_modal(cx)),
+                cx.listener(|this, _ev, window, cx| this.close_remote_project_modal(window, cx)),
             )
             .child(card)
             .into_any_element()
@@ -25197,12 +25240,13 @@ impl MuxelApp {
                             .xsmall()
                             .icon(IconName::Close)
                             .tooltip(t("Close memory panel"))
-                            .on_click(cx.listener(|this, _e, _w, cx| {
+                            .on_click(cx.listener(|this, _e, window, cx| {
                                 if this.main_view == hotbar::MainView::Memory {
                                     this.main_view = hotbar::MainView::Panes;
                                 } else {
                                     this.show_memory = false;
                                 }
+                                this.left_panel(hotbar::MainView::Memory, window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -25359,7 +25403,7 @@ impl MuxelApp {
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| this.close_git_modal(cx)),
+                cx.listener(|this, _ev, window, cx| this.close_git_modal(window, cx)),
             )
             .child(
                 div()
@@ -25393,9 +25437,9 @@ impl MuxelApp {
                                 Button::new("git-cancel")
                                     .ghost()
                                     .label(t("Cancel"))
-                                    .on_click(
-                                        cx.listener(|this, _e, _w, cx| this.close_git_modal(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.close_git_modal(window, cx)
+                                    })),
                             )
                             .child(
                                 Button::new("git-confirm")
@@ -25506,7 +25550,7 @@ impl MuxelApp {
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| this.close_git_modal(cx)),
+                cx.listener(|this, _ev, window, cx| this.close_git_modal(window, cx)),
             )
             .child(
                 div()
@@ -25554,9 +25598,9 @@ impl MuxelApp {
                                 Button::new("git-command-close")
                                     .ghost()
                                     .label(t("Close"))
-                                    .on_click(
-                                        cx.listener(|this, _e, _w, cx| this.close_git_modal(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.close_git_modal(window, cx)
+                                    })),
                             )
                             .child(
                                 Button::new("git-command-run")
@@ -25807,41 +25851,122 @@ impl MuxelApp {
             || (self.is_main_window(window) && (self.show_search_palette || self.show_find_panel))
     }
 
-    /// `window` draws nothing any more that has its keyboard: the pane closed or
-    /// was launched again, or a box went. No key works there then, not even a
-    /// shortcut.
-    fn keyboard_lost(&self, window: &Window, cx: &mut Context<Self>) {
+    /// `window` draws nothing any more that has its keyboard. No key works there then,
+    /// not even a shortcut. After a pane, the one it's for gets it. After a text field
+    /// none does: that went by itself, and the rest of the sentence would go there, with
+    /// its Enter. If the person closes a field, [`Self::left_fields`] is before this.
+    fn keyboard_lost(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (lost, here) = (window.focused(cx), window.window_handle());
+        let last = self.pane_focus.get(&here.window_id());
+        let in_a_pane = last.is_some_and(|focus| focus.upgrade() == lost);
+        // Another window can be the one that draws a box.
+        let open_box = lost
+            .as_ref()
+            .is_some_and(|focus| self.is_open_box(focus, cx));
+        let in_a_field = open_box || in_a_text_field(window, cx);
         let this = cx.weak_entity();
         // Deferred: gpui says so while it draws, and ignores a notify until then.
         cx.defer(move |cx| {
             Self::update_in_window(&this, here, cx, |this, window, cx| {
-                if window.focused(cx) == lost {
+                if window.focused(cx) != lost {
+                    return;
+                }
+                if in_a_pane {
+                    this.give_keyboard_to(this.picked_pane(here.window_id()), window, cx);
+                } else if in_a_field {
+                    this.give_keyboard_to(None, window, cx);
+                } else {
                     this.pass_keyboard_on(window, cx);
                 }
             });
         });
     }
 
-    /// Nothing in `window` has its keyboard. The pane it's for gets it. Until that
-    /// can have it, and if there is none, the root does: shortcuts work there, and
-    /// letters go nowhere.
+    /// The person closed what `fields` are in. If one of them has the keyboard, that
+    /// goes back.
+    fn left_fields(
+        &mut self,
+        fields: &[Entity<InputState>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fields = fields.iter();
+        if fields.any(|field| field.read(cx).focus_handle(cx).is_focused(window)) {
+            self.pass_keyboard_on(window, cx);
+        }
+    }
+
+    /// As [`Self::left_fields`], for a single one.
+    fn left_field(
+        &mut self,
+        field: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.left_fields(&[field], window, cx);
+    }
+
+    /// As [`Self::left_fields`], after Enter in `field`. gpui tells the main window
+    /// about that, `window`, also when a project's own one draws the field.
+    fn left_by_enter(&self, field: Entity<InputState>, window: &Window, cx: &mut Context<Self>) {
+        let here = self.window_in_front().unwrap_or(window.window_handle());
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            Self::update_in_window(&this, here, cx, |this, window, cx| {
+                this.left_field(field, window, cx);
+            });
+        });
+    }
+
+    /// As [`Self::left_fields`], for `view` or its panel beside the panes.
+    fn left_panel(&mut self, view: hotbar::MainView, window: &mut Window, cx: &mut Context<Self>) {
+        use hotbar::MainView;
+        let fields = match view {
+            MainView::Changes => vec![self.git_diff_commit_input.clone()],
+            MainView::Memory => vec![
+                self.memory_search.clone(),
+                self.memory_title_input.clone(),
+                self.memory_note_input.clone(),
+                self.memory_tags_input.clone(),
+            ],
+            MainView::Files => vec![self.file_browser_input.clone()],
+            MainView::Accomplishments => vec![
+                self.accomplishments_search.clone(),
+                self.accomplishments_add_input.clone(),
+            ],
+            MainView::Reminders => vec![
+                self.reminders.when_input.clone(),
+                self.reminders.message_input.clone(),
+            ],
+            MainView::Chat => {
+                let chat = self.chat_ui.view.as_ref();
+                chat.map_or_else(Vec::new, |chat| chat.read(cx).text_fields())
+            }
+            MainView::Panes | MainView::Dashboard | MainView::Workflows => Vec::new(),
+        };
+        self.left_fields(&fields, window, cx);
+    }
+
+    /// The person is done with what had `window`'s keyboard. While another text field
+    /// is open over the panes, that one gets it, and else the pane it's for.
     fn pass_keyboard_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Another window can be the one that draws a box. While that is open, what is
-        // typed is for the box, and must not go to a pane.
-        let in_a_box = window
-            .focused(cx)
-            .is_some_and(|focus| self.is_open_box(&focus, cx));
-        let to = self
-            .picked_pane(window.window_handle().window_id())
-            .filter(|_| !in_a_box);
-        if let Some(iid) = to
-            && self.can_have_keyboard(iid, window)
-        {
-            self.give_keyboard(iid, window, cx);
+        if let Some(field) = self.open_field(window, cx) {
+            window.focus(&field, cx);
+            cx.notify();
             return;
         }
-        if to.is_some() {
+        let pane = self.picked_pane(window.window_handle().window_id());
+        self.give_keyboard_to(pane, window, cx);
+    }
+
+    /// Pane `to` gets `window`'s keyboard. Until it can have that, and if there is
+    /// none, the root does: shortcuts work there, and letters go nowhere.
+    fn give_keyboard_to(&mut self, to: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(iid) = to {
+            if self.can_have_keyboard(iid, window) {
+                self.give_keyboard(iid, window, cx);
+                return;
+            }
             self.keyboard_waits
                 .insert(window.window_handle().window_id());
         }
@@ -25992,11 +26117,13 @@ impl MuxelApp {
 
     /// Pane `iid` has `window`'s keyboard, or a box in it does.
     fn note_typing_in(&mut self, iid: Uuid, window: &Window, cx: &App) {
+        let here = window.window_handle().window_id();
         let focus = window.focused(cx).map(|focus| focus.downgrade());
-        self.keyboard_panes.insert(
-            window.window_handle().window_id(),
-            KeyboardPane { iid, focus },
-        );
+        if let Some(focus) = focus.clone() {
+            self.pane_focus.insert(here, focus);
+        }
+        self.keyboard_panes
+            .insert(here, KeyboardPane { iid, focus });
     }
 
     /// The pane that has the keyboard in `window`. Only the tabs on screen are
@@ -26238,6 +26365,7 @@ impl MuxelApp {
         };
         let sec = self.secondary_windows.remove(ix);
         let typed_in = self.keyboard_panes.remove(&window_id);
+        self.pane_focus.remove(&window_id);
         self.end_hold_if_away(cx);
         for iid in self
             .workspace
@@ -27263,9 +27391,9 @@ impl MuxelApp {
                 .is_some_and(|focus| self.is_open_box(&focus, cx))
     }
 
-    /// Whether `focus` is a text field of something open that the main window draws
-    /// over its panes.
-    fn is_open_box(&self, focus: &FocusHandle, cx: &App) -> bool {
+    /// The text fields of the dialogs that the main window draws over its panes, and
+    /// whether each is open.
+    fn dialog_fields(&self) -> [(bool, &Entity<InputState>); 6] {
         // As `render_remote_project_modal` and `render_worktree_dispose_modal`
         // decide whether to draw their fields.
         let remote_fields = self.show_new_remote && !self.remotes.is_empty();
@@ -27281,11 +27409,49 @@ impl MuxelApp {
             (remote_fields, &self.nr_name),
             (commit_field, &self.dispose_commit_input),
             (run_field, &self.runner_input),
+        ]
+    }
+
+    /// As [`Self::dialog_fields`], of the bars: beside those you can go on in the panes.
+    fn bar_fields(&self) -> [(bool, &Entity<InputState>); 2] {
+        [
             (self.term_search.is_some(), &self.term_search_input),
             (self.broadcasting, &self.broadcast_input),
         ]
-        .into_iter()
-        .any(|(shown, input)| shown && input.read(cx).focus_handle(cx) == *focus)
+    }
+
+    /// Whether `focus` is a text field of something open that the main window draws
+    /// over its panes.
+    fn is_open_box(&self, focus: &FocusHandle, cx: &App) -> bool {
+        self.dialog_fields()
+            .into_iter()
+            .chain(self.bar_fields())
+            .any(|(open, input)| open && input.read(cx).focus_handle(cx) == *focus)
+    }
+
+    /// The text field that is open over the panes `window` draws: the one with the
+    /// keyboard, or else the first one.
+    fn open_field(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        if self.auto_message_popup.is_some()
+            && self.auto_message_window_pid() == self.secondary_pid_for(window)
+        {
+            return Some(self.auto_message_input.read(cx).focus_handle(cx));
+        }
+        let covered = self.show_terms || self.show_workspace_selector || self.main_draws_confirm();
+        if covered || !self.is_main_window(window) {
+            return None;
+        }
+        let fields = if self.overlay_holds_keyboard() {
+            self.dialog_fields().to_vec()
+        } else {
+            self.bar_fields().to_vec()
+        };
+        let open = fields.into_iter().filter(|(open, _)| *open);
+        let open: Vec<_> = open
+            .map(|(_, input)| input.read(cx).focus_handle(cx))
+            .collect();
+        let focused = open.iter().find(|field| field.is_focused(window));
+        focused.or(open.first()).cloned()
     }
 
     /// Whether `window` shows the confirm: the main or project window it is
@@ -28360,8 +28526,16 @@ impl MuxelApp {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             let handle = self.broadcast_input.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
+        } else {
+            self.left_field(self.broadcast_input.clone(), window, cx);
         }
         cx.notify();
+    }
+
+    fn close_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.broadcasting {
+            self.toggle_broadcast(window, cx);
+        }
     }
 
     /// Live terminal panes in the active project (broadcast targets).
@@ -29810,6 +29984,11 @@ impl MuxelApp {
         cx.notify();
     }
 
+    fn escape_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_rename(cx);
+        self.left_field(self.rename_input.clone(), window, cx);
+    }
+
     /// Type the name of a new file, or folder, in the tree: the first row in
     /// `folder`.
     fn start_new_item(
@@ -30600,6 +30779,7 @@ impl MuxelApp {
     fn toggle_file_browser(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_file_browser && self.file_browser_pid == Some(pid) {
             self.show_file_browser = false;
+            self.left_panel(hotbar::MainView::Files, window, cx);
             cx.notify();
             return;
         }
@@ -30903,9 +31083,9 @@ impl MuxelApp {
                             .w_full()
                             .on_key_down(window.listener_for(
                                 &entity,
-                                |this, ev: &KeyDownEvent, _w, cx| {
+                                |this, ev: &KeyDownEvent, window, cx| {
                                     if ev.keystroke.key == "escape" {
-                                        this.cancel_rename(cx);
+                                        this.escape_rename(window, cx);
                                     }
                                 },
                             ))
@@ -31151,12 +31331,13 @@ impl MuxelApp {
                             .xsmall()
                             .icon(IconName::Close)
                             .tooltip(t("Close file browser"))
-                            .on_click(cx.listener(|this, _e, _w, cx| {
+                            .on_click(cx.listener(|this, _e, window, cx| {
                                 if this.main_view == hotbar::MainView::Files {
                                     this.main_view = hotbar::MainView::Panes;
                                 } else {
                                     this.show_file_browser = false;
                                 }
+                                this.left_panel(hotbar::MainView::Files, window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -32015,9 +32196,9 @@ impl MuxelApp {
                                 .border_r_1()
                                 .border_color(cx.theme().border)
                                 .bg(pill_bg)
-                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                                     if ev.keystroke.key == "escape" {
-                                        this.cancel_rename(cx);
+                                        this.escape_rename(window, cx);
                                     }
                                 }))
                                 .child(instance_icon(
@@ -32367,9 +32548,9 @@ impl MuxelApp {
                         .child(div().size(px(7.0)).rounded_full().flex_none().bg(c));
                     if renaming {
                         let badge = badge
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                                 if ev.keystroke.key == "escape" {
-                                    this.cancel_rename(cx);
+                                    this.escape_rename(window, cx);
                                 }
                             }))
                             .child(
@@ -33024,9 +33205,10 @@ impl MuxelApp {
                     Button::new("cancel-selector")
                         .ghost()
                         .label(t("Cancel"))
-                        .on_click(
-                            cx.listener(|this, _e, _w, cx| this.leave_workspace_selector(cx)),
-                        )
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            this.leave_workspace_selector(cx);
+                            this.left_field(this.workspace_name_input.clone(), window, cx);
+                        }))
                 })),
         );
 
@@ -33171,9 +33353,9 @@ impl MuxelApp {
             && self.rename_origin == Some(RenameOrigin::WorktreeHeader)
         {
             return base
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" {
-                        this.cancel_rename(cx);
+                        this.escape_rename(window, cx);
                     }
                 }))
                 .child(
@@ -34126,9 +34308,9 @@ impl MuxelApp {
                 )
                 .child(Icon::new(IconName::Folder).small());
             let row = if renaming {
-                base.on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                base.on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" {
-                        this.cancel_rename(cx);
+                        this.escape_rename(window, cx);
                     }
                 }))
                 .child(
@@ -34846,9 +35028,9 @@ impl MuxelApp {
                         base = base.hover(move |s| s.bg(hover_col));
                     }
                     let row = if renaming {
-                        base.on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                        base.on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "escape" {
-                                this.cancel_rename(cx);
+                                this.escape_rename(window, cx);
                             }
                         }))
                         .child(
@@ -35205,7 +35387,7 @@ impl MuxelApp {
                     .icon(Icon::empty().path("icons/list-checks.svg"))
                     .selected(self.show_tasks)
                     .tooltip(t("Tasks"))
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.toggle_tasks(cx)));
+                    .on_click(cx.listener(|this, _ev, window, cx| this.toggle_tasks(window, cx)));
                 if open_tasks > 0 {
                     button.label(SharedString::from(open_tasks.to_string()))
                 } else {
@@ -35218,7 +35400,9 @@ impl MuxelApp {
                     .icon(Icon::empty().path("icons/diff.svg"))
                     .selected(self.show_git_diff)
                     .tooltip(t("Git diff"))
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.toggle_git_diff(cx))),
+                    .on_click(
+                        cx.listener(|this, _ev, window, cx| this.toggle_git_diff(window, cx)),
+                    ),
             )
     }
 
@@ -35780,6 +35964,7 @@ impl MuxelApp {
             return;
         }
         self.show_settings = true;
+        self.settings_opened_from = window.focused(cx).map(|focus| focus.downgrade());
         // Size the modal for the current UI scale (font size × zoom) so the
         // content isn't cramped when scaled up. The corner-drag can override.
         let scale = (self.settings.ui_font_size * self.settings.zoom / 16.0).clamp(1.0, 2.5);
@@ -38841,8 +39026,9 @@ impl MuxelApp {
                                     .ghost()
                                     .label(t("Keep"))
                                     .tooltip(t("Leave the worktree on disk to resume later"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.dispose_worktree_keep(cx)
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.dispose_worktree_keep(cx);
+                                        this.left_worktree_question(window, cx)
                                     })),
                             )
                             .child(
@@ -38850,16 +39036,18 @@ impl MuxelApp {
                                     .danger()
                                     .label(t("Discard"))
                                     .tooltip(t("Delete the worktree and its branch (lose the work)"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.dispose_worktree_discard(cx)
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.dispose_worktree_discard(cx);
+                                        this.left_worktree_question(window, cx)
                                     })),
                             )
                             .children(show_commit.then(|| {
                                 Button::new("wt-commit")
                                     .label(t("Commit & close"))
                                     .tooltip(t("Commit changes to its branch, then remove the worktree (branch kept, unmerged)"))
-                                    .on_click(cx.listener(|this, _e, _w, cx| {
-                                        this.dispose_worktree_commit(cx)
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.dispose_worktree_commit(cx);
+                                        this.left_worktree_question(window, cx)
                                     }))
                             }))
                             .children(show_merge.then(|| {
@@ -38868,7 +39056,8 @@ impl MuxelApp {
                                     .label(t("Merge & close"))
                                     .tooltip(merge_tip.clone())
                                     .on_click(cx.listener(|this, _e, window, cx| {
-                                        this.dispose_worktree_merge(window, cx)
+                                        this.dispose_worktree_merge(window, cx);
+                                        this.left_worktree_question(window, cx)
                                     }))
                             })),
                     ),
@@ -39268,10 +39457,9 @@ impl MuxelApp {
                     .border_1()
                     .border_color(cx.theme().warning)
                     .shadow_lg()
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
-                            this.broadcasting = false;
-                            cx.notify();
+                            this.close_broadcast(window, cx);
                         }
                     }))
                     .child(
@@ -39308,10 +39496,11 @@ impl MuxelApp {
                             .xsmall()
                             .icon(IconName::Close)
                             .tooltip(t("Close (Esc)"))
-                            .on_click(cx.listener(|this, _e, _w, cx| {
-                                this.broadcasting = false;
-                                cx.notify();
-                            })),
+                            .on_click(
+                                cx.listener(|this, _e, window, cx| {
+                                    this.close_broadcast(window, cx)
+                                }),
+                            ),
                     ),
             )
             .into_any_element()

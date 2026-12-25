@@ -358,6 +358,13 @@ impl ChatView {
             .update(cx, |hub, cx| hub.ensure_models(harness, cx));
     }
 
+    pub fn text_fields(&self) -> Vec<Entity<InputState>> {
+        let mut fields = vec![self.input.clone(), self.search.clone()];
+        fields.extend(self.custom_model.clone());
+        fields.extend(self.renaming.as_ref().map(|(_, name)| name.clone()));
+        fields
+    }
+
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -994,11 +1001,11 @@ impl ChatView {
                     .xsmall()
                     .icon(IconName::ExternalLink)
                     .tooltip(t("Pop out into its own window"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let current = this.current;
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let (current, fields) = (this.current, this.text_fields());
                         if let Some(app) = this.app.upgrade() {
                             app.update(cx, |app, cx| {
-                                app.close_chat_view(cx);
+                                app.close_chat_view(&fields, window, cx);
                                 app.pop_out_chat(current, cx);
                             });
                         }
@@ -1010,9 +1017,10 @@ impl ChatView {
                     .xsmall()
                     .icon(IconName::Close)
                     .tooltip(t("Back to panes"))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let fields = this.text_fields();
                         if let Some(app) = this.app.upgrade() {
-                            app.update(cx, |app, cx| app.close_chat_view(cx));
+                            app.update(cx, |app, cx| app.close_chat_view(&fields, window, cx));
                         }
                     })),
             )

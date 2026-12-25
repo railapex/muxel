@@ -3,7 +3,8 @@
 
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, GitModalKind, LaunchTicket, OpenFocus, PasswordAction, RemoteRestartCompletion,
+    RenameOrigin, ResourceOrigin, WorktreeDispose, hotbar::MainView,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, focused, live_terminal, pop_out, text_file, to_front,
@@ -12,8 +13,9 @@ use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
     Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
+use gpui_component::input::InputState;
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split,
+    PaneNode, RemoteHost, Runner, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split,
 };
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
 use std::sync::Arc;
@@ -1024,6 +1026,410 @@ fn a_search_from_a_projects_own_window_is_typed_in_no_pane() {
             [searching, panes.closed(cx)],
             ["active: four, typed in: none, closed: ", "closed: four"]
         );
+    });
+}
+
+/// An editor is a text field itself. This one didn't go by itself.
+#[test]
+fn closing_an_editor_leaves_the_keyboard_to_the_pane_beside_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let (near, focus) = (ResourceOrigin::Pane(two.iid), OpenFocus::Focus);
+                let path = Some(text_file(app, two.pid, "notes.txt"));
+                app.open_editor_at(two.pid, path, near, focus, window, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        let look = panes.look(cx, main);
+        assert!(!look.contains("typed in: none"), "{look}");
+    });
+}
+
+/// You were in the search, and Broadcast opened over it.
+#[test]
+fn closing_broadcast_leaves_the_keyboard_to_the_search_under_it() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, SEARCH);
+        open_and_close_a_box(cx, main, panes);
+        let seen = panes.look(cx, main);
+        let searched = panes.app.read_with(cx, |app, cx| {
+            app.term_search_input.read(cx).value().to_string()
+        });
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(
+            [seen, searched, panes.look(cx, main)],
+            [
+                "active: one, typed in: none, closed: ",
+                "y",
+                "active: one, typed in: one, closed: "
+            ]
+        );
+    });
+}
+
+/// You are in `stays` and write the message for `ends`, whose program ends before you
+/// are done. Its dialog goes, also when you have just opened the palette over it.
+fn typed_after_the_auto_message(
+    cx: &mut TestAppContext,
+    main: AnyWindowHandle,
+    panes: &Panes,
+    [stays, ends]: [&str; 2],
+    palette: bool,
+) -> bool {
+    pick(cx, panes, stays);
+    let (on, ends, app) = (panes.get(stays), panes.get(ends), panes.app.clone());
+    cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_auto_message_popup(ends.iid, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let before = on.session.input_rev();
+    cx.simulate_input(on.window, "half a sen");
+    if palette {
+        cx.simulate_keystrokes(on.window, "ctrl-shift-p");
+        assert!(app.read_with(cx, |app, _| app.show_search_palette));
+    }
+    app.update(cx, |app, cx| app.close_instance(ends.iid, cx));
+    cx.run_until_parked();
+    cx.update_window(main, |_, window, cx| {
+        app.update(cx, |app, cx| app.tick(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
+    if palette {
+        cx.simulate_keystrokes(main, "escape");
+        assert!(!app.read_with(cx, |app, _| app.show_search_palette));
+    }
+    cx.simulate_input(on.window, "tence");
+    cx.simulate_keystrokes(on.window, "enter");
+    on.session.input_rev() != before
+}
+
+#[test]
+fn the_message_for_a_pane_that_ends_is_typed_in_no_other_one() {
+    let mut typed = Vec::new();
+    for palette in [false, true] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let after = typed_after_the_auto_message(cx, main, panes, ["two", "one"], palette);
+            typed.push(after);
+        });
+    }
+    in_its_own_window(|cx, _, panes| {
+        let main = panes.get("one").window;
+        let after = typed_after_the_auto_message(cx, main, panes, ["four", "three"], false);
+        typed.push(after);
+    });
+    assert_eq!(typed, [false; 3]);
+}
+
+type Step = fn(&mut MuxelApp, &OnTerminal, &mut Window, &mut Context<MuxelApp>);
+
+/// Something with text fields that the main window draws over its panes or beside them.
+struct Writing {
+    what: &'static str,
+    opens: Step,
+    fields: fn(&MuxelApp, &App) -> Vec<Entity<InputState>>,
+    /// It goes by itself.
+    goes: fn(&mut MuxelApp),
+    /// The person closes it.
+    closes: Step,
+}
+
+fn everything_with_a_text_field() -> Vec<Writing> {
+    vec![
+        Writing {
+            what: "the password",
+            opens: |app, on, window, cx| {
+                let connect = PasswordAction::Connect(on.pid);
+                app.prompt_password(Uuid::new_v4(), connect, window, cx);
+            },
+            fields: |app, _| vec![app.password_prompt_input.clone()],
+            goes: |app| app.password_prompt = None,
+            closes: |app, _, window, cx| app.close_password_prompt(window, cx),
+        },
+        Writing {
+            what: "a new branch",
+            opens: |app, on, window, cx| {
+                app.open_git_modal(on.pid, GitModalKind::NewBranch, window, cx)
+            },
+            fields: |app, _| vec![app.git_action_input.clone()],
+            goes: |app| app.git_modal = None,
+            closes: |app, _, window, cx| app.close_git_modal(window, cx),
+        },
+        Writing {
+            what: "a remote project",
+            opens: |app, _, window, cx| {
+                app.remotes = vec![RemoteHost::new("build box", "unused.invalid")];
+                app.open_remote_project_modal(window, cx);
+            },
+            fields: |app, _| vec![app.nr_dir.clone(), app.nr_name.clone()],
+            goes: |app| app.show_new_remote = false,
+            closes: |app, _, window, cx| app.close_remote_project_modal(window, cx),
+        },
+        Writing {
+            what: "a worktree's files",
+            opens: |app, on, _, _| {
+                app.pending_worktree_dispose.push_back(WorktreeDispose {
+                    project_id: on.pid,
+                    close_after: Vec::new(),
+                    close_rest: Vec::new(),
+                    wid: Uuid::new_v4(),
+                    name: "task".into(),
+                    color: 0,
+                    path: "unused".into(),
+                    root: "unused".into(),
+                    branch: "task".into(),
+                    changed: 1,
+                    unmerged: 0,
+                    base_label: "main".into(),
+                });
+            },
+            fields: |app, _| vec![app.dispose_commit_input.clone()],
+            goes: |app| app.pending_worktree_dispose.clear(),
+            closes: |app, _, window, cx| {
+                app.dispose_worktree_keep(cx);
+                app.left_worktree_question(window, cx);
+            },
+        },
+        Writing {
+            what: "Run task",
+            opens: |app, _, window, cx| open_run_task(app, window, cx),
+            fields: |app, _| vec![app.runner_input.clone()],
+            goes: |app| app.show_run_dialog = false,
+            closes: |app, _, window, cx| app.close_run_dialog(window, cx),
+        },
+        Writing {
+            what: "the search",
+            opens: |app, _, window, cx| app.open_term_search(window, cx),
+            fields: |app, _| vec![app.term_search_input.clone()],
+            goes: |app| app.term_search = None,
+            closes: |app, _, window, cx| app.close_term_search(window, cx),
+        },
+        Writing {
+            what: "Broadcast",
+            opens: |app, _, window, cx| app.toggle_broadcast(window, cx),
+            fields: |app, _| vec![app.broadcast_input.clone()],
+            goes: |app| app.broadcasting = false,
+            closes: |app, _, window, cx| app.toggle_broadcast(window, cx),
+        },
+        Writing {
+            what: "the Auto message",
+            opens: |app, on, window, cx| app.open_auto_message_popup(on.iid, window, cx),
+            fields: |app, _| vec![app.auto_message_input.clone()],
+            goes: |app| app.auto_message_popup = None,
+            closes: |app, _, window, cx| app.close_auto_message_popup(window, cx),
+        },
+        Writing {
+            what: "a tab's name",
+            opens: |app, on, window, cx| {
+                app.start_rename_instance(on.iid, RenameOrigin::PaneTab, window, cx)
+            },
+            fields: |app, _| vec![app.rename_input.clone()],
+            goes: |app| app.rename = None,
+            closes: |app, _, window, cx| app.escape_rename(window, cx),
+        },
+        Writing {
+            what: "the palette",
+            opens: |app, _, window, cx| app.open_search_palette(window, cx),
+            fields: |app, _| vec![app.search_input.clone()],
+            goes: |app| app.show_search_palette = false,
+            closes: |app, _, window, cx| app.close_search_palette(window, cx),
+        },
+        Writing {
+            what: "Find in project",
+            opens: |app, _, window, cx| app.open_find_panel(window, cx),
+            fields: |app, _| vec![app.find_input.clone()],
+            goes: |app| app.show_find_panel = false,
+            closes: |app, _, window, cx| app.close_find_panel(window, cx),
+        },
+        Writing {
+            what: "Settings",
+            opens: |app, _, window, cx| {
+                app.settings.settings_floating = false;
+                app.toggle_settings(window, cx);
+            },
+            fields: |app, _| vec![app.settings_ui.search.clone()],
+            goes: |app| app.show_settings = false,
+            closes: |app, _, window, cx| app.toggle_settings(window, cx),
+        },
+        Writing {
+            what: "the workspaces",
+            opens: |app, _, _, cx| app.open_workspace_selector(cx),
+            fields: |app, _| vec![app.workspace_name_input.clone()],
+            goes: |app| app.show_workspace_selector = false,
+            closes: |app, _, window, cx| {
+                let here = app.current_workspace.unwrap();
+                app.enter_workspace(here, window, cx);
+            },
+        },
+        Writing {
+            what: "Changes",
+            opens: |app, _, window, cx| app.toggle_git_diff(window, cx),
+            fields: |app, _| vec![app.git_diff_commit_input.clone()],
+            goes: |app| app.show_git_diff = false,
+            closes: |app, _, window, cx| app.toggle_git_diff(window, cx),
+        },
+        Writing {
+            what: "Files",
+            opens: |app, on, window, cx| app.toggle_file_browser(on.pid, window, cx),
+            fields: |app, _| vec![app.file_browser_input.clone()],
+            goes: |app| app.show_file_browser = false,
+            closes: |app, on, window, cx| app.toggle_file_browser(on.pid, window, cx),
+        },
+        Writing {
+            what: "Memory",
+            opens: |app, on, window, cx| app.toggle_memory_panel(on.pid, window, cx),
+            fields: |app, _| {
+                vec![
+                    app.memory_search.clone(),
+                    app.memory_title_input.clone(),
+                    app.memory_note_input.clone(),
+                    app.memory_tags_input.clone(),
+                ]
+            },
+            goes: |app| app.show_memory = false,
+            closes: |app, on, window, cx| app.toggle_memory_panel(on.pid, window, cx),
+        },
+        Writing {
+            what: "Accomplishments",
+            opens: |app, on, window, cx| app.toggle_accomplishments_panel(on.pid, window, cx),
+            fields: |app, _| {
+                vec![
+                    app.accomplishments_search.clone(),
+                    app.accomplishments_add_input.clone(),
+                ]
+            },
+            goes: |app| app.show_accomplishments = false,
+            closes: |app, on, window, cx| app.toggle_accomplishments_panel(on.pid, window, cx),
+        },
+        Writing {
+            what: "Reminders",
+            opens: |app, on, window, cx| app.toggle_reminders_panel(on.pid, window, cx),
+            fields: |app, _| {
+                vec![
+                    app.reminders.message_input.clone(),
+                    app.reminders.when_input.clone(),
+                ]
+            },
+            goes: |app| app.reminders.show_panel = false,
+            closes: |app, on, window, cx| app.toggle_reminders_panel(on.pid, window, cx),
+        },
+        Writing {
+            what: "Chat",
+            opens: |app, _, window, cx| app.set_main_view(MainView::Chat, window, cx),
+            fields: |app, cx| {
+                let chat = app.chat_ui.view.as_ref().unwrap().read(cx);
+                chat.text_fields()[..1].to_vec()
+            },
+            goes: |app| app.main_view = MainView::Panes,
+            closes: |app, _, window, cx| app.set_main_view(MainView::Panes, window, cx),
+        },
+    ]
+}
+
+/// Which pane is typed in after you were in each of those fields, and it's gone.
+fn typed_after_each_field(
+    gone: fn(&Writing, &mut MuxelApp, &OnTerminal, &mut Window, &mut Context<MuxelApp>),
+) -> Vec<(String, String)> {
+    let mut seen = Vec::new();
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        let step =
+            |cx: &mut TestAppContext,
+             step: &dyn Fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>)| {
+                cx.update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        step(app, window, cx);
+                        cx.notify();
+                    })
+                })
+                .unwrap();
+                cx.run_until_parked();
+            };
+        for writing in everything_with_a_text_field() {
+            let what = writing.what;
+            let mut at = 0;
+            loop {
+                pick(cx, panes, "two");
+                step(cx, &|app, window, cx| (writing.opens)(app, two, window, cx));
+                let fields = app.read_with(cx, |app, cx| (writing.fields)(app, cx));
+                let field = fields[at].read_with(cx, |field, cx| field.focus_handle(cx));
+                step(cx, &|_, window, cx| window.focus(&field, cx));
+                assert_eq!(focused(cx, main), Some(field), "{what} {at} isn't there");
+                step(cx, &|app, window, cx| gone(&writing, app, two, window, cx));
+                let look = panes.look(cx, main);
+                let typed = look
+                    .split(", ")
+                    .find_map(|part| part.strip_prefix("typed in: "));
+                seen.push((format!("{what} {at}"), typed.unwrap().to_string()));
+                at += 1;
+                if at == fields.len() {
+                    break;
+                }
+            }
+        }
+    });
+    seen
+}
+
+/// Any of them can go while you write, and the rest must not land in an agent.
+#[test]
+fn a_text_field_that_goes_by_itself_leaves_its_typing_to_no_pane() {
+    let mut seen = typed_after_each_field(|writing, app, _, _, _| (writing.goes)(app));
+    seen.retain(|(_, typed)| typed != "none");
+    assert!(seen.is_empty(), "{seen:#?}");
+}
+
+#[test]
+fn a_text_field_you_close_gives_the_keyboard_back_to_your_pane() {
+    let mut seen = typed_after_each_field(|writing, app, on, window, cx| {
+        (writing.closes)(app, on, window, cx)
+    });
+    seen.retain(|(_, typed)| typed != "two");
+    assert!(seen.is_empty(), "{seen:#?}");
+}
+
+/// Enter in a field that a project's own window draws.
+#[test]
+fn enter_in_a_projects_own_window_gives_the_keyboard_back_there() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, three) = (panes.app.clone(), panes.get("three").iid);
+        let opens: [Step; 2] = [
+            |app, on, window, cx| app.open_auto_message_popup(on.iid, window, cx),
+            |app, on, window, cx| {
+                app.start_rename_instance(on.iid, RenameOrigin::PaneTab, window, cx)
+            },
+        ];
+        let seen = opens.map(|opens| {
+            pick(cx, panes, "four");
+            cx.update_window(own, |_, window, cx| {
+                app.update(cx, |app, cx| opens(app, panes.get("three"), window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_input(own, "x");
+            cx.simulate_keystrokes(own, "enter");
+            panes.look(cx, own)
+        });
+        let name = app.read_with(cx, |app, _| {
+            let three = app.workspace.instance(three).unwrap();
+            (
+                three.custom_name.clone(),
+                three.auto_continue_message.clone(),
+            )
+        });
+        assert!(
+            matches!(name, (Some(_), Some(_))),
+            "not typed there: {name:?}"
+        );
+        assert_eq!(seen, ["active: four, typed in: four, closed: "; 2]);
     });
 }
 

@@ -65,9 +65,16 @@ impl MuxelApp {
     }
 
     /// Go back to the panes, if the main window shows chats.
-    pub(crate) fn close_chat_view(&mut self, cx: &mut Context<Self>) {
+    /// The view, which this runs inside, has `fields`.
+    pub(crate) fn close_chat_view(
+        &mut self,
+        fields: &[Entity<InputState>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.main_view == hotbar::MainView::Chat {
             self.main_view = hotbar::MainView::Panes;
+            self.left_fields(fields, window, cx);
         }
         cx.notify();
     }

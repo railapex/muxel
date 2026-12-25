@@ -453,7 +453,15 @@ impl MuxelApp {
     pub(super) fn dismiss_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_settings_text(window, cx);
         self.persist_settings();
+        let opened_from = self.settings_opened_from.take();
+        let in_its_own_window = self.settings_window.is_some();
         self.close_settings(cx);
+        // Over the panes, its fields come and go. What had the keyboard all along, such
+        // as a commit message beside the panes, keeps it.
+        let opened_from = opened_from.and_then(|focus| focus.upgrade());
+        if !in_its_own_window && window.focused(cx) != opened_from {
+            self.pass_keyboard_on(window, cx);
+        }
     }
 
     pub(super) fn render_settings_modal(

@@ -2051,7 +2051,9 @@ fn a_box_that_goes_gives_the_keyboard_back() {
             app.open_remote_project_modal(window, cx);
         });
         go_to(cx, |app| app.nr_name.clone());
-        window.update_app(cx, |app, _, cx| app.close_remote_project_modal(cx));
+        window.update_app(cx, |app, window, cx| {
+            app.close_remote_project_modal(window, cx)
+        });
         cx.run_until_parked();
         after.push(("New remote project", types_into(cx, main, &view)));
 

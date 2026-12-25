@@ -101,12 +101,14 @@ impl MuxelApp {
     }
 
     /// Close the dialog: an install under way carries on, hidden.
-    fn close_tmux_install(&mut self, cx: &mut Context<Self>) {
+    fn close_tmux_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mark_tmux_offered();
+        let password = self.tmux_install.as_ref().map(|m| m.password.clone());
         match &mut self.tmux_install {
             Some(m) if matches!(m.stage, Stage::Running) => m.hidden = true,
             _ => self.tmux_install = None,
         }
+        self.left_fields(password.as_slice(), window, cx);
         cx.notify();
     }
 
@@ -198,7 +200,9 @@ impl MuxelApp {
         }
         // Don't leave it sitting in the widget.
         m.password.update(cx, |s, cx| s.set_value("", window, cx));
+        let field = m.password.clone();
         self.start_tmux_install(Some(password), cx);
+        self.left_field(field, window, cx);
     }
 
     /// After the user installed tmux (or Homebrew) themselves.
@@ -258,7 +262,7 @@ impl MuxelApp {
             Button::new("tmux-close")
                 .ghost()
                 .label(label)
-                .on_click(cx.listener(|this, _e, _w, cx| this.close_tmux_install(cx)))
+                .on_click(cx.listener(|this, _e, window, cx| this.close_tmux_install(window, cx)))
         };
         let title = match &m.stage {
             Stage::Offer { note } => {
@@ -413,7 +417,9 @@ impl MuxelApp {
                     Button::new("tmux-done")
                         .primary()
                         .label(t("Done"))
-                        .on_click(cx.listener(|this, _e, _w, cx| this.close_tmux_install(cx))),
+                        .on_click(
+                            cx.listener(|this, _e, window, cx| this.close_tmux_install(window, cx)),
+                        ),
                 );
                 t("tmux is installed")
             }
@@ -453,7 +459,7 @@ impl MuxelApp {
         modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| this.close_tmux_install(cx)),
+                cx.listener(|this, _ev, window, cx| this.close_tmux_install(window, cx)),
             )
             .child(
                 div()

@@ -781,7 +781,7 @@ fn switching_projects_stops_showing_the_last_ones_changes() {
 
 /// The Changes panel, docked beside the panes with its first list read.
 fn dock_changes(cx: &mut TestAppContext, main: &Main) {
-    main.update(cx, |app, _, cx| app.toggle_git_diff(cx));
+    main.update(cx, |app, window, cx| app.toggle_git_diff(window, cx));
     seconds_pass(cx, main, 1);
     assert_eq!(changes_shown(cx, main), Some(Vec::new()));
 }
@@ -1204,9 +1204,9 @@ fn open_file_follows_a_folder_link_to_another_checkout() {
         };
         let link = crate::test_support::short_temp_path();
         link_folder(&link, &fx.a.path().join("src"));
-        main.update(cx, |app, _, cx| {
+        main.update(cx, |app, window, cx| {
             app.workspace.project_mut(fx.pid).unwrap().root_path = link.clone();
-            app.toggle_git_diff(cx);
+            app.toggle_git_diff(window, cx);
         });
         cx.run_until_parked();
         let in_a = readme(cx);
@@ -1902,9 +1902,9 @@ fn the_commit_dialog_opens_before_git_answers() {
         );
 
         // Closed before git answered: the list has no dialog to land in.
-        main.update(cx, |app, _, cx| app.close_git_modal(cx));
+        main.update(cx, |app, window, cx| app.close_git_modal(window, cx));
         open_commit(cx, main, fx);
-        main.update(cx, |app, _, cx| app.close_git_modal(cx));
+        main.update(cx, |app, window, cx| app.close_git_modal(window, cx));
         cx.run_until_parked();
         assert_eq!(commit_files(cx, main), None);
     });
@@ -1962,10 +1962,10 @@ fn a_failed_git_status_doesnt_look_like_a_clean_worktree() {
 fn what_git_said_wraps_in_the_changes_panel() {
     with_app(|cx, main, fx| {
         break_index(&fx.a);
-        main.update(cx, |app, _, cx| {
+        main.update(cx, |app, window, cx| {
             app.workspace.gitdiff_panel_width = Some(200.0);
             app.project_branches.insert(fx.pid, Some("main".into()));
-            app.toggle_git_diff(cx);
+            app.toggle_git_diff(window, cx);
         });
         cx.run_until_parked();
         let mut visual = VisualTestContext::from_window(main.window.into(), cx);

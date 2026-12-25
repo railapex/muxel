@@ -31,7 +31,10 @@ feature is added or changed, update the matching entry here in the same change**
   it (or after it, if it was first). You go on typing in the next tab of a pane you
   close, or in another pane of that window. If a pane goes by itself, as when its
   program ends, no other pane gets what you type until you click one. The same pane
-  keeps the keyboard when its program is started again after a lost connection.
+  keeps the keyboard when its program is started again after a lost connection. When
+  you close a dialog, a bar or a panel that you typed in, you go on in your pane, or
+  in the search or Broadcast bar while that is open. If one goes by itself, no pane
+  gets the rest of what you type.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.

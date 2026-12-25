@@ -144,7 +144,7 @@ impl MuxelApp {
                 .is_some_and(|me| me.entitlements.personal_sync)
     }
 
-    pub(super) fn toggle_tasks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tasks_available() {
             self.show_tasks = false;
             return;
@@ -152,6 +152,9 @@ impl MuxelApp {
         self.show_tasks = !self.show_tasks;
         if self.show_tasks {
             self.show_git_diff = false;
+        } else {
+            let fields = [self.tasks_ui.new_title.clone(), self.tasks_ui.note.clone()];
+            self.left_fields(&fields, window, cx);
         }
         cx.notify();
     }
@@ -365,6 +368,8 @@ impl MuxelApp {
         self.tasks_ui.adding = false;
         self.tasks_ui.selected = Some(id);
         self.write_task(home, task, cx);
+        let field = self.tasks_ui.new_title.clone();
+        self.left_field(field, window, cx);
     }
 
     fn task_submit_note(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -1093,7 +1098,7 @@ impl MuxelApp {
                     .xsmall()
                     .icon(IconName::Close)
                     .tooltip(t("Close"))
-                    .on_click(cx.listener(|this, _, _w, cx| this.toggle_tasks(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_tasks(window, cx))),
             );
 
         v_flex()
