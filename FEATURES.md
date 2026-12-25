@@ -174,7 +174,8 @@ feature is added or changed, update the matching entry here in the same change**
   the keyboard only if the old one had it. You can pop a pane out or dock it while
   it reconnects: it comes back wherever it is by then. One that can't be started
   at all docks, because the error and Restart are in the app's window. It goes
-  behind the tab in front there, unless you were in its own window.
+  behind the tab in front there and leaves you the keyboard, unless you were in
+  its own window.
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or
