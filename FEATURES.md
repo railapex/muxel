@@ -898,6 +898,16 @@ feature is added or changed, update the matching entry here in the same change**
   for a merge or a removal, and offers **Quit now** for one that hangs. It doesn't
   wait for a commit, and keeps that worktree. A restart for an update asks to be tried
   again later.
+- **Others at work in a worktree** — a worktree stays while a terminal that doesn't belong
+  to it works in its folder or below, such as an agent from `muxel ctl new --cwd`. Closing
+  its last own pane then asks nothing, and the feed says who keeps it. So do **Resolve…**,
+  **Delete** and **Discard worktree…**, which close nothing. muxel goes by the folder a
+  terminal was started in, not by where its program has gone since. One that isn't
+  running counts by the folder it would be started in next. It sees the terminals of
+  this window, on this computer: not those of another muxel window or of a project on a
+  host, nor the folder that an imported tmux session works in. Until git is done with a
+  worktree, `ctl new` and **Open terminal here** refuse its folder, and it can't be
+  opened as a project.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch
@@ -1588,7 +1598,8 @@ feature is added or changed, update the matching entry here in the same change**
   marks. Phone duplicates keep them stopped without assigning a tmux session;
   closing them still removes their layout entry and owned worktree normally.
   Launch directories are stored separately from owned worktrees, so closing a
-  pane never deletes its cwd and migration never registers it as owned.
+  pane never deletes its cwd and migration never registers it as owned. A worktree whose
+  folder a pane was launched in is kept while that pane is there.
   Without `--prompt`, preset and default launches keep toolbar injection, resume and hooks.
   `new` opens terminal panes; browser presets (including a browser default) are
   not supported yet and receive a refusal.
