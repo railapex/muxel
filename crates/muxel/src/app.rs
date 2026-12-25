@@ -11215,8 +11215,15 @@ impl MuxelApp {
         });
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.focus_password_prompt(window, cx);
+        // Behind the workspace selector it gets the keyboard once it is drawn.
+        if self.main_draws_password_prompt() {
+            self.focus_password_prompt(window, cx);
+        }
         cx.notify();
+    }
+
+    fn main_draws_password_prompt(&self) -> bool {
+        self.password_prompt.is_some() && !self.show_terms && !self.show_workspace_selector
     }
 
     /// Whether the password prompt has the main window's keyboard: its box, or
@@ -11232,8 +11239,20 @@ impl MuxelApp {
     /// Put the keyboard in the password prompt's box, and keep where it was for
     /// [`Self::leave_password_prompt`].
     fn focus_password_prompt(&mut self, window: &mut Window, cx: &mut App) {
-        if !self.password_prompt_has_keyboard(window, cx) {
-            self.password_prompt_return = window.focused(cx).map(|focus| focus.downgrade());
+        if !self.password_prompt_has_keyboard(window, cx)
+            && let Some(focus) = window.focused(cx)
+        {
+            // In a window with very many buttons, Tab can end on one outside the
+            // prompt. That isn't where the keyboard was. A pane that was picked is,
+            // and so are the workspace, for a pane that hasn't started, and what
+            // just opened and isn't drawn yet.
+            let tabbed_to = self.password_prompt_return.is_some()
+                && focus != self.focus_handle
+                && self.focus_handle.contains(&focus, window)
+                && self.pane_with_keyboard(window, cx).is_none();
+            if !tabbed_to {
+                self.password_prompt_return = Some(focus.downgrade());
+            }
         }
         let input = self.password_prompt_input.read(cx).focus_handle(cx);
         window.focus(&input, cx);
@@ -39016,10 +39035,11 @@ impl MuxelApp {
             return;
         }
         // Only a question that can be seen is answered by asking again: not one
-        // under a confirm or the list of closing terminals, nor one in a window
-        // that isn't the active one, such as a minimized window.
+        // under a confirm, the list of closing terminals or the password prompt,
+        // nor one in a window that isn't the active one, such as a minimized window.
         let covered = self.main_draws_confirm()
             || self.show_close_list
+            || self.main_draws_password_prompt()
             || cx.active_window() != self.main_window;
         if self.main_draws_quit() && self.restart_question.is_none() && !covered {
             self.confirm_quit_dialog(cx);
