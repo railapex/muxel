@@ -1121,12 +1121,13 @@ impl MuxelApp {
     /// Remove worktree `wid`, in which a run saw no change. It looked only at what
     /// is checked out there, and the author can have committed to the run's branch
     /// and then left it. If that would leave work on no branch, or git can't tell,
-    /// it stays, the feed says so, and this is `false`.
+    /// it stays, the feed says so, and this is `false`. So it does while a terminal that
+    /// isn't the run's works in it.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
         let Some(made) = self.workspace.worktree(wid).cloned() else {
             return true;
         };
-        if self.worktree_busy(wid, cx) {
+        if self.worktree_busy(wid, cx) || self.kept_for_others(wid, cx) {
             return false;
         }
         let root = self.workspace.project(made.project_id);
