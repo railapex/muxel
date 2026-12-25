@@ -1,9 +1,11 @@
-use super::{MuxelApp, SessionLeft, launch_token_current};
+use super::{LoopLaunch, LoopRun, MuxelApp, SessionLeft, launch_token_current};
 use crate::theme;
 use gpui::{Context, TestAppContext, Window, WindowHandle};
 use muxel_core::ssh::PANE_NO_TMUX_EXIT;
 use muxel_core::tmux::SessionTarget;
-use muxel_core::{AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
+use muxel_core::{
+    AgentPreset, Instance, PaneNode, PostRunAction, Project, RemoteHost, RemoteRef, SshAuth,
+};
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView, TmuxInputRoute};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -119,7 +121,7 @@ pub(super) fn run_to_its_end(
 }
 
 /// Run `cmd.exe` with `args` in `pane` until it is `there`.
-fn run_until(
+pub(super) fn run_until(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     pane: Uuid,
@@ -314,17 +316,21 @@ fn a_session_on_record_doesnt_make_a_program_a_tmux_client() {
     });
 }
 
-/// A pane in tmux on a host, whose client ended with 0. A tick asks the session's owner,
-/// who says whether it still `runs`.
+/// A pane in tmux on a host with a loop's run, whose client ended with 0. A tick asks the
+/// session's owner, who says whether it still `runs`.
 fn asked_after_a_clean_end(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     runs: StillRuns,
+    post_run: PostRunAction,
 ) -> Uuid {
     let iid = remote_pane_ended_with(cx, window, 0, true);
     window
         .update(cx, |app, window, cx| {
             app.settings.close_on_exit = true;
+            let launch = LoopLaunch::Installed(app.terminals[&iid].read(cx).session().id);
+            let run = LoopRun::new(Uuid::new_v4(), launch, post_run);
+            app.running_loops.insert(iid, run);
             app.tick(window, cx);
             let open = app.workspace.instance(iid).is_some();
             assert!(open, "it closed without asking");
@@ -344,9 +350,10 @@ fn asked_after_a_clean_end(
 fn a_detached_pane_stays_open() {
     for runs in [Ok(true), Err(anyhow::anyhow!("no answer"))] {
         with_app(|cx, window, _| {
-            let iid = asked_after_a_clean_end(cx, window, runs);
+            let iid = asked_after_a_clean_end(cx, window, runs, PostRunAction::Leave);
             window
                 .update(cx, |app, window, cx| {
+                    assert!(app.running_loops.contains_key(&iid), "a second one starts");
                     app.tick(window, cx);
                     let open = app.workspace.instance(iid).is_some();
                     assert!(open, "closing the pane ends the session");
@@ -364,7 +371,7 @@ fn a_pane_that_closes_by_itself_ends_no_session() {
     for in_tmux in [true, false] {
         with_app(|cx, window, _| {
             let iid = if in_tmux {
-                asked_after_a_clean_end(cx, window, Ok(false))
+                asked_after_a_clean_end(cx, window, Ok(false), PostRunAction::Leave)
             } else {
                 remote_pane_ended_with(cx, window, 0, false)
             };
@@ -376,6 +383,25 @@ fn a_pane_that_closes_by_itself_ends_no_session() {
                     // What a close asks the host to end, now or when it connects.
                     let pid = app.workspace.active_project.unwrap();
                     assert!(app.closed_sessions_of(pid).is_empty());
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// The new client got through, and then the agent ended. A loop needn't wait for it, unless
+/// it still has to close the pane.
+#[test]
+fn a_pane_whose_session_ended_isnt_reconnecting() {
+    for post_run in [PostRunAction::Leave, PostRunAction::Exit] {
+        with_app(|cx, window, _| {
+            let iid = asked_after_a_clean_end(cx, window, Ok(false), post_run);
+            window
+                .read_with(cx, |app, cx| {
+                    assert!(!app.reconnecting.contains_key(&iid));
+                    assert!(!app.may_run_without_client(iid, cx));
+                    let runs = app.running_loops.contains_key(&iid);
+                    assert_eq!(runs, post_run == PostRunAction::Exit, "{post_run:?}");
                 })
                 .unwrap();
         });

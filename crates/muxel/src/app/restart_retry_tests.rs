@@ -273,6 +273,26 @@ fn restart_ends_the_session_its_terminal_is_in() {
     });
 }
 
+/// The host may not answer, and then the agent goes on.
+#[test]
+fn a_pane_is_reconnecting_until_restart_has_ended_its_session() {
+    with_app(|cx, window, _| {
+        let iid = window
+            .update(cx, |app, window, cx| {
+                let iid = pane_on_a_host(app);
+                open_terminal(app, iid, "more", true, "\x1b[?1h\x1b=", window, cx);
+                app.reconnecting.insert(iid, 1);
+                iid
+            })
+            .unwrap();
+        assert!(restart(cx, window, iid));
+        let reconnecting = window
+            .read_with(cx, |app, _| app.reconnecting.contains_key(&iid))
+            .unwrap();
+        assert!(reconnecting, "the host hasn't even been asked");
+    });
+}
+
 /// It may have failed before the session ended, which is what was asked for.
 /// Once that is done, a launch that fails is like any other.
 #[test]
