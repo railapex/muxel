@@ -7093,6 +7093,11 @@ pub struct MuxelApp {
     worktree_changes: HashMap<Uuid, usize>,
     /// What git is doing off the UI thread, by worktree.
     worktree_work: HashMap<Uuid, WorktreeWork>,
+    /// Worktrees with no pane of their own left, whose folder is in use only by terminals
+    /// that are closing too.
+    waits_for_others: HashSet<Uuid>,
+    /// The panes that one close takes, while it closes the first of them.
+    closing_together: HashSet<Uuid>,
     /// Whether the GitHub CLI (`gh`) is installed (gates worktree PR actions).
     gh_available: bool,
     /// Whether `sshpass` is installed (needed for saved-password SSH auth).
@@ -10276,6 +10281,8 @@ impl MuxelApp {
             codex_name_index: Default::default(),
             worktree_changes: HashMap::new(),
             worktree_work: HashMap::new(),
+            waits_for_others: HashSet::new(),
+            closing_together: HashSet::new(),
             gh_available: program_on_path("gh"),
             sshpass_available: program_on_path("sshpass"),
             tmux_available,
@@ -16131,6 +16138,7 @@ impl MuxelApp {
                             && merged
                                 .left
                                 .is_some_and(|left| this.worktree_has_landed(&name, &target, left))
+                            && this.others_in(wid, cx).is_empty()
                         {
                             this.request_confirm(
                                 tf("Remove {name}?", &[("name", &name)]),
@@ -16162,7 +16170,7 @@ impl MuxelApp {
     /// ask. The row lists files, and only of what is checked out there, so the question
     /// says what the project doesn't have.
     fn ask_delete_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if !self.changes_current() || self.worktree_busy(wid, cx) {
+        if !self.changes_current() || self.worktree_busy(wid, cx) || self.kept_for_others(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -16249,7 +16257,7 @@ impl MuxelApp {
     /// listed until git has done that.
     fn worktree_delete(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         // It goes by force: a list from before can call it clean.
-        if !self.changes_current() || self.worktree_busy(wid, cx) {
+        if !self.changes_current() || self.worktree_busy(wid, cx) || self.kept_for_others(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -17101,6 +17109,7 @@ impl MuxelApp {
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
+        self.others_left(cx);
         if self.active_instance.is_some_and(|a| closed.contains(&a)) {
             self.active_instance = self
                 .workspace
@@ -19386,6 +19395,12 @@ impl MuxelApp {
         if let Some(WorktreeChoice::Resume(wid)) = explicit_worktree
             && self.worktree_busy(wid, cx)
         {
+            return;
+        }
+        let dir = instance.launch_dir.as_deref();
+        if let Some(busy) = dir.and_then(|dir| self.git_busy_at(dir)) {
+            self.add_event(NotifKind::Error, t("Worktree busy"), busy);
+            cx.notify();
             return;
         }
         self.place_and_spawn_with_focus(
@@ -22274,11 +22289,16 @@ impl MuxelApp {
                         .filter(|w| w.path == path)
                         .map(|w| w.id)
                         .collect();
+                    let folder = integrations::Place::of(&path);
                     let shared = self.workspace.instances.iter().any(|inst| {
                         inst.worktree_path.as_ref() == Some(&path)
                             || inst
                                 .worktree_id
                                 .is_some_and(|wid| registered.contains(&wid))
+                            || self.terminal_dir(inst, cx).is_some_and(|dir| {
+                                let place = integrations::Place::of(dir);
+                                place.is_in(&folder).unwrap_or(true)
+                            })
                     });
                     let pending = self
                         .workspace
@@ -22929,6 +22949,7 @@ impl MuxelApp {
         // Dropping a BrowserView hides its native webview (gpui-wry Drop impl).
         self.browsers.remove(&iid);
 
+        let was_waited_for = !self.preserve_close_worktrees && !self.waits_for_others.is_empty();
         // Tear down tmux (local or remote) + worktree (capture info before drop).
         let info = self.workspace.instance(iid).map(|i| {
             (
@@ -22953,6 +22974,9 @@ impl MuxelApp {
                 cx,
             );
         }
+        if was_waited_for {
+            self.others_left(cx);
+        }
         self.last_status.remove(&iid);
         self.failed_launches.remove(&iid);
 
@@ -22974,7 +22998,7 @@ impl MuxelApp {
             work.look_again = true;
             return;
         }
-        if self.finish_deferred_worktree_dispose(wid, cx) {
+        if self.left_to_others(wid, cx) || self.finish_deferred_worktree_dispose(wid, cx) {
             return;
         }
         // A question already showing for it decides; never queue a second one.
@@ -23138,7 +23162,10 @@ impl MuxelApp {
         if self.pending_worktree_dispose.iter().any(|d| d.wid == wid) {
             return; // already queued
         }
-        if self.worktree_busy(wid, cx) || self.keep_worktree_for_pending_close(wid, cx) {
+        if self.worktree_busy(wid, cx)
+            || self.keep_worktree_for_pending_close(wid, cx)
+            || self.kept_for_others(wid, cx)
+        {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -23325,7 +23352,7 @@ impl MuxelApp {
     /// Remove worktree `wid` after its merge into `target`. The question can stay
     /// open while an agent works, so look again before closing a pane.
     fn remove_merged_worktree(&mut self, wid: Uuid, target: String, cx: &mut Context<Self>) {
-        if self.worktree_busy(wid, cx) {
+        if self.worktree_busy(wid, cx) || self.kept_for_others(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -23502,6 +23529,7 @@ impl MuxelApp {
         if self.keep_worktree_for_pending_close(wid, cx)
             || matches!(action, WorktreeDisposeAction::Keep)
             || self.worktree_busy(wid, cx)
+            || self.kept_for_others(wid, cx)
         {
             return;
         }
@@ -25695,9 +25723,9 @@ impl MuxelApp {
 
     /// Remove worktree `wid` entirely, with whatever is in it: close its panes,
     /// delete the worktree + its branch, drop the registry entry. All but its panes
-    /// stay when git refuses.
+    /// stay when git refuses, and those too while others work in its folder.
     fn discard_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if self.worktree_busy(wid, cx) {
+        if self.worktree_busy(wid, cx) || self.kept_for_others(wid, cx) {
             return;
         }
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
@@ -32883,6 +32911,9 @@ impl MuxelApp {
                         PopupMenuItem::new(t("Discard worktree…"))
                             .icon(IconName::Delete)
                             .on_click(window.listener_for(&entity, move |this, _, _w, cx| {
+                                if this.kept_for_others(wid, cx) {
+                                    return;
+                                }
                                 this.request_confirm(
                                     t("Discard worktree?"),
                                     t("Close its panes and delete the worktree and its branch."),
@@ -37130,6 +37161,7 @@ impl MuxelApp {
                 t("This project had tmux closes that never confirmed. Muxel tried once more and won't retry. Import lists any still running."));
         }
         self.workspace.projects.retain(|p| p.id != pid);
+        self.others_left(cx);
         self.main_falls_back(pid, cx);
         self.settings_ui.selected_project = None;
         if self
