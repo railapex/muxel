@@ -762,6 +762,13 @@ enum SessionLeft {
     Unknown,
 }
 
+impl SessionLeft {
+    /// Whether it was asked after, and its program may still run in there.
+    fn may_run(self) -> bool {
+        matches!(self, Self::Running | Self::Unknown)
+    }
+}
+
 /// Ticks must let an in-flight owner probe or PTY launch land before retrying
 /// the exited view it will replace. A hung worker eventually yields ownership
 /// so recovery cannot stall forever. This is separate from restore admission.
@@ -4202,6 +4209,84 @@ fn in_window(
         }
         _ => f(window, cx),
     }
+}
+
+/// A terminal whose program has ended: its final screen (crash output and all)
+/// over a strip that says so, so a dead process never masquerades as a live pane
+/// or a random disappearance. `action` is what a person can do about it.
+///
+/// A remote pane mid-reconnect is not dead: its tmux session is alive on the
+/// host and muxel is retrying, so it reads as "reconnecting…", not "exited".
+/// Neither is a pane whose tmux client was detached: `left` says so.
+fn ended_terminal(
+    terminal: AnyElement,
+    view: &TerminalView,
+    left: Option<SessionLeft>,
+    reconnecting: bool,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let detached = match left {
+        Some(SessionLeft::Running) => Some(t("Detached — left running in tmux")),
+        Some(SessionLeft::Unknown) => Some(t("Disconnected from tmux — it may still be running")),
+        _ => None,
+    };
+    let reconnecting = detached.is_none() && reconnecting;
+    let abnormal = view.exit_read_error().is_some() || view.exit_code() != Some(0);
+    // A signalled child reports code 1; say "killed by <signal>" rather than
+    // mislabelling it a crash.
+    let label: SharedString = if reconnecting {
+        t("Connection lost — reconnecting…")
+    } else if let Some(detached) = detached {
+        detached
+    } else {
+        match (view.exit_read_error(), view.exit_signal(), view.exit_code()) {
+            (Some(_), _, _) => t("process ended — terminal read failed"),
+            (None, Some(sig), _) => tf("process killed — signal {sig}", &[("sig", sig)]).into(),
+            (None, None, Some(0)) => t("process exited"),
+            (None, None, Some(code)) => tf(
+                "process exited — code {code}",
+                &[("code", &code.to_string())],
+            )
+            .into(),
+            (None, None, None) => t("process exited — code unknown"),
+        }
+    };
+    let (bg, fg) = if reconnecting {
+        (cx.theme().warning.opacity(0.15), cx.theme().warning)
+    } else if abnormal {
+        (cx.theme().danger.opacity(0.15), cx.theme().danger)
+    } else {
+        (cx.theme().muted.opacity(0.5), cx.theme().muted_foreground)
+    };
+    let action = if reconnecting {
+        Some(t("Waiting for the host…").into_any_element())
+    } else {
+        action
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(div().flex_1().overflow_hidden().child(terminal))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .justify_between()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .bg(bg)
+                .text_color(fg)
+                .child(label)
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .children(action),
+                ),
+        )
+        .into_any_element()
 }
 
 /// Render a terminal pane. In `RightClickMenu` mouse mode it wraps the view in a
@@ -8057,6 +8142,8 @@ struct PopoutView {
 struct PopoutAppState {
     present: bool,
     held: bool,
+    reconnecting: bool,
+    session_left: Option<SessionLeft>,
     confirm: Option<PopoutConfirmState>,
 }
 
@@ -8086,6 +8173,8 @@ impl PopoutAppState {
         Self {
             present: app.popouts.contains_key(&iid),
             held: app.closing.contains_key(&iid),
+            reconnecting: app.reconnecting.contains_key(&iid),
+            session_left: app.session_left.get(&iid).copied(),
             confirm,
         }
     }
@@ -8152,8 +8241,21 @@ impl PopoutView {
             })
             .detach();
         }
-        // Re-render (refresh the title) when the pane updates.
-        match &view {
+        Self::watch_pane(&view, cx);
+        Self {
+            view,
+            iid,
+            close_confirm: None,
+            app_state: None,
+            profile_status,
+            profile_window_active,
+            shown: DisplayEpoch::default(),
+        }
+    }
+
+    /// Re-render (refresh the title) when the pane updates.
+    fn watch_pane(view: &PaneView, cx: &mut Context<Self>) {
+        match view {
             PaneView::Terminal(v) => cx
                 .observe(v, |this, terminal, cx| {
                     if ui_profile::is_enabled() {
@@ -8180,15 +8282,23 @@ impl PopoutView {
             PaneView::Editor(v) => cx.observe(v, |_, _, cx| cx.notify()).detach(),
             PaneView::Browser(v) => cx.observe(v, |_, _, cx| cx.notify()).detach(),
         }
-        Self {
-            view,
-            iid,
-            close_confirm: None,
-            app_state: None,
-            profile_status,
-            profile_window_active,
-            shown: DisplayEpoch::default(),
+    }
+
+    /// Show `view` where the pane's last terminal was. It gets the keyboard if
+    /// that one had it. Focus moves within this window and doesn't raise it.
+    fn replace_terminal(
+        &mut self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = self.view.focus_handle(cx).is_focused(window);
+        self.view = PaneView::Terminal(view);
+        Self::watch_pane(&self.view, cx);
+        if focused {
+            window.focus(&self.view.focus_handle(cx), cx);
         }
+        cx.notify();
     }
 
     fn title(&self, cx: &App) -> SharedString {
@@ -8216,7 +8326,18 @@ impl PopoutView {
 
     fn content(&self, cx: &App) -> AnyElement {
         match &self.view {
-            PaneView::Terminal(v) => terminal_pane_element(v, false, &self.shown, cx),
+            PaneView::Terminal(v) => {
+                let terminal = terminal_pane_element(v, false, &self.shown, cx);
+                let view = v.read(cx);
+                if !view.exited() {
+                    return terminal;
+                }
+                let state = self.app_state.as_ref();
+                let left = state.and_then(|state| state.session_left);
+                let reconnecting = state.is_some_and(|state| state.reconnecting);
+                // Restart is in the app's window, so nothing here points to it.
+                ended_terminal(terminal, view, left, reconnecting, None, cx)
+            }
             PaneView::Editor(v) => v.clone().into_any_element(),
             PaneView::Browser(v) => v.clone().into_any_element(),
         }
@@ -10845,8 +10966,7 @@ impl MuxelApp {
     /// in the size again — as attaching always did, but only once it is wanted.
     fn claim_remote_window_sizes(&mut self, cx: &mut Context<Self>) {
         let Some(present_at) = self
-            .terminals
-            .iter()
+            .terminal_views()
             .filter(|(iid, _)| !self.is_closing(**iid))
             .filter_map(|(_, view)| view.read(cx).session().last_user_input())
             .max()
@@ -10854,8 +10974,7 @@ impl MuxelApp {
             return;
         };
         let due: Vec<Uuid> = self
-            .terminals
-            .iter()
+            .terminal_views()
             .filter(|(iid, _)| !self.is_closing(**iid))
             .filter(|(iid, view)| {
                 let view = view.read(cx);
@@ -10930,7 +11049,7 @@ impl MuxelApp {
                                 muxel_store::append_event_log(&format!(
                                     "window size claim failed for [{session}]: {e:#}"
                                 ));
-                                if !this.terminals.contains_key(&iid) {
+                                if this.terminal_view(iid).is_none() {
                                     continue;
                                 }
                                 this.size_claimed.remove(&iid);
@@ -11030,9 +11149,10 @@ impl MuxelApp {
             tmux_socket: session.as_ref().and_then(|session| session.socket.clone()),
             tmux_client_tag: Some(&tag),
         };
-        // A dropped pane may have been closed on another machine meanwhile.
+        // A dropped pane may have been closed on another machine meanwhile. Not a
+        // popped-out one: it left the shared layout when it was popped out here.
         let layout = inst
-            .filter(|i| self.reconnecting.contains_key(&i.id))
+            .filter(|i| self.reconnecting.contains_key(&i.id) && !self.popouts.contains_key(&i.id))
             .and_then(|i| self.workspace.project(i.project_id)?.remote.as_ref())
             .map(|r| integrations::remote_layout_abs(&r.remote_root));
         let ssh_argv = match (inst, &layout) {
@@ -11844,10 +11964,17 @@ impl MuxelApp {
         // Settling the signal also covers that unowned Pending interval.
         self.cancel_control_startup(iid);
         self.terminal_launching.remove(&iid);
-        self.terminals.remove(&iid);
         self.terminal_launches.remove(&iid);
-        self.failed_launches.insert(iid, error);
+        self.show_failed_launch(iid, error, cx);
         cx.notify();
+    }
+
+    /// Pane `iid` couldn't be launched: it shows `error`, and Restart tries again.
+    /// A popped-out pane docks for that, since both are in the app's window.
+    fn show_failed_launch(&mut self, iid: Uuid, error: String, cx: &mut Context<Self>) {
+        self.redock_for_restart(iid, cx);
+        self.terminals.remove(&iid);
+        self.failed_launches.insert(iid, error);
     }
 
     /// Reset the per-instance runtime state that's tied to a terminal's live
@@ -11860,8 +11987,6 @@ impl MuxelApp {
     /// (Not `last_status`: that's re-derived from the live terminal every tick and
     /// only feeds transition notifications, so a stale previous value is harmless.)
     fn reset_terminal_runtime(&mut self, iid: Uuid) {
-        // A respawn replaces any exited view; its next exit is a fresh event.
-        self.exit_logged.remove(&iid);
         // A fresh attach is a fresh `ignore-size` client, waiting to claim again.
         self.size_claimed.remove(&iid);
         self.size_claim_failures.remove(&iid);
@@ -12126,14 +12251,23 @@ impl MuxelApp {
         if self.terminal_restarts.contains(instance_id) {
             return None;
         }
+        // A popped-out pane has its terminal in its own window. Only a launch that
+        // is meant to replace that one may start another: a restore can reach a
+        // pane that was popped out after its queue was made.
+        let replaces = matches!(
+            reason,
+            muxel_core::TerminalLaunchReason::Recovery
+                | muxel_core::TerminalLaunchReason::Restart
+                | muxel_core::TerminalLaunchReason::RunAgain
+        );
+        let has_terminal = self.terminals.contains_key(&instance_id)
+            || !replaces && self.popouts.contains_key(&instance_id);
         if !self.launch_permitted(instance_id, reason)
-            || self.terminals.contains_key(&instance_id)
+            || has_terminal
             || self.failed_launches.contains_key(&instance_id)
             || self.terminal_launching.contains_key(&instance_id)
         {
-            if !self.terminal_launching.contains_key(&instance_id)
-                && !self.terminals.contains_key(&instance_id)
-            {
+            if !self.terminal_launching.contains_key(&instance_id) && !has_terminal {
                 self.cancel_control_startup(instance_id);
             }
             return None;
@@ -12644,14 +12778,12 @@ impl MuxelApp {
         let launch = match result {
             Ok(launch) => launch,
             Err(error) => {
-                self.terminals.remove(&instance_id);
                 self.terminal_launches.remove(&instance_id);
                 if self.workspace.set_task_launch_hash(instance_id, None) {
                     self.persist();
                     self.sync_control(cx);
                 }
-                self.failed_launches
-                    .insert(instance_id, format!("{error:#}"));
+                self.show_failed_launch(instance_id, format!("{error:#}"), cx);
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
@@ -12684,21 +12816,42 @@ impl MuxelApp {
         let font_size = self.settings.font_size * self.settings.zoom;
         let mouse_mode = TerminalMouseMode::from_setting(&self.settings.terminal_mouse);
         let cursor_shape = TerminalCursorShape::from_setting(&self.settings.cursor_shape);
-        let view = cx.new(move |cx| {
-            let mut view = TerminalView::new_with_focus_observer(
-                launch,
-                instance_id,
-                started,
-                ui_profile::terminal_focus_observer(),
-                window,
-                cx,
-            );
-            view.set_palette(palette);
-            view.set_config(font_family, font_size);
-            view.set_mouse_mode(mouse_mode);
-            view.set_cursor_shape(cursor_shape);
-            view
-        });
+        let make = move |window: &mut Window, cx: &mut App| {
+            cx.new(move |cx| {
+                let mut view = TerminalView::new_with_focus_observer(
+                    launch,
+                    instance_id,
+                    started,
+                    ui_profile::terminal_focus_observer(),
+                    window,
+                    cx,
+                );
+                view.set_palette(palette);
+                view.set_config(font_family, font_size);
+                view.set_mouse_mode(mouse_mode);
+                view.set_cursor_shape(cursor_shape);
+                view
+            })
+        };
+        // A view listens for focus in the window it is made in, so it is made
+        // where the pane is now. That can have changed since the launch began.
+        let view = match self.popouts.get(&instance_id).map(|popout| popout.window) {
+            None => make(window, cx),
+            Some(popout) => {
+                let made = popout.update(cx, |root, window, cx| {
+                    let view = make(window, cx);
+                    if let Ok(popout) = root.view().clone().downcast::<PopoutView>() {
+                        popout.update(cx, |popout, cx| {
+                            popout.replace_terminal(view.clone(), window, cx);
+                        });
+                    }
+                    view
+                });
+                // Its window is closing, and the pane with it.
+                let Ok(view) = made else { return };
+                view
+            }
+        };
         if self.restart_preparing {
             self.restart_writers
                 .hold(instance_id, view.read(cx).session().clone());
@@ -12792,7 +12945,14 @@ impl MuxelApp {
         view.read(cx)
             .session()
             .set_text_paste_error_handler(Some(handler));
-        self.terminals.insert(instance_id, view);
+        match self.popouts.get_mut(&instance_id) {
+            Some(popout) => popout.view = PaneView::Terminal(view),
+            None => {
+                self.terminals.insert(instance_id, view);
+            }
+        }
+        // The exit logged so far was the last program's.
+        self.exit_logged.remove(&instance_id);
         self.terminal_launches
             .insert(instance_id, (Instant::now(), was_resume));
         let task_launch_changed = self
@@ -13261,6 +13421,10 @@ impl MuxelApp {
     /// when last laid out. Without either, a sibling's live size, then the grid
     /// the pane last had, then 80×24.
     fn launch_grid(&self, iid: Uuid, cx: &App) -> (u16, u16) {
+        // The panes laid out below are the docked ones.
+        if let Some(view) = self.popouts.get(&iid).and_then(PopOut::terminal_view) {
+            return view.read(cx).session().size();
+        }
         let grids = self.pane_grids.borrow();
         grids
             .grid(iid)
@@ -14369,6 +14533,10 @@ impl MuxelApp {
         let Some((kind, pid)) = self.workspace.instance(iid).map(|i| (i.kind, i.project_id)) else {
             return;
         };
+        // Popped out since the queue was made: its window has the pane.
+        if self.popouts.contains_key(&iid) {
+            return;
+        }
         match kind {
             InstanceKind::Terminal => {
                 // A totally-failed launch (fallback shell included) shows an
@@ -17558,6 +17726,42 @@ impl MuxelApp {
         // Poll independently of the slower remote-project cadence so a normal
         // quit shortly after `/resume` is unlikely to persist the old binding.
         self.sync_provider_session_ids(cx);
+        // Panes to start in tmux on a host that has none. Nothing ran in them, so nothing
+        // is done, and another try would find the same.
+        let without_tmux: Vec<(Uuid, String)> = self
+            .terminal_views()
+            .filter(|(iid, _)| !self.is_closing(**iid))
+            .filter(|(_, view)| {
+                let view = view.read(cx);
+                view.exited()
+                    && view.session().delivers_through_tmux()
+                    && view.exit_code() == Some(muxel_core::ssh::PANE_NO_TMUX_EXIT)
+            })
+            .filter_map(|(iid, _)| Some((*iid, self.remote_host_for_instance(*iid)?.name)))
+            .collect();
+        for (iid, host) in without_tmux {
+            let focused = (self.terminals.get(&iid))
+                .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
+            let why = tf(
+                "There is no tmux on {host}. Install it there, or turn off “{switch}” for this host in Settings → Hosts. Then restart the pane.",
+                &[("host", &host), ("switch", &t("Persistent tmux session"))],
+            );
+            // No session can be there, nor one to go back to. Without a wish of the pane's
+            // own, that switch decides.
+            self.attaching.remove(&iid);
+            if let Some(instance) = self.workspace.instance_mut(iid) {
+                instance.use_tmux = false;
+                instance.tmux_session = None;
+                instance.tmux_socket = None;
+            }
+            self.unmark_terminal_session_started(iid);
+            self.persist();
+            self.refuse_terminal_launch(iid, why.clone(), cx);
+            if focused {
+                window.focus(&self.focus_handle, cx);
+            }
+            self.add_event(NotifKind::Error, t("Launch failed"), why);
+        }
         let focused = self.active_instance;
         // A `--resume` launch has this long to prove its saved session is valid;
         // past that we stop watching it for recovery signals.
@@ -17566,22 +17770,10 @@ impl MuxelApp {
             iid: Uuid,
             status: AgentStatus,
             raw_status: AgentStatus,
-            exited: bool,
-            exit_code: Option<i32>,
-            /// `Some` when a signal killed the child — the only way to tell a
-            /// killed pane from one that genuinely called `exit(1)`.
-            exit_signal: Option<String>,
-            read_error: Option<String>,
-            title: String,
-            project: String,
-            resume_error: bool,
             submitted_turn: bool,
             restoring: bool,
             runtime: muxel_terminal::TerminalRuntimeSnapshot,
             binding_rev: u64,
-            /// Whether this launch runs in tmux. The pane can have a session on record
-            /// without that, and the setting can have changed since.
-            in_tmux: bool,
         }
         let snapshot: Vec<Snap> = self
             .terminals
@@ -17597,48 +17789,14 @@ impl MuxelApp {
                     runtime,
                     binding_rev,
                 } = self.terminal_activity_sample(*iid, v);
-                let exited = v.exited();
-                let exit_code = v.exit_code();
-                let exit_signal = v.exit_signal().map(str::to_string);
-                let read_error = v.exit_read_error().map(str::to_string);
-                let inst = self.workspace.instance(*iid);
-                // Some providers hang after reporting a missing conversation.
-                // The Codex message names the exact saved ID; a generic failure
-                // or unrelated screen text cannot erase its binding.
-                let resume_error =
-                    self.terminal_launches
-                        .get(iid)
-                        .is_some_and(|&(at, was_resume)| {
-                            was_resume && at.elapsed().as_secs() < RECOVER_WITHIN_SECS
-                        })
-                        && resume_missing_message(
-                            self.resume_program(*iid),
-                            inst.and_then(|instance| instance.session_id.as_deref()),
-                            &v.recent_text(40),
-                        );
-                let title = inst
-                    .map(|i| i.display_name().to_string())
-                    .unwrap_or_default();
-                let project = inst
-                    .and_then(|i| self.workspace.project(i.project_id))
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
                 Snap {
                     iid: *iid,
                     status,
                     raw_status,
-                    exited,
-                    exit_code,
-                    exit_signal,
-                    read_error,
-                    title,
-                    project,
-                    resume_error,
                     submitted_turn,
                     restoring,
                     runtime,
                     binding_rev,
-                    in_tmux: v.session().delivers_through_tmux(),
                 }
             })
             .collect();
@@ -17649,8 +17807,6 @@ impl MuxelApp {
         let mut to_read_aloud: Vec<Uuid> = Vec::new();
         // (instance, title, signal name) — panes to reattach to a live tmux session.
         let mut to_reattach: Vec<(Uuid, String, SessionTarget)> = Vec::new();
-        // (instance, host) — panes to start in tmux on a host that has none.
-        let mut without_tmux: Vec<(Uuid, String)> = Vec::new();
         // Only re-render when something visible actually changed. Re-rendering
         // every second (rebuilding every button) is what strands gpui-component
         // tooltips: a repaint landing as the cursor leaves a button drops the
@@ -17673,29 +17829,12 @@ impl MuxelApp {
             iid,
             status,
             raw_status,
-            exited,
-            exit_code,
-            exit_signal,
-            read_error,
-            title,
-            project,
-            resume_error,
             submitted_turn,
             restoring,
             runtime,
             binding_rev,
-            in_tmux,
         } in snapshot
         {
-            // Nothing ran, so nothing is done, and another try would find the same.
-            if exited
-                && in_tmux
-                && exit_code == Some(muxel_core::ssh::PANE_NO_TMUX_EXIT)
-                && let Some(host) = self.remote_host_for_instance(iid)
-            {
-                without_tmux.push((iid, host.name));
-                continue;
-            }
             // A completion that happens in the pane the user is actively watching
             // is already attended. Record that at the same transition timestamp so
             // it cannot reappear as unseen after restart.
@@ -17768,6 +17907,82 @@ impl MuxelApp {
             if changed {
                 dirty |= clear_stale_agent_notification(&mut self.notifications, iid, status);
             }
+            if effect.completed && self.auto_read_wanted(iid, pane_active, cx) {
+                to_read_aloud.push(iid);
+            }
+            self.raise_alert(
+                iid,
+                status,
+                effect.notify,
+                attended,
+                &mut alert_states,
+                alert_now,
+            );
+        }
+
+        // A program can end in whichever window its pane is. The loop above is for
+        // docked panes only.
+        struct Program {
+            iid: Uuid,
+            exited: bool,
+            exit_code: Option<i32>,
+            /// `Some` when a signal killed the child — the only way to tell a
+            /// killed pane from one that genuinely called `exit(1)`.
+            exit_signal: Option<String>,
+            read_error: Option<String>,
+            /// Whether this launch runs in tmux. The pane can have a session on record
+            /// without that, and the setting can have changed since.
+            in_tmux: bool,
+            title: String,
+            project: String,
+            resume_error: bool,
+        }
+        let programs: Vec<Program> = self
+            .terminal_views()
+            .filter(|(iid, _)| !self.is_closing(**iid))
+            .map(|(iid, view)| {
+                let v = view.read(cx);
+                let inst = self.workspace.instance(*iid);
+                // Some providers hang after reporting a missing conversation.
+                // The Codex message names the exact saved ID; a generic failure
+                // or unrelated screen text cannot erase its binding.
+                let resume_error =
+                    self.terminal_launches
+                        .get(iid)
+                        .is_some_and(|&(at, was_resume)| {
+                            was_resume && at.elapsed().as_secs() < RECOVER_WITHIN_SECS
+                        })
+                        && resume_missing_message(
+                            self.resume_program(*iid),
+                            inst.and_then(|instance| instance.session_id.as_deref()),
+                            &v.recent_text(40),
+                        );
+                let (title, project) = self.pane_and_project_name(*iid);
+                Program {
+                    iid: *iid,
+                    exited: v.exited(),
+                    exit_code: v.exit_code(),
+                    exit_signal: v.exit_signal().map(str::to_string),
+                    read_error: v.exit_read_error().map(str::to_string),
+                    in_tmux: v.session().delivers_through_tmux(),
+                    title,
+                    project,
+                    resume_error,
+                }
+            })
+            .collect();
+        for Program {
+            iid,
+            exited,
+            exit_code,
+            exit_signal,
+            read_error,
+            in_tmux,
+            title,
+            project,
+            resume_error,
+        } in programs
+        {
             // A reconnecting remote pane that's stayed alive since its last respawn
             // has reattached — clear the state and say so, once.
             if self.reconnecting.contains_key(&iid)
@@ -17807,17 +18022,15 @@ impl MuxelApp {
                 }
                 muxel_store::append_event_log(&line);
             }
-            if effect.completed && self.auto_read_wanted(iid, pane_active, cx) {
-                to_read_aloud.push(iid);
+            // The launch under way decides what becomes of this pane, whose view may
+            // still be the one it replaces. One that hangs gives way in the end.
+            let launching = self
+                .terminal_launching
+                .get(&iid)
+                .is_some_and(|launch| launch.since.elapsed() < REATTACH_PENDING_LAUNCH_TIMEOUT);
+            if launching {
+                continue;
             }
-            self.raise_alert(
-                iid,
-                status,
-                effect.notify,
-                attended,
-                &mut alert_states,
-                alert_now,
-            );
             let tmux_session = self
                 .workspace
                 .instance(iid)
@@ -17886,10 +18099,6 @@ impl MuxelApp {
             let tmux_lost = exited
                 && tmux_session.is_some()
                 && (exit_signal.is_some() || exit_code != Some(0))
-                && self
-                    .terminal_launching
-                    .get(&iid)
-                    .is_none_or(|launch| launch.since.elapsed() >= REATTACH_PENDING_LAUNCH_TIMEOUT)
                 && self.terminal_launches.get(&iid).is_none_or(|&(at, _)| {
                     at.elapsed() >= reattach_backoff(self.reconnecting.get(&iid).copied())
                 });
@@ -17945,7 +18154,10 @@ impl MuxelApp {
                     tf("{title}: process exited unexpectedly", &[("title", &title)]),
                     detail,
                 );
-                if self.notifications_enabled && !self.window_active {
+                if self.notifications_enabled
+                    && !self.window_active
+                    && !self.popout_in_front(iid, cx)
+                {
                     notify(
                         tf("{title} exited unexpectedly", &[("title", &title)]),
                         project,
@@ -17965,29 +18177,6 @@ impl MuxelApp {
             && sound.enabled(&self.settings)
         {
             self.ring_alert(sound);
-        }
-        for (iid, host) in without_tmux {
-            let focused = (self.terminals.get(&iid))
-                .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
-            let why = tf(
-                "There is no tmux on {host}. Install it there, or turn off “{switch}” for this host in Settings → Hosts. Then restart the pane.",
-                &[("host", &host), ("switch", &t("Persistent tmux session"))],
-            );
-            // No session can be there, nor one to go back to. Without a wish of the pane's
-            // own, that switch decides.
-            self.attaching.remove(&iid);
-            if let Some(instance) = self.workspace.instance_mut(iid) {
-                instance.use_tmux = false;
-                instance.tmux_session = None;
-                instance.tmux_socket = None;
-            }
-            self.unmark_terminal_session_started(iid);
-            self.persist();
-            self.refuse_terminal_launch(iid, why.clone(), cx);
-            if focused {
-                window.focus(&self.focus_handle, cx);
-            }
-            self.add_event(NotifKind::Error, t("Launch failed"), why);
         }
         // Read at most once per tick, and only when a remote pane wants back in.
         let mut lid_shut = None;
@@ -18118,17 +18307,14 @@ impl MuxelApp {
             self.persist();
         }
 
-        // Activity follows the live view across windows. The remaining cleanup
-        // below keeps its existing docked-pane automation/recovery scope.
-        let docked = &self.terminals;
-        let popouts = &self.popouts;
-        self.last_status.retain(|iid, _| {
-            terminal_view_in(*iid, docked, popouts, PopOut::terminal_view).is_some()
-        });
-        self.last_activity_labels.retain(|iid, _| {
-            terminal_view_in(*iid, docked, popouts, PopOut::terminal_view).is_some()
-        });
-        let live: HashSet<Uuid> = self.terminals.keys().copied().collect();
+        // What a terminal leaves behind goes with it, not with its place: a pane
+        // that is popped out keeps its outage, and its Auto switch for when it
+        // docks again.
+        let live: HashSet<Uuid> = self.terminal_views().map(|(iid, _)| *iid).collect();
+        self.last_status.retain(|iid, _| live.contains(iid));
+        self.last_activity_labels
+            .retain(|iid, _| live.contains(iid));
+        self.auto.retain(|iid, _| live.contains(iid));
         self.exit_logged.retain(|iid| live.contains(iid));
         let closed_mid_outage: Vec<Uuid> = self
             .reconnecting
@@ -18169,15 +18355,16 @@ impl MuxelApp {
             }
             there.is_none() && workspace.instance(*iid).is_some()
         });
+        // Reading aloud and the popup for a pane's Auto message stay in the app.
         if self
             .auto_message_popup
-            .is_some_and(|iid| !live.contains(&iid))
+            .is_some_and(|iid| !self.terminals.contains_key(&iid))
         {
             self.auto_message_popup = None;
             dirty = true;
         }
-        self.auto.retain(|iid, _| live.contains(iid));
-        self.readings.retain(&live);
+        let docked: HashSet<Uuid> = self.terminals.keys().copied().collect();
+        self.readings.retain(&docked);
         // Auto-continue: nudge armed panes whose agent has stalled with work left.
         self.tick_auto_continue(cx);
         // Sync remote projects' layouts to their hosts (change-detect + debounce).
@@ -27605,6 +27792,16 @@ impl MuxelApp {
         });
     }
 
+    /// Whether pane `iid` is in a window of its own, and that is in front.
+    fn popout_in_front(&self, iid: Uuid, cx: &mut App) -> bool {
+        self.popouts.get(&iid).is_some_and(|popout| {
+            popout
+                .window
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false)
+        })
+    }
+
     /// Restart a terminal pane (toolbar Restart, palette, tab menu): stop its
     /// process *and* its tmux session — a plain respawn would just reattach to the
     /// old process — then relaunch, so `new-session -A` starts a fresh session and
@@ -28808,6 +29005,23 @@ impl MuxelApp {
         terminal_view_in(iid, &self.terminals, &self.popouts, PopOut::terminal_view)
     }
 
+    /// What `iid` and its project are called in the feed and the event log.
+    fn pane_and_project_name(&self, iid: Uuid) -> (String, String) {
+        let inst = self.workspace.instance(iid);
+        let title = inst.map(|i| i.display_name().to_string());
+        let project = inst.and_then(|i| self.workspace.project(i.project_id));
+        let project = project.map(|p| p.name.clone());
+        (title.unwrap_or_default(), project.unwrap_or_default())
+    }
+
+    /// Every terminal view with its pane, whichever window owns it.
+    fn terminal_views(&self) -> impl Iterator<Item = (&Uuid, &Entity<TerminalView>)> {
+        self.terminals.iter().chain(
+            popout_terminal_views(&self.terminals, &self.popouts, PopOut::terminal_view)
+                .map(|(iid, _, view)| (iid, view)),
+        )
+    }
+
     /// How long ago `iid`'s current launch started.
     fn launch_elapsed(&self, iid: Uuid) -> Option<Duration> {
         self.terminal_launches
@@ -28868,8 +29082,9 @@ impl MuxelApp {
     }
 
     /// Follow the popped-out terminals: their status for ctl, their durable
-    /// activity and their alerts. The exit log, recovery, auto-close, auto-read and
-    /// what follows a finished turn are for docked ones only.
+    /// activity and their alerts. How a program ended is for the tick, which sees to
+    /// it in all windows. Auto-read and what follows a finished turn are for docked
+    /// ones only.
     fn sync_popout_activity(
         &mut self,
         now: i64,
@@ -28941,7 +29156,7 @@ impl MuxelApp {
                 clear_stale_agent_notification(&mut self.notifications, iid, status);
             }
             // Any exit reads as Done. A crash or a lost connection is no finish,
-            // and what it was is said once the pane is docked.
+            // and the tick has said what it was.
             let notify = effect.notify.filter(|_| !failed);
             self.raise_alert(iid, status, notify, attended, alert_states, alert_now);
         }
@@ -28995,14 +29210,7 @@ impl MuxelApp {
             states.insert(iid, status_alert_sound(status));
         }
         if let Some(kind) = alert {
-            let inst = self.workspace.instance(iid);
-            let title = inst
-                .map(|i| i.display_name().to_string())
-                .unwrap_or_default();
-            let project = inst
-                .and_then(|i| self.workspace.project(i.project_id))
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
+            let (title, project) = self.pane_and_project_name(iid);
             // Collect the in-app entry regardless of the desktop toggle;
             // only the OS popup respects `notifications_enabled`.
             self.add_notification(iid, kind, &title, &project);
@@ -29269,8 +29477,7 @@ impl MuxelApp {
 
     /// Whether `iid`'s process is up: a live view whose child hasn't exited.
     fn is_running(&self, iid: Uuid, cx: &App) -> bool {
-        self.terminals
-            .get(&iid)
+        self.terminal_view(iid)
             .is_some_and(|view| !view.read(cx).exited())
     }
 
@@ -31470,63 +31677,8 @@ impl MuxelApp {
                 let content: AnyElement = if let Some(view) = self.terminals.get(&iid) {
                     let v = view.read(cx);
                     if v.exited() {
-                        // Tombstone: keep the final screen (crash output and
-                        // all) visible under an explicit banner, so a dead
-                        // process never masquerades as a live pane or a random
-                        // disappearance. The toolbar Restart respawns in place.
-                        //
-                        // A remote pane mid-reconnect is NOT a tombstone: its tmux
-                        // session is alive on the host and muxel is retrying, so it
-                        // reads as "reconnecting…", not "exited".
-                        // Neither is a pane whose tmux client was detached.
-                        let detached = match self.session_left.get(&iid) {
-                            Some(SessionLeft::Running) => {
-                                Some(t("Detached — left running in tmux"))
-                            }
-                            Some(SessionLeft::Unknown) => {
-                                Some(t("Disconnected from tmux — it may still be running"))
-                            }
-                            _ => None,
-                        };
-                        let reconnecting =
-                            detached.is_none() && self.reconnecting.contains_key(&iid);
-                        let abnormal = !reconnecting
-                            && (v.exit_read_error().is_some() || v.exit_code() != Some(0));
-                        // A signalled child reports code 1; say "killed by
-                        // <signal>" rather than mislabelling it a crash.
-                        let label: SharedString = if reconnecting {
-                            t("Connection lost — reconnecting…")
-                        } else if let Some(detached) = detached.clone() {
-                            detached
-                        } else {
-                            match (v.exit_read_error(), v.exit_signal(), v.exit_code()) {
-                                (Some(_), _, _) => t("process ended — terminal read failed"),
-                                (None, Some(sig), _) => {
-                                    tf("process killed — signal {sig}", &[("sig", sig)]).into()
-                                }
-                                (None, None, Some(0)) => t("process exited"),
-                                (None, None, Some(code)) => tf(
-                                    "process exited — code {code}",
-                                    &[("code", &code.to_string())],
-                                )
-                                .into(),
-                                (None, None, None) => t("process exited — code unknown"),
-                            }
-                        };
-                        let (bg, fg) = if reconnecting {
-                            (cx.theme().warning.opacity(0.15), cx.theme().warning)
-                        } else if abnormal {
-                            (cx.theme().danger.opacity(0.15), cx.theme().danger)
-                        } else {
-                            (cx.theme().muted.opacity(0.5), cx.theme().muted_foreground)
-                        };
-                        let hint = if reconnecting {
-                            t("Waiting for the host…")
-                        } else if detached.is_some() {
-                            t("Restart attaches to it again")
-                        } else {
-                            t("Restart to relaunch")
-                        };
+                        // The toolbar Restart respawns in place.
+                        let left = self.session_left.get(&iid).copied();
                         let action = if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
                         {
                             Button::new(format!("run-again-{iid}"))
@@ -31539,36 +31691,19 @@ impl MuxelApp {
                                     this.run_literal_again(iid, window, cx)
                                 }))
                                 .into_any_element()
+                        } else if left.is_some_and(SessionLeft::may_run) {
+                            t("Restart attaches to it again").into_any_element()
                         } else {
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(hint)
-                                .into_any_element()
+                            t("Restart to relaunch").into_any_element()
                         };
-                        div()
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(terminal_pane_element(view, !is_active, shown, cx)),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .justify_between()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .bg(bg)
-                                    .text_color(fg)
-                                    .child(label)
-                                    .child(action),
-                            )
-                            .into_any_element()
+                        ended_terminal(
+                            terminal_pane_element(view, !is_active, shown, cx),
+                            v,
+                            left,
+                            self.reconnecting.contains_key(&iid),
+                            Some(action),
+                            cx,
+                        )
                     } else if !v.has_visible_content() && self.terminal_is_loading(iid, cx) {
                         // The spinner animates the whole window every frame, so
                         // it gets the sidebar's startup window: a program that
