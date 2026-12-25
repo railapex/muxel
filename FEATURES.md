@@ -161,11 +161,19 @@ feature is added or changed, update the matching entry here in the same change**
   open as tabs in its project's window, and a click into the page takes the focus
   from its address bar.
 - **Independent refresh** — popouts follow their own pane's title, status and
-  content, theme changes, and their own close state. Unrelated app updates,
-  including sidebar and other panes' activity, do not request a popout render.
+  content, theme changes, their own close state and whether they are
+  reconnecting. Unrelated app updates, including sidebar and other panes'
+  activity, do not request a popout render.
 - **Alerts** — an agent in its own window calls you as a docked one does, with a
   card, a desktop notification and a chime. Bringing its window to the front takes
   the card away, and nothing alerts while that window is in front.
+- **When its program ends** — a popped-out terminal is treated like a docked one,
+  in its own window. A dropped connection reconnects there, a crash leaves the
+  final screen under a "process exited" strip, and a clean exit closes the window
+  when close-on-exit is on. A terminal that comes back has the old one's size, and
+  the keyboard only if the old one had it. You can pop a pane out or dock it while
+  it reconnects: it comes back wherever it is by then. One that can't be started
+  at all docks, because the error and Restart are in the app's window.
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or
@@ -866,6 +874,7 @@ feature is added or changed, update the matching entry here in the same change**
   When the agent says it's out of work it can do ("no responsible work left",
   "nothing further I can do"), auto-continue stops and notifies you rather than
   nudging a finished agent in circles. Runtime-only: it's off again after a restart.
+  While a pane is popped out, Auto waits, and goes on once it's docked again.
 
 ## Git worktrees
 
@@ -2592,8 +2601,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Survives a dropped connection** — every SSH connection keeps itself alive with
   periodic probes (`ServerAliveInterval`), so a drop (Wi-Fi blip, laptop sleep, host
   reboot) is *detected* — roughly a minute of silence — instead of the pane freezing
-  on a dead socket forever. A dropped remote tmux pane then shows **"Connection lost —
-  reconnecting…"** (not "exited"), because its session is still running on the host,
+  on a dead socket forever. A dropped remote tmux pane, docked or in its own window,
+  then shows **"Connection lost — reconnecting…"** (not "exited"), because its
+  session is still running on the host,
   and muxel keeps retrying on its own — backing off to one attempt every 30s, for as
   long as the outage lasts — until the host is reachable and reattaches the agent
   right where it left off. Resuming a laptop whose Wi-Fi isn't up yet just costs a
@@ -2601,7 +2611,9 @@ feature is added or changed, update the matching entry here in the same change**
   doesn't start its agent again: when the session is gone, the host checks that the
   shared layout still lists the pane before creating a new one, and a pane no longer
   listed goes away at the next layout sync. A session lost to a host reboot is still
-  listed, so its agent starts again and resumes its conversation.
+  listed, so its agent starts again and resumes its conversation. So does a
+  popped-out pane's: it left that layout when it was popped out, so the host isn't
+  asked.
   An owner lookup or terminal launch already recovering a pane keeps
   its place across retry ticks; an attempt still pending after 60 seconds yields
   to a new attempt so a hung worker cannot stall recovery forever.
