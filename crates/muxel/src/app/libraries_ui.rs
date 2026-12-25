@@ -1272,6 +1272,14 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let active = active_loop_ids(&self.running_loops, matches!(mode, FireMode::Manual));
+        let shared = find_shared_loop(&self.library_hub.shared_loops, key.library, &key.name);
+        if let Some(busy) = shared.and_then(|state| self.loop_held_up(state.project_id)) {
+            if matches!(mode, FireMode::Manual) {
+                self.say_busy(busy);
+                cx.notify();
+            }
+            return;
+        }
         let workspace = &self.workspace;
         let outcome =
             self.library_hub
