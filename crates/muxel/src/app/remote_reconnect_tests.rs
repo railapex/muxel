@@ -1,10 +1,12 @@
-use super::{MuxelApp, SessionLeft, launch_token_current};
+use super::{MuxelApp, SessionLeft, SttState, TerminalSpawnMeta, launch_token_current};
 use crate::theme;
-use gpui::{Context, TestAppContext, Window, WindowHandle};
-use muxel_core::ssh::PANE_NO_TMUX_EXIT;
+use gpui::{App, Context, Focusable, TestAppContext, Window, WindowHandle};
+use muxel_core::ssh::{PANE_NO_TMUX_EXIT, PANE_UNLISTED_EXIT};
 use muxel_core::tmux::SessionTarget;
-use muxel_core::{AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
-use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalView, TmuxInputRoute};
+use muxel_core::{
+    AgentPreset, Instance, PaneNode, Project, RemoteHost, RemoteOs, RemoteRef, SshAuth, add_tab,
+};
+use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView, TmuxInputRoute};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,8 +94,8 @@ pub(super) fn with_app(run: impl FnOnce(&mut TestAppContext, WindowHandle<MuxelA
         run(&mut cx, window, &probes)
     }));
     app.update(&mut cx, |app, cx| {
-        for view in app.terminals.values() {
-            view.read(cx).session().kill();
+        for (_, session) in app.live_sessions(cx) {
+            session.kill();
         }
     });
     drop(app);
@@ -534,6 +536,51 @@ fn a_detached_pane_waits_for_its_project_to_connect() {
     });
 }
 
+/// A pane kept in tmux on a host, whose client has just ended with `code`.
+fn exited_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, code: i32) -> Uuid {
+    ended(cx, window, code, true)
+}
+
+/// A pane without tmux on this machine, whose program has just ended with `code`.
+fn exited_local_pane(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, code: i32) -> Uuid {
+    let pane = ended(cx, window, code, false);
+    local(cx, window, pane);
+    pane
+}
+
+fn ended(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    code: i32,
+    in_tmux: bool,
+) -> Uuid {
+    let pane = remote_pane_ended_with(cx, window, code, in_tmux);
+    window
+        .update(cx, |app, _, _| app.reconnecting.remove(&pane))
+        .unwrap();
+    pane
+}
+
+fn wait_until(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    what: &str,
+    done: impl Fn(&MuxelApp, &App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Output coalescing may be waiting on GPUI's virtual paint timer even
+        // though the real child has already exited.
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        if window.read_with(cx, |app, cx| done(app, cx)).unwrap() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn remote_reconnect_owner_probe_slower_than_tick_keeps_its_launch_token() {
     with_app(|cx, window, probes| {
@@ -662,4 +709,511 @@ fn a_loop_on_a_host_that_doesnt_answer_gets_its_task() {
             std::thread::sleep(Duration::from_millis(10));
         }
     });
+}
+
+fn tick(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    window
+        .update(cx, |app, window, cx| app.tick(window, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn pop_out(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, iid: Uuid) {
+    window
+        .update(cx, |app, window, cx| app.pop_out_instance(iid, window, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// The launch pane `iid` is waiting for ends with `program`, in the main window
+/// as an owner probe's does.
+fn land(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    iid: Uuid,
+    program: anyhow::Result<&str>,
+) {
+    land_client(cx, window, iid, program, false);
+}
+
+/// [`land`], for a program that counts as a tmux client with `in_tmux`.
+fn land_client(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    iid: Uuid,
+    program: anyhow::Result<&str>,
+    in_tmux: bool,
+) {
+    window
+        .update(cx, |app, window, cx| {
+            let meta = TerminalSpawnMeta {
+                instance_id: iid,
+                token: app.terminal_launching[&iid].token,
+                program: "cmd.exe".into(),
+                cwd: String::new(),
+                was_resume: false,
+                task_launch_hash: None,
+                started: Instant::now(),
+            };
+            let result = program.and_then(|program| {
+                let args = ["/d", "/q", "/c", program].map(str::to_string).into();
+                let mut command = CommandSpec::program("cmd.exe", args);
+                if in_tmux {
+                    command =
+                        command.with_tmux_input(TmuxInputRoute::new("fixture", false, |_, _| {
+                            Err(std::io::ErrorKind::Unsupported.into())
+                        }));
+                }
+                TerminalLaunch::spawn_for_instance(command, (80, 24), iid)
+            });
+            app.finish_terminal_spawn(meta, result, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// Pane `iid`'s client has stayed up long enough to count as reconnected.
+fn settle(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, iid: Uuid) {
+    window
+        .update(cx, |app, _, _| {
+            let since = Instant::now() - Duration::from_secs(5);
+            app.terminal_launches.insert(iid, (since, false));
+        })
+        .unwrap();
+    tick(cx, window);
+}
+
+fn session(app: &MuxelApp, iid: Uuid, cx: &App) -> Arc<TerminalSession> {
+    let view = app.terminal_view(iid).unwrap().read(cx);
+    view.session().clone()
+}
+
+/// Whether the next launch of pane `iid` has the host look it up in the shared layout.
+fn asks_the_layout(app: &mut MuxelApp, iid: Uuid) -> bool {
+    let (command, _) = app.command_for(iid, None).unwrap();
+    let asks = |arg: &String| arg.contains("/.muxel/workspace.json");
+    command.args.iter().any(asks)
+}
+
+/// How many entries of the feed say `text`.
+fn told(app: &MuxelApp, text: &str) -> usize {
+    let feed = app.notifications.iter();
+    feed.filter(|entry| entry.title.contains(text)).count()
+}
+
+/// Runs its program here, so there is no connection to lose.
+fn local(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, iid: Uuid) {
+    window
+        .update(cx, |app, _, _| {
+            let instance = app.workspace.instance_mut(iid).unwrap();
+            instance.use_tmux = false;
+            instance.tmux_session = None;
+            let pid = instance.project_id;
+            app.workspace.project_mut(pid).unwrap().remote = None;
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_program_that_ends_is_dealt_with_in_whichever_window_its_pane_is() {
+    for popped_out in [false, true] {
+        // Its connection dropped.
+        with_app(|cx, window, probes| {
+            let iid = exited_pane(cx, window, 37);
+            if popped_out {
+                pop_out(cx, window, iid);
+            }
+            tick(cx, window);
+            assert_eq!(probes.count(), 1, "popped out: {popped_out}");
+            window
+                .update(cx, |app, _, _| {
+                    assert!(app.reconnecting.contains_key(&iid));
+                    assert_eq!(told(app, "reconnecting 1 pane"), 1);
+                    // After a reboot the host asks the shared layout whether to
+                    // start the pane again, and that lists only docked ones.
+                    assert_eq!(asks_the_layout(app, iid), !popped_out);
+                })
+                .unwrap();
+        });
+        // It crashed.
+        with_app(|cx, window, _| {
+            let iid = exited_local_pane(cx, window, 37);
+            if popped_out {
+                pop_out(cx, window, iid);
+            }
+            tick(cx, window);
+            tick(cx, window);
+            window
+                .read_with(cx, |app, _| {
+                    let crashes = told(app, "process exited unexpectedly");
+                    assert_eq!(crashes, 1, "popped out: {popped_out}");
+                    assert!(app.terminal_view(iid).is_some());
+                })
+                .unwrap();
+        });
+        // It was done.
+        with_app(|cx, window, _| {
+            let iid = exited_local_pane(cx, window, 0);
+            if popped_out {
+                pop_out(cx, window, iid);
+            }
+            window
+                .update(cx, |app, _, _| app.settings.close_on_exit = true)
+                .unwrap();
+            tick(cx, window);
+            window
+                .read_with(cx, |app, _| {
+                    let gone = app.workspace.instance(iid).is_none();
+                    assert!(gone, "popped out: {popped_out}");
+                })
+                .unwrap();
+            assert_eq!(cx.windows().len(), 1);
+        });
+    }
+    // tmux's client ends with 0 too when somebody detaches it. Only its session's owner
+    // knows which it was.
+    for runs in [true, false] {
+        with_app(|cx, window, _| {
+            let iid = exited_pane(cx, window, 0);
+            pop_out(cx, window, iid);
+            window
+                .update(cx, |app, _, _| app.settings.close_on_exit = true)
+                .unwrap();
+            tick(cx, window);
+            let asked = ASKED.with_borrow_mut(std::mem::take);
+            assert_eq!(asked.len(), 1);
+            asked[0].try_send(Ok(runs)).unwrap();
+            cx.run_until_parked();
+            tick(cx, window);
+            window
+                .read_with(cx, |app, _| {
+                    assert_eq!(app.popouts.contains_key(&iid), runs, "it runs: {runs}");
+                })
+                .unwrap();
+            assert_eq!(cx.windows().len(), 1 + usize::from(runs));
+        });
+    }
+}
+
+/// A project's restore lists its panes first and starts them later.
+#[test]
+fn a_restore_leaves_a_pane_alone_that_was_popped_out_meanwhile() {
+    with_app(|cx, window, _| {
+        let running = exited_pane(cx, window, 37);
+        tick(cx, window);
+        land(cx, window, running, Ok("more"));
+        settle(cx, window, running);
+        local(cx, window, running);
+        let (last, before) = window
+            .update(cx, |app, _, cx| {
+                let pid = app.workspace.instance(running).unwrap().project_id;
+                let mut last = Instance::shell(pid);
+                last.program = Some("cmd.exe".into());
+                last.args = ["/d", "/q", "/c", "more"].map(str::to_string).into();
+                let iid = last.id;
+                app.workspace.add_instance(last);
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                assert!(add_tab(layout, running, iid));
+                app.spawn_project_terminals_deferred(pid, cx);
+                (iid, session(app, running, cx))
+            })
+            .unwrap();
+        pop_out(cx, window, running);
+        wait_until(
+            cx,
+            window,
+            "the restore to reach the last pane",
+            |app, _| app.terminals.contains_key(&last),
+        );
+        window
+            .read_with(cx, |app, cx| {
+                assert!(!app.terminal_launching.contains_key(&running));
+                assert!(Arc::ptr_eq(&before, &session(app, running, cx)));
+                assert!(!app.terminal_view(running).unwrap().read(cx).exited());
+            })
+            .unwrap();
+    });
+}
+
+/// A launch can take longer than a tick, which then still sees the old program.
+#[test]
+fn a_crash_after_a_slow_launch_is_reported() {
+    with_app(|cx, window, _| {
+        let iid = exited_pane(cx, window, 37);
+        tick(cx, window);
+        tick(cx, window);
+        local(cx, window, iid);
+        land(cx, window, iid, Ok("exit 5"));
+        wait_until(cx, window, "the new program to exit", |app, cx| {
+            app.terminals[&iid].read(cx).exit_code() == Some(5)
+        });
+        window
+            .update(cx, |app, _, _| app.reconnecting.clear())
+            .unwrap();
+        tick(cx, window);
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(told(app, "process exited unexpectedly"), 1);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_pane_popped_out_while_reconnecting_comes_back_in_its_window() {
+    with_app(|cx, window, probes| {
+        let [iid, other] = [0; 2].map(|_| exited_pane(cx, window, 37));
+        window
+            .update(cx, |app, _, _| {
+                let host = app.remotes[0].id;
+                let pid = app.workspace.instance(other).unwrap().project_id;
+                let remote = &mut app.workspace.project_mut(pid).unwrap().remote;
+                remote.as_mut().unwrap().host_id = host;
+            })
+            .unwrap();
+        tick(cx, window);
+        assert_eq!(probes.count(), 2);
+        pop_out(cx, window, iid);
+        land(cx, window, other, Ok("more"));
+        settle(cx, window, other);
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(told(app, "1 of 2 panes back"), 1);
+                assert_eq!(told(app, "reconnected"), 0);
+            })
+            .unwrap();
+
+        land(cx, window, iid, Ok("more"));
+        window
+            .update(cx, |app, window, cx| {
+                assert!(!app.terminals.contains_key(&iid), "not docked beside it");
+                let live = session(app, iid, cx);
+                assert!(!app.terminal_view(iid).unwrap().read(cx).exited());
+                assert!(!app.ensure_instance_running(iid, window, cx));
+                assert!(Arc::ptr_eq(&live, &session(app, iid, cx)));
+                // A host without tmux has no window to resize, so this stops
+                // short of asking it.
+                app.remotes[0].os = RemoteOs::Windows;
+                live.write_user_input(b" ");
+            })
+            .unwrap();
+        wait_until(cx, window, "the first output", |app, cx| {
+            session(app, iid, cx).has_output()
+        });
+        settle(cx, window, iid);
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(told(app, "reconnected"), 1);
+                assert!(app.size_claimed.contains(&iid));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_pane_docked_while_reconnecting_comes_back_docked() {
+    with_app(|cx, window, probes| {
+        let iid = exited_pane(cx, window, 37);
+        pop_out(cx, window, iid);
+        tick(cx, window);
+        assert_eq!(probes.count(), 1);
+        window
+            .update(cx, |app, _, cx| app.redock_for_restart(iid, cx))
+            .unwrap();
+        cx.run_until_parked();
+        land(cx, window, iid, Ok("more"));
+        window
+            .read_with(cx, |app, cx| {
+                assert!(app.popouts.is_empty());
+                assert!(!app.terminals[&iid].read(cx).exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_pane_that_comes_back_has_the_keyboard_only_if_it_had_it() {
+    for had_it in [true, false] {
+        with_app(|cx, window, _| {
+            let iid = exited_pane(cx, window, 37);
+            pop_out(cx, window, iid);
+            let own = window
+                .read_with(cx, |app, _| app.popouts[&iid].window)
+                .unwrap();
+            if !had_it {
+                own.update(cx, |_, window, _| window.blur()).unwrap();
+            }
+            tick(cx, window);
+            land(cx, window, iid, Ok("more"));
+            let keyboard = window
+                .read_with(cx, |app, cx| {
+                    app.terminal_view(iid).unwrap().read(cx).focus_handle(cx)
+                })
+                .unwrap();
+            let has_it = own
+                .update(cx, |_, window, _| keyboard.is_focused(window))
+                .unwrap();
+            assert_eq!(has_it, had_it);
+        });
+    }
+}
+
+#[test]
+fn a_popped_out_pane_that_cannot_start_docks_with_its_error() {
+    with_app(|cx, window, probes| {
+        let iid = exited_pane(cx, window, 37);
+        pop_out(cx, window, iid);
+        tick(cx, window);
+        land(cx, window, iid, Err(anyhow::anyhow!("no terminal left")));
+        assert_eq!(cx.windows().len(), 1);
+        tick(cx, window);
+        assert_eq!(probes.count(), 1, "it waits for Restart");
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(app.failed_launches[&iid], "no terminal left");
+                let pid = app.workspace.instance(iid).unwrap().project_id;
+                let layout = &app.workspace.project(pid).unwrap().layout;
+                assert!(layout.as_ref().unwrap().find_path(iid).is_some());
+            })
+            .unwrap();
+    });
+}
+
+/// Nothing ran there, and trying again finds the same.
+#[test]
+fn a_popped_out_pane_on_a_host_without_tmux_docks_with_its_error() {
+    with_app(|cx, window, probes| {
+        let iid = exited_pane(cx, window, PANE_NO_TMUX_EXIT);
+        pop_out(cx, window, iid);
+        tick(cx, window);
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(probes.count(), 0, "it's tried again");
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.failed_launches[&iid].contains("no tmux"));
+            })
+            .unwrap();
+    });
+}
+
+/// Another computer can have closed it since the connection dropped. When the session is
+/// gone, the host looks that up in the shared layout and refuses to start it again.
+#[test]
+fn a_pane_popped_out_after_its_connection_dropped_stays_closed() {
+    with_app(|cx, window, probes| {
+        let iid = exited_pane(cx, window, 37);
+        tick(cx, window);
+        pop_out(cx, window, iid);
+        window
+            .update(cx, |app, _, _| {
+                assert!(asks_the_layout(app, iid), "it's started again");
+            })
+            .unwrap();
+        land_client(cx, window, iid, Ok("exit 75"), true);
+        wait_until(cx, window, "the host's refusal", |app, cx| {
+            let view = app.terminal_view(iid).unwrap().read(cx);
+            view.exit_code() == Some(PANE_UNLISTED_EXIT)
+        });
+        for docked in [false, true] {
+            window
+                .update(cx, |app, _, cx| {
+                    if docked {
+                        app.redock_for_restart(iid, cx);
+                    }
+                    let long_ago = Instant::now() - Duration::from_secs(120);
+                    app.terminal_launches.insert(iid, (long_ago, false));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            tick(cx, window);
+            window
+                .read_with(cx, |app, _| {
+                    assert!(!app.reconnecting.contains_key(&iid), "docked: {docked}");
+                    assert_eq!(told(app, "the tmux session is gone"), 1);
+                })
+                .unwrap();
+            assert_eq!(probes.count(), 1, "it's tried again, docked: {docked}");
+        }
+    });
+}
+
+/// They go to the active pane when you stop. With this one closed, that would be another
+/// agent.
+#[test]
+fn a_popped_out_pane_closes_after_the_words_you_dictate_for_it() {
+    with_app(|cx, window, _| {
+        let iid = exited_local_pane(cx, window, 0);
+        window
+            .update(cx, |app, _, _| {
+                let pid = app.workspace.instance(iid).unwrap().project_id;
+                let other = Instance::shell(pid);
+                let beside = other.id;
+                app.workspace.add_instance(other);
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                assert!(add_tab(layout, iid, beside));
+                app.active_instance = Some(iid);
+                app.settings.close_on_exit = true;
+                app.stt_state = SttState::Recording;
+            })
+            .unwrap();
+        pop_out(cx, window, iid);
+        tick(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                assert!(app.workspace.instance(iid).is_some(), "it closed");
+                assert_eq!(app.active_instance, Some(iid));
+                app.stt_state = SttState::Idle;
+            })
+            .unwrap();
+        tick(cx, window);
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.workspace.instance(iid).is_none(), "it stays open");
+            })
+            .unwrap();
+    });
+}
+
+/// It was docked when the other computer last read the layout, so the one that computer
+/// writes still has it.
+#[test]
+fn a_layout_from_another_computer_docks_no_popped_out_pane() {
+    for at_connect in [false, true] {
+        with_app(|cx, window, _| {
+            let iid = exited_pane(cx, window, 37);
+            let (pid, beside, remote) = window
+                .update(cx, |app, _, _| {
+                    let first = app.workspace.instance(iid).unwrap().clone();
+                    let pid = first.project_id;
+                    let other = Instance {
+                        id: Uuid::new_v4(),
+                        tmux_session: Some("beside".into()),
+                        ..first
+                    };
+                    let beside = other.id;
+                    app.workspace.add_instance(other);
+                    let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                    assert!(add_tab(layout, iid, beside));
+                    (pid, beside, app.sync_capture(pid, 2).unwrap())
+                })
+                .unwrap();
+            pop_out(cx, window, iid);
+            window
+                .update(cx, |app, window, cx| {
+                    if at_connect {
+                        let local = app.sync_capture(pid, 1).unwrap();
+                        app.pull_remote_layout(pid, local, remote, window, cx);
+                    } else {
+                        app.adopt_peer_layout(pid, remote, window, cx);
+                    }
+                    assert!(app.popouts.contains_key(&iid));
+                    let docked = app.workspace.project(pid).unwrap().instances();
+                    assert_eq!(docked, [beside], "at connect: {at_connect}");
+                    let entries = app.workspace.instances.iter();
+                    let entries = entries.filter(|instance| instance.id == iid).count();
+                    assert_eq!(entries, 1, "at connect: {at_connect}");
+                })
+                .unwrap();
+        });
+    }
 }
