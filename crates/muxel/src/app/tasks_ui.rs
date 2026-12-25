@@ -450,9 +450,6 @@ impl MuxelApp {
         let instance = runner.build_instance(pid, &preset, "");
         let iid = instance.id;
         self.workspace.task_links.insert(iid, id);
-        if task.status == TaskStatus::Todo || task.assignee.is_none() {
-            self.task_take(id, cx);
-        }
         let target = self.active_instance;
         self.place_and_spawn(
             pid,
@@ -463,6 +460,14 @@ impl MuxelApp {
             window,
             cx,
         );
+        if self.workspace.instance(iid).is_none() {
+            // Nobody is on it. The feed says why.
+            self.workspace.task_links.remove(&iid);
+            return;
+        }
+        if task.status == TaskStatus::Todo || task.assignee.is_none() {
+            self.task_take(id, cx);
+        }
         // With outside control off, this pane's link is what starts the
         // control server; start it now rather than on the next tick.
         self.sync_control(cx);

@@ -946,8 +946,8 @@ impl Host for AppHost<'_, '_> {
         let iid = instance.id;
         match &spawn.worktree {
             Some(worktree) => {
-                if self.app.worktrees_going.contains(&worktree.id) {
-                    return Err("the run's worktree is being deleted".into());
+                if self.app.worktree_work.contains_key(&worktree.id) {
+                    return Err("git is still at work in the run's worktree".into());
                 }
                 let choice = WorktreeChoice::Resume(worktree.id);
                 self.app.apply_worktree_choice(pid, &mut instance, choice);
@@ -962,17 +962,12 @@ impl Host for AppHost<'_, '_> {
                 instance.launch_dir = Some(spawn.dir.clone());
             }
         }
-        let placed = self
-            .app
-            .workspace
-            .project_mut(pid)
-            .is_some_and(|project| place_step(&mut project.layout, spawn.beside, iid));
-        if !placed {
+        let place = |project: &mut Project| place_step(&mut project.layout, spawn.beside, iid);
+        if !self.app.add_pane(instance, place, self.cx) {
             return Err("the pane fits nowhere in the project's layout".into());
         }
         // The pending task is in place before the terminal can claim it, in this
         // one UI turn, as `ctl new --prompt` does.
-        self.app.workspace.add_instance(instance);
         self.app
             .control_turns
             .insert(iid, ControlTurn::step(spawn.prompt.trim_end().to_string()));
@@ -1126,12 +1121,19 @@ impl MuxelApp {
         let Some(made) = self.workspace.worktree(wid).cloned() else {
             return true;
         };
+        if self.worktree_busy(wid, cx) {
+            return false;
+        }
         let root = self.workspace.project(made.project_id);
         let root = root.map(|p| p.root_path.clone()).unwrap_or_default();
         let (branch, base) = (Some(made.branch.as_str()), made.base.as_deref());
         let work = integrations::work_only_there(&root, &made.path, branch, base);
         if work.as_ref().is_ok_and(|work| work.is_none()) {
-            self.discard_worktree(wid, cx);
+            // On this thread, as the run goes by whether it went.
+            self.close_worktree_panes(wid, cx);
+            self.take_deferred_worktree_dispose(made.project_id, wid);
+            let removed = Self::discard_from_disk(&made, &root);
+            self.finish_worktree_removal(wid, &made.path, removed, cx);
             // Git refuses a locked one.
             return self.workspace.worktree(wid).is_none();
         }
