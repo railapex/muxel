@@ -1570,16 +1570,19 @@ impl MuxelApp {
     }
 
     /// Run pressed in the (already closed) details dialog: look `key` up by identity
-    /// and launch only the confirmed content.
+    /// and launch only the confirmed content. The pane it is for, as in `run_runner`.
     pub(super) fn run_library_runner(
         &mut self,
         key: &LibItemKey,
         details: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
+        let mut pane = None;
         match library_runner_run(&self.library_hub, key, &self.presets) {
-            RunnerRunStep::Launch(runner) => self.launch_runner(runner, details, window, cx),
+            RunnerRunStep::Launch(runner) => {
+                pane = self.launch_runner(runner, details, window, cx);
+            }
             RunnerRunStep::Confirm(dialog) => self.library_dialog = Some(dialog),
             RunnerRunStep::Nothing => {}
             RunnerRunStep::Unavailable(reason) => self.add_event(
@@ -1589,6 +1592,7 @@ impl MuxelApp {
             ),
         }
         cx.notify();
+        pane
     }
 
     /// The full prompt (scrollable), the agent and `auto_mode_presses`.
