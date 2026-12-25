@@ -31,7 +31,7 @@ pub(super) fn next_owner_probe() -> Option<async_channel::Receiver<Reply>> {
 pub(super) struct Probes(Pending);
 
 impl Probes {
-    fn install() -> Self {
+    pub(super) fn install() -> Self {
         let pending = Arc::new(Mutex::new(Vec::new()));
         PROBES.with_borrow_mut(|slot| {
             assert!(slot.replace(pending.clone()).is_none());
