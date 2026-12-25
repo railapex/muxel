@@ -4,8 +4,8 @@
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{focused_pane, with_visual_app};
 use super::{
-    ConfirmAction, ImportState, MuxelApp, PasswordAction, PlacementMode, RemoteRestartCompletion,
-    UpdateState, WorktreeDispose,
+    ConfirmAction, GitModalKind, ImportState, MuxelApp, PasswordAction, PlacementMode,
+    RemoteRestartCompletion, UpdateState, WorktreeDispose,
 };
 use gpui::{
     Context, Entity, EntityInputHandler, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke,
@@ -252,6 +252,47 @@ fn tab_does_not_leave_the_password_prompt() {
             }
             let after = password(&app, cx);
             assert_ne!(after, before, "{keys} never came back to the box");
+        }
+    });
+}
+
+/// So does what is typed in any other dialog. The broadcast bar stays open behind it.
+#[test]
+fn tab_stays_in_a_dialog_with_a_box() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (pane, _) = agent_in(&app, project, cx);
+        cx.simulate_keystrokes("ctrl-shift-i");
+        assert!(app.read_with(cx, |app, _| app.broadcasting));
+        for dialog in ["message", "branch", "palette"] {
+            in_app(&app, cx, |app, window, cx| match dialog {
+                "message" => app.open_auto_message_popup(pane, window, cx),
+                "branch" => app.open_git_modal(project, GitModalKind::NewBranch, window, cx),
+                _ => app.open_search_palette(window, cx),
+            });
+            let typed = |cx: &VisualTestContext| {
+                let input = app.read_with(cx, |app, _| match dialog {
+                    "message" => app.auto_message_input.clone(),
+                    "branch" => app.git_action_input.clone(),
+                    _ => app.search_input.clone(),
+                });
+                input.read_with(cx, |input, _| input.value().to_string())
+            };
+            for keys in ["tab", "shift-tab"] {
+                let before = typed(cx);
+                for _ in 0..4 {
+                    cx.simulate_keystrokes(keys);
+                    cx.simulate_keystrokes("s");
+                    let shown = app.read_with(cx, |app, cx| app.broadcast_input.read(cx).value());
+                    assert_eq!(shown.as_str(), "", "the bar behind {dialog} after {keys}");
+                }
+                assert_ne!(typed(cx), before, "{dialog}: {keys} never came back");
+            }
+            in_app(&app, cx, |app, window, cx| match dialog {
+                "message" => app.close_auto_message_popup(cx),
+                "branch" => app.close_git_modal(cx),
+                _ => app.close_search_palette(window, cx),
+            });
         }
     });
 }

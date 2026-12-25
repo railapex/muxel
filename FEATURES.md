@@ -2863,7 +2863,8 @@ feature is added or changed, update the matching entry here in the same change**
   push-to-hold dictation chord still ends the recording.
 - **Typing in a dialog** — text never reaches a pane behind a dialog, also when an
   input method, the emoji panel or voice typing gives it to muxel without a key
-  press. A word you were in the middle of when the dialog came up is dropped. From
+  press. A word you were in the middle of when the dialog came up is dropped. Tab
+  stays in the dialog, unless there are more than a hundred buttons behind it. From
   a box in a dialog, the palette or Find in Project, the shortcuts that switch,
   open or close tabs, panes and projects do nothing, and from a dialog's box
   neither do those that open the palette, Find in Project or the broadcast bar.
