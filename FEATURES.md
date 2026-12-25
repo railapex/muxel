@@ -2865,7 +2865,8 @@ feature is added or changed, update the matching entry here in the same change**
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
   The shortcut list keeps the main window's keys the same way, and Esc or its own
   shortcut closes it. If you opened it in that window, the keyboard is back where
-  it was.
+  it was. The question about a worktree's changes keeps them too. Esc there keeps the
+  worktree, like a click beside the question.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take

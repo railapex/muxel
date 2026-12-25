@@ -1468,6 +1468,90 @@ fn ask_about_a_worktree(cx: &mut TestAppContext, app: &Entity<MuxelApp>, project
     cx.run_until_parked();
 }
 
+/// The question about a worktree's changes can come up while you type in another
+/// pane. It keeps the keys, and Escape keeps the worktree.
+#[test]
+fn the_worktree_question_keeps_keys_from_the_terminal_under_it() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        ask_about_a_worktree(cx, &app, project);
+        assert_eq!(
+            types_into(cx, main, &view),
+            Vec::<&str>::new(),
+            "keys reached the terminal under the question"
+        );
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.pending_worktree_dispose.is_empty()));
+        assert_eq!(
+            types_into(cx, main, &view),
+            DIALOG_KEYS,
+            "the terminal takes keys again"
+        );
+    });
+}
+
+/// The question's own message field takes what you type. Escape there keeps the
+/// worktree too.
+#[test]
+fn escape_in_the_worktree_questions_message_field_keeps_the_worktree() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        ask_about_a_worktree(cx, &app, project);
+        window.update_app(cx, |app, window, cx| {
+            let field = gpui::Focusable::focus_handle(app.dispose_commit_input.read(cx), cx);
+            window.focus(&field, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "a");
+        window.read_app(cx, |app, cx| {
+            assert_eq!(app.dispose_commit_input.read(cx).value().as_str(), "a");
+            assert_eq!(app.pending_worktree_dispose.len(), 1);
+        });
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.pending_worktree_dispose.is_empty()));
+    });
+}
+
+/// The Quit question draws under the one about a worktree's changes. Pressing the
+/// quit shortcut again doesn't answer it there, unseen.
+#[test]
+fn a_quit_question_under_the_worktree_question_is_not_answered() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        cx.update(super::register_actions);
+        let app = window.app.clone();
+        let project = showing_a_project(cx, window.clone());
+        ask_about_a_worktree(cx, &app, project);
+        window.update_app(cx, |app, window, cx| {
+            window.activate_window();
+            app.show_quit_confirm = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.handle(), "ctrl-q");
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.show_quit_confirm && !app.confirm_quit);
+            assert_eq!(app.pending_worktree_dispose.len(), 1);
+        });
+    });
+}
+
 /// The quit shortcut waits with the other keys. Then it asks, and the question
 /// isn't left behind the popup, where pressing it again would answer it unseen.
 #[test]
