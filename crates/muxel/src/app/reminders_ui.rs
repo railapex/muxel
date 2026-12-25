@@ -291,6 +291,7 @@ impl MuxelApp {
                 window.activate_window();
                 window.request_attention();
             });
+            // For a window that is in front already, with the popup new to it.
             self.start_reminder_popup_wait(cx);
         }
         if self.reminder_projects().next().is_none() {
@@ -528,6 +529,14 @@ impl MuxelApp {
                 cx.notify();
             });
         }));
+    }
+
+    /// The main window is in front now, by whatever way and however long that took.
+    /// Somebody may still be typing what was for another program.
+    pub(super) fn reminder_popup_came_forward(&mut self, cx: &mut Context<Self>) {
+        if self.draws_reminder_popup() {
+            self.start_reminder_popup_wait(cx);
+        }
     }
 
     /// Whether the popup takes no key yet, as `escape` or another one comes. It
