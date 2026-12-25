@@ -1292,6 +1292,41 @@ fn a_reminder_takes_what_was_meant_for_another_program() {
     });
 }
 
+/// The popup may have been there a while when muxel comes forward. It waits again
+/// then: a desktop can take its time, and somebody can come back in mid-sentence.
+#[test]
+fn a_reminder_waits_again_once_the_window_is_in_front() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        let app = window.entity(&*cx).unwrap();
+        let project = showing_a_project(cx, window);
+        let main: gpui::AnyWindowHandle = window.into();
+        window
+            .update(cx, |app, window, cx| {
+                window.activate_window();
+                a_reminder_rings(app, project, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gpui::VisualTestContext::from_window(main, &*cx).deactivate_window();
+        let moment = Duration::from_millis(800);
+        cx.executor().advance_clock(moment);
+        cx.run_until_parked();
+
+        cx.update_window(main, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        let popup = |cx: &TestAppContext| app.read_with(cx, |app, _| app.reminders.popup);
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(popup(cx), "the first Escape after coming forward hid it");
+        cx.executor().advance_clock(moment);
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(!popup(cx));
+    });
+}
+
 /// A reminder can be cancelled elsewhere while somebody types into its popup. That
 /// stays until they stop, so the rest of the sentence doesn't reach the terminal.
 #[test]
@@ -1467,6 +1502,25 @@ fn ask_about_a_worktree(cx: &mut TestAppContext, app: &Entity<MuxelApp>, project
     cx.run_until_parked();
 }
 
+/// A pane that is closing, with Undo still possible.
+fn a_pane_closing(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    project: Uuid,
+    window: gpui::AnyWindowHandle,
+) -> Uuid {
+    let pane = cx
+        .update_window(window, |_, window, cx| {
+            let (pane, _) = focused_pane(app, project, window, cx);
+            app.update(cx, |app, cx| app.hold_closes(vec![(pane, true)], None, cx))
+                .expect("the pane is closing");
+            pane
+        })
+        .unwrap();
+    cx.run_until_parked();
+    pane
+}
+
 /// The question about a worktree's changes can come up while you type in another
 /// pane. It keeps the keys, and Escape keeps the worktree.
 #[test]
@@ -1501,7 +1555,7 @@ fn the_worktree_question_keeps_keys_from_the_terminal_under_it() {
 }
 
 /// The question's own message field takes what you type. Escape there keeps the
-/// worktree too.
+/// worktree too, and the shortcuts work after it: Undo has only a few seconds.
 #[test]
 fn escape_in_the_worktree_questions_message_field_keeps_the_worktree() {
     with_app_in_root(|cx, window| {
@@ -1509,6 +1563,7 @@ fn escape_in_the_worktree_questions_message_field_keeps_the_worktree() {
         let app = window.app.clone();
         let main = window.handle();
         let project = showing_a_project(cx, window.clone());
+        let closed = a_pane_closing(cx, &app, project, main);
         ask_about_a_worktree(cx, &app, project);
         window.update_app(cx, |app, window, cx| {
             let field = gpui::Focusable::focus_handle(app.dispose_commit_input.read(cx), cx);
@@ -1522,7 +1577,16 @@ fn escape_in_the_worktree_questions_message_field_keeps_the_worktree() {
         });
         cx.simulate_keystrokes(main, "escape");
         cx.run_until_parked();
-        assert!(app.read_with(cx, |app, _| app.pending_worktree_dispose.is_empty()));
+        app.read_with(cx, |app, _| {
+            assert!(app.pending_worktree_dispose.is_empty());
+            assert!(app.is_closing(closed));
+        });
+        cx.simulate_keystrokes(main, "ctrl-alt-z");
+        cx.run_until_parked();
+        assert!(
+            !app.read_with(cx, |app, _| app.is_closing(closed)),
+            "Undo did nothing after the field went"
+        );
     });
 }
 
@@ -1548,6 +1612,104 @@ fn a_quit_question_under_the_worktree_question_is_not_answered() {
             assert!(app.show_quit_confirm && !app.confirm_quit);
             assert_eq!(app.pending_worktree_dispose.len(), 1);
         });
+    });
+}
+
+/// Whoever asks to quit sees the question: it draws over Run task. The details keep
+/// what was typed, and have the keyboard again once the question goes. Asked twice,
+/// muxel quits.
+#[test]
+fn the_quit_question_is_in_front_of_run_task() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        cx.update(super::register_actions);
+        let app = window.app.clone();
+        let main = window.handle();
+        showing_a_project(cx, window.clone());
+        window.update_app(cx, |app, window, cx| {
+            window.activate_window();
+            app.runners = vec![a_runner("Review")];
+            app.open_run_dialog(0, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "a ctrl-q");
+        cx.run_until_parked();
+        let front = app.read_with(cx, |app, _| app.main_dialogs().first().copied());
+        assert_eq!(front, Some(super::Dialog::Quit));
+        cx.simulate_keystrokes(main, "x escape b");
+        cx.run_until_parked();
+        window.read_app(cx, |app, cx| {
+            assert!(!app.show_quit_confirm && app.show_run_dialog);
+            assert_eq!(app.runner_input.read(cx).value().as_str(), "ab");
+        });
+
+        // Beside both cards: the press is for what is drawn in front.
+        cx.simulate_keystrokes(main, "ctrl-q");
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(main, &*cx);
+        let beside = gpui::point(gpui::px(8.0), gpui::px(200.0));
+        visual.simulate_click(beside, gpui::Modifiers::default());
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(!app.show_quit_confirm && app.show_run_dialog);
+        });
+
+        cx.simulate_keystrokes(main, "ctrl-q ctrl-q");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.confirm_quit));
+    });
+}
+
+/// The list of closing terminals is in front of the question about a worktree's
+/// changes, so Escape closes the list first. It keeps the keys as well, but for
+/// Undo.
+#[test]
+fn the_list_of_closing_terminals_gets_escape_before_the_worktree_question() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let closed = a_pane_closing(cx, &app, project, main);
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        let open_list = |cx: &mut TestAppContext| {
+            app.update(cx, |app, cx| {
+                app.show_close_list = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        // Whether the list and the question are open.
+        let open = |cx: &TestAppContext| {
+            app.read_with(cx, |app, _| {
+                let asks = !app.pending_worktree_dispose.is_empty();
+                (app.show_close_list, asks)
+            })
+        };
+
+        open_list(cx);
+        ask_about_a_worktree(cx, &app, project);
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert_eq!(open(cx), (false, true));
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert_eq!(open(cx), (false, false));
+
+        open_list(cx);
+        assert_eq!(
+            types_into(cx, main, &view),
+            Vec::<&str>::new(),
+            "keys reached the terminal under the list"
+        );
+        cx.simulate_keystrokes(main, "ctrl-alt-z");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, _| app.is_closing(closed)));
+        assert_eq!(open(cx), (false, false));
     });
 }
 
@@ -2173,9 +2335,8 @@ fn clicking_a_dialogs_backdrop_leaves_the_terminal_its_keys() {
 
 /// A window's keys go to what it draws on top. A first-run screen that draws the
 /// Quit question leaves it the keys; the workspace selector over an open
-/// workspace draws none, so it keeps its own. An input drawn above a dialog
-/// takes them while it holds the keyboard, and leaves them with the dialog
-/// when it doesn't.
+/// workspace draws none, so it keeps its own. A text box takes them while it has
+/// the keyboard and is in front, and gets them back once what draws over it goes.
 #[test]
 fn keys_go_to_what_the_window_draws_on_top() {
     with_app_in_root(|cx, window| {
@@ -2229,7 +2390,7 @@ fn keys_go_to_what_the_window_draws_on_top() {
         });
 
         let project = showing_a_project(cx, window.clone());
-        let (pane, view) = cx
+        let (pane, _) = cx
             .update_window(main, |_, window, cx| {
                 focused_pane(&app, project, window, cx)
             })
@@ -2272,38 +2433,27 @@ fn keys_go_to_what_the_window_draws_on_top() {
         cx.run_until_parked();
         assert!(app.read_with(cx, |app, _| app.confirm.is_none()));
 
-        // The SSH password prompt draws over the Quit question and takes what
-        // is typed into it.
+        // The Quit question draws over the SSH password prompt. The prompt gets nothing
+        // that is typed then, and has the keyboard again once the question goes.
         window.update_app(cx, |app, window, cx| {
             let action = super::PasswordAction::Connect(project);
             app.prompt_password(Uuid::new_v4(), action, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "p");
+        window.update_app(cx, |app, _, cx| {
             app.show_quit_confirm = true;
             cx.notify();
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes(main, "p w");
+        cx.simulate_keystrokes(main, "x escape w");
         cx.run_until_parked();
         app.read_with(cx, |app, cx| {
+            assert!(!app.show_quit_confirm);
             assert_eq!(app.password_prompt_input.read(cx).value().to_string(), "pw");
-            assert!(app.show_quit_confirm, "the Quit question under it stays");
         });
-        // With the keyboard back on the terminal, the prompt still shows, and
-        // the Quit question keeps the keys from the terminal.
-        cx.update_window(main, |_, window, cx| {
-            let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
-            window.focus(&focus, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        assert_eq!(
-            types_into(cx, main, &view),
-            Vec::<&str>::new(),
-            "keys reached the terminal under the Quit question"
-        );
         // A confirm draws over the prompt, and keeps the keys from it.
-        window.update_app(cx, |app, window, cx| {
-            let focus = gpui::Focusable::focus_handle(app.password_prompt_input.read(cx), cx);
-            window.focus(&focus, cx);
+        window.update_app(cx, |app, _, cx| {
             let action = super::ConfirmAction::DeleteProject(project);
             app.request_confirm("Remove?", "", "Remove", action, cx);
         });
@@ -2462,9 +2612,9 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
 
 /// A Keybindings row waiting for a chord binds nothing while a question is
 /// open: the Quit question over docked Settings, a confirm floating Settings
-/// draws in its own window (where Escape cancels it), or the Quit question
-/// with a field drawn above it taking the typing. The row waits on and takes
-/// the next chord once the question goes.
+/// draws in its own window (where Escape cancels it), or one with a text box of
+/// its own taking the typing. The row waits on and takes the next chord once the
+/// question goes.
 #[test]
 fn the_shortcut_recorder_waits_while_a_question_is_open() {
     with_app_in_root(|cx, window| {
@@ -2545,14 +2695,13 @@ fn the_shortcut_recorder_waits_while_a_question_is_open() {
             "the row took no chord after the confirm"
         );
 
-        // The password prompt draws above the Quit question and keeps what is
-        // typed into it; the row armed meanwhile binds none of it.
+        // A question's own text box keeps what is typed into it. The row armed
+        // meanwhile binds none of it.
+        ask_about_a_worktree(cx, &app, project);
         window.update_app(cx, |app, window, cx| {
             app.start_key_recording("ToggleSidebar".into(), cx);
-            let action = super::PasswordAction::Connect(project);
-            app.prompt_password(Uuid::new_v4(), action, window, cx);
-            app.show_quit_confirm = true;
-            cx.notify();
+            let field = gpui::Focusable::focus_handle(app.dispose_commit_input.read(cx), cx);
+            window.focus(&field, cx);
         });
         cx.run_until_parked();
         cx.simulate_keystrokes(main, "p");
@@ -2560,13 +2709,69 @@ fn the_shortcut_recorder_waits_while_a_question_is_open() {
         assert_eq!(
             bound(cx),
             "ctrl-alt-i",
-            "a key typed into the password prompt over Quit was bound"
+            "a key typed into the commit message was bound"
         );
         assert_eq!(recording(cx).as_deref(), Some("ToggleSidebar"));
         app.read_with(cx, |app, cx| {
-            let typed = app.password_prompt_input.read(cx).value().to_string();
-            assert_eq!(typed, "p", "the password prompt lost its key");
+            let typed = app.dispose_commit_input.read(cx).value().to_string();
+            assert_eq!(typed, "p", "the commit message lost its key");
         });
+    });
+}
+
+/// The quit shortcut works under everything that keeps the keys, so a row that
+/// waits for a chord must not take it there.
+#[test]
+fn the_shortcut_recorder_leaves_the_quit_shortcut_to_what_is_in_front() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let quit_fired = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let quit_fired = quit_fired.clone();
+            cx.on_action(move |_: &super::Quit, _| {
+                quit_fired.set(quit_fired.get() + 1);
+            });
+        });
+        let app = window.app.clone();
+        let project = showing_a_project(cx, window.clone());
+        window.update_app(cx, |app, _, cx| {
+            app.settings.settings_floating = false;
+            app.show_settings = true;
+            app.start_key_recording("ToggleSidebar".into(), cx);
+        });
+        let show = |cx: &mut TestAppContext, change: fn(&mut MuxelApp)| {
+            app.update(cx, |app, cx| {
+                change(app);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let asks_to_quit = |cx: &mut TestAppContext, under: &str| {
+            let before = quit_fired.get();
+            cx.simulate_keystrokes(window.handle(), "ctrl-q");
+            cx.run_until_parked();
+            assert_eq!(quit_fired.get(), before + 1, "under the {under}");
+        };
+        show(cx, |app| app.reminders.popup = true);
+        asks_to_quit(cx, "reminder");
+        show(cx, |app| {
+            app.reminders.popup = false;
+            app.show_keys = true;
+        });
+        asks_to_quit(cx, "shortcut list");
+        show(cx, |app| app.show_keys = false);
+        ask_about_a_worktree(cx, &app, project);
+        asks_to_quit(cx, "worktree question");
+
+        // The row still waits, and takes the next chord once nothing is in front.
+        cx.simulate_keystrokes(window.handle(), "escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.handle(), "ctrl-alt-y");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, _| app.effective_keystroke("ToggleSidebar")),
+            "ctrl-alt-y"
+        );
     });
 }
 

@@ -2506,6 +2506,34 @@ fn the_broadcast_bar_opened_from_a_second_window_gets_what_is_typed() {
     );
 }
 
+/// The main window draws the shortcut list. What is typed next doesn't reach the
+/// agent of the window it was opened from, which stays in front where the desktop
+/// won't let the main one come forward.
+#[test]
+fn the_shortcut_list_opened_from_a_second_window_takes_that_windows_keys() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let windows = two_terminals(cx, &app, main);
+        let second = windows[1].window;
+        let received = || windows.each_ref().map(|on| on.session.input_rev());
+        let before = received();
+
+        cx.simulate_keystrokes(second, "ctrl-?");
+        assert!(app.read_with(cx, |app, _| app.show_keys));
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main));
+        for window in [second, main] {
+            cx.simulate_keystrokes(window, "x enter");
+        }
+        assert_eq!(received(), before, "an agent got what was typed");
+
+        cx.simulate_keystrokes(main, "escape");
+        assert!(!app.read_with(cx, |app, _| app.show_keys));
+        to_front(cx, second);
+        assert_eq!(focused(cx, second), Some(windows[1].keyboard.clone()));
+    });
+}
+
 /// Bring `window` to the front without a click in a pane, as Alt+Tab does.
 fn to_front(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.update_window(window, |_, window, _| window.activate_window())

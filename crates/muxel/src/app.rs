@@ -5495,6 +5495,21 @@ struct DragProject {
     from: usize,
 }
 
+/// What can be in front of a window's panes and keep the keys from them, and the
+/// auto-message editor, which draws above some of these. In this order, the first in
+/// front. Every other dialog draws under the Quit question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dialog {
+    Reminder,
+    AutoMessage,
+    ClosingTerminals,
+    Confirm,
+    /// The question about a worktree's changes.
+    Worktree,
+    ShortcutList,
+    Quit,
+}
+
 /// The runner whose "Run task" details dialog is open.
 #[derive(Clone, Debug, PartialEq)]
 enum ActiveRunner {
@@ -9820,6 +9835,9 @@ impl MuxelApp {
                 window,
             );
             this.follow_window_keyboard(window, cx);
+            if this.window_active {
+                this.reminder_popup_came_forward(cx);
+            }
             cx.notify();
         })
         .detach();
@@ -25703,8 +25721,8 @@ impl MuxelApp {
     }
 
     /// Raise the main window and run `open` there, unless `window` is the main
-    /// one. Returns whether it did. For something with a text box that only the
-    /// main window draws: focused in another window, the box gets no keys, and
+    /// one. Returns whether it did. For something that only the main window draws
+    /// and that takes the keys: a text box focused in another window gets none, and
     /// what is typed goes to the main window's pane.
     fn hand_to_main_window(
         &mut self,
@@ -25725,6 +25743,15 @@ impl MuxelApp {
             });
         });
         true
+    }
+
+    /// Open or close the shortcut list, which the main window draws.
+    fn toggle_shortcut_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hand_to_main_window(Self::toggle_shortcut_list, window, cx) {
+            return;
+        }
+        self.show_keys = !self.show_keys;
+        cx.notify();
     }
 
     /// Take the keyboard from the pane that has it in `window`, before another
@@ -26237,11 +26264,9 @@ impl MuxelApp {
             .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
                 this.focus_direction(FocusDir::Down, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ShowKeys, window, cx| {
-                this.activate_main_window(window, cx);
-                this.show_keys = !this.show_keys;
-                cx.notify();
-            }))
+            .on_action(
+                cx.listener(|this, _: &ShowKeys, window, cx| this.toggle_shortcut_list(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &SearchTerminal, window, cx| {
                     this.open_term_search(window, cx)
@@ -27022,12 +27047,16 @@ impl MuxelApp {
         self.show_quit_confirm && on_top
     }
 
+    /// Whether the main window is drawing the workspace. The terms and the
+    /// workspace selector take its place.
+    fn main_draws_workspace(&self) -> bool {
+        !self.show_terms && !self.show_workspace_selector
+    }
+
     /// Whether the main window is currently drawing the question about a
     /// worktree's changes.
     fn main_draws_worktree_question(&self) -> bool {
-        !self.pending_worktree_dispose.is_empty()
-            && !self.show_terms
-            && !self.show_workspace_selector
+        !self.pending_worktree_dispose.is_empty() && self.main_draws_workspace()
     }
 
     /// Whether project window `pid` is currently drawing the confirm modal.
@@ -27038,49 +27067,66 @@ impl MuxelApp {
             && self.confirm_window_pid() == Some(pid)
     }
 
-    /// Whether an input `window` draws above its dialog holds the keyboard, so
-    /// the keys are that input's. The auto-message editor draws above the confirm,
-    /// the shortcut list and the Quit question, the question about a worktree's
-    /// changes above the last two. The main window draws its other overlays with a
-    /// text field (the SSH password prompt, the git, remote-project and run
-    /// dialogs, and the terminal search and broadcast bars) above the Quit question
-    /// only. Each counts only while it is drawn.
-    fn input_above_dialog(&self, window: &Window, cx: &App) -> bool {
-        let holds = |input: &Entity<InputState>| input.read(cx).focus_handle(cx).is_focused(window);
-        let main = self.is_main_window(window) && !self.show_terms && !self.show_workspace_selector;
-        let auto_message_here = match self.auto_message_window_pid() {
-            Some(pid) => self.secondary_pid_for(window) == Some(pid),
-            None => main,
-        };
-        if self.auto_message_popup.is_some() && auto_message_here && holds(&self.auto_message_input)
-        {
-            return true;
+    /// Whether the question about a worktree's changes is drawn with its message
+    /// field, as `render_worktree_dispose_modal` decides it.
+    fn draws_commit_message(&self) -> bool {
+        self.main_draws_worktree_question()
+            && self
+                .pending_worktree_dispose
+                .front()
+                .is_some_and(|d| d.changed > 0)
+    }
+
+    /// The dialogs the main window is drawing, the one in front first. This is the
+    /// order `render` draws them in. Whatever asks which of them a key is for, or
+    /// whether a question can be seen, asks here.
+    fn main_dialogs(&self) -> Vec<Dialog> {
+        // Of these, the terms only draw the Quit question. The workspace selector
+        // draws the confirm as well.
+        let workspace = self.main_draws_workspace();
+        let auto_message =
+            self.auto_message_popup.is_some() && self.auto_message_window_pid().is_none();
+        let closing = self.show_close_list && !self.close_groups.is_empty();
+        [
+            (self.draws_reminder_popup(), Dialog::Reminder),
+            (workspace && auto_message, Dialog::AutoMessage),
+            (workspace && closing, Dialog::ClosingTerminals),
+            (self.main_draws_confirm(), Dialog::Confirm),
+            (self.main_draws_worktree_question(), Dialog::Worktree),
+            (workspace && self.show_keys, Dialog::ShortcutList),
+            (self.main_draws_quit(), Dialog::Quit),
+        ]
+        .into_iter()
+        .filter_map(|(drawn, dialog)| drawn.then_some(dialog))
+        .collect()
+    }
+
+    /// The dialogs `window` is drawing, the one in front first.
+    fn dialogs_in(&self, window: &Window) -> Vec<Dialog> {
+        if self.is_main_window(window) {
+            return self.main_dialogs();
         }
-        // As `render_remote_project_modal` and `render_worktree_dispose_modal`
-        // decide whether to draw their fields.
-        let remote_fields = self.show_new_remote && !self.remotes.is_empty();
-        let commit_field = self
-            .pending_worktree_dispose
-            .front()
-            .is_some_and(|d| d.changed > 0);
-        let run_field = self.show_run_dialog && self.run_dialog_content().is_some();
-        let quit = !self.show_keys && !self.main_draws_worktree_question();
-        main && !self.main_draws_confirm()
-            && [
-                (commit_field, &self.dispose_commit_input),
-                (
-                    quit && self.password_prompt.is_some(),
-                    &self.password_prompt_input,
-                ),
-                (quit && self.git_modal.is_some(), &self.git_action_input),
-                (quit && remote_fields, &self.nr_dir),
-                (quit && remote_fields, &self.nr_name),
-                (quit && run_field, &self.runner_input),
-                (quit && self.term_search.is_some(), &self.term_search_input),
-                (quit && self.broadcasting, &self.broadcast_input),
-            ]
-            .into_iter()
-            .any(|(shown, input)| shown && holds(input))
+        let auto_message = self
+            .auto_message_window_pid()
+            .is_some_and(|pid| self.secondary_pid_for(window) == Some(pid));
+        [
+            (auto_message, Dialog::AutoMessage),
+            (self.confirm_in(window), Dialog::Confirm),
+        ]
+        .into_iter()
+        .filter_map(|(drawn, dialog)| drawn.then_some(dialog))
+        .collect()
+    }
+
+    /// Whether the text box of the dialog in front has `window`'s keyboard, so the
+    /// keys are its.
+    fn text_box_in_front(&self, window: &Window, cx: &App) -> bool {
+        let text_box = match self.dialogs_in(window).first() {
+            Some(Dialog::AutoMessage) => &self.auto_message_input,
+            Some(Dialog::Worktree) if self.draws_commit_message() => &self.dispose_commit_input,
+            _ => return false,
+        };
+        text_box.read(cx).focus_handle(cx).is_focused(window)
     }
 
     /// Whether `window` shows the confirm: the main or project window it is
@@ -27104,41 +27150,27 @@ impl MuxelApp {
                     .is_some_and(|settings| settings.window_id() == here))
     }
 
-    /// Whether `window` is currently drawing the shortcut list.
-    fn shortcut_list_in(&self, window: &Window) -> bool {
-        self.show_keys
-            && self.is_main_window(window)
-            && !self.show_terms
-            && !self.show_workspace_selector
-    }
-
     /// Whether the main window is drawing the reminder popup.
     fn draws_reminder_popup(&self) -> bool {
-        self.reminders.popup && !self.show_terms && !self.show_workspace_selector
+        self.reminders.popup && self.main_draws_workspace()
     }
 
-    /// Whether `window` is currently drawing the reminder popup.
-    fn reminder_popup_in(&self, window: &Window) -> bool {
-        self.draws_reminder_popup() && self.is_main_window(window)
-    }
-
-    /// Whether `window` shows a dialog on top: the reminder popup, or the
-    /// confirm, the question about a worktree's changes, the shortcut list or the
-    /// Quit question with no input drawn above it, or in it, holding the keyboard.
+    /// Whether a dialog keeps `window`'s keys from its panes. The auto-message
+    /// editor alone doesn't, and the text box of the one in front takes them if it has
+    /// the keyboard.
     fn dialog_shown_in(&self, window: &Window, cx: &App) -> bool {
-        let main = self.main_draws_worktree_question() || self.main_draws_quit();
-        self.reminder_popup_in(window)
-            || (self.confirm_in(window)
-                || self.shortcut_list_in(window)
-                || (main && self.is_main_window(window)))
-                && !self.input_above_dialog(window, cx)
+        self.dialogs_in(window)
+            .iter()
+            .any(|dialog| *dialog != Dialog::AutoMessage)
+            && !self.text_box_in_front(window, cx)
     }
 
     /// Handle a key-down event before GPUI matches bindings or calls key-down
-    /// listeners. While a dialog shows, Escape cancels it and the Quit shortcut
-    /// still quits (a second press answers the Quit question), except while the
-    /// reminder popup waits. The shortcut that opened the shortcut list closes
-    /// it. Return true to consume Escape and every other key-down event.
+    /// listeners. While a dialog keeps the keys, Escape cancels the one in front and
+    /// the Quit shortcut still asks (a second press answers the question), except
+    /// while the reminder popup waits. The shortcut that opened the shortcut list
+    /// closes it, and Undo works in the list of closing terminals. Return true to
+    /// consume Escape and every other key-down event.
     fn dialog_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -27150,28 +27182,23 @@ impl MuxelApp {
         }
         let keystroke = &event.keystroke;
         let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
-        let reminder = self.reminder_popup_in(window);
-        if reminder && self.reminder_popup_waits(escape, cx) {
+        let front = self.dialogs_in(window).first().copied();
+        if front == Some(Dialog::Reminder) && self.reminder_popup_waits(escape, cx) {
             return true;
         }
-        let confirm = !reminder && self.confirm_in(window);
-        let worktree = !reminder && !confirm && self.main_draws_worktree_question();
-        let list = !reminder && !confirm && !worktree && self.shortcut_list_in(window);
         if escape {
-            if reminder {
-                self.close_reminder_popup(cx);
-            } else if confirm {
-                self.cancel_confirm(cx);
-            } else if worktree {
+            match front {
+                Some(Dialog::Reminder) => self.close_reminder_popup(cx),
+                Some(Dialog::AutoMessage) => self.close_auto_message_popup(cx),
+                Some(Dialog::ClosingTerminals) => self.show_close_list = false,
+                Some(Dialog::Confirm) => self.cancel_confirm(cx),
                 // As a click beside it does.
-                self.dispose_worktree_keep(cx);
-            } else if list {
-                self.show_keys = false;
-                cx.notify();
-            } else {
-                self.cancel_quit_dialog();
-                cx.notify();
+                Some(Dialog::Worktree) => self.dispose_worktree_keep(cx),
+                Some(Dialog::ShortcutList) => self.show_keys = false,
+                Some(Dialog::Quit) => self.cancel_quit_dialog(),
+                None => {}
             }
+            cx.notify();
             return true;
         }
         let (bindings, _) = cx
@@ -27180,16 +27207,21 @@ impl MuxelApp {
             .bindings_for_input(std::slice::from_ref(keystroke), &event.context_stack);
         !bindings.first().is_some_and(|binding| {
             let action = binding.action();
-            action.partial_eq(&Quit) || (list && action.partial_eq(&ShowKeys))
+            action.partial_eq(&Quit)
+                || (front == Some(Dialog::ShortcutList) && action.partial_eq(&ShowKeys))
+                || (front == Some(Dialog::ClosingTerminals) && action.partial_eq(&UndoClose))
         })
     }
 
     /// A key goes from the window's root to the focused element, so with
     /// nothing under `root` focused it never reaches the root's handlers.
     /// While a dialog shows, `root` takes focus then, so the window's
-    /// shortcuts work once the dialog goes.
+    /// shortcuts work once the dialog goes. It also does when the question about a
+    /// worktree's changes goes with the keyboard in its message field.
     fn focus_root_for_dialog(&self, root: &FocusHandle, window: &mut Window, cx: &mut App) {
-        if !self.dialog_shown_in(window, cx) {
+        let message = self.dispose_commit_input.read(cx).focus_handle(cx);
+        let left_in_message = message.is_focused(window) && !self.draws_commit_message();
+        if !left_in_message && !self.dialog_shown_in(window, cx) {
             return;
         }
         // Once this frame is drawn: a pane that just started and got the
@@ -38881,16 +38913,11 @@ impl MuxelApp {
             return;
         }
         // Only a question that can be seen is answered by asking again: not one
-        // under something `quit_or_ask` puts away or the question about a worktree's
-        // changes, nor one in a window that isn't the active one, such as a minimized
-        // window.
-        let covered = self.main_draws_confirm()
-            || self.main_draws_worktree_question()
-            || self.show_close_list
-            || self.show_keys
-            || self.reminders.popup
-            || cx.active_window() != self.main_window;
-        if self.main_draws_quit() && self.restart_question.is_none() && !covered {
+        // behind another dialog, nor one in a window that isn't the active one, such
+        // as a minimized window.
+        let seen = self.main_dialogs().first() == Some(&Dialog::Quit)
+            && cx.active_window() == self.main_window;
+        if seen && self.restart_question.is_none() {
             self.confirm_quit_dialog(cx);
             return;
         }
@@ -39876,11 +39903,12 @@ impl Render for MuxelApp {
                         .min_h_0()
                         .relative()
                         .child(self.render_workspace_selector(cx))
+                        // As over the workspace: `main_dialogs` has this order.
+                        .children(self.main_draws_quit().then(|| self.render_quit_modal(cx)))
                         .children(
                             self.main_draws_confirm()
                                 .then(|| self.render_confirm_modal(cx)),
-                        )
-                        .children(self.main_draws_quit().then(|| self.render_quit_modal(cx))),
+                        ),
                 )
                 .into_any_element();
             return ui_profile::finish_render(ui_profile::RenderView::Main, _render, root);
@@ -40279,10 +40307,6 @@ impl Render for MuxelApp {
                     .then(|| ov(|| self.render_tmux_install(window, cx))),
             )
             .children(
-                self.main_draws_quit()
-                    .then(|| ov(|| self.render_quit_modal(cx))),
-            )
-            .children(
                 self.git_modal
                     .is_some()
                     .then(|| ov(|| self.render_git_modal(cx))),
@@ -40350,8 +40374,14 @@ impl Render for MuxelApp {
                     .is_some()
                     .then(|| ov(|| self.render_library_dialog(cx))),
             )
+            // Over everything above, so that whoever asks to quit sees the question. What
+            // draws from here on is in `main_dialogs`, in this order.
+            .children(
+                self.main_draws_quit()
+                    .then(|| ov(|| self.render_quit_modal(cx))),
+            )
             // Under the questions, which can come up on their own: what waits for an
-            // answer is never behind the list. `dialog_keystroke` has this order.
+            // answer is never behind the list.
             .children(self.show_keys.then(|| ov(|| self.render_keys_overlay(cx))))
             .children(
                 (!self.pending_worktree_dispose.is_empty())
