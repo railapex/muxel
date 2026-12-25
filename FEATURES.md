@@ -915,7 +915,8 @@ feature is added or changed, update the matching entry here in the same change**
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch
   and on whatever an agent checked out there instead. With no branch checked out in
-  the project, they count unless another branch or a tag has them. A worktree git can't check
+  the project, they count unless another branch or a tag has them, or the worktree
+  was made from them and the project still has them. A worktree git can't check
   is kept, and the feed says why. A workflow run that found no changes checks the
   same way before it removes its worktree.
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
