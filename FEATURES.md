@@ -2557,7 +2557,8 @@ feature is added or changed, update the matching entry here in the same change**
   which work everywhere. muxel asks for a password that isn't saved in its main
   window, with the keyboard in the box, whichever of its windows needs it. Only
   the question about an outside terminal can be in front of it, Tab stays in it,
-  and once it closes the keyboard is back where it was.
+  and once it closes the keyboard is back where it was. A field of Settings gives
+  the keyboard up to it too, and a shortcut being recorded waits until it closes.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. A host's panes share multiplexed SSH connections across all

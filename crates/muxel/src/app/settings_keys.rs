@@ -120,9 +120,9 @@ impl MuxelApp {
         let Some(id) = self.settings_ui.kb_recording.clone() else {
             return false;
         };
-        // While a question waits for an answer, in any window, a key binds
-        // nothing, even one typed into a field drawn above the question.
-        if self.confirm.is_some() || self.main_draws_quit() {
+        // While a question or the password prompt waits for an answer, in any
+        // window, a key binds nothing, even one typed into a field drawn above it.
+        if self.confirm.is_some() || self.main_draws_quit() || self.main_draws_password_prompt() {
             return false;
         }
         if !self.show_settings {

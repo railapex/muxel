@@ -150,6 +150,64 @@ fn a_password_goes_to_the_prompt_when_another_window_asked() {
     });
 }
 
+/// Test connection in Settings' own window asks for the password in the main window.
+/// A desktop can refuse to bring that one forward, as Wayland may. What is typed next
+/// is meant for the prompt, and a field of Settings would show it.
+#[test]
+fn a_settings_field_gives_up_the_keyboard_when_the_password_prompt_opens() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        in_app(&app, cx, |app, _, cx| {
+            app.settings.settings_floating = true;
+            app.show_settings = true;
+            app.float_settings(cx);
+        });
+        let own = app.read_with(cx, |app, _| app.settings_window).unwrap();
+        let settings = &mut VisualTestContext::from_window(own.into(), &cx.cx);
+        in_app(&app, settings, |app, window, cx| {
+            window.activate_window();
+            let field = app.settings_ui.search.read(cx).focus_handle(cx);
+            window.focus(&field, cx);
+        });
+        let typed = |cx: &VisualTestContext| {
+            app.read_with(cx, |app, cx| {
+                app.settings_ui.search.read(cx).value().to_string()
+            })
+        };
+        settings.simulate_keystrokes("a");
+        assert_eq!(typed(settings), "a");
+
+        ask_password(&app, project, settings);
+        settings.simulate_keystrokes("p w");
+        assert_eq!(typed(settings), "a", "the field got the password");
+
+        in_app(&app, settings, |_, window, _| window.activate_window());
+        settings.simulate_keystrokes("b");
+        assert_eq!(typed(settings), "ab", "the field has no keyboard any more");
+    });
+}
+
+/// A row of Keybindings that waits for its shortcut would take the password's first
+/// letter.
+#[test]
+fn the_shortcut_recorder_waits_while_the_password_prompt_is_open() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        in_app(&app, cx, |app, _, cx| {
+            app.settings.settings_floating = false;
+            app.show_settings = true;
+            app.start_key_recording("ToggleSidebar".into(), cx);
+        });
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("p w");
+        assert_eq!(password(&app, cx), "pw");
+        cancel_password(&app, cx);
+        cx.simulate_keystrokes("ctrl-alt-y");
+        let bound = app.read_with(cx, |app, _| app.effective_keystroke("ToggleSidebar"));
+        assert_eq!(bound, "ctrl-alt-y", "the row stopped waiting");
+    });
+}
+
 /// The pane that needs the password is picked right after the prompt opens.
 #[test]
 fn a_new_pane_leaves_the_keyboard_in_the_password_prompt() {
