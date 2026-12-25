@@ -3,7 +3,10 @@
 
 use super::diff_refresh_tests::{Main, with_app};
 use super::{Instance, MuxelApp, OpenFocus, PaletteCommand, ResourceOrigin, SearchItem};
-use gpui::{Context, FocusHandle, Focusable as _, Modifiers, TestAppContext, Window, point, px};
+use gpui::{
+    Context, FocusHandle, Focusable as _, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
+    VisualTestContext, Window, point, px,
+};
 use muxel_core::{PaneNode, SplitDirection, split};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -35,6 +38,14 @@ fn open_file(cx: &mut TestAppContext, main: &Main, pid: Uuid) -> (Uuid, FocusHan
     (iid, keyboard)
 }
 
+/// Press Escape in the main window, and let it go.
+fn escape(cx: &mut TestAppContext, main: &Main) {
+    let mut cx = VisualTestContext::from_window(main.window.into(), cx);
+    cx.simulate_keystrokes("escape");
+    let keystroke = Keystroke::parse("escape").unwrap();
+    cx.simulate_event(KeyUpEvent { keystroke });
+}
+
 #[test]
 fn a_closed_palette_gives_the_keyboard_back() {
     with_app(|cx, main, fx| {
@@ -57,10 +68,10 @@ fn a_closed_palette_gives_the_keyboard_back() {
                     assert_ne!(focused(cx, main).as_ref(), Some(before));
                     if click {
                         let beside = point(px(5.0), px(300.0));
-                        let mut cx = gpui::VisualTestContext::from_window(main.window.into(), cx);
+                        let mut cx = VisualTestContext::from_window(main.window.into(), cx);
                         cx.simulate_click(beside, Modifiers::default());
                     } else {
-                        cx.simulate_keystrokes(main.window.into(), "escape");
+                        escape(cx, main);
                     }
                     main.update(cx, |app, _, _| {
                         assert!(!app.show_search_palette && !app.show_find_panel);
@@ -110,13 +121,13 @@ fn find_over_the_palette_closes_back_to_it() {
             main.update(cx, open);
             cx.run_until_parked();
         }
-        cx.simulate_keystrokes(main.window.into(), "escape");
+        escape(cx, main);
         let field = main.update(cx, |app, _, cx| {
             assert!(app.show_search_palette && !app.show_find_panel);
             app.search_input.read(cx).focus_handle(cx)
         });
         assert_eq!(focused(cx, main), Some(field));
-        cx.simulate_keystrokes(main.window.into(), "escape");
+        escape(cx, main);
         main.update(cx, |app, _, _| assert!(!app.show_search_palette));
         assert_eq!(focused(cx, main), Some(pane));
     });

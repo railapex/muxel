@@ -2867,7 +2867,10 @@ feature is added or changed, update the matching entry here in the same change**
   open or close tabs, panes and projects do nothing, and from a dialog's box
   neither do those that open the palette, Find in Project or the broadcast bar.
   Docked Settings still lets those three open in front of it. A pane that starts,
-  or a host that connects, leaves the keyboard in the box you are typing in.
+  or a host that connects, leaves the keyboard in the box you are typing in. A key
+  that went down in a dialog belongs to it until you let go. Held a little longer
+  than the dialog shows, it doesn't go on into the terminal, the broadcast bar or a
+  button of the next dialog.
 - **Local tmux by default** — General → "Run in a tmux session" defaults **on**
   whenever `tmux` is installed, so local panes survive a muxel restart and reattach
   (matching remote panes); the toggle greys out and has no effect when tmux isn't

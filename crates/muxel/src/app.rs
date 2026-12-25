@@ -7834,6 +7834,8 @@ pub struct MuxelApp {
     password_prompt_focus: FocusHandle,
     /// What had the main window's keyboard before the prompt.
     password_prompt_return: Option<WeakFocusHandle>,
+    /// The last key that went down, if a dialog had the keyboard.
+    dialog_key: Option<DialogKey>,
     /// Pane whose Auto button was right-clicked: the popup editing that pane's own
     /// auto-continue message is open. + its input.
     auto_message_popup: Option<Uuid>,
@@ -8384,6 +8386,17 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         ui_profile::register_profile_window(ui_profile::ProfileWindowKind::Secondary, window);
+        // As in the main window, for the key that closed a dialog.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this
+                .app
+                .upgrade()
+                .is_some_and(|app| app.read(cx).dialog_key.is_some())
+            {
+                window.focus(&this.focus_handle, cx);
+            }
+        })
+        .detach();
         // Track this window's OS focus for notification gating + PTY focus
         // reporting (mirrors the main window's observer).
         cx.observe_window_activation(window, |this, window, cx| {
@@ -8770,6 +8783,39 @@ struct PasswordPrompt {
     action: PasswordAction,
 }
 
+/// A key that went down in a dialog, or in a box outside the panes, and has not come
+/// up again as far as muxel knows (see [`MuxelApp::held_from_dialog`]).
+#[derive(PartialEq)]
+struct DialogKey {
+    key: String,
+    window: WindowId,
+    /// The dialogs that were open.
+    dialogs: [bool; 20],
+    /// What they asked, where one question can follow another: the confirm, the
+    /// changes in a worktree, and a host's password.
+    asked: (
+        Option<(SharedString, SharedString)>,
+        Option<Uuid>,
+        Option<Uuid>,
+    ),
+}
+
+/// Hear on a window's `root` when a key that went down in a dialog is let go. The
+/// dialog may have closed by then, and something else has the keyboard.
+fn watch_dialog_key<E: InteractiveElement>(root: E) -> E {
+    fn in_app(cx: &mut App, f: impl FnOnce(&mut MuxelApp, &mut Context<MuxelApp>)) {
+        if let Some(app) = cx.try_global::<MuxelHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, f);
+        }
+    }
+    root.capture_key_up(|event, _, cx| {
+        in_app(cx, |app, _| app.dialog_key_up(&event.keystroke.key));
+    })
+    .capture_any_mouse_down(|_, window, cx| {
+        in_app(cx, |app, cx| app.forget_closed_dialogs_key(window, cx));
+    })
+}
+
 enum PasswordAction {
     /// Store the password for the session, then spawn this project's terminals.
     Connect(Uuid),
@@ -9040,7 +9086,7 @@ impl Render for PopoutView {
                 b.set_native_visible(visible, true, true, overlay, cx)
             });
         }
-        let root = div()
+        let root = watch_dialog_key(div())
             .size_full()
             .flex()
             .flex_col()
@@ -9915,13 +9961,15 @@ impl MuxelApp {
         })
         .detach();
 
-        // Intercept key-down events before GPUI matches bindings. Let a dialog
-        // handle the key before Settings' shortcut recorder sees it.
+        // Intercept key-down events before GPUI matches bindings. A key still held
+        // from a dialog that has closed goes nowhere. Let a dialog handle the key
+        // before Settings' shortcut recorder sees it.
         let app = cx.entity().downgrade();
         cx.intercept_keystrokes(move |event, window, cx| {
             if app
                 .update(cx, |app, cx| {
-                    app.dialog_keystroke(event, window, cx)
+                    app.held_from_dialog(&event.keystroke, window, cx)
+                        || app.dialog_keystroke(event, window, cx)
                         || app.record_keystroke(&event.keystroke, cx)
                 })
                 .unwrap_or(false)
@@ -9945,6 +9993,15 @@ impl MuxelApp {
             })
             .detach();
         }
+
+        // The box that had the keyboard goes with its dialog, and then GPUI tells no
+        // listener of ours that the key which closed it was let go.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.dialog_key.is_some() {
+                window.focus(&this.focus_handle, cx);
+            }
+        })
+        .detach();
 
         // Persist the window geometry (debounced) on resize/move.
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -9974,6 +10031,7 @@ impl MuxelApp {
         cx.observe_window_activation(window, |this, window, cx| {
             let _phase = ui_profile::phase("window", "activation-callback", None);
             this.window_active = window.is_window_active();
+            this.forget_key_of_window(window);
             this.end_hold_if_away(cx);
             ui_profile::window_activation(
                 ui_profile::ProfileWindowKind::Main,
@@ -10552,6 +10610,7 @@ impl MuxelApp {
             password_prompt_input,
             password_prompt_focus: cx.focus_handle(),
             password_prompt_return: None,
+            dialog_key: None,
             auto_message_popup: None,
             auto_message_input,
             runners_menu: None,
@@ -11215,8 +11274,15 @@ impl MuxelApp {
         });
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.focus_password_prompt(window, cx);
+        // Behind the workspace selector it gets the keyboard once it is drawn.
+        if self.main_draws_password_prompt() {
+            self.focus_password_prompt(window, cx);
+        }
         cx.notify();
+    }
+
+    fn main_draws_password_prompt(&self) -> bool {
+        self.password_prompt.is_some() && !self.show_terms && !self.show_workspace_selector
     }
 
     /// Whether the password prompt has the main window's keyboard: its box, or
@@ -11232,8 +11298,20 @@ impl MuxelApp {
     /// Put the keyboard in the password prompt's box, and keep where it was for
     /// [`Self::leave_password_prompt`].
     fn focus_password_prompt(&mut self, window: &mut Window, cx: &mut App) {
-        if !self.password_prompt_has_keyboard(window, cx) {
-            self.password_prompt_return = window.focused(cx).map(|focus| focus.downgrade());
+        if !self.password_prompt_has_keyboard(window, cx)
+            && let Some(focus) = window.focused(cx)
+        {
+            // In a window with very many buttons, Tab can end on one outside the
+            // prompt. That isn't where the keyboard was. A pane that was picked is,
+            // and so are the workspace, for a pane that hasn't started, and what
+            // just opened and isn't drawn yet.
+            let tabbed_to = self.password_prompt_return.is_some()
+                && focus != self.focus_handle
+                && self.focus_handle.contains(&focus, window)
+                && self.pane_with_keyboard(window, cx).is_none();
+            if !tabbed_to {
+                self.password_prompt_return = Some(focus.downgrade());
+            }
         }
         let input = self.password_prompt_input.read(cx).focus_handle(cx);
         window.focus(&input, cx);
@@ -20397,29 +20475,12 @@ impl MuxelApp {
     /// Any overlay that draws above the pane area. The native browser webviews
     /// float above ALL gpui content, so they must hide beneath these.
     /// NOTE: every new modal/palette/menu flag MUST be added here (see CLAUDE.md).
+    /// One with a backdrop goes in [`Self::open_dialogs`].
     fn any_overlay_open(&self, cx: &App) -> bool {
-        // Floating in its own window, Settings covers nothing here.
-        (self.show_settings && !self.settings.settings_floating)
+        self.open_dialogs().contains(&true)
             || !self.control_approvals.is_empty()
-            || self.show_search_palette
-            || self.show_find_panel
-            || self.show_update_modal
-            || self.show_quit_confirm
-            || self.show_keys
-            || self.show_terms
-            || self.show_workspace_selector
-            || self.tmux_install_shown()
-            || self.show_new_remote
-            || self.import.is_some()
-            || (self.show_run_dialog && self.run_dialog_content().is_some())
             || self.broadcasting
             || self.stt_state != SttState::Idle
-            || self.git_modal.is_some()
-            || self.password_prompt.is_some()
-            || self.auto_message_popup.is_some()
-            || self.reminders.popup
-            || self.confirm.is_some()
-            || self.show_close_list
             || self.place_menu.is_some()
             || self.project_color_picker.is_some()
             || !self.open_tab_menus.is_empty()
@@ -20427,10 +20488,35 @@ impl MuxelApp {
             || self.loops_menu.is_some()
             || self.workflow_template_menu.is_some()
             || self.snippets_menu.is_some()
-            || self.library_dialog.is_some()
             || self.term_search.is_some()
-            || !self.pending_worktree_dispose.is_empty()
             || cx.has_active_drag()
+    }
+
+    /// Which dialogs are open, each over a backdrop. Floating in its own window,
+    /// Settings covers nothing here.
+    fn open_dialogs(&self) -> [bool; 20] {
+        [
+            self.show_settings && !self.settings.settings_floating,
+            self.show_search_palette,
+            self.show_find_panel,
+            self.show_update_modal,
+            self.show_quit_confirm,
+            self.show_keys,
+            self.show_terms,
+            self.show_workspace_selector,
+            self.tmux_install_shown(),
+            self.show_new_remote,
+            self.import.is_some(),
+            self.show_run_dialog && self.run_dialog_content().is_some(),
+            self.git_modal.is_some(),
+            self.password_prompt.is_some(),
+            self.auto_message_popup.is_some(),
+            self.reminders.popup,
+            self.confirm.is_some(),
+            self.show_close_list,
+            self.library_dialog.is_some(),
+            !self.pending_worktree_dispose.is_empty(),
+        ]
     }
 
     /// Whether the main window draws none of its panes: a hotbar view, the
@@ -25967,6 +26053,7 @@ impl MuxelApp {
             sec.active = active;
             self.end_hold_if_away(cx);
         }
+        self.forget_key_of_window(window);
         self.follow_window_keyboard(window, cx);
         cx.notify();
     }
@@ -26359,7 +26446,7 @@ impl MuxelApp {
     /// (per-monitor) window, so shortcuts work wherever focus is. Handlers that
     /// open main-window-only chrome raise the main window first.
     fn attach_workspace_actions<E: InteractiveElement>(&self, el: E, cx: &mut Context<Self>) -> E {
-        el
+        watch_dialog_key(el)
             // Behind the app's keystroke interceptor (`dialog_keystroke`): gpui
             // replays a timed-out multi-key prefix without calling
             // interceptors, and this keeps such a key from the panes.
@@ -27317,6 +27404,74 @@ impl MuxelApp {
     fn dialog_shown_in(&self, window: &Window, cx: &App) -> bool {
         (self.confirm_in(window) || (self.main_draws_quit() && self.is_main_window(window)))
             && !self.input_above_dialog(window, cx)
+    }
+
+    /// `key`, going down now in `window`, if a dialog there gets it, or a box outside
+    /// the panes such as a name being changed.
+    fn dialog_key_in(&self, key: &str, window: &Window, cx: &App) -> Option<DialogKey> {
+        let here = window.window_handle().window_id();
+        let dialogs = self.open_dialogs();
+        let in_dialog = (self.is_main_window(window) && dialogs.contains(&true))
+            || self.confirm_in(window)
+            || self.is_settings_window(window)
+            || self.box_has_keyboard(window, cx);
+        in_dialog.then(|| DialogKey {
+            key: key.to_string(),
+            window: here,
+            dialogs,
+            asked: (
+                self.confirm
+                    .as_ref()
+                    .map(|c| (c.title.clone(), c.message.clone())),
+                self.pending_worktree_dispose.front().map(|d| d.wid),
+                self.password_prompt.as_ref().map(|p| p.host_id),
+            ),
+        })
+    }
+
+    /// Whether `keystroke` is a key still held from a dialog that has closed, or that
+    /// another has taken the place of. Its repeats belong to that dialog until it
+    /// is let go. They would go to whatever has the keyboard next, where Enter
+    /// presses a button or sends a draft.
+    ///
+    /// GPUI doesn't tell an interceptor that a key is held, so this keeps the last
+    /// one that went down in a dialog. An older one doesn't repeat any more.
+    fn held_from_dialog(&mut self, keystroke: &Keystroke, window: &Window, cx: &App) -> bool {
+        let now = self.dialog_key_in(&keystroke.key, window, cx);
+        if let Some(down) = &self.dialog_key
+            && down.key == keystroke.key
+        {
+            return now.as_ref() != Some(down);
+        }
+        // macOS doesn't say when a key pressed with Cmd is let go.
+        self.dialog_key = now.filter(|_| !keystroke.modifiers.platform);
+        false
+    }
+
+    /// `key` was let go. A character can come up under another name than it went
+    /// down with: `!` as `1`, when Shift was let go first.
+    fn dialog_key_up(&mut self, key: &str) {
+        let character = |key: &str| key.chars().count() == 1;
+        self.dialog_key
+            .take_if(|down| down.key == key || (character(&down.key) && character(key)));
+    }
+
+    /// The mouse was pressed. With the keyboard on nothing that shows, GPUI tells
+    /// nobody that a key was let go. A press after the dialog has closed ends that.
+    fn forget_closed_dialogs_key(&mut self, window: &Window, cx: &App) {
+        if let Some(down) = self.dialog_key.take() {
+            self.dialog_key = self
+                .dialog_key_in(&down.key, window, cx)
+                .filter(|now| *now == down);
+        }
+    }
+
+    /// `window` became the active one, or no longer is. Back in it, a key that went
+    /// down there can have come up while something else was in front.
+    fn forget_key_of_window(&mut self, window: &Window) {
+        let here = window.window_handle().window_id();
+        self.dialog_key
+            .take_if(|down| down.window == here && window.is_window_active());
     }
 
     /// Handle a key-down event before GPUI matches bindings or calls key-down
@@ -39016,10 +39171,11 @@ impl MuxelApp {
             return;
         }
         // Only a question that can be seen is answered by asking again: not one
-        // under a confirm or the list of closing terminals, nor one in a window
-        // that isn't the active one, such as a minimized window.
+        // under a confirm, the list of closing terminals or the password prompt,
+        // nor one in a window that isn't the active one, such as a minimized window.
         let covered = self.main_draws_confirm()
             || self.show_close_list
+            || self.main_draws_password_prompt()
             || cx.active_window() != self.main_window;
         if self.main_draws_quit() && self.restart_question.is_none() && !covered {
             self.confirm_quit_dialog(cx);
@@ -39968,7 +40124,7 @@ impl Render for MuxelApp {
         // First-run Terms acceptance gates everything else. These screens still
         // need a draggable title bar (with window controls) to move the window.
         if self.show_terms {
-            let root = div()
+            let root = watch_dialog_key(div())
                 .size_full()
                 .flex()
                 .flex_col()
@@ -39986,7 +40142,7 @@ impl Render for MuxelApp {
             return ui_profile::finish_render(ui_profile::RenderView::Main, _render, root);
         }
         if self.show_workspace_selector {
-            let root = div()
+            let root = watch_dialog_key(div())
                 .size_full()
                 .flex()
                 .flex_col()

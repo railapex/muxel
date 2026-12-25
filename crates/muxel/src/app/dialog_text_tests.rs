@@ -4,10 +4,12 @@
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{focused_pane, with_visual_app};
 use super::{
-    ImportState, MuxelApp, PasswordAction, PlacementMode, RemoteRestartCompletion, UpdateState,
+    ConfirmAction, ImportState, MuxelApp, PasswordAction, PlacementMode, RemoteRestartCompletion,
+    UpdateState, WorktreeDispose,
 };
 use gpui::{
-    Context, Entity, EntityInputHandler, Focusable as _, Keystroke, VisualTestContext, Window,
+    Context, Entity, EntityInputHandler, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke,
+    MouseButton, VisualTestContext, Window,
 };
 use muxel_core::{Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
 use muxel_terminal::{TerminalSession, TerminalView};
@@ -272,6 +274,304 @@ fn the_password_prompt_gives_the_keyboard_back() {
     });
 }
 
+fn key_down(cx: &mut VisualTestContext, key: &str, is_held: bool) {
+    cx.simulate_event(KeyDownEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+        is_held,
+        prefer_character_input: false,
+    });
+}
+
+fn key_up(cx: &mut VisualTestContext, key: &str) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    cx.simulate_event(KeyUpEvent { keystroke });
+}
+
+/// Enter submits the password as it goes down, and Escape cancels a question.
+/// Held a little longer, they would send a draft or stop the agent.
+#[test]
+fn a_held_key_that_closed_a_dialog_does_not_go_on_into_the_agent() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (_, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        // The agent had both of them before.
+        for key in ["enter", "escape"] {
+            key_down(cx, key, false);
+            key_up(cx, key);
+        }
+        let before = agent.input_rev();
+
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("p");
+        key_down(cx, "enter", false);
+        assert!(app.read_with(cx, |app, _| app.password_prompt.is_none()));
+        key_down(cx, "enter", true);
+        assert_eq!(agent.input_rev(), before, "Enter went on into the agent");
+        key_up(cx, "enter");
+
+        in_app(&app, cx, |app, _, cx| {
+            let action = ConfirmAction::DeleteProject(project);
+            app.request_confirm("Remove?", "", "Remove", action, cx);
+        });
+        key_down(cx, "escape", false);
+        assert!(app.read_with(cx, |app, _| app.confirm.is_none()));
+        key_down(cx, "escape", true);
+        assert_eq!(agent.input_rev(), before, "Escape went on into the agent");
+        key_up(cx, "escape");
+
+        // So does one of two questions that follow each other.
+        for question in ["Remove?", "Remove this too?"] {
+            in_app(&app, cx, |app, _, cx| {
+                let action = ConfirmAction::DeleteProject(project);
+                app.request_confirm(question, "", "Remove", action, cx);
+            });
+            key_down(cx, "escape", question != "Remove?");
+        }
+        let still_asks = app.read_with(cx, |app, _| app.confirm.is_some());
+        assert!(still_asks, "Escape answered the next question too");
+        key_up(cx, "escape");
+        in_app(&app, cx, |app, _, cx| app.cancel_confirm(cx));
+
+        // One that goes down in the terminal repeats there.
+        for key in ["enter", "backspace", "up"] {
+            for is_held in [false, true, true] {
+                let before = agent.input_rev();
+                key_down(cx, key, is_held);
+                assert_ne!(agent.input_rev(), before, "{key}, held {is_held}");
+            }
+            key_up(cx, key);
+        }
+    });
+}
+
+/// The prompt gives the keyboard back to a button of the question behind it.
+#[test]
+fn a_held_enter_does_not_answer_the_question_behind_the_password_prompt() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let folder = muxel_store::data_dir().unwrap().join("no-worktree");
+        in_app(&app, cx, |app, _, cx| {
+            app.pending_worktree_dispose.push_back(WorktreeDispose {
+                project_id: project,
+                close_after: Vec::new(),
+                close_rest: Vec::new(),
+                wid: Uuid::new_v4(),
+                name: "fix".into(),
+                color: 0,
+                path: folder.clone(),
+                root: folder,
+                branch: "muxel/fix".into(),
+                changed: 0,
+                unmerged: 1,
+                base_label: "main".into(),
+            });
+            cx.notify();
+        });
+        let asks = |cx: &VisualTestContext| {
+            app.read_with(cx, |app, _| !app.pending_worktree_dispose.is_empty())
+        };
+        // Its buttons are the last things Tab goes to: Keep, Discard and Merge.
+        for back in 1..=3 {
+            in_app(&app, cx, |app, window, cx| {
+                window.focus(&app.focus_handle, cx);
+                for _ in 0..back {
+                    window.focus_prev(cx);
+                }
+            });
+            ask_password(&app, project, cx);
+            cx.simulate_keystrokes("p");
+            key_down(cx, "enter", false);
+            assert!(app.read_with(cx, |app, _| app.password_prompt.is_none()));
+            key_down(cx, "enter", true);
+            key_up(cx, "enter");
+            assert!(asks(cx), "it pressed button {back} from the end");
+        }
+        // Pressed there, Enter does answer.
+        key_down(cx, "enter", false);
+        key_up(cx, "enter");
+        assert!(!asks(cx), "no button had the keyboard");
+    });
+}
+
+/// Enter in the broadcast bar sends what is in it to every agent.
+#[test]
+fn a_held_enter_does_not_send_a_broadcast_behind_the_password_prompt() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (_, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        cx.simulate_keystrokes("ctrl-shift-i");
+        key_up(cx, "i");
+        cx.simulate_keystrokes("d r a f t");
+        let before = agent.input_rev();
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("p");
+        key_down(cx, "enter", false);
+        assert!(app.read_with(cx, |app, _| app.password_prompt.is_none()));
+        key_down(cx, "enter", true);
+        key_up(cx, "enter");
+        let left = app.read_with(cx, |app, cx| app.broadcast_input.read(cx).value());
+        assert_eq!((left.as_str(), agent.input_rev()), ("draft", before));
+
+        key_down(cx, "enter", false);
+        assert_ne!(agent.input_rev(), before, "the bar has the keyboard again");
+    });
+}
+
+/// The mouse can close a dialog while a key is down. Each `simulate_keystrokes`
+/// is the key going down, and it stays down until `key_up`. That is also how a
+/// held key comes on X11, which doesn't say that it is held.
+#[test]
+fn a_letter_or_tab_held_across_cancel_does_not_reach_the_agent() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (pane, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        // Each comes up as itself, but `!` as `1`: Shift was let go first.
+        for (key, up) in [("x", "x"), ("tab", "tab"), ("!", "1")] {
+            ask_password(&app, project, cx);
+            let before = agent.input_rev();
+            cx.simulate_keystrokes(key);
+            cancel_password(&app, cx);
+            cx.simulate_keystrokes(key);
+            assert_eq!(agent.input_rev(), before, "{key} went on into the agent");
+            key_up(cx, up);
+            cx.simulate_keystrokes(key);
+            assert_ne!(agent.input_rev(), before, "{key} is dead");
+        }
+
+        // Nobody hears it come up: in another program, or with the keyboard on
+        // nothing that shows.
+        for away in [true, false] {
+            ask_password(&app, project, cx);
+            cx.simulate_keystrokes("x");
+            cancel_password(&app, cx);
+            if away {
+                cx.deactivate_window();
+                in_app(&app, cx, |_, window, _| window.activate_window());
+            } else {
+                let title_bar = gpui::point(gpui::px(300.0), gpui::px(4.0));
+                cx.simulate_mouse_down(title_bar, MouseButton::Left, Default::default());
+                cx.simulate_mouse_up(title_bar, MouseButton::Left, Default::default());
+                // The click took the keyboard from the agent.
+                in_app(&app, cx, |app, window, cx| {
+                    app.focus_instance(pane, window, cx)
+                });
+            }
+            let before = agent.input_rev();
+            cx.simulate_keystrokes("x");
+            assert_ne!(agent.input_rev(), before, "x is dead, away: {away}");
+            key_up(cx, "x");
+        }
+    });
+}
+
+/// The box goes with its dialog, and what had the keyboard is nowhere when the key
+/// comes up.
+#[test]
+fn a_key_that_closed_a_box_works_again_once_it_is_let_go() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (pane, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        open_message_box(&app, pane, cx);
+        key_down(cx, "escape", false);
+        assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
+        key_up(cx, "escape");
+        in_app(&app, cx, |app, window, cx| {
+            app.focus_instance(pane, window, cx)
+        });
+        let before = agent.input_rev();
+        key_down(cx, "escape", false);
+        assert_ne!(agent.input_rev(), before, "Escape is dead");
+    });
+}
+
+#[test]
+fn a_held_key_repeats_in_the_dialog_it_went_down_in() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (pane, _) = agent_in(&app, project, cx);
+        open_message_box(&app, pane, cx);
+        cx.simulate_keystrokes("a a a a");
+        cx.simulate_keystrokes("backspace backspace");
+        assert_eq!(message(&app, cx), "aa");
+    });
+}
+
+/// The Quit question is under the prompt, so nobody has seen it.
+#[test]
+fn asking_to_quit_twice_under_the_password_prompt_does_not_quit() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        agent_in(&app, project, cx);
+        ask_password(&app, project, cx);
+        for _ in 0..2 {
+            in_app(&app, cx, |app, window, cx| {
+                window.activate_window();
+                app.request_quit(cx);
+            });
+            app.read_with(cx, |app, _| {
+                assert!(app.show_quit_confirm && !app.confirm_quit);
+            });
+        }
+    });
+}
+
+/// In a window with very many buttons, Tab can end on one outside the prompt.
+#[test]
+fn a_button_tab_ends_on_does_not_have_the_keyboard_after_the_prompt() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (_, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        ask_password(&app, project, cx);
+        in_app(&app, cx, |_, window, cx| {
+            // Past Cancel and Connect.
+            for _ in 0..3 {
+                window.focus_next(cx);
+            }
+        });
+        cx.simulate_keystrokes("p");
+        assert_eq!(password(&app, cx), "p");
+        cancel_password(&app, cx);
+        let before = agent.input_rev();
+        cx.simulate_keystrokes("x");
+        assert_ne!(
+            agent.input_rev(),
+            before,
+            "the agent has the keyboard again"
+        );
+    });
+}
+
+/// The workspace selector is drawn instead of the workspace and its prompt.
+#[test]
+fn a_password_prompt_behind_the_workspace_selector_waits_for_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        in_app(&app, cx, |app, window, cx| {
+            app.show_workspace_selector = true;
+            app.workspace_name_input.update(cx, |name, cx| {
+                name.set_value("", window, cx);
+                name.focus(window, cx);
+            });
+            cx.notify();
+        });
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("n");
+        let name = app.read_with(cx, |app, cx| app.workspace_name_input.read(cx).value());
+        assert_eq!((name.as_str(), password(&app, cx).as_str()), ("n", ""));
+        in_app(&app, cx, |app, _, cx| {
+            app.show_workspace_selector = false;
+            cx.notify();
+        });
+        cx.simulate_keystrokes("p");
+        assert_eq!(password(&app, cx), "p");
+    });
+}
+
 /// A restart on a host ends when the host answers, whatever is being typed then.
 #[test]
 fn a_pane_that_starts_by_itself_leaves_the_keyboard_in_a_box() {
@@ -352,6 +652,7 @@ fn text_typed_over_a_dialog_does_not_reach_the_agent_behind_it() {
             in_app(&app, cx, |app, window, cx| open(app, project, window, cx));
             let before = agent.input_rev();
             cx.simulate_keystrokes("x");
+            key_up(cx, "x");
             assert_eq!(agent.input_rev(), before, "{name}");
             in_app(&app, cx, |app, window, cx| {
                 app.show_settings = false;

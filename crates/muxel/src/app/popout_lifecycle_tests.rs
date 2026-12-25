@@ -1766,6 +1766,7 @@ fn keys_go_to_what_the_window_draws_on_top() {
             cx.simulate_keystrokes(main, "escape");
             cx.run_until_parked();
             assert!(!app.read_with(cx, |app, _| app.show_quit_confirm));
+            let_go(&app, cx, "escape");
         }
         window.update_app(cx, |app, _, cx| {
             app.current_workspace = Some(Uuid::new_v4());
@@ -1869,6 +1870,11 @@ fn keys_go_to_what_the_window_draws_on_top() {
         cx.run_until_parked();
         assert!(shows_dialog(cx), "the confirm has no keys after the prompt");
     });
+}
+
+/// Let go of `key`, which `simulate_keystrokes` leaves down.
+fn let_go(app: &Entity<MuxelApp>, cx: &mut TestAppContext, key: &str) {
+    app.update(cx, |app, _| app.dialog_key_up(key));
 }
 
 /// Click what `selector` marks in `window`.
@@ -1997,6 +2003,7 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
         window.read_app(cx, |app, cx| {
             assert_eq!(app.runner_input.read(cx).value().as_str(), "x");
         });
+        let_go(&window.app, cx, "x");
 
         window.update_app(cx, |app, _, cx| app.delete_runner(0, cx));
         cx.run_until_parked();
