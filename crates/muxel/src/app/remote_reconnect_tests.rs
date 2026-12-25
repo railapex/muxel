@@ -382,6 +382,20 @@ fn a_pane_that_closes_by_itself_ends_no_session() {
     }
 }
 
+/// The new client got through, and then the agent ended. A loop needn't wait for it.
+#[test]
+fn a_pane_whose_session_ended_isnt_reconnecting() {
+    with_app(|cx, window, _| {
+        let iid = asked_after_a_clean_end(cx, window, Ok(false));
+        window
+            .read_with(cx, |app, cx| {
+                assert!(!app.reconnecting.contains_key(&iid));
+                assert!(!app.may_run_without_client(iid, cx));
+            })
+            .unwrap();
+    });
+}
+
 /// ssh ends with 255 when it can't connect, or loses the connection.
 #[test]
 fn a_conversation_outlives_a_connection_that_fails_right_after_the_start() {

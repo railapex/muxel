@@ -276,6 +276,47 @@ fn a_pane_restarted_without_tmux_stays_ended_when_its_program_fails() {
     });
 }
 
+/// Only then is there nothing to connect to. If the host didn't end it, the agent may go on,
+/// and its loop's run with it.
+#[test]
+fn a_restarted_pane_isnt_reconnecting_once_its_session_has_ended() {
+    for ended in [true, false] {
+        with_app(|cx, main| {
+            let (mut completion, _secondary) = pending_secondary_restart(cx, main);
+            let iid = completion.instance;
+            if !ended {
+                completion.killed = Err(anyhow::anyhow!("no answer"));
+            }
+            main.update(cx, |app, window, cx| {
+                app.remote_branch_poll_inflight = true;
+                let mut host = RemoteHost::new("remote", "unused.invalid");
+                // Nothing starts there before somebody has entered it.
+                host.auth = SshAuth::Password;
+                let project = app.workspace.project_mut(completion.project).unwrap();
+                project.remote = Some(RemoteRef {
+                    host_id: host.id,
+                    remote_root: "/fixture".into(),
+                });
+                app.remotes.push(host);
+                app.reconnecting.insert(iid, 1);
+                app.tick(window, cx);
+                assert!(app.may_run_without_client(iid, cx), "it's being asked");
+            })
+            .unwrap();
+            let app = main.entity(cx).unwrap();
+            MuxelApp::complete_remote_restart(&app.downgrade(), completion, cx);
+            cx.run_until_parked();
+            main.update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                assert!(app.terminals.is_empty());
+                let goes_on = app.may_run_without_client(iid, cx);
+                assert_eq!(goes_on, !ended, "ended: {ended}");
+            })
+            .unwrap();
+        });
+    }
+}
+
 #[test]
 fn remote_restart_completion_follows_closed_secondary_to_main() {
     with_app(|cx, main| {
