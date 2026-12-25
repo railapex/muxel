@@ -1,11 +1,20 @@
 //! What becomes of a worktree once its last pane has closed: it goes by itself only
 //! when git says nothing in it, or on its branch, would be lost.
-use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_of_a};
+use super::diff_panes::CHANGES_WORKTREES;
+use super::diff_refresh_tests::{
+    Fixture, Main, WorktreeOfA, dock_changes, with_app, worktree_of_a, worktree_on,
+};
 use super::merge_into_tests::set_up_submodule;
-use super::{ConfirmAction, WorktreeDispose, WorktreeDisposeAction};
+use super::{
+    ConfirmAction, GitDiffTab, GitSource, MuxelApp, UpdateState, WorktreeDispose,
+    WorktreeDisposeAction,
+};
 use crate::test_support::git_out;
-use gpui::TestAppContext;
+use crate::update::RelaunchPlan;
+use gpui::{Context, TestAppContext, VisualTestContext, Window};
 use muxel_core::Instance;
+use std::time::Duration;
+use uuid::Uuid;
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
 fn there(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> [bool; 3] {
@@ -37,10 +46,12 @@ fn last_pane_closed(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| {
         app.dispose_worktree_if_orphaned(wt.wid, cx)
     });
+    cx.run_until_parked();
 }
 
 fn review(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| app.review_worktree(wt.wid, cx));
+    cx.run_until_parked();
 }
 
 /// Choose **Delete worktree** on its row in the Changes panel, and let muxel look in it.
@@ -62,11 +73,17 @@ fn delete(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) -> String {
     question
 }
 
-fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
+/// Answer the question that is showing. Git does nothing of it before this returns.
+fn give(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
     main.update(cx, |app, _, cx| {
         let question: WorktreeDispose = app.pending_worktree_dispose.pop_front().unwrap();
         app.execute_worktree_dispose(question, answer, cx);
     });
+}
+
+fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
+    give(cx, main, answer);
+    cx.run_until_parked();
 }
 
 /// Answer the question that is showing with **Commit & close**.
@@ -653,5 +670,397 @@ fn a_worktree_on_a_host_stays_listed_when_the_host_does_not_answer() {
         let notice = last_notice(cx, main);
         let told = notice.starts_with("Worktree removal not confirmed: ");
         assert!(told, "{notice}");
+    });
+}
+
+/// A worktree with a new file that isn't committed, once it has been asked about.
+fn asked_about_a_draft(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> WorktreeOfA {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+    last_pane_closed(cx, main, &wt);
+    assert_eq!(asked(cx, main), Some((1, 1)));
+    wt
+}
+
+fn commit() -> WorktreeDisposeAction {
+    WorktreeDisposeAction::Commit("saved".into())
+}
+
+fn merge() -> WorktreeDisposeAction {
+    WorktreeDisposeAction::Merge("saved".into())
+}
+
+/// The subject of the newest commit on `branch`.
+fn newest(fx: &Fixture, branch: &str) -> String {
+    fx.a.git(&["log", "-1", "--format=%s", branch])
+}
+
+/// Whether the main window shows the element marked `selector`, with git as far as it is.
+pub(super) fn shows(cx: &TestAppContext, main: &Main, selector: &'static str) -> bool {
+    let mut visual = VisualTestContext::from_window(main.window.into(), cx);
+    visual.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    visual.debug_bounds(selector).is_some()
+}
+
+/// A hook can take as long as it likes, and the window is free meanwhile.
+#[test]
+fn git_does_what_was_answered_after_the_window_is_free_again() {
+    for action in [commit(), merge(), WorktreeDisposeAction::Discard] {
+        with_app(|cx, main, fx| {
+            let wt = asked_about_a_draft(cx, main, fx);
+            give(cx, main, action);
+            assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+            let status = git_out(&wt.path, &["status", "--porcelain"]);
+            assert_eq!(status, "?? draft.txt");
+            assert!(
+                shows(cx, main, "worktree-at-work"),
+                "its row doesn't say so"
+            );
+            cx.run_until_parked();
+            assert!(!wt.path.exists());
+            assert!(!shows(cx, main, "worktree-at-work"));
+        });
+    }
+}
+
+#[test]
+fn a_worktree_git_is_at_work_on_is_left_alone() {
+    type Action = fn(&mut MuxelApp, Uuid, &mut Window, &mut Context<MuxelApp>);
+    let others: [(&str, Action); 9] = [
+        ("Resolve", |app, wid, _, cx| app.review_worktree(wid, cx)),
+        ("Delete", |app, wid, _, cx| app.ask_delete_worktree(wid, cx)),
+        ("Discard worktree", |app, wid, _, cx| {
+            app.discard_worktree(wid, cx)
+        }),
+        ("Discard changes", |app, wid, _, cx| {
+            app.discard_worktree_changes(wid, cx)
+        }),
+        ("Push branch", |app, wid, window, cx| {
+            app.worktree_push_branch(wid, window, cx)
+        }),
+        ("Create PR", |app, wid, window, cx| {
+            app.worktree_create_pr(wid, window, cx)
+        }),
+        ("New agent here", |app, wid, window, cx| {
+            app.spawn_into_worktree(wid, window, cx)
+        }),
+        ("Review", |app, wid, window, cx| {
+            app.run_runner_in_worktree(app.runners[0].id, wid, window, cx)
+        }),
+        ("Stage", |app, wid, window, cx| {
+            let file = GitSource::Worktree(wid);
+            let (ok, err) = (String::new(), String::new());
+            app.run_git_source(file, ok, err, |_| Ok(String::new()), window, cx)
+        }),
+    ];
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        for (name, act) in others {
+            main.update(cx, |app, window, cx| {
+                app.notifications.clear();
+                act(app, wt.wid, window, cx);
+                let said: Vec<_> = app.notifications.iter().map(|n| &*n.title).collect();
+                assert_eq!(said, ["Worktree busy"], "{name}");
+                assert!(app.workspace.instances_using(wt.wid).is_empty(), "{name}");
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [false, true, false]);
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+    });
+}
+
+#[test]
+fn the_next_worktree_is_asked_about_and_committed_meanwhile() {
+    with_app(|cx, main, fx| {
+        let first = asked_about_a_draft(cx, main, fx);
+        let second = worktree_on(cx, main, fx, Some("main"), "muxel/second");
+        give(cx, main, commit());
+        main.update(cx, |app, _, cx| app.review_worktree(second.wid, cx));
+        assert!(first.path.exists(), "git ran before the second question");
+        assert_eq!(asked(cx, main), Some((0, 1)));
+        std::fs::write(second.path.join("draft.txt"), "draft\n").unwrap();
+        answer(cx, main, commit());
+        assert!(!first.path.exists() && !second.path.exists());
+        for branch in ["muxel/wt", "muxel/second"] {
+            assert_eq!(newest(fx, branch), "saved");
+        }
+    });
+}
+
+/// What was checked when the commit began isn't true any more.
+#[test]
+fn a_pane_that_is_there_after_the_commit_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        main.update(cx, |app, _, _| {
+            let mut pane = Instance::shell(fx.pid);
+            pane.worktree_id = Some(wt.wid);
+            app.workspace.add_instance(pane);
+        });
+        cx.run_until_parked();
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+#[test]
+fn a_project_stays_while_git_is_at_work_in_it() {
+    with_app(|cx, main, fx| {
+        let _wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        let mut remove = || {
+            main.update(cx, |app, _, cx| app.delete_project(fx.pid, cx));
+            cx.run_until_parked();
+            main.update(cx, |app, _, _| app.workspace.project(fx.pid).is_none())
+        };
+        assert!(!remove());
+        assert!(remove(), "it can go once git is done");
+    });
+}
+
+/// Choose **Quit** in its question. Returns whether muxel is quitting.
+fn quit(cx: &mut TestAppContext, main: &Main) -> bool {
+    main.update(cx, |app, _, cx| {
+        app.show_quit_confirm = true;
+        app.confirm_quit_dialog(cx);
+        app.confirm_quit
+    })
+}
+
+/// Muxel is what aborts a merge that fails.
+#[test]
+fn quit_waits_for_a_merge_and_can_be_cancelled_meanwhile() {
+    for cancel in [false, true] {
+        with_app(|cx, main, fx| {
+            let wt = asked_about_a_draft(cx, main, fx);
+            give(cx, main, merge());
+            assert!(!quit(cx, main));
+            assert!(
+                shows(cx, main, "quit-git"),
+                "it doesn't say what it waits for"
+            );
+            if cancel {
+                main.update(cx, |app, _, _| app.cancel_quit_dialog());
+            }
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+            let quitting = main.update(cx, |app, _, _| app.confirm_quit);
+            assert_eq!(quitting, !cancel);
+        });
+    }
+}
+
+#[test]
+fn muxel_stays_open_to_say_why_a_merge_failed() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        fx.a.commit(&[("notes.txt", "first\nother\n")], "in its way");
+        give(cx, main, merge());
+        assert!(!quit(cx, main));
+        cx.run_until_parked();
+        let [quitting, asking] =
+            main.update(cx, |app, _, _| [app.confirm_quit, app.show_quit_confirm]);
+        assert!(!quitting && !asking);
+        let notice = last_notice(cx, main);
+        assert!(notice.starts_with("Worktree kept: git merge"), "{notice}");
+        assert!(notice.contains("notes.txt"), "{notice}");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+/// Git finishes a commit by itself. Nothing would take the worktree off the list, so it
+/// isn't removed either.
+#[test]
+fn quit_leaves_a_commit_to_git_and_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        assert!(quit(cx, main));
+        cx.run_until_parked();
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+#[test]
+fn restart_for_an_update_does_not_cut_a_merge_off() {
+    with_app(|cx, main, fx| {
+        let _wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, merge());
+        main.update(cx, |app, _, cx| {
+            app.update_state = UpdateState::Ready {
+                plan: RelaunchPlan::Executable("nowhere".into()),
+                error: None,
+            };
+            app.begin_pending_restart(cx);
+            let UpdateState::Ready { error, .. } = &app.update_state else {
+                panic!("it restarts");
+            };
+            let why = error.as_deref().unwrap_or_default();
+            assert!(why.starts_with("Merging fixture into main"), "{why}");
+        });
+    });
+}
+
+/// Open another workspace, and return what the one before it saved.
+fn change_workspace(cx: &mut TestAppContext, main: &Main) -> muxel_core::Workspace {
+    let next = Uuid::new_v4();
+    let left = main.update(cx, |app, window, cx| {
+        let left = app.current_workspace.unwrap();
+        app.enter_workspace(next, window, cx);
+        left
+    });
+    // It is tried again every 20 ms.
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let now = main.update(cx, |app, _, _| app.current_workspace);
+    assert_eq!(now, Some(next));
+    let document = muxel_store::workspace_doc_path(left).unwrap();
+    muxel_store::load_workspace_from(&document).unwrap()
+}
+
+#[test]
+fn a_worktree_that_goes_as_the_workspace_changes_is_not_listed_later() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, WorktreeDisposeAction::Discard);
+        let saved = change_workspace(cx, main);
+        assert!(!wt.path.exists());
+        assert!(saved.worktree(wt.wid).is_none());
+    });
+}
+
+#[test]
+fn a_worktree_committed_after_the_workspace_changed_is_kept() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        give(cx, main, commit());
+        let saved = change_workspace(cx, main);
+        assert_eq!(newest(fx, "muxel/wt"), "saved");
+        assert!(wt.path.exists());
+        assert!(saved.worktree(wt.wid).is_some_and(|w| w.detached));
+    });
+}
+
+/// With tray Quit, the window can still be used while muxel's last panes close.
+#[test]
+fn nothing_new_starts_once_muxel_is_quitting() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        main.update(cx, |app, _, _| app.confirm_quit = true);
+        answer(cx, main, merge());
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+/// With the project on no branch, each has its commit on the other's branch as well.
+#[test]
+fn two_worktrees_on_the_same_commit_dont_both_go() {
+    with_app(|cx, main, fx| {
+        let first = worktree_of_a(cx, main, fx, Some("main"));
+        let second = worktree_on(cx, main, fx, Some("main"), "muxel/second");
+        git_out(&second.path, &["reset", "-q", "--hard", "muxel/wt"]);
+        fx.a.git(&["switch", "-q", "--detach"]);
+        main.update(cx, |app, _, cx| {
+            app.dispose_worktree_if_orphaned(first.wid, cx);
+            app.dispose_worktree_if_orphaned(second.wid, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!([first.path.exists(), second.path.exists()], [false, true]);
+        assert_eq!(newest(fx, "muxel/second"), "worktree work");
+    });
+}
+
+/// Have `hook` run `script` in the project, as somebody could while a hook takes its time.
+fn set_hook(fx: &Fixture, hook: &str, script: &str) {
+    let project = fx.a.path().to_string_lossy().replace('\\', "/");
+    let hooks = format!("{project}/.git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    fx.a.git(&["config", "core.hooksPath", &hooks]);
+    let hook = format!("{hooks}/{hook}");
+    let script = format!(
+        "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncd '{project}'\n{script}\n"
+    );
+    std::fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// **Stage** in the Changes panel does that, and the window is free meanwhile.
+#[test]
+fn what_is_staged_in_the_project_while_a_merge_waits_for_its_hook_stays() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        // Windows git's system core.autocrlf=true would put the file back with CRLF.
+        fx.a.git(&["config", "core.autocrlf", "false"]);
+        // So that git makes a commit for the merge, which the hook can refuse.
+        fx.a.commit(&[("other.txt", "other\n")], "meanwhile");
+        let stage = "echo plan > plan.txt; git add plan.txt; exit 1";
+        set_hook(fx, "pre-merge-commit", stage);
+        answer(cx, main, merge());
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let status = fx.a.git(&["status", "--porcelain"]);
+        let notice = last_notice(cx, main);
+        assert_eq!(status.trim(), "A  plan.txt", "{notice}");
+        assert!(notice.starts_with("Worktree kept: "), "{notice}");
+    });
+}
+
+/// The project's branch was the right one when the commit began.
+#[test]
+fn a_merge_does_not_go_into_a_branch_the_project_switched_to_meanwhile() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        fx.a.git(&["branch", "other"]);
+        let before = newest(fx, "other");
+        set_hook(fx, "pre-commit", "git switch -q other");
+        answer(cx, main, merge());
+        assert_eq!(newest(fx, "other"), before);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let notice = last_notice(cx, main);
+        assert!(notice.contains("is on other now, not main"), "{notice}");
+    });
+}
+
+/// On Windows a folder can't go while git is reading in it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn the_changes_panel_reads_nothing_while_a_worktree_is_removed() {
+    with_app(|cx, main, fx| {
+        let wt = asked_about_a_draft(cx, main, fx);
+        dock_changes(cx, main);
+        main.update(cx, |app, _, cx| {
+            app.set_git_diff_tab(GitDiffTab::Worktrees, cx)
+        });
+        cx.run_until_parked();
+        let listed = |cx: &mut TestAppContext| {
+            main.update(cx, |app, _, _| {
+                app.git_diff_worktree_files.contains_key(&wt.wid)
+            })
+        };
+        assert!(listed(cx));
+        give(cx, main, WorktreeDisposeAction::Discard);
+        assert!(wt.path.exists());
+        main.update(cx, |app, _, cx| app.request_changes(cx));
+        let reads = main.update(cx, |app, _, _| {
+            app.diff_panes.schedule.running(CHANGES_WORKTREES)
+        });
+        assert!(!reads);
+        cx.run_until_parked();
+        assert!(!wt.path.exists());
+        assert!(!listed(cx), "it goes on once the folder is gone");
     });
 }
