@@ -193,12 +193,14 @@ mod workflows_settings;
 mod workflows_ui;
 #[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
+mod worktree_work;
 
 use failed_launches::FailedLaunches;
 use popout_lifecycle::loop_heartbeat;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
 use strip_button::StripIconButton;
+use worktree_work::{Doing, Removed, WorktreeWork};
 
 /// Capture tmux eligibility before removing a pane's metadata. An absent
 /// recorded name still permits the legacy remote-name fallback; a literal pane
@@ -7125,8 +7127,8 @@ pub struct MuxelApp {
     codex_session_names: HashMap<String, String>,
     codex_name_index: muxel_core::CodexSessionNames,
     worktree_changes: HashMap<Uuid, usize>,
-    /// Worktrees that git is deleting right now, in which nothing may open.
-    worktrees_going: HashSet<Uuid>,
+    /// What git is doing off the UI thread, by worktree.
+    worktree_work: HashMap<Uuid, WorktreeWork>,
     /// Whether the GitHub CLI (`gh`) is installed (gates worktree PR actions).
     gh_available: bool,
     /// Whether `sshpass` is installed (needed for saved-password SSH auth).
@@ -7625,6 +7627,9 @@ pub struct MuxelApp {
     waking: bool,
     /// Set once the user confirms quitting, so the close hook stops vetoing.
     confirm_quit: bool,
+    /// Quit was chosen while git was at work on something that needs muxel. The question
+    /// stays open until that's done, and `confirm_quit` is set only then.
+    quit_waits_for_git: bool,
     /// When set, the agent picker is shown: (target, placement, anchor point).
     place_menu: Option<(Uuid, PlacementMode, Point<Pixels>)>,
     /// When set, the sidebar project text-color picker popup is shown: (project id, anchor point).
@@ -7651,6 +7656,8 @@ pub struct MuxelApp {
     deferred_worktree_dispose: HashMap<Uuid, HashMap<Uuid, WorktreeAnswer>>,
     /// Reused commit-message input for the worktree dispose modal.
     dispose_commit_input: Entity<InputState>,
+    /// What was typed there for a worktree, until that is committed.
+    commit_messages: HashMap<Uuid, String>,
     /// Project git modal (commit / new branch / git command) + its reused input.
     git_modal: Option<GitModal>,
     git_action_input: Entity<InputState>,
@@ -8695,6 +8702,45 @@ enum NotifKind {
     Done,
     Success,
     Error,
+}
+
+/// Why the worktree `name` is kept after its merge into `target`, from what git found
+/// `left` in it, or `None` when `target` has all of its work.
+fn worktree_not_landed_note(
+    name: &str,
+    target: &str,
+    left: anyhow::Result<integrations::LeftBehind>,
+) -> Option<String> {
+    Some(match left {
+        Ok(integrations::LeftBehind {
+            on_branch: true,
+            files: 0,
+            commits: 0,
+            submodules: false,
+        }) => return None,
+        Ok(left) if !left.on_branch => tf(
+            "{name} has another branch checked out, or none, so muxel can't tell whether all of its work is in {target}.",
+            &[("name", name), ("target", target)],
+        ),
+        Ok(left) if left.files == 0 && left.commits == 0 => worktree_submodules_note(name),
+        Ok(left) => worktree_work_note(name, target, left.files, left.commits),
+        Err(e) => worktree_unchecked_note(name, target, &e),
+    })
+}
+
+/// Why the worktree `name` of the project at `root` is kept: the `work` in it, or that
+/// git couldn't check.
+fn worktree_kept_note(
+    name: &str,
+    root: &Path,
+    work: anyhow::Result<integrations::UnlandedWork>,
+) -> String {
+    let target = integrations::repo_current_branch(&integrations::RepoLoc::Local(root.into()))
+        .unwrap_or_else(|| "base".to_string());
+    match work {
+        Ok(work) => worktree_work_note(name, &target, work.files, work.commits),
+        Err(e) => worktree_unchecked_note(name, &target, &e),
+    }
 }
 
 /// Why the worktree `name` was kept: it holds work that `target` doesn't.
@@ -10275,7 +10321,7 @@ impl MuxelApp {
             codex_session_names: HashMap::new(),
             codex_name_index: Default::default(),
             worktree_changes: HashMap::new(),
-            worktrees_going: HashSet::new(),
+            worktree_work: HashMap::new(),
             gh_available: program_on_path("gh"),
             sshpass_available: program_on_path("sshpass"),
             tmux_available,
@@ -10417,6 +10463,7 @@ impl MuxelApp {
             read_aloud_speech: None,
             waking: false,
             confirm_quit: false,
+            quit_waits_for_git: false,
             place_menu: None,
             project_color_picker: None,
             project_color_state,
@@ -10428,6 +10475,7 @@ impl MuxelApp {
             pending_worktree_dispose: std::collections::VecDeque::new(),
             deferred_worktree_dispose: HashMap::new(),
             dispose_commit_input,
+            commit_messages: HashMap::new(),
             git_modal: None,
             git_command_seq: 0,
             git_action_input,
@@ -14615,7 +14663,8 @@ impl MuxelApp {
             }
         }
         self.close_tmux_kills.retain(|task| !task.is_ready());
-        if !self.close_tmux_kills.is_empty() {
+        // A worktree that is going has to leave the list this workspace saves.
+        if !self.close_tmux_kills.is_empty() || self.removing_a_worktree() {
             drop(lock);
             self.begin_close_departure(CloseDeparture::Workspace(id), cx);
             return;
@@ -15867,6 +15916,11 @@ impl MuxelApp {
         if !self.changes_current() {
             return;
         }
+        if let GitSource::Worktree(wid) = src
+            && self.worktree_busy(wid, cx)
+        {
+            return;
+        }
         let Some(loc) = self.git_source_loc(src) else {
             return;
         };
@@ -16129,14 +16183,8 @@ impl MuxelApp {
     /// Merge worktree `wid`'s branch into `target`: check out `target` in the main
     /// repo, merge the worktree branch, and offer to remove a local worktree that
     /// holds nothing else.
-    fn worktree_merge_into(
-        &mut self,
-        wid: Uuid,
-        target: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.changes_current() {
+    fn worktree_merge_into(&mut self, wid: Uuid, target: String, cx: &mut Context<Self>) {
+        if !self.changes_current() || self.worktree_busy(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid) else {
@@ -16149,16 +16197,17 @@ impl MuxelApp {
         let name = w.name.clone();
         let worktree = matches!(loc, integrations::RepoLoc::Local(_)).then(|| w.path.clone());
         let target_for_op = target.clone();
-        cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    integrations::merge_into(&loc, &branch, &target_for_op, worktree.as_deref())
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        self.work_on_worktree(
+            wid,
+            Doing::MergeInto(target.clone()),
+            move || integrations::merge_into(&loc, &branch, &target_for_op, worktree.as_deref()),
+            move |this, result, cx| {
                 match result {
                     Ok(merged) => {
+                        // Its last pane closed meanwhile, and it goes by itself. Or
+                        // another workspace is open by now.
+                        let going = this.worktree_work.contains_key(&wid)
+                            || this.workspace.worktree(wid).is_none();
                         let names = [("name", name.as_str()), ("target", target.as_str())];
                         this.add_event(
                             NotifKind::Success,
@@ -16169,10 +16218,19 @@ impl MuxelApp {
                             },
                             git_notify_detail(&merged.summary),
                         );
-                        if merged
-                            .left
-                            .is_some_and(|left| this.worktree_has_landed(&name, &target, left))
+                        if !going
+                            && merged
+                                .left
+                                .is_some_and(|left| this.worktree_has_landed(&name, &target, left))
                         {
+                            // Never in the place of a question that somebody is answering.
+                            if this.confirm.is_some() || this.show_quit_confirm {
+                                let kept = tf("{name} is still there", &names);
+                                let why = t(
+                                    "Another question was open. Choose Merge into… again to be asked whether to remove it.",
+                                );
+                                return this.add_event(NotifKind::Success, kept, why);
+                            }
                             this.request_confirm(
                                 tf("Remove {name}?", &[("name", &name)]),
                                 tf(
@@ -16187,23 +16245,23 @@ impl MuxelApp {
                     }
                     Err(e) => {
                         let msg = format!("{e}");
-                        if !this.handle_ssh_error(&msg, None, SshRetry::None, cx) {
-                            this.add_event(NotifKind::Error, t("Merge failed").to_string(), msg);
+                        if this.handle_ssh_error(&msg, None, SshRetry::None, cx) {
+                            this.stay_open_to_say();
+                        } else {
+                            this.worktree_work_failed(t("Merge failed"), msg);
                         }
                     }
                 }
-                this.request_changes(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     /// As **Delete worktree** on `wid`'s row does: look in it, off the UI thread, then
     /// ask. The row lists files, and only of what is checked out there, so the question
     /// says what the project doesn't have.
     fn ask_delete_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
-        if !self.changes_current() || self.worktree_going(wid, cx) {
+        if !self.changes_current() || self.worktree_busy(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -16233,7 +16291,7 @@ impl MuxelApp {
             return;
         };
         let (name, branch) = (w.name.clone(), w.branch.clone());
-        if self.worktrees_going.contains(&wid) || self.pane_keeps_worktree(wid, &name, cx) {
+        if self.worktree_busy(wid, cx) || self.pane_keeps_worktree(wid, &name, cx) {
             return;
         }
         // Never in the place of a question that somebody is answering, nor in front of Quit's.
@@ -16291,28 +16349,12 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Whether git is deleting worktree `wid`, so that nothing may open in it. The feed
-    /// then says so.
-    fn worktree_going(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
-        if !self.worktrees_going.contains(&wid) {
-            return false;
-        }
-        let name = self.workspace.worktree(wid).map(|w| w.name.clone());
-        let detail = tf(
-            "Removing {name}. Try again once that's done.",
-            &[("name", &name.unwrap_or_default())],
-        );
-        self.add_event(NotifKind::Error, t("Worktree busy"), detail);
-        cx.notify();
-        true
-    }
-
     /// Delete worktree `wid` — only when no instance is loaded in it. Removes the
     /// worktree dir + its branch (local or remote), whatever they hold. It stays
     /// listed until git has done that.
     fn worktree_delete(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         // It goes by force: a list from before can call it clean.
-        if !self.changes_current() || self.worktree_going(wid, cx) {
+        if !self.changes_current() || self.worktree_busy(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -16326,9 +16368,10 @@ impl MuxelApp {
             self.add_event(NotifKind::Error, t("Delete worktree failed"), why);
             return cx.notify();
         };
-        self.worktrees_going.insert(wid);
-        cx.spawn(async move |this, cx| {
-            let delete = async move {
+        self.work_on_worktree(
+            wid,
+            Doing::Remove,
+            move || {
                 let (left, branch_gone) = integrations::delete_worktree(&loc, &w.path, &w.branch);
                 // Git won't remove one it can't read, and this is the way to be rid of it. It
                 // can't read one whose folder is away either, but that can come back.
@@ -16338,14 +16381,12 @@ impl MuxelApp {
                     && integrations::git_status(&integrations::RepoLoc::Local(w.path.clone()))
                         .is_err();
                 (w, left, branch_gone, broken)
-            };
-            let (w, left, branch_gone, broken) = cx.background_executor().spawn(delete).await;
-            let _ = this.update(cx, |this, cx| {
-                this.worktrees_going.remove(&wid);
+            },
+            move |this, (w, left, branch_gone, broken), cx| {
                 if let Err(left) = &left
                     && this.handle_ssh_error(&left.error, None, SshRetry::None, cx)
                 {
-                    return;
+                    return this.stay_open_to_say();
                 }
                 let branch = match branch_gone {
                     Ok(gone) => {
@@ -16353,7 +16394,7 @@ impl MuxelApp {
                             let done = tf("Deleted worktree {name}", &[("name", &w.name)]);
                             this.add_event(NotifKind::Success, done, "");
                         }
-                        Some((w.branch.as_str(), gone))
+                        Some((w.branch, gone))
                     }
                     Err(why) => {
                         let detail = tf(
@@ -16364,18 +16405,18 @@ impl MuxelApp {
                                 ("error", &format!("{why:#}")),
                             ],
                         );
-                        this.add_event(NotifKind::Error, t("Worktree branch not confirmed"), detail);
+                        this.worktree_work_failed(t("Worktree branch not confirmed"), detail);
                         None
                     }
                 };
-                this.finish_worktree_removal(wid, &w.path, left, branch, cx);
+                this.finish_worktree_removal(wid, &w.path, (left, branch), cx);
                 if broken {
                     this.workspace.remove_worktree_meta(wid);
                     this.persist();
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
@@ -16731,7 +16772,8 @@ impl MuxelApp {
     /// and an antivirus scan). Remote project branches are handled separately by
     /// `poll_remote_branches`.
     fn refresh_status(&mut self, cx: &mut Context<Self>) {
-        if self.status_refresh_in_flight {
+        // Nor in a folder that is being removed, as [`Self::pump_diffs`] has it.
+        if self.status_refresh_in_flight || self.removing_a_folder_here() {
             return;
         }
         self.status_refresh_in_flight = true;
@@ -18849,15 +18891,16 @@ impl MuxelApp {
             .project(pid)
             .and_then(|p| p.layout.as_ref())
             .and_then(|l| l.last_instance());
-        if let Some(p) = self.workspace.project_mut(pid) {
-            match last {
-                Some(t) => {
-                    split(&mut p.layout, t, SplitDirection::Horizontal, iid);
-                }
-                None => p.layout = Some(PaneNode::leaf(iid)),
+        let place = |project: &mut Project| match last {
+            Some(t) => split(&mut project.layout, t, SplitDirection::Horizontal, iid),
+            None => {
+                project.layout = Some(PaneNode::leaf(iid));
+                true
             }
+        };
+        if !self.add_pane(instance, place, cx) {
+            return None;
         }
-        self.workspace.add_instance(instance);
         // This does NOT focus (focus is a separate step we skip here).
         self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
@@ -19519,11 +19562,6 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(WorktreeChoice::Resume(wid)) = explicit_worktree
-            && self.worktree_going(wid, cx)
-        {
-            return;
-        }
         self.place_and_spawn_with_focus(
             pid,
             instance,
@@ -19623,7 +19661,7 @@ impl MuxelApp {
             PlacementMode::Split(direction) => Some(direction),
             PlacementMode::Tab => None,
         };
-        if !self.workspace.project_mut(pid).is_some_and(|project| {
+        let place = |project: &mut Project| {
             muxel_core::control::place_new_pane(
                 &mut project.layout,
                 placed_target,
@@ -19631,10 +19669,10 @@ impl MuxelApp {
                 direction,
                 !focus,
             )
-        }) {
+        };
+        if !self.add_pane(instance, place, cx) {
             return;
         }
-        self.workspace.add_instance(instance);
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -19689,9 +19727,6 @@ impl MuxelApp {
                     instance.worktree_path = Some(w.path.clone());
                     instance.worktree_branch = Some(w.branch.clone());
                     instance.worktree_id = Some(wid);
-                }
-                if let Some(w) = self.workspace.worktree_mut(wid) {
-                    w.detached = false;
                 }
             }
             WorktreeChoice::None => instance.use_worktree = false,
@@ -22198,6 +22233,12 @@ impl MuxelApp {
 
     /// Run-dialog "Run": read the typed details and launch the active runner.
     fn execute_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The agent goes where the active pane works. What was typed stays here if it can't.
+        let beside = self.active_instance;
+        let beside = beside.and_then(|iid| self.workspace.instance(iid)?.worktree_id);
+        if beside.is_some_and(|wid| self.worktree_busy(wid, cx)) {
+            return;
+        }
         let Some(active) = self.active_runner.take() else {
             return;
         };
@@ -23225,6 +23266,10 @@ impl MuxelApp {
     /// worktree (clean tree + nothing unmerged); otherwise queue the dispose modal
     /// so uncommitted changes / unmerged commits aren't lost silently.
     fn dispose_worktree_if_orphaned(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if let Some(work) = self.worktree_work.get_mut(&wid) {
+            work.look_again = true;
+            return;
+        }
         if self.finish_deferred_worktree_dispose(wid, cx) {
             return;
         }
@@ -23263,10 +23308,10 @@ impl MuxelApp {
     /// has. When git can't tell, it stays and the feed says why.
     fn settle_worktree(&mut self, w: &Worktree, cx: &mut Context<Self>) {
         match self.worktree_question(w) {
-            Ok((_, work)) if work.is_none() => {
-                self.remove_landed_worktree_unasked(w, work.submodules, cx);
+            Ok((question, work)) if work.is_none() => {
+                self.remove_landed_worktree_unasked(w, question.root, work.submodules, cx);
             }
-            Ok((question, _)) => self.pending_worktree_dispose.push_back(question),
+            Ok((question, _)) => self.ask_worktree_dispose(question, cx),
             Err(error) => {
                 let project = self.workspace.project(w.project_id);
                 let root = project.map(|p| p.root_path.clone()).unwrap_or_default();
@@ -23342,12 +23387,7 @@ impl MuxelApp {
         root: &Path,
         work: anyhow::Result<integrations::UnlandedWork>,
     ) {
-        let target = integrations::repo_current_branch(&integrations::RepoLoc::Local(root.into()))
-            .unwrap_or_else(|| "base".to_string());
-        let detail = match work {
-            Ok(work) => worktree_work_note(name, &target, work.files, work.commits),
-            Err(e) => worktree_unchecked_note(name, &target, &e),
-        };
+        let detail = worktree_kept_note(name, root, work);
         log::warn!("kept worktree {name}: {detail}");
         self.add_event(NotifKind::Error, t("Worktree kept"), detail);
     }
@@ -23358,6 +23398,7 @@ impl MuxelApp {
     fn remove_landed_worktree_unasked(
         &mut self,
         w: &Worktree,
+        root: PathBuf,
         submodules: bool,
         cx: &mut Context<Self>,
     ) {
@@ -23369,14 +23410,22 @@ impl MuxelApp {
             );
             return self.keep_worktree(w.id, cx);
         }
-        let Some(project) = self.workspace.project(w.project_id) else {
-            return;
+        let remove = |w: &Worktree, root: &Path| {
+            // One at a time: with the project on no branch, two on the same commits
+            // would each go because the other's branch still has them.
+            static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+            let _turn = ONE_AT_A_TIME.lock();
+            let (branch, base) = (Some(w.branch.as_str()), w.base.as_deref());
+            let work = integrations::unlanded_work(root, &w.path, branch, base);
+            if !work.as_ref().is_ok_and(|work| work.is_none()) {
+                anyhow::bail!(worktree_kept_note(&w.name, root, work));
+            }
+            let left = integrations::remove_clean_worktree(root, &w.path);
+            let branch_gone = !integrations::removal_refused(&left)
+                && integrations::delete_branch(root, &w.branch);
+            Ok((left, Some((w.branch.clone(), branch_gone))))
         };
-        let root = project.root_path.clone();
-        let left = integrations::remove_clean_worktree(&root, &w.path);
-        let branch_gone =
-            !integrations::removal_refused(&left) && integrations::delete_branch(&root, &w.branch);
-        self.finish_worktree_removal(w.id, &w.path, left, Some((&w.branch, branch_gone)), cx);
+        self.remove_worktree_with(w.id, root, remove, cx);
     }
 
     /// Manually re-open the dispose modal for an existing (kept) worktree so the
@@ -23386,7 +23435,7 @@ impl MuxelApp {
         if self.pending_worktree_dispose.iter().any(|d| d.wid == wid) {
             return; // already queued
         }
-        if self.keep_worktree_for_pending_close(wid, cx) {
+        if self.worktree_busy(wid, cx) || self.keep_worktree_for_pending_close(wid, cx) {
             return;
         }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
@@ -23563,84 +23612,75 @@ impl MuxelApp {
         target: &str,
         left: anyhow::Result<integrations::LeftBehind>,
     ) -> bool {
-        let detail = match left {
-            Ok(integrations::LeftBehind {
-                on_branch: true,
-                files: 0,
-                commits: 0,
-                submodules: false,
-            }) => return true,
-            Ok(left) if !left.on_branch => tf(
-                "{name} has another branch checked out, or none, so muxel can't tell whether all of its work is in {target}.",
-                &[("name", name), ("target", target)],
-            ),
-            Ok(left) if left.files == 0 && left.commits == 0 => worktree_submodules_note(name),
-            Ok(left) => worktree_work_note(name, target, left.files, left.commits),
-            Err(e) => worktree_unchecked_note(name, target, &e),
+        let Some(why) = worktree_not_landed_note(name, target, left) else {
+            return true;
         };
-        self.add_event(NotifKind::Error, t("Worktree kept"), detail);
+        self.worktree_work_failed(t("Worktree kept"), why);
         false
     }
 
     /// Remove worktree `wid` after its merge into `target`. The question can stay
     /// open while an agent works, so look again before closing a pane.
-    fn remove_merged_worktree(&mut self, wid: Uuid, target: &str, cx: &mut Context<Self>) {
+    fn remove_merged_worktree(&mut self, wid: Uuid, target: String, cx: &mut Context<Self>) {
+        if self.worktree_busy(wid, cx) {
+            return;
+        }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
         let Some(project) = self.workspace.project(w.project_id) else {
             return;
         };
-        let root = integrations::RepoLoc::Local(project.root_path.clone());
-        let left = integrations::left_behind(&root, &w.path, &w.branch, target);
-        if self.worktree_has_landed(&w.name, target, left) {
+        let root = project.root_path.clone();
+        let loc = integrations::RepoLoc::Local(root.clone());
+        let left = integrations::left_behind(&loc, &w.path, &w.branch, &target);
+        if self.worktree_has_landed(&w.name, &target, left) {
             self.close_worktree_panes(wid, cx);
             self.take_deferred_worktree_dispose(w.project_id, wid);
-            self.remove_landed_worktree(wid, target, cx);
+            self.remove_landed_worktree(wid, root, target, cx);
         }
         cx.notify();
     }
 
-    /// Remove worktree `wid`, with no pane open in it, and its branch. It stays,
-    /// on disk and in the sidebar, if it holds anything `target` doesn't.
-    fn remove_landed_worktree(&mut self, wid: Uuid, target: &str, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
-            return;
-        };
-        let Some(root) = self
-            .workspace
-            .project(w.project_id)
-            .map(|p| p.root_path.clone())
-        else {
-            return;
-        };
-        let loc = integrations::RepoLoc::Local(root.clone());
-        let left = integrations::left_behind(&loc, &w.path, &w.branch, target);
-        if !self.worktree_has_landed(&w.name, target, left) {
-            return self.keep_worktree(wid, cx);
-        }
-        let left = integrations::remove_clean_worktree(&root, &w.path);
-        // Also when only the folder is left: git no longer has the branch checked
-        // out there.
-        let branch_gone = !integrations::removal_refused(&left)
-            && integrations::delete_landed_branch(&root, &w.branch, target);
-        self.finish_worktree_removal(wid, &w.path, left, Some((&w.branch, branch_gone)), cx);
-    }
-
-    /// Remove worktree `wid`, at `path` in `root`, and its `branch`, whatever they
-    /// hold. Git refuses when the worktree is locked, and then both stay.
-    fn discard_worktree_and_branch(
+    /// Remove worktree `wid` of the repository at `root`, with no pane open in it, and
+    /// its branch. It stays, on disk and in the sidebar, if it holds anything `target`
+    /// doesn't.
+    fn remove_landed_worktree(
         &mut self,
         wid: Uuid,
-        root: &Path,
-        path: &Path,
-        branch: &str,
+        root: PathBuf,
+        target: String,
         cx: &mut Context<Self>,
     ) {
+        let remove = move |w: &Worktree, root: &Path| {
+            let loc = integrations::RepoLoc::Local(root.to_path_buf());
+            let left = integrations::left_behind(&loc, &w.path, &w.branch, &target);
+            if let Some(why) = worktree_not_landed_note(&w.name, &target, left) {
+                anyhow::bail!(why);
+            }
+            let left = integrations::remove_clean_worktree(root, &w.path);
+            // Also when only the folder is left: git no longer has the branch checked
+            // out there.
+            let branch_gone = !integrations::removal_refused(&left)
+                && integrations::delete_landed_branch(root, &w.branch, &target);
+            Ok((left, Some((w.branch.clone(), branch_gone))))
+        };
+        self.remove_worktree_with(wid, root, remove, cx);
+    }
+
+    /// Remove worktree `wid` of the repository at `root` and its branch, whatever they
+    /// hold. Git refuses when the worktree is locked, and then both stay.
+    fn discard_worktree_and_branch(&mut self, wid: Uuid, root: PathBuf, cx: &mut Context<Self>) {
+        let remove = |w: &Worktree, root: &Path| Ok(Self::discard_from_disk(w, root));
+        self.remove_worktree_with(wid, root, remove, cx);
+    }
+
+    /// Have git remove worktree `w` of the project at `root` and its branch, whatever
+    /// they hold.
+    fn discard_from_disk(w: &Worktree, root: &Path) -> Removed {
         let loc = integrations::RepoLoc::Local(root.to_path_buf());
-        let (left, branch_gone) = integrations::delete_worktree(&loc, path, branch);
-        let branch = Some((branch, branch_gone.unwrap_or(false)));
-        self.finish_worktree_removal(wid, path, left, branch, cx);
+        let (left, branch_gone) = integrations::delete_worktree(&loc, &w.path, &w.branch);
+        (left, Some((w.branch.clone(), branch_gone.unwrap_or(false))))
     }
 
     /// Say what removing worktree `wid` didn't do (see
@@ -23650,17 +23690,18 @@ impl MuxelApp {
         &mut self,
         wid: Uuid,
         path: &Path,
-        left: Result<(), integrations::WorktreeLeft>,
-        branch: Option<(&str, bool)>,
+        (left, branch): Removed,
         cx: &mut Context<Self>,
     ) {
         let refused = integrations::removal_refused(&left);
+        let branch = branch.as_ref().map(|(name, gone)| (name.as_str(), *gone));
         self.report_worktree_removal(path, left, branch);
         if refused {
             return self.keep_worktree(wid, cx);
         }
         self.workspace.remove_worktree_meta(wid);
         self.worktree_changes.remove(&wid);
+        self.commit_messages.remove(&wid);
         self.persist();
         self.request_changes(cx);
         cx.notify();
@@ -23701,85 +23742,128 @@ impl MuxelApp {
         integrations::git_commit(&worktree, message).map(|_| ())
     }
 
+    /// Merge the branch of the worktree a question is about into the project's, once what
+    /// isn't committed there is, which `committed` says. Git and hooks run in it, so not
+    /// on the UI thread.
+    fn merge_disposed_worktree(
+        d: &WorktreeDispose,
+        message: &str,
+        committed: &mut bool,
+    ) -> anyhow::Result<()> {
+        let root = integrations::RepoLoc::Local(d.root.clone());
+        // From before the look at the project's branch: a merge into another one checks
+        // that out.
+        let _turn = integrations::merge_turn(&root);
+        let still_on_target = || -> anyhow::Result<()> {
+            // On no branch, nothing would hold the merge once this one goes.
+            let target = integrations::checked_out_branch(&root).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}",
+                    t("The project has no branch checked out, so nothing was merged.")
+                )
+            })?;
+            anyhow::ensure!(
+                target == d.base_label,
+                "{}",
+                tf(
+                    "The project is on {target} now, not {asked}, so nothing was merged.",
+                    &[("target", &target), ("asked", &d.base_label)],
+                )
+            );
+            Ok(())
+        };
+        // Before the commit, which would have been for nothing.
+        still_on_target()?;
+        // With its folder deleted by hand, only its branch is left.
+        if d.path.try_exists()? {
+            let worktree = integrations::RepoLoc::Local(d.path.clone());
+            // The commit would go on whatever its agent switched to.
+            anyhow::ensure!(
+                integrations::checked_out_branch(&worktree).as_ref() == Some(&d.branch),
+                "{}",
+                tf(
+                    "{name} isn't on its branch {branch}, so nothing was merged.",
+                    &[("name", &d.name), ("branch", &d.branch)],
+                )
+            );
+            // Recheck at execution: the agent could edit during its hold.
+            if integrations::uncommitted_files(&worktree)? > 0 {
+                Self::commit_disposed_worktree(d, message)?;
+                *committed = true;
+            }
+        }
+        // Looking for files and the hooks of the commit take time, and the window is free.
+        still_on_target()?;
+        integrations::merge_branch(&root, &d.branch).map(|_| ())
+    }
+
+    /// Do what was answered to the question `d`. The commit, the merge and the removal
+    /// run off the UI thread.
     fn execute_worktree_dispose(
         &mut self,
         d: WorktreeDispose,
         action: WorktreeDisposeAction,
         cx: &mut Context<Self>,
     ) {
-        if !self.workspace.instances_using(d.wid).is_empty()
-            || self.keep_worktree_for_pending_close(d.wid, cx)
+        let wid = d.wid;
+        if !self.workspace.instances_using(wid).is_empty() {
+            return;
+        }
+        // It counts as kept until git has removed it, so it's listed whatever comes in
+        // between, a crash too.
+        self.keep_worktree(wid, cx);
+        if self.keep_worktree_for_pending_close(wid, cx)
+            || matches!(action, WorktreeDisposeAction::Keep)
+            || self.worktree_busy(wid, cx)
         {
             return;
         }
-        let mut merged_into = None;
-        let result = match &action {
-            WorktreeDisposeAction::Keep => Ok(()),
-            WorktreeDisposeAction::Discard => Ok(()),
-            WorktreeDisposeAction::Commit(message) => Self::commit_disposed_worktree(&d, message),
+        match action {
+            WorktreeDisposeAction::Keep => {}
+            WorktreeDisposeAction::Discard => self.discard_worktree_and_branch(wid, d.root, cx),
+            WorktreeDisposeAction::Commit(message) => self.work_on_worktree(
+                wid,
+                Doing::Commit,
+                move || (Self::commit_disposed_worktree(&d, &message), d.root),
+                move |this, (committed, root), cx| {
+                    if let Err(error) = committed {
+                        return this.worktree_work_failed(t("Worktree kept"), error.to_string());
+                    }
+                    this.commit_messages.remove(&wid);
+                    // Not forced: a commit doesn't hold what is inside a submodule, or in
+                    // a repository cloned into the worktree, and git refuses.
+                    let remove = |w: &Worktree, root: &Path| {
+                        Ok((integrations::remove_clean_worktree(root, &w.path), None))
+                    };
+                    this.remove_worktree_with(wid, root, remove, cx);
+                },
+                cx,
+            ),
             WorktreeDisposeAction::Merge(message) => {
-                let root = integrations::RepoLoc::Local(d.root.clone());
-                // On no branch, nothing would hold the merge once this one goes.
-                integrations::checked_out_branch(&root)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "{}",
-                            t("The project has no branch checked out, so nothing was merged.")
-                        )
-                    })
-                    .and_then(|target| {
-                        // The project's own branch can change before the panes close.
-                        anyhow::ensure!(
-                            target == d.base_label,
-                            "{}",
-                            tf(
-                                "The project is on {target} now, not {asked}, so nothing was merged.",
-                                &[("target", &target), ("asked", &d.base_label)],
-                            )
-                        );
-                        // With its folder deleted by hand, only its branch is left.
-                        if d.path.try_exists()? {
-                            let worktree = integrations::RepoLoc::Local(d.path.clone());
-                            // The commit would go on whatever its agent switched to.
-                            anyhow::ensure!(
-                                integrations::checked_out_branch(&worktree).as_ref()
-                                    == Some(&d.branch),
-                                "{}",
-                                tf(
-                                    "{name} isn't on its branch {branch}, so nothing was merged.",
-                                    &[("name", &d.name), ("branch", &d.branch)],
-                                )
-                            );
-                            // Recheck at execution: the agent could edit during its hold.
-                            if integrations::uncommitted_files(&worktree)? > 0 {
-                                Self::commit_disposed_worktree(&d, message)?;
+                let target = d.base_label.clone();
+                self.work_on_worktree(
+                    wid,
+                    Doing::MergeInto(target.clone()),
+                    move || {
+                        let mut committed = false;
+                        let merged = Self::merge_disposed_worktree(&d, &message, &mut committed);
+                        (merged, committed, d.root)
+                    },
+                    move |this, (merged, committed, root), cx| {
+                        if committed {
+                            this.commit_messages.remove(&wid);
+                        }
+                        match merged {
+                            Ok(()) => this.remove_landed_worktree(wid, root, target, cx),
+                            Err(error) => {
+                                this.worktree_work_failed(t("Worktree kept"), error.to_string())
                             }
                         }
-                        integrations::merge_branch(&root, &d.branch)?;
-                        merged_into = Some(target);
-                        Ok(())
-                    })
+                    },
+                    cx,
+                );
             }
-        };
-        if let Some(target) = merged_into {
-            self.remove_landed_worktree(d.wid, &target, cx);
-            return;
         }
-        let keep = matches!(action, WorktreeDisposeAction::Keep) || result.is_err();
-        if let Err(error) = result {
-            log::warn!("worktree disposal failed, keeping it: {error}");
-            self.add_event(NotifKind::Error, t("Worktree kept"), error.to_string());
-        }
-        if keep {
-            return self.keep_worktree(d.wid, cx);
-        }
-        if matches!(action, WorktreeDisposeAction::Discard) {
-            return self.discard_worktree_and_branch(d.wid, &d.root, &d.path, &d.branch, cx);
-        }
-        // Not forced: a commit doesn't hold what is inside a submodule, or in a
-        // repository cloned into the worktree, and git refuses.
-        let left = integrations::remove_clean_worktree(&d.root, &d.path);
-        self.finish_worktree_removal(d.wid, &d.path, left, None, cx);
     }
 
     /// Say what removing the worktree at `path` (`left`) and its branch
@@ -23802,7 +23886,7 @@ impl MuxelApp {
         if let Some((title, detail)) =
             worktree_removal_report(&path.display().to_string(), left.as_ref().copied(), branch)
         {
-            self.add_event(NotifKind::Error, title, detail);
+            self.worktree_work_failed(title, detail);
         }
     }
 
@@ -23906,6 +23990,9 @@ impl MuxelApp {
         let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
+        if self.worktree_busy(wid, cx) {
+            return;
+        }
         let (path, branch, name) = (w.path, w.branch, w.name);
         self.run_git_task(
             window,
@@ -23922,6 +24009,9 @@ impl MuxelApp {
         let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
             return;
         };
+        if self.worktree_busy(wid, cx) {
+            return;
+        }
         let (path, branch, name) = (w.path, w.branch, w.name);
         self.run_git_task(
             window,
@@ -25891,6 +25981,9 @@ impl MuxelApp {
     /// Throw away everything an agent did in worktree `wid` (uncommitted + its
     /// commits) by resetting it to the base, keeping the worktree + its panes.
     fn discard_worktree_changes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if self.worktree_busy(wid, cx) {
+            return;
+        }
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
         let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;
@@ -25927,6 +26020,9 @@ impl MuxelApp {
     /// delete the worktree + its branch, drop the registry entry. All but its panes
     /// stay when git refuses.
     fn discard_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if self.worktree_busy(wid, cx) {
+            return;
+        }
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
         let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;
@@ -25934,7 +26030,7 @@ impl MuxelApp {
         self.close_worktree_panes(wid, cx);
         // An answer waiting on these panes has nothing left to act on.
         self.take_deferred_worktree_dispose(w.project_id, wid);
-        self.discard_worktree_and_branch(wid, &root, &w.path, &w.branch, cx);
+        self.discard_worktree_and_branch(wid, root, cx);
     }
 
     /// Toggle the pane holding `iid` filling the pane area, its whole tab group
@@ -27506,7 +27602,7 @@ impl MuxelApp {
             ConfirmAction::DiscardWorktreeChanges(wid) => self.discard_worktree_changes(wid, cx),
             ConfirmAction::DiscardWorktree(wid) => self.discard_worktree(wid, cx),
             ConfirmAction::RemoveMergedWorktree { wid, target } => {
-                self.remove_merged_worktree(wid, &target, cx)
+                self.remove_merged_worktree(wid, target, cx)
             }
             ConfirmAction::DiscardFilePath { src, path } => {
                 let p = path.clone();
@@ -28275,14 +28371,10 @@ impl MuxelApp {
             .and_then(|(tabs, _)| tabs.iter().position(|&id| id == iid))
             .map(|pos| pos + 1)
             .unwrap_or(usize::MAX);
-        let ok = self
-            .workspace
-            .project_mut(pid)
-            .is_some_and(|p| add_tab_at(&mut p.layout, iid, new_iid, after));
-        if !ok {
+        let place = |project: &mut Project| add_tab_at(&mut project.layout, iid, new_iid, after);
+        if !self.add_pane(inst, place, cx) {
             return;
         }
-        self.workspace.add_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
@@ -30423,7 +30515,7 @@ impl MuxelApp {
                     self.raise_main_window(window, cx);
                 } else if self.show_quit_confirm {
                     self.raise_main_window(window, cx);
-                } else if self.quit_pending_input_rows(cx).is_empty() {
+                } else if self.quit_pending_input_rows(cx).is_empty() && !self.git_needs_muxel() {
                     self.confirm_quit = true;
                     self.quit_after_closes(cx);
                 } else {
@@ -33321,6 +33413,7 @@ impl MuxelApp {
         let color = worktree_color(w.color);
         let name: SharedString = w.name.clone().into();
         let detached = w.detached;
+        let working = self.worktree_work.get(&wid).map(WorktreeWork::tag);
         let changes = self.worktree_changes.get(&wid).copied().unwrap_or(0);
         // Runner list (id + name) for the per-runner "review" menu items.
         let runners: Vec<(Uuid, SharedString)> = self
@@ -33389,7 +33482,13 @@ impl MuxelApp {
                         &[("changes", &changes.to_string())],
                     ))
             }))
-            .children(detached.then(|| Tag::new().small().child(t("kept"))))
+            .children((detached && working.is_none()).then(|| Tag::new().small().child(t("kept"))))
+            .children(working.map(|tag| {
+                let tag = Tag::new().small().child(tag);
+                div()
+                    .debug_selector(|| "worktree-at-work".into())
+                    .child(tag)
+            }))
             .context_menu(move |menu, window, _cx| {
                 let mut menu = menu
                     .item(
@@ -34105,6 +34204,12 @@ impl MuxelApp {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("{count}"))
             }))
+            .children(self.worktree_work.get(&wid).map(|work| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(work.tag())
+            }))
             .context_menu(move |menu, window, cx| {
                 let bs = branches.clone();
                 let entity_sub = entity.clone();
@@ -34118,8 +34223,8 @@ impl MuxelApp {
                         for b in &bs {
                             let bn = b.clone();
                             sm = sm.item(PopupMenuItem::new(b.clone()).disabled(old).on_click(
-                                window.listener_for(&entity_sub, move |this, _, window, cx| {
-                                    this.worktree_merge_into(wid, bn.clone(), window, cx)
+                                window.listener_for(&entity_sub, move |this, _, _, cx| {
+                                    this.worktree_merge_into(wid, bn.clone(), cx)
                                 }),
                             ));
                         }
@@ -35120,12 +35225,18 @@ impl MuxelApp {
                     list = list.child(row);
                 }
 
-                // Kept (detached) worktrees: a subheader with no instances.
+                // Kept (detached) worktrees, and one whose last pane closed while git is
+                // at work on it: a subheader with no instances.
                 let detached: Vec<Uuid> = self
                     .workspace
                     .worktrees
                     .iter()
-                    .filter(|w| w.project_id == pid && w.detached)
+                    .filter(|w| w.project_id == pid)
+                    .filter(|w| {
+                        w.detached
+                            || self.worktree_work.contains_key(&w.id)
+                                && self.workspace.instances_using(w.id).is_empty()
+                    })
                     .map(|w| w.id)
                     .collect();
                 for wid in detached {
@@ -37458,6 +37569,7 @@ impl MuxelApp {
                 .project(pid)
                 .is_some_and(|p| p.remote.is_some())
             && self.remote_project_at_dir(pid, &root).is_none()
+            && !self.project_has_to_stay(pid, cx)
         {
             if let Some(p) = self.workspace.project_mut(pid)
                 && let Some(r) = &mut p.remote
@@ -37612,10 +37724,24 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Whether project `pid` can't move now: git is at work on a worktree of it, and goes
+    /// by the project's folder. The feed then says so.
+    fn project_has_to_stay(&mut self, pid: Uuid, cx: &mut Context<Self>) -> bool {
+        let Some(why) = self.git_busy_in(Some(pid)) else {
+            return false;
+        };
+        self.add_event(NotifKind::Error, t("Project folder not changed"), why);
+        cx.notify();
+        true
+    }
+
     fn change_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pid) = self.settings_ui.selected_project else {
             return;
         };
+        if self.project_has_to_stay(pid, cx) {
+            return;
+        }
         let Some(receiver) = self.file_dialog(|| {
             cx.prompt_for_paths(PathPromptOptions {
                 files: false,
@@ -37631,24 +37757,27 @@ impl MuxelApp {
                 && let Some(dir) = paths.pop()
             {
                 let _ = this.update_in(cx, |this, _window, cx| {
-                    // The folder it already has, picked again, moves nothing.
-                    if this
-                        .workspace
-                        .local_project_at(&dir)
-                        .is_some_and(|p| p.id == pid)
-                    {
-                        return;
-                    }
-                    if let Some(p) = this.workspace.project_mut(pid) {
-                        p.root_path = dir;
-                    }
-                    this.project_folder_moved(pid, cx);
-                    this.persist();
-                    cx.notify();
+                    this.set_project_folder(pid, dir, cx)
                 });
             }
         })
         .detach();
+    }
+
+    /// Move local project `pid` to the folder `dir` that was picked. Git can have begun
+    /// to work on a worktree of it meanwhile.
+    fn set_project_folder(&mut self, pid: Uuid, dir: PathBuf, cx: &mut Context<Self>) {
+        // The folder it already has, picked again, moves nothing.
+        let there = self.workspace.local_project_at(&dir);
+        if there.is_some_and(|p| p.id == pid) || self.project_has_to_stay(pid, cx) {
+            return;
+        }
+        if let Some(p) = self.workspace.project_mut(pid) {
+            p.root_path = dir;
+        }
+        self.project_folder_moved(pid, cx);
+        self.persist();
+        cx.notify();
     }
 
     fn delete_project(&mut self, pid: Uuid, cx: &mut Context<Self>) {
@@ -37665,6 +37794,12 @@ impl MuxelApp {
                 tf("Close or keep {name} first.", &[("name", name.as_str())]),
             );
             self.show_close_list = true;
+            cx.notify();
+            return;
+        }
+        // Nobody would hear how the merge or the commit ended.
+        if let Some(why) = self.git_busy_in(Some(pid)) {
+            self.add_event(NotifKind::Error, t("Project not removed"), why);
             cx.notify();
             return;
         }
@@ -39076,6 +39211,12 @@ impl MuxelApp {
                             .child(description),
                     )
                     .children(self.render_exit_rows(cx))
+                    .children(
+                        (!restart)
+                            .then(|| self.render_git_rows(cx))
+                            .into_iter()
+                            .flatten(),
+                    )
                     // tmux-backed panes survive a quit by design; offer cleanup
                     // per scope (local vs remote sessions).
                     .children(
@@ -39141,6 +39282,13 @@ impl MuxelApp {
                             .justify_end()
                             .gap_2()
                             .pt_2()
+                            // Left of the two that were there, so that neither moves.
+                            .children(self.quit_waits_for_git.then(|| {
+                                Button::new("quit-now")
+                                    .ghost()
+                                    .label(t("Quit now"))
+                                    .on_click(cx.listener(|this, _e, _w, cx| this.quit_now(cx)))
+                            }))
                             .child(
                                 Button::new("quit-cancel")
                                     .ghost()
@@ -39158,7 +39306,7 @@ impl MuxelApp {
                                     .child(
                                         Button::new("quit-confirm")
                                             .danger()
-                                            .disabled(dispatching)
+                                            .disabled(dispatching || self.quit_waits_for_git)
                                             .label(if restart { t("Restart") } else { t("Quit") })
                                             .on_click(cx.listener(|this, _e, _w, cx| {
                                                 this.confirm_quit_dialog(cx);
@@ -39222,6 +39370,7 @@ impl MuxelApp {
         let idle = self.workspace.instances.is_empty()
             && self.terminals.is_empty()
             && !workflow_runs
+            && !self.git_needs_muxel()
             && !self.chat_is_answering(cx);
         if no_workspace && idle && (self.show_terms || self.show_workspace_selector) {
             self.confirm_quit = true;
@@ -39249,6 +39398,10 @@ impl MuxelApp {
     }
 
     fn open_quit_dialog(&mut self, cx: &mut Context<Self>) {
+        // Asked for again while it waits, it goes on waiting.
+        if self.quit_waits_for_git {
+            return cx.notify();
+        }
         self.restart_question = None;
         self.quit_kill_tmux_local = false;
         self.quit_kill_tmux_remote = false;
@@ -39279,6 +39432,18 @@ impl MuxelApp {
             cx.notify();
             return;
         }
+        // Nothing is stopped before that, so Cancel still works.
+        if self.git_needs_muxel() {
+            self.quit_waits_for_git = true;
+            cx.notify();
+            return;
+        }
+        self.quit_now(cx);
+    }
+
+    /// Quit, whatever git is doing.
+    fn quit_now(&mut self, cx: &mut Context<Self>) {
+        self.quit_waits_for_git = false;
         self.interrupt_pending_input(cx);
         self.kill_checked_tmux_sessions(cx);
         self.confirm_quit = true;
@@ -39287,6 +39452,7 @@ impl MuxelApp {
 
     fn cancel_quit_dialog(&mut self) {
         self.show_quit_confirm = false;
+        self.quit_waits_for_git = false;
         if self.restart_question.take().is_some() {
             self.show_update_modal = true;
         }

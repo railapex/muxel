@@ -13,7 +13,10 @@ fn close_last_pane(
     wt: &WorktreeOfA,
 ) -> Option<(usize, usize)> {
     main.update(cx, |app, _, cx| {
-        app.dispose_worktree_if_orphaned(wt.wid, cx);
+        app.dispose_worktree_if_orphaned(wt.wid, cx)
+    });
+    cx.run_until_parked();
+    main.update(cx, |app, _, _| {
         let asked = app.pending_worktree_dispose.front();
         asked.map(|d| (d.changed, d.unmerged))
     })
@@ -166,6 +169,7 @@ fn discard_a_locked_worktree(discard: fn(&mut TestAppContext, &Main, &Fixture, &
 fn a_locked_worktree_discarded_in_the_sidebar_stays_there() {
     discard_a_locked_worktree(|cx, main, _, wt| {
         main.update(cx, |app, _, cx| app.discard_worktree(wt.wid, cx));
+        cx.run_until_parked();
     });
 }
 
@@ -224,6 +228,7 @@ fn a_worktree_that_a_session_may_still_use_is_kept() {
                 app.session_left.extend(left.map(|left| (iid, left)));
                 app.close_pane(iid, "test", false, cx);
             });
+            cx.run_until_parked();
             assert_eq!(there(cx, main, fx, &wt), [left.is_none(); 3]);
         });
     }
