@@ -2570,10 +2570,109 @@ pub fn left_behind(repo: &RepoLoc, path: &Path, branch: &str, target: &str) -> R
 /// git looks at before it refuses to remove one: its repository is in the
 /// worktree's own git directory.
 fn has_submodules(path: &Path) -> Result<bool> {
+    Ok(submodule_repositories(path)?.is_dir())
+}
+
+/// The folder with the repositories of the submodules set up in the worktree at `path`.
+/// It goes with the worktree.
+fn submodule_repositories(path: &Path) -> Result<PathBuf> {
     let loc = RepoLoc::Local(path.to_path_buf());
     let git_dir = git_read(&loc, &["rev-parse", "--git-dir"])?;
     let git_dir = path.join(git_dir.trim_end_matches(['\r', '\n']));
-    Ok(git_dir.join("modules").is_dir())
+    Ok(git_dir.join("modules"))
+}
+
+/// Whether a submodule set up in the worktree at `path`, or in one of those, holds a stash
+/// or a commit that nothing fetched has. `git status` doesn't say so once the submodule is
+/// back at the commit it was set up with.
+pub fn submodules_hold_work(path: &Path) -> Result<bool> {
+    // One that was cloned by hand has its repository in the worktree, and nobody looks into
+    // that. Git also fails here when there's no `.gitmodules`, and then there is none.
+    let paths = [
+        "config",
+        "-z",
+        "-f",
+        ".gitmodules",
+        "--get-regexp",
+        r"\.path$",
+    ];
+    let paths = git_read(&RepoLoc::Local(path.to_path_buf()), &paths).unwrap_or_default();
+    let mut paths = paths.split('\0').filter_map(|entry| entry.split_once('\n'));
+    if paths.any(|(_, at)| path.join(at).join(".git").is_dir()) {
+        return Ok(true);
+    }
+    let mut folders = vec![submodule_repositories(path)?];
+    while let Some(folder) = folders.pop() {
+        let head = folder.join("HEAD");
+        // To Windows, the folder of a submodule named `head/tools` is there too.
+        if head.try_exists()? && head.is_file() {
+            // A worktree of the submodule that is still open needs this repository.
+            if folder.join("worktrees").try_exists()?
+                || !only_set_up(&folder) && holds_unpushed_work(&folder)?
+            {
+                return Ok(true);
+            }
+            folders.push(folder.join("modules"));
+        } else if folder.try_exists()? {
+            // A submodule's name can have slashes.
+            for entry in std::fs::read_dir(&folder)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the submodule's repository at `git_dir` has only been set up, by git's logs
+/// there. That saves starting git for each. Without them only git can tell.
+fn only_set_up(git_dir: &Path) -> bool {
+    let logs = git_dir.join("logs");
+    logs.join("HEAD").is_file() && logs_only_set_up(&logs)
+}
+
+/// Whether no log in the folder `logs` has more than that. A stash has a log of its own,
+/// and what was committed in another worktree of the submodule is only in its branch's.
+fn logs_only_set_up(logs: &Path) -> bool {
+    let set_up = |line: &str| {
+        line.split_once('\t')
+            .is_some_and(|(_, what)| what.starts_with("clone: ") || what.starts_with("checkout: "))
+    };
+    let Ok(mut entries) = std::fs::read_dir(logs) else {
+        return false;
+    };
+    entries.all(|entry| {
+        let Ok(path) = entry.map(|entry| entry.path()) else {
+            return false;
+        };
+        if path.is_dir() {
+            return logs_only_set_up(&path);
+        }
+        std::fs::read(&path)
+            .is_ok_and(|log| !log.is_empty() && String::from_utf8_lossy(&log).lines().all(set_up))
+    })
+}
+
+/// Whether the repository at `git_dir` holds a stash or a commit that nothing fetched has,
+/// also one that is only in its log: a submodule starts on no branch.
+fn holds_unpushed_work(git_dir: &Path) -> Result<bool> {
+    let git_dir_arg = format!("--git-dir={}", git_dir.display());
+    let count = git_read(
+        &RepoLoc::Local(git_dir.to_path_buf()),
+        &[
+            &git_dir_arg,
+            "rev-list",
+            "--count",
+            "--all",
+            "--reflog",
+            "--not",
+            "--remotes",
+            "--tags",
+        ],
+    )?;
+    Ok(count.trim() != "0")
 }
 
 /// How many commits local branch `branch` has that `target` doesn't.

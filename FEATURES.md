@@ -1102,7 +1102,9 @@ feature is added or changed, update the matching entry here in the same change**
   passes review. A choice that would make workflows run after each other in a
   circle is not offered.
 - **Worktree or in place** — each run gets a new git worktree, or works in the
-  project folder itself.
+  project folder itself. A worktree in which a run changed nothing goes again. It
+  stays if work would go with it, also a stash or a commit in a submodule that no
+  remote has, and if somebody cloned a submodule in it by hand.
 - **Draft pull request on pass** — when every review passes, open a draft pull
   request for the run's changes (a worktree run with at least one review).
 - **Task on changes** — when a review still wants changes at the end of a run,

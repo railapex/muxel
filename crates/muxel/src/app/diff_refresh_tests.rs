@@ -1539,7 +1539,7 @@ fn changes_file_returns_none_when_place_is_unknown() {
 pub(super) struct WorktreeOfA {
     pub(super) path: PathBuf,
     pub(super) wid: Uuid,
-    repo: PathBuf,
+    pub(super) repo: PathBuf,
 }
 
 impl Drop for WorktreeOfA {

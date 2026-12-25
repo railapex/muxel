@@ -23147,10 +23147,7 @@ impl MuxelApp {
             if !work.as_ref().is_ok_and(|work| work.is_none()) {
                 anyhow::bail!(worktree_kept_note(&w.name, root, work));
             }
-            let left = integrations::remove_clean_worktree(root, &w.path);
-            let branch_gone = !integrations::removal_refused(&left)
-                && integrations::delete_branch(root, &w.branch);
-            Ok((left, Some((w.branch.clone(), branch_gone))))
+            Ok(Self::remove_clean_from_disk(w, root))
         };
         self.remove_worktree_with(w.id, remove, cx);
     }
@@ -23401,6 +23398,15 @@ impl MuxelApp {
     fn discard_from_disk(w: &Worktree, root: &Path) -> Removed {
         let loc = integrations::RepoLoc::Local(root.to_path_buf());
         let (left, branch_gone) = integrations::delete_worktree(&loc, &w.path, &w.branch);
+        (left, Some((w.branch.clone(), branch_gone)))
+    }
+
+    /// [`Self::discard_from_disk`] without force: both stay if git finds a changed file or
+    /// a submodule in it.
+    fn remove_clean_from_disk(w: &Worktree, root: &Path) -> Removed {
+        let left = integrations::remove_clean_worktree(root, &w.path);
+        let branch_gone =
+            !integrations::removal_refused(&left) && integrations::delete_branch(root, &w.branch);
         (left, Some((w.branch.clone(), branch_gone)))
     }
 

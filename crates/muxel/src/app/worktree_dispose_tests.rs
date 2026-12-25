@@ -413,6 +413,142 @@ fn a_run_keeps_a_worktree_whose_branch_has_the_authors_commits() {
     }
 }
 
+/// `git status` shows none of it, as the author has gone back to the commit the project
+/// names. What is only set up, or has been pushed, keeps nothing.
+#[test]
+fn a_run_keeps_a_worktree_with_work_in_a_submodule() {
+    fn commit(dir: &Path) {
+        git_out(dir, &["commit", "-q", "--allow-empty", "-m", "in there"]);
+    }
+    fn go_back(wt: &WorktreeOfA) {
+        let args = ["submodule", "--quiet", "update", "--recursive"];
+        git_out(&wt.path, &args);
+    }
+    type Ready = fn(&WorktreeOfA, &Path);
+    let cases: [(&str, Ready, bool); 8] = [
+        ("set up", |_, _| (), false),
+        ("committed", |_, lib| commit(lib), true),
+        (
+            "pushed",
+            |_, lib| {
+                commit(lib);
+                git_out(lib, &["push", "-q", "origin", "HEAD:refs/heads/fix"]);
+            },
+            false,
+        ),
+        (
+            "stashed",
+            |_, lib| {
+                std::fs::write(lib.join("new.txt"), "new\n").unwrap();
+                git_out(lib, &["stash", "-q", "--include-untracked"]);
+            },
+            true,
+        ),
+        (
+            "without a log",
+            |wt, lib| {
+                git_out(lib, &["switch", "-q", "-c", "fix"]);
+                commit(lib);
+                go_back(wt);
+                let git_dir = git_out(lib, &["rev-parse", "--absolute-git-dir"]);
+                std::fs::remove_dir_all(Path::new(git_dir.trim()).join("logs")).unwrap();
+            },
+            true,
+        ),
+        (
+            "in another worktree of it",
+            |wt, lib| {
+                let side = wt.repo.join("side");
+                let shown = side.to_string_lossy();
+                git_out(lib, &["worktree", "add", "-q", "-b", "fix", &shown]);
+                commit(&side);
+                git_out(lib, &["worktree", "remove", &shown]);
+            },
+            true,
+        ),
+        (
+            "in one that is still open",
+            |wt, lib| {
+                let side = wt.repo.join("side");
+                let shown = side.to_string_lossy();
+                git_out(lib, &["worktree", "add", "-q", "--detach", &shown]);
+                commit(&side);
+            },
+            true,
+        ),
+        (
+            "in one inside",
+            |_, lib| commit(&lib.join("libs").join("inner")),
+            true,
+        ),
+    ];
+    for (name, ready, kept) in cases {
+        with_app(|cx, main, fx| {
+            let allow = "protocol.file.allow=always";
+            let inner = crate::test_support::TestRepo::init();
+            inner.commit(&[("inner.txt", "inner\n")], "inner");
+            let from = inner.path().to_string_lossy().replace('\\', "/");
+            let add = ["submodule", "--quiet", "add", &from, "libs/inner"];
+            fx.b.git(&[&["-c", allow], &add[..]].concat());
+            fx.b.git(&["commit", "-q", "-m", "add inner"]);
+
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            set_up_submodule(fx, &wt);
+            let set_up = ["submodule", "--quiet", "update", "--init", "--recursive"];
+            git_out(&wt.path, &[&["-c", allow], &set_up[..]].concat());
+            fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+            ready(&wt, &wt.path.join("lib"));
+            go_back(&wt);
+            let status = git_out(&wt.path, &["status", "--porcelain"]);
+            assert_eq!(status.trim(), "", "{name}");
+
+            let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+            assert_eq!(gone, !kept, "{name}");
+            assert_eq!(there(cx, main, fx, &wt), [kept; 3], "{name}");
+            let notice = last_notice(cx, main);
+            assert_eq!(notice.contains("has submodules"), kept, "{name}: {notice}");
+        });
+    }
+}
+
+/// Its repository is in the worktree and not where git puts those it sets up. So muxel
+/// leaves it to git, also when another submodule has been set up beside it.
+#[test]
+fn a_run_keeps_a_worktree_with_a_submodule_cloned_by_hand() {
+    for (cloned, beside) in [(false, false), (true, false), (true, true)] {
+        with_app(|cx, main, fx| {
+            let allow = "protocol.file.allow=always";
+            let from = fx.b.path().to_string_lossy().replace('\\', "/");
+            for at in ["lib", "other"] {
+                fx.a.git(&["-c", allow, "submodule", "--quiet", "add", &from, at]);
+            }
+            fx.a.git(&["commit", "-q", "-m", "add both"]);
+
+            let wt = landed(cx, main, fx);
+            if cloned {
+                git_out(&wt.path, &["submodule", "--quiet", "init", "lib"]);
+                git_out(&wt.path, &["clone", "-q", &from, "lib"]);
+                let lib = wt.path.join("lib");
+                git_out(&lib, &["switch", "-q", "-c", "fix"]);
+                git_out(&lib, &["commit", "-q", "--allow-empty", "-m", "in there"]);
+                git_out(&wt.path, &["submodule", "--quiet", "update", "lib"]);
+            }
+            if beside {
+                let set_up = ["submodule", "--quiet", "update", "--init", "other"];
+                git_out(&wt.path, &[&["-c", allow], &set_up[..]].concat());
+            }
+            let status = git_out(&wt.path, &["status", "--porcelain"]);
+            assert_eq!(status.trim(), "");
+
+            let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+            let notice = last_notice(cx, main);
+            assert_eq!(gone, !cloned, "beside another: {beside}: {notice}");
+            assert_eq!(there(cx, main, fx, &wt), [cloned; 3], "{notice}");
+            assert_eq!(notice.starts_with("Worktree "), cloned, "{notice}");
+        });
+    }
+}
+
 #[test]
 fn a_run_keeps_a_worktree_git_cannot_read() {
     with_app(|cx, main, fx| {

@@ -1120,9 +1120,9 @@ impl MuxelApp {
 
     /// Remove worktree `wid`, in which a run saw no change. It looked only at what
     /// is checked out there, and the author can have committed to the run's branch
-    /// and then left it. If that would leave work on no branch, or git can't tell,
-    /// it stays, the feed says so, and this is `false`. So it does while a terminal that
-    /// isn't the run's works in it.
+    /// and then left it, or worked in a submodule. If that would leave work on no
+    /// branch, or git can't tell, it stays, the feed says so, and this is `false`. So it
+    /// does while a terminal that isn't the run's works in it.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
         let Some(made) = self.workspace.worktree(wid).cloned() else {
             return true;
@@ -1133,14 +1133,36 @@ impl MuxelApp {
         let root = self.workspace.project(made.project_id);
         let root = root.map(|p| p.root_path.clone()).unwrap_or_default();
         let (branch, base) = (Some(made.branch.as_str()), made.base.as_deref());
-        let work = integrations::work_only_there(&root, &made.path, branch, base);
-        if work.as_ref().is_ok_and(|work| work.is_none()) {
+        let mut work = integrations::work_only_there(&root, &made.path, branch, base);
+        if work
+            .as_ref()
+            .is_ok_and(|work| work.is_none() && work.submodules)
+        {
+            match integrations::submodules_hold_work(&made.path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let detail = worktree_submodules_note(&made.name);
+                    self.add_event(NotifKind::Error, t("Worktree kept"), detail);
+                    return false;
+                }
+                Err(error) => work = Err(error),
+            }
+        }
+        if let Ok(work) = &work
+            && work.is_none()
+        {
             // On this thread, as the run goes by whether it went.
             self.close_worktree_panes(wid, cx);
             self.take_deferred_worktree_dispose(made.project_id, wid);
-            let removed = Self::discard_from_disk(&made, &root);
+            // Git refuses one with submodules unless it's forced. Where none was found it
+            // isn't, as git also knows one that was cloned by hand.
+            let removed = if work.submodules {
+                Self::discard_from_disk(&made, &root)
+            } else {
+                Self::remove_clean_from_disk(&made, &root)
+            };
             self.finish_worktree_removal(wid, &made.path, removed, cx);
-            // Git refuses a locked one.
+            // Git refuses a locked one too.
             return self.workspace.worktree(wid).is_none();
         }
         self.note_worktree_kept(&made.name, &root, work);
