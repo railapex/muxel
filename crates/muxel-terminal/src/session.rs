@@ -2104,6 +2104,7 @@ pub struct TerminalSession {
     /// resolving relative file paths on ctrl+click. Remote panes run `ssh`
     /// locally with no cwd set, so their relative paths stay unresolvable.
     cwd: Option<std::path::PathBuf>,
+    started_in: Option<std::path::PathBuf>,
     /// The repository of `cwd` on a known code host, read on first use: what
     /// `#12` links to.
     issue_repo: std::sync::OnceLock<crate::git_remote::IssueRepoLookup>,
@@ -2450,6 +2451,9 @@ impl TerminalSession {
         let mut builder = command_builder_for_spawn(&program, &spec.args);
         // Remembered for resolving relative file paths on ctrl+click.
         let cwd = spec.cwd.as_ref().map(std::path::PathBuf::from);
+        let started_in = cwd
+            .as_ref()
+            .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()));
         if let Some(cwd) = &spec.cwd {
             builder.cwd(cwd);
         }
@@ -2795,6 +2799,7 @@ impl TerminalSession {
             paste_shell: spec.paste_shell,
             control_paste,
             cwd,
+            started_in,
             issue_repo: std::sync::OnceLock::new(),
             hover_modifiers_active: AtomicBool::new(false),
             issue_hover_wait_spawned: AtomicBool::new(false),
@@ -4077,6 +4082,12 @@ impl TerminalSession {
     /// The local working directory the child was spawned in, if any.
     pub fn cwd(&self) -> Option<&std::path::Path> {
         self.cwd.as_deref()
+    }
+
+    /// [`Self::cwd`] as the disk resolved it when the child was spawned. A link in it can
+    /// lead somewhere else by now, and the child is still where it led then.
+    pub fn started_in(&self) -> Option<&std::path::Path> {
+        self.started_in.as_deref()
     }
 
     /// Start discovery once, on the background executor. Both successful and

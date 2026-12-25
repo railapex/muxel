@@ -2981,15 +2981,70 @@ fn same_folder(
 ) -> bool {
     match (a_resolved, b_resolved) {
         (Some(a), Some(b)) => a == b,
-        _ if cfg!(windows) => {
-            let folded = |path: &Path| {
-                path.components()
-                    .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
-                    .collect::<Vec<_>>()
-            };
-            folded(a) == folded(b)
-        }
+        _ if cfg!(windows) => folded(a) == folded(b),
         _ => a == b,
+    }
+}
+
+/// `path` as written, without what is the same to Windows: case, and `/` or `\`.
+fn folded(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+/// A folder as written and as the disk resolves it, to compare with others: a link, a short
+/// name, a slash or, on Windows, case hides nothing.
+pub struct Place {
+    written: PathBuf,
+    resolved: std::io::Result<PathBuf>,
+}
+
+impl Place {
+    /// Looks on the disk.
+    pub fn of(path: &Path) -> Self {
+        Self {
+            written: path.to_path_buf(),
+            resolved: resolved_so_far(path),
+        }
+    }
+
+    /// Whether this is `folder` or anything below it. Where the disk can't resolve one,
+    /// both are compared as written, as in [`same_folder`]: on some RAM disks Windows
+    /// resolves no path at all. An error means that it can't tell.
+    pub fn is_in(&self, folder: &Self) -> std::io::Result<bool> {
+        // "Not found" means that a path ends in "..", from something that is gone.
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        match (&self.resolved, &folder.resolved) {
+            (Ok(path), Ok(folder)) => Ok(path.starts_with(folder)),
+            (Err(error), _) | (_, Err(error))
+                if matches!(error.kind(), NotFound | PermissionDenied) =>
+            {
+                Err(std::io::Error::new(error.kind(), error.to_string()))
+            }
+            _ if cfg!(windows) => Ok(folded(&self.written).starts_with(&folded(&folder.written))),
+            _ => Ok(self.written.starts_with(&folder.written)),
+        }
+    }
+}
+
+/// [`Place::is_in`] for one pair of paths.
+pub fn is_inside(path: &Path, folder: &Path) -> std::io::Result<bool> {
+    Place::of(path).is_in(&Place::of(folder))
+}
+
+/// `path` as the disk resolves it. What is gone from it is taken as written.
+fn resolved_so_far(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(resolved_so_far(parent)?.join(name)),
+                // It ends in "..", from something that is gone.
+                (Some(_), None) => Err(error),
+                (None, _) => Ok(path.to_path_buf()),
+            }
+        }
+        resolved => resolved,
     }
 }
 
@@ -8691,6 +8746,30 @@ mod tests {
         ] {
             assert_eq!(host_may_list(list, path), listed, "{path}");
         }
+    }
+
+    /// On some RAM disks Windows resolves no path. A worktree there must still go when
+    /// nobody works in it, and stay when somebody does.
+    #[test]
+    fn a_folder_is_compared_as_written_where_the_disk_resolves_nothing() {
+        let place = |path: &str, resolved| Place {
+            written: path.into(),
+            resolved,
+        };
+        let unresolved =
+            |path: &str| place(path, Err(std::io::Error::other("Incorrect function.")));
+        let below_wt = |path: &str| unresolved(path).is_in(&unresolved("/ram/wt")).unwrap();
+        assert!(below_wt("/ram/wt"));
+        assert!(below_wt("/ram/wt/src"));
+        assert!(!below_wt("/ram"));
+        assert!(!below_wt("/ram/wt2"));
+        assert_eq!(below_wt("/RAM/WT/src"), cfg!(windows));
+
+        // Another disk resolves, or doesn't let muxel look.
+        let wt = place("/disk/wt", Ok("/disk/wt".into()));
+        assert!(!unresolved("/ram").is_in(&wt).unwrap());
+        let denied = std::io::ErrorKind::PermissionDenied.into();
+        assert!(place("/disk/x", Err(denied)).is_in(&wt).is_err());
     }
 
     /// Git won't delete a branch a worktree has checked out: `delete_branch`
