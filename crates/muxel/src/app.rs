@@ -7919,8 +7919,9 @@ pub struct MuxelApp {
     password_prompt_focus: FocusHandle,
     /// What had the main window's keyboard before the prompt.
     password_prompt_return: Option<WeakFocusHandle>,
-    /// The last key that went down, if a dialog had the keyboard.
-    dialog_key: Option<DialogKey>,
+    /// The last key that went down, if a dialog had the keyboard, and when it was last
+    /// seen.
+    dialog_key: Option<(DialogKey, Instant)>,
     /// Pane whose Auto button was right-clicked: the popup editing that pane's own
     /// auto-continue message is open. + its input.
     auto_message_popup: Option<Uuid>,
@@ -8878,8 +8879,16 @@ struct PasswordPrompt {
     action: PasswordAction,
 }
 
-/// A key that went down in a dialog, or in a box outside the panes, and has not come
-/// up again as far as muxel knows (see [`MuxelApp::held_from_dialog`]).
+/// How long a key that went down in a dialog can still be held after muxel last saw it.
+/// A held key repeats, and the first repeat takes longest: up to about 1 s on Windows
+/// (`SPI_SETKEYBOARDDELAY`) and 2 s in GNOME's Settings (`repeat_delay_scale` in
+/// `cc-ua-typing-page.blp`). KDE lets you type in up to 5 s. This doesn't cover that:
+/// when muxel doesn't hear that a key was let go, it is dead until it has been left alone
+/// for this long, or another one was pressed.
+const HELD_KEY_LIMIT: Duration = Duration::from_millis(2500);
+
+/// A key that went down in a dialog, or in a box outside the panes (see
+/// [`MuxelApp::held_from_dialog`]).
 #[derive(PartialEq)]
 struct DialogKey {
     key: String,
@@ -8898,16 +8907,10 @@ struct DialogKey {
 /// Hear on a window's `root` when a key that went down in a dialog is let go. The
 /// dialog may have closed by then, and something else has the keyboard.
 fn watch_dialog_key<E: InteractiveElement>(root: E) -> E {
-    fn in_app(cx: &mut App, f: impl FnOnce(&mut MuxelApp, &mut Context<MuxelApp>)) {
-        if let Some(app) = cx.try_global::<MuxelHandle>().and_then(|h| h.0.upgrade()) {
-            app.update(cx, f);
-        }
-    }
     root.capture_key_up(|event, _, cx| {
-        in_app(cx, |app, _| app.dialog_key_up(&event.keystroke.key));
-    })
-    .capture_any_mouse_down(|_, window, cx| {
-        in_app(cx, |app, cx| app.forget_closed_dialogs_key(window, cx));
+        if let Some(app) = cx.try_global::<MuxelHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, |app, _| app.dialog_key_up(&event.keystroke.key));
+        }
     })
 }
 
@@ -10117,7 +10120,6 @@ impl MuxelApp {
         cx.observe_window_activation(window, |this, window, cx| {
             let _phase = ui_profile::phase("window", "activation-callback", None);
             this.window_active = window.is_window_active();
-            this.forget_key_of_window(window);
             this.end_hold_if_away(cx);
             ui_profile::window_activation(
                 ui_profile::ProfileWindowKind::Main,
@@ -26205,7 +26207,6 @@ impl MuxelApp {
             sec.active = active;
             self.end_hold_if_away(cx);
         }
-        self.forget_key_of_window(window);
         self.follow_window_keyboard(window, cx);
         cx.notify();
     }
@@ -27884,48 +27885,61 @@ impl MuxelApp {
     }
 
     /// Whether `keystroke` is a key still held from a dialog that has closed, or that
-    /// another has taken the place of. Its repeats belong to that dialog until it
-    /// is let go. They would go to whatever has the keyboard next, where Enter
-    /// presses a button or sends a draft.
+    /// another has taken the place of. Its repeats belong to that dialog. They would go
+    /// to whatever has the keyboard next, where Enter presses a button or sends a draft.
     ///
-    /// GPUI doesn't tell an interceptor that a key is held, so this keeps the last
-    /// one that went down in a dialog. An older one doesn't repeat any more.
-    fn held_from_dialog(&mut self, keystroke: &Keystroke, window: &Window, cx: &App) -> bool {
+    /// GPUI doesn't tell an interceptor that a key is held. It can't always say that one
+    /// was let go either: that can happen in another program, and a letter from an input
+    /// method has no such event. So this goes by the time. The same key again within
+    /// [`HELD_KEY_LIMIT`] of the last time is a repeat, and later it is a new press. Only the
+    /// last key that went down repeats, so only that one is kept.
+    fn held_from_dialog(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let now = self.dialog_key_in(&keystroke.key, window, cx);
-        if let Some(down) = &self.dialog_key
-            && down.key == keystroke.key
-        {
-            return now.as_ref() != Some(down);
+        let time = cx.background_executor().now();
+        let repeats = self.dialog_key.as_ref().filter(|(down, seen)| {
+            down.key == keystroke.key && time.duration_since(*seen) < HELD_KEY_LIMIT
+        });
+        let held = repeats.is_some_and(|(down, _)| now.as_ref() != Some(down));
+        if repeats.is_none() {
+            // macOS doesn't say when a key pressed with Cmd is let go.
+            self.dialog_key = now
+                .filter(|_| !keystroke.modifiers.platform)
+                .map(|down| (down, time));
         }
-        // macOS doesn't say when a key pressed with Cmd is let go.
-        self.dialog_key = now.filter(|_| !keystroke.modifiers.platform);
-        false
+        // It is seen until muxel is done with it. What Enter in a box starts can take
+        // seconds, and a repeat that came meanwhile waits for that. The box says that Enter
+        // was pressed after the first `defer`, so this takes a second one.
+        if self.dialog_key.is_some() {
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                cx.defer(move |cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        if let Some((_, seen)) = &mut app.dialog_key {
+                            *seen = cx.background_executor().now();
+                        }
+                    });
+                });
+            });
+        }
+        held
     }
 
-    /// `key` was let go. A character can come up under another name than it went
-    /// down with: `!` as `1`, when Shift was let go first.
+    /// `key` was let go, so the next press of it is a new one, however quick. A character
+    /// can come up under another name than it went down with: `#` as `3` when Shift was let
+    /// go first, and `2` as `é` on a French keyboard. Only two of the plain letters and
+    /// digits are two keys for certain.
     fn dialog_key_up(&mut self, key: &str) {
         let character = |key: &str| key.chars().count() == 1;
-        self.dialog_key
-            .take_if(|down| down.key == key || (character(&down.key) && character(key)));
-    }
-
-    /// The mouse was pressed. With the keyboard on nothing that shows, GPUI tells
-    /// nobody that a key was let go. A press after the dialog has closed ends that.
-    fn forget_closed_dialogs_key(&mut self, window: &Window, cx: &App) {
-        if let Some(down) = self.dialog_key.take() {
-            self.dialog_key = self
-                .dialog_key_in(&down.key, window, cx)
-                .filter(|now| *now == down);
-        }
-    }
-
-    /// `window` became the active one, or no longer is. Back in it, a key that went
-    /// down there can have come up while something else was in front.
-    fn forget_key_of_window(&mut self, window: &Window) {
-        let here = window.window_handle().window_id();
-        self.dialog_key
-            .take_if(|down| down.window == here && window.is_window_active());
+        let plain = |key: &str| key.chars().all(|c| c.is_ascii_alphanumeric());
+        self.dialog_key.take_if(|(down, _)| {
+            let down = down.key.as_str();
+            down == key || (character(down) && character(key) && !(plain(down) && plain(key)))
+        });
     }
 
     /// Handle a key-down event before GPUI matches bindings or calls key-down
@@ -36269,6 +36283,7 @@ impl MuxelApp {
                     .gap_2()
                     .child(nodrag(
                         Button::new("toggle-sidebar")
+                            .debug_selector(|| "toggle-sidebar".into())
                             .ghost()
                             .icon(IconName::PanelLeft)
                             .tooltip(t("Toggle sidebar"))

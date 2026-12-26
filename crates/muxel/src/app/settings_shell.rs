@@ -1470,7 +1470,6 @@ impl SettingsWindow {
             if let Some(app) = this.app.upgrade() {
                 app.update(cx, |app, cx| {
                     app.settings_window_active = active;
-                    app.forget_key_of_window(window);
                     if active {
                         app.take_back_keyboard(window, cx);
                     }

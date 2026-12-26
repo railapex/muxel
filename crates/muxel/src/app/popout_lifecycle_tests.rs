@@ -1787,6 +1787,41 @@ fn the_quit_shortcut_under_a_reminder_waits_and_then_asks() {
     });
 }
 
+/// Escape cancels the question over a popped-out agent. It is let go in another program,
+/// and the next one stops the agent.
+#[test]
+fn escape_works_again_in_a_pop_out_after_a_moment() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        let (pane, view, _child) = popout_fixture(cx, window);
+        let popout: gpui::AnyWindowHandle = window
+            .read_with(cx, |app, _| app.popouts[&pane].window)
+            .unwrap()
+            .into();
+        cx.update_window(popout, |_, window, cx| {
+            let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+        window
+            .update(cx, |app, _, cx| {
+                let action = super::ConfirmAction::CloseBatch(vec![pane]);
+                app.request_confirm("Close pane?", "", "Close", action, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        let before = session.input_rev();
+        // The second one is the first repeat.
+        cx.simulate_keystrokes(popout, "escape escape");
+        let asks = window.read_with(cx, |app, _| app.confirm.is_some());
+        assert_eq!((asks.unwrap(), session.input_rev()), (false, before));
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.simulate_keystrokes(popout, "escape");
+        assert_ne!(session.input_rev(), before, "Escape is dead");
+    });
+}
+
 /// What the walk below leaves to the dialog rule's own answer instead of
 /// pressing, and whether the rule keeps it. Pressed for real, each would
 /// reach outside the test (the microphone or speaker). Quit and NewWindow are

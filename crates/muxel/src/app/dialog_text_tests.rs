@@ -9,11 +9,13 @@ use super::{
 };
 use gpui::{
     Context, Entity, EntityInputHandler, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke,
-    MouseButton, VisualTestContext, Window,
+    VisualTestContext, Window,
 };
+use gpui_component::input::InputEvent;
 use muxel_core::{Instance, PaneNode, Project, RemoteHost, RemoteRef, SshAuth};
 use muxel_terminal::{TerminalSession, TerminalView};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// A project shown in the main window, past the first-run screens.
@@ -555,10 +557,17 @@ fn a_held_enter_does_not_send_a_broadcast_behind_the_password_prompt() {
 fn a_letter_or_tab_held_across_cancel_does_not_reach_the_agent() {
     with_visual_app(|app, cx| {
         let project = shown_project(&app, cx);
-        let (pane, agent) = agent_in(&app, project, cx);
+        let (_, agent) = agent_in(&app, project, cx);
         let agent = session(&agent, cx);
-        // Each comes up as itself, but `!` as `1`: Shift was let go first.
-        for (key, up) in [("x", "x"), ("tab", "tab"), ("!", "1")] {
+        // Each comes up as itself, but a character can have another name by then: with
+        // Shift let go first or pressed since, and `2` is `é` on a French keyboard.
+        for (key, up) in [
+            ("x", "x"),
+            ("tab", "tab"),
+            ("#", "3"),
+            ("3", "#"),
+            ("2", "é"),
+        ] {
             ask_password(&app, project, cx);
             let before = agent.input_rev();
             cx.simulate_keystrokes(key);
@@ -569,30 +578,104 @@ fn a_letter_or_tab_held_across_cancel_does_not_reach_the_agent() {
             cx.simulate_keystrokes(key);
             assert_ne!(agent.input_rev(), before, "{key} is dead");
         }
+    });
+}
 
-        // Nobody hears it come up: in another program, or with the keyboard on
-        // nothing that shows.
-        for away in [true, false] {
-            ask_password(&app, project, cx);
-            cx.simulate_keystrokes("x");
-            cancel_password(&app, cx);
-            if away {
-                cx.deactivate_window();
-                in_app(&app, cx, |_, window, _| window.activate_window());
-            } else {
-                let title_bar = gpui::point(gpui::px(300.0), gpui::px(4.0));
-                cx.simulate_mouse_down(title_bar, MouseButton::Left, Default::default());
-                cx.simulate_mouse_up(title_bar, MouseButton::Left, Default::default());
-                // The click took the keyboard from the agent.
-                in_app(&app, cx, |app, window, cx| {
-                    app.focus_instance(pane, window, cx)
-                });
-            }
-            let before = agent.input_rev();
-            cx.simulate_keystrokes("x");
-            assert_ne!(agent.input_rev(), before, "x is dead, away: {away}");
-            key_up(cx, "x");
+/// A click doesn't say that a key was let go, and a button of the title bar leaves the
+/// keyboard where it is.
+#[test]
+fn a_held_enter_does_not_send_a_broadcast_after_a_click() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (_, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        cx.simulate_keystrokes("ctrl-shift-i");
+        key_up(cx, "i");
+        cx.simulate_keystrokes("d r a f t");
+        let before = agent.input_rev();
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("p");
+        key_down(cx, "enter", false);
+        let sidebar = |cx: &VisualTestContext| app.read_with(cx, |app, _| app.sidebar_collapsed);
+        let was = sidebar(cx);
+        let button = cx.debug_bounds("toggle-sidebar").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        assert_ne!(sidebar(cx), was, "the click missed the button");
+        key_down(cx, "enter", true);
+        let left = app.read_with(cx, |app, cx| app.broadcast_input.read(cx).value());
+        assert_eq!((left.as_str(), agent.input_rev()), ("draft", before));
+    });
+}
+
+/// Typed quickly, the next letter goes down before the last one comes up.
+#[test]
+fn letting_go_of_one_letter_does_not_let_go_of_another() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (_, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("a b");
+        key_up(cx, "a");
+        assert_eq!(password(&app, cx), "ab");
+        cancel_password(&app, cx);
+        let before = agent.input_rev();
+        cx.simulate_keystrokes("b b");
+        assert_eq!(agent.input_rev(), before, "b went on into the agent");
+    });
+}
+
+/// A letter from an input method never comes up, and neither does a key that is let go
+/// in another program.
+#[test]
+fn a_key_nobody_let_go_of_works_again_after_a_moment() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (_, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("a");
+        cancel_password(&app, cx);
+        let before = agent.input_rev();
+        // GNOME waits this long for the first repeat if you let it, and the next one
+        // comes after that.
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_secs(2));
+            cx.simulate_keystrokes("a");
+            assert_eq!(agent.input_rev(), before, "a went on into the agent");
         }
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.simulate_keystrokes("a");
+        assert_ne!(agent.input_rev(), before, "a is dead");
+    });
+}
+
+/// What Enter in a box starts can take seconds, and a repeat that came meanwhile waits
+/// for that.
+#[test]
+fn a_repeat_that_waited_for_a_slow_answer_is_still_one() {
+    with_visual_app(|app, cx| {
+        let project = shown_project(&app, cx);
+        let (_, agent) = agent_in(&app, project, cx);
+        let agent = session(&agent, cx);
+        ask_password(&app, project, cx);
+        cx.simulate_keystrokes("p");
+        let input = app.read_with(cx, |app, _| app.password_prompt_input.clone());
+        let _slow = cx.update(|_, cx| {
+            cx.subscribe(&input, |_, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    // Only the time: `advance_clock` runs tasks too, and they need the app.
+                    let dispatcher = cx.background_executor().dispatcher().clone();
+                    let scheduler = dispatcher.as_test().unwrap().scheduler();
+                    scheduler.clock().advance(Duration::from_secs(5));
+                }
+            })
+        });
+        key_down(cx, "enter", false);
+        assert!(app.read_with(cx, |app, _| app.password_prompt.is_none()));
+        let before = agent.input_rev();
+        key_down(cx, "enter", true);
+        assert_eq!(agent.input_rev(), before, "Enter went on into the agent");
     });
 }
 

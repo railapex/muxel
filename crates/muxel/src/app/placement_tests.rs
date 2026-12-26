@@ -2676,6 +2676,10 @@ fn closing_the_palette_or_find_leaves_the_main_windows_pane_active() {
             assert_eq!(cx.update(|cx| cx.active_window()), Some(main));
             assert_eq!(active(cx), Some(windows[1].iid));
             cx.simulate_keystrokes(main, "escape");
+            // Still down, the next one would be a repeat of it.
+            let keystroke = gpui::Keystroke::parse("escape").unwrap();
+            gpui::VisualTestContext::from_window(main, cx)
+                .simulate_event(gpui::KeyUpEvent { keystroke });
             assert_eq!(active(cx), Some(windows[0].iid));
             assert_eq!(focused(cx, main), Some(windows[0].keyboard.clone()));
         }
