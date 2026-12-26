@@ -463,7 +463,7 @@ impl MuxelApp {
     ) -> AnyElement {
         let form = self.form(cx);
         let pal = form.pal;
-        modal_backdrop()
+        settings_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| this.dismiss_settings(window, cx)),
