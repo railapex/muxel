@@ -916,25 +916,40 @@ fn a_project_that_comes_back_without_the_pane_typed_in_is_typed_in_nowhere() {
     });
 }
 
-/// You were in its search, and that is drawn in the main window. You go on there.
+/// Its search closed with the window, and you go on in the pane you were in. After a
+/// dialog you had closed there, that's none.
 #[test]
-fn a_project_that_comes_back_with_its_search_is_typed_in_nowhere() {
-    in_its_own_window(|cx, own, panes| {
-        let main = panes.get("one").window;
-        to_front(cx, main);
-        click_beside_the_panes(cx, main, panes);
-        to_front(cx, own);
-        cx.simulate_keystrokes(own, SEARCH);
-        cx.update_window(own, |_, window, _| window.remove_window())
-            .unwrap();
-        cx.run_until_parked();
-        to_front(cx, main);
-        assert!(panes.app.read_with(cx, |app, _| app.term_search.is_some()));
-        assert_eq!(
-            panes.look(cx, main),
-            "active: four, typed in: none, closed: "
-        );
-    });
+fn a_project_that_comes_back_is_typed_in_after_its_search_but_not_after_a_dialog() {
+    for (search, expected) in [
+        (true, "active: four, typed in: four, closed: "),
+        (false, "active: four, typed in: none, closed: "),
+    ] {
+        in_its_own_window(|cx, own, panes| {
+            let (app, four) = (panes.app.clone(), panes.get("four").iid);
+            let main = panes.get("one").window;
+            to_front(cx, main);
+            click_beside_the_panes(cx, main, panes);
+            to_front(cx, own);
+            if search {
+                cx.simulate_keystrokes(own, SEARCH);
+                assert!(app.read_with(cx, |app, _| app.term_search.is_some()));
+            } else {
+                cx.update_window(own, |_, window, cx| {
+                    app.update(cx, |app, cx| app.open_auto_message_popup(four, window, cx))
+                })
+                .unwrap();
+                cx.run_until_parked();
+                cx.simulate_keystrokes(own, "escape");
+                assert!(app.read_with(cx, |app, _| app.auto_message_popup.is_none()));
+            }
+            cx.update_window(own, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            to_front(cx, main);
+            assert!(app.read_with(cx, |app, _| app.term_search.is_none()));
+            assert_eq!(panes.look(cx, main), expected);
+        });
+    }
 }
 
 #[test]
@@ -1109,8 +1124,7 @@ fn a_box_that_goes_leaves_its_keyboard_to_no_pane_beside_one_that_popped_out() {
     });
 }
 
-/// The bar is drawn in the main window. What you type for it must not run in the shell
-/// you opened it from.
+/// What you type for it must not run in the shell you opened it from.
 #[test]
 fn a_search_from_a_projects_own_window_is_typed_in_no_pane() {
     in_its_own_window(|cx, own, panes| {
