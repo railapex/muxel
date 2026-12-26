@@ -1832,6 +1832,100 @@ fn a_review_started_in_another_window_is_typed_in_there() {
     });
 }
 
+/// A worktree of project `pid` that is kept, with no pane in it.
+fn keep_a_worktree(app: &mut MuxelApp, pid: Uuid) -> Uuid {
+    let wid = Uuid::new_v4();
+    let path = app.workspace.project(pid).unwrap().root_path.clone();
+    app.workspace.add_worktree(Worktree {
+        id: wid,
+        project_id: pid,
+        name: "kept".into(),
+        path,
+        branch: "muxel/kept-worktree-test".into(),
+        color: 0,
+        detached: true,
+        base: None,
+    });
+    wid
+}
+
+/// Press `keys` in the menu that worktree `wid` has in the sidebar of `window`. Returns
+/// whether the sidebar still lists it, and how many panes it has in its project's layout.
+fn choose_for_a_worktree(
+    cx: &mut TestAppContext,
+    panes: &Panes,
+    window: &OnTerminal,
+    wid: Uuid,
+    keys: &str,
+) -> (bool, usize) {
+    let header = format!("wt-hdr-{}", wid.simple());
+    let at = drawn_in(cx, window.window, header.clone()).center();
+    open_a_menu(cx, window, at, MouseButton::Right);
+    cx.simulate_keystrokes(window.window, keys);
+    let mut visual = VisualTestContext::from_window(window.window, cx);
+    visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let listed = visual.debug_bounds(header.leak()).is_some();
+    let used = panes.app.read_with(cx, |app, _| {
+        let pid = app.workspace.worktree(wid).unwrap().project_id;
+        let shown = app.workspace.project(pid).unwrap().instances();
+        let used = app.workspace.instances_using(wid);
+        used.iter().filter(|iid| shown.contains(iid)).count()
+    });
+    (listed, used)
+}
+
+/// The same while you are in a pane of another project than the worktree's.
+fn choose_from_another_project(keys: &str) -> (bool, usize) {
+    let mut seen = None;
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let mut panes = Panes {
+            app: app.clone(),
+            all: Vec::new(),
+        };
+        let [yours, other] = ["your project", "the worktree's project"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        panes.fill(cx, main, other, &[&["two"]]);
+        panes.fill(cx, main, yours, &[&["one"]]);
+        let wid = app.update(cx, |app, cx| {
+            app.runners = vec![Runner {
+                id: Uuid::new_v4(),
+                name: "Review".into(),
+                prompt: "Review".into(),
+                preset_id: None,
+                auto_mode_presses: 0,
+            }];
+            cx.notify();
+            keep_a_worktree(app, other)
+        });
+        let one = panes.get("one");
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_instance),
+            Some(one.iid)
+        );
+        seen = Some(choose_for_a_worktree(cx, &panes, one, wid, keys));
+    });
+    seen.unwrap()
+}
+
+/// **New agent here** is the first item.
+#[test]
+fn a_new_agent_opens_in_a_kept_worktree_of_another_project() {
+    let seen = choose_from_another_project("down enter");
+    assert_eq!(seen, (true, 1));
+}
+
+/// The first runner is the third item that can be chosen.
+#[test]
+fn a_runner_opens_in_a_kept_worktree_of_another_project() {
+    let seen = choose_from_another_project("down down down enter");
+    assert_eq!(seen, (true, 1));
+}
+
 /// The main window shows the new project, and stays behind. What you type next can be for
 /// its agent, so the pane you were in doesn't get it.
 #[test]

@@ -943,7 +943,8 @@ feature is added or changed, update the matching entry here in the same change**
   is kept, and the feed says why. A workflow run that found no changes checks the
   same way before it removes its worktree.
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
-  resumed (spawn a new agent into them) or resolved later.
+  resumed (spawn a new agent into them) or resolved later. The new agent opens
+  beside a pane of the worktree's own project, also while you are in another one.
 - **Review workflow** — each worktree of a local project shows its uncommitted-change count;
   right-click for **View changes** (opens the git-diff pane), **Review** /
   **Security Review** (spawns that runner *inside* the worktree to review its

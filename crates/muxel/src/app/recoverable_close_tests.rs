@@ -2,8 +2,8 @@
 
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
 use super::{
-    ConfirmAction, EditorSnapshot, Instance, MuxelApp, NotifKind, Project, SaveTarget, Workspace,
-    WorkspaceMeta,
+    AgentPreset, ConfirmAction, EditorSnapshot, Instance, MuxelApp, NotifKind, Project, SaveTarget,
+    Workspace, WorkspaceMeta,
 };
 use gpui::{
     AppContext, Context, Entity, Focusable, TestAppContext, VisualTestContext, Window, WindowHandle,
@@ -5525,6 +5525,76 @@ fn a_retried_legacy_kill_leaves_a_worktree_another_legacy_pane_uses() {
                     !worktree.detached,
                     "the retry settled the worktree as if the closed pane were registered"
                 );
+            })
+            .unwrap();
+    });
+}
+
+/// Two panes in a project, the second one alone in a worktree with nothing left to merge.
+/// You are in a pane of another project. Returns the first project, that second pane, its
+/// worktree and the programs.
+fn worktree_seen_from_another_project(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Uuid, Uuid, PathBuf, [OwnedChild; 3]) {
+    let pid = project(cx, window);
+    let (_, _, beside) = terminal(cx, window, pid);
+    let (pane, child) = quiet_departure_terminal(cx, window, pid);
+    let (wid, path) = clean_worktree(cx, window, pid, pane);
+    let other = project(cx, window);
+    let (_, _, yours) = terminal(cx, window, other);
+    window
+        .update(cx, |app, _, _| {
+            app._status_timer = gpui::Task::ready(());
+            // What New agent here starts.
+            app.presets = vec![AgentPreset {
+                program: Some("cmd.exe".into()),
+                args: ["/d", "/q", "/c", "more"].map(str::to_string).to_vec(),
+                ..AgentPreset::shell()
+            }];
+            app.current_preset = 0;
+        })
+        .unwrap();
+    (pid, pane, wid, path, [beside, child, yours])
+}
+
+/// A finished workflow run marks its worktree as kept while panes are still open in it.
+/// You close the last one, and choose New agent here before the countdown is over.
+#[test]
+fn a_new_agent_in_a_finished_runs_worktree_keeps_its_files_past_the_countdown() {
+    with_app(|cx, window| {
+        let (_, pane, wid, path, _children) = worktree_seen_from_another_project(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                app.workspace.worktree_mut(wid).unwrap().detached = true;
+                request_quiet_departure_close(app, pane, cx);
+                app.spawn_into_worktree(wid, window, cx);
+                app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+                assert!(app.workspace.instance(pane).is_none());
+                assert!(path.is_dir(), "the worktree went");
+            })
+            .unwrap();
+    });
+}
+
+/// tmux didn't say that the last pane is gone, so its worktree is kept. It does say so after
+/// you chose New agent here, when the close is tried again.
+#[test]
+fn a_new_agent_in_a_kept_worktree_keeps_its_files_past_a_late_kill() {
+    with_app(|cx, window| {
+        let (pid, pane, wid, path, _children) = worktree_seen_from_another_project(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                let target = tmux_pane_fixture(app, pane);
+                let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                app.close_instance_inner(pane, "close (no answer)", cx);
+                app.local_closes_inflight.remove(&pane);
+                let unanswered = Err(anyhow::anyhow!("no answer from tmux"));
+                app.finish_local_close(pid, pane, cleanup.clone(), unanswered, cx);
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+                app.spawn_into_worktree(wid, window, cx);
+                confirm_local_kill(app, pid, pane, &target, cleanup, cx);
+                assert!(path.is_dir(), "the worktree went");
             })
             .unwrap();
     });

@@ -19942,9 +19942,25 @@ impl MuxelApp {
         let browser_url = instance.browser_url.clone();
         let iid = instance.id;
 
-        // An empty project ignores the target/placement and just seeds a pane.
-        let empty = self.workspace.project(pid).is_some_and(|p| p.is_empty());
-        let placed_target = if empty { None } else { target };
+        // An empty project ignores the target/placement and just seeds a pane. Otherwise it
+        // goes beside `target`, or beside another pane of the project if that one isn't in
+        // the layout. The active pane, say, can be another project's.
+        let project = self.workspace.project(pid);
+        let empty = project.is_some_and(|p| p.is_empty());
+        let placed_target = project.and_then(|project| {
+            target
+                .filter(|iid| project.instances().contains(iid))
+                .or_else(|| self.window_active_instance(project))
+        });
+        if placed_target.is_none() && !empty {
+            self.add_event(
+                NotifKind::Error,
+                t("Couldn't open a new pane"),
+                t("Its project isn't open any more, or has no pane to open it beside."),
+            );
+            cx.notify();
+            return;
+        }
 
         // A pane for a session that runs already, whose agent isn't new.
         let joins = !instance.literal_argv && instance.tmux_session.is_some();
@@ -20022,6 +20038,9 @@ impl MuxelApp {
             return;
         }
         self.workspace.add_instance(instance);
+        if let Some(WorktreeChoice::Resume(wid)) = explicit_worktree {
+            self.unkeep_worktree(wid);
+        }
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -20076,9 +20095,6 @@ impl MuxelApp {
                     instance.worktree_path = Some(w.path.clone());
                     instance.worktree_branch = Some(w.branch.clone());
                     instance.worktree_id = Some(wid);
-                }
-                if let Some(w) = self.workspace.worktree_mut(wid) {
-                    w.detached = false;
                 }
             }
             WorktreeChoice::None => instance.use_worktree = false,
@@ -24143,6 +24159,15 @@ impl MuxelApp {
         self.persist();
         self.request_changes(cx);
         cx.notify();
+    }
+
+    /// A pane was opened in worktree `wid`, so it isn't kept any more. Not before the pane is
+    /// in the layout: without one, only this mark lists the worktree in the sidebar, and
+    /// stops the cleanup after a close from deleting it.
+    fn unkeep_worktree(&mut self, wid: Uuid) {
+        if let Some(w) = self.workspace.worktree_mut(wid) {
+            w.detached = false;
+        }
     }
 
     /// The kept worktrees of `project` with none of its panes in them. The sidebar shows
@@ -34494,6 +34519,7 @@ impl MuxelApp {
         }
         let entity = entity.clone();
         base.id(SharedString::from(format!("wt-hdr-{}", wid.simple())))
+            .debug_selector(move || format!("wt-hdr-{}", wid.simple()))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
