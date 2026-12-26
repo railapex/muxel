@@ -4558,33 +4558,44 @@ mod attached_tmux_client_tests {
 
 /// Run `tmux <args>` on the server holding `session`, where its project's sessions
 /// live: on this machine, or on its SSH host (reusing the host's ControlMaster).
-/// `None` for a Windows host, which has no tmux.
+/// For [`TMUX_INPUT_DEADLINE`] at most, then the command is ended. `Ok(None)` if tmux
+/// can't be run or its host can't be reached, and for a Windows host, which has none.
 fn tmux_at(
     loc: &RepoLoc,
     session: &SessionTarget,
     args: &[String],
-) -> Option<std::process::Output> {
-    tmux_command_at(loc, session, args)?.output().ok()
+) -> Result<Option<std::process::Output>, TmuxUnanswered> {
+    let deadline = Instant::now() + TMUX_INPUT_DEADLINE;
+    let cmd = BoundedTmux::find(loc, session, deadline, &GitEnv::production())
+        .and_then(|tmux| tmux.command(args));
+    let left = deadline.saturating_duration_since(Instant::now());
+    let Ok(cmd) = cmd else {
+        return if left.is_zero() {
+            Err(TmuxUnanswered)
+        } else {
+            Ok(None)
+        };
+    };
+    match run_tmux_input(cmd, None, matches!(loc, RepoLoc::Remote(_)), left) {
+        Ok(out) => Ok(Some(out)),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(TmuxUnanswered),
+        Err(_) => Ok(None),
+    }
 }
 
-fn tmux_command_at(loc: &RepoLoc, session: &SessionTarget, args: &[String]) -> Option<Command> {
-    let session = profile_tmux_target(session);
-    let mut cmd = match loc {
-        RepoLoc::Local(_) => {
-            let mut cmd = tmux_on(local_tmux_socket(&session));
-            cmd.args(args);
-            cmd
-        }
-        RepoLoc::Remote(c) => {
-            if c.host.os.is_windows() {
-                return None;
-            }
-            remote_ssh_command(c, ssh::session_tmux_command(&session, args))
-        }
-    };
-    cmd.stdin(Stdio::null());
-    Some(cmd)
+/// tmux didn't answer in time, and the command was ended. What the session holds isn't
+/// known then, unlike when tmux can't be run or its host can't be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TmuxUnanswered;
+
+impl std::fmt::Display for TmuxUnanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let limit = TMUX_INPUT_DEADLINE.as_secs();
+        write!(f, "tmux didn't answer within {limit} seconds")
+    }
 }
+
+impl std::error::Error for TmuxUnanswered {}
 
 /// How long one outside-control tmux command may take before it counts as
 /// unanswered.
@@ -5149,13 +5160,13 @@ mod reattach_tests {
 
 /// A tmux session's user option (`@name`), wherever the session lives. `None`
 /// when it is unset, the session is gone, or tmux couldn't be reached.
-pub fn tmux_option(loc: &RepoLoc, session: &SessionTarget, option: &str) -> Option<String> {
-    let out = tmux_at(
-        loc,
-        session,
-        &muxel_core::tmux::show_option_args(&session.name, option),
-    )?;
-    option_value(&out)
+pub fn tmux_option(
+    loc: &RepoLoc,
+    session: &SessionTarget,
+    option: &str,
+) -> Result<Option<String>, TmuxUnanswered> {
+    let args = muxel_core::tmux::show_option_args(&session.name, option);
+    Ok(tmux_at(loc, session, &args)?.and_then(|out| option_value(&out)))
 }
 
 /// A `show-options -qv` reply's value: `None` when the option is unset or the
@@ -5168,16 +5179,19 @@ fn option_value(out: &std::process::Output) -> Option<String> {
 /// How `session`'s tmux server can publish a claim. Probed once per host and
 /// remembered for this process; a probe that can't run is not remembered, and
 /// the conditional write it falls back to fails the same way an unreachable
-/// tmux always has, leaving the send unclaimed.
-pub fn tmux_claim_write(loc: &RepoLoc, session: &SessionTarget) -> ClaimWrite {
+/// tmux always has, leaving the send unclaimed. One that isn't answered is an error.
+pub fn tmux_claim_write(
+    loc: &RepoLoc,
+    session: &SessionTarget,
+) -> Result<ClaimWrite, TmuxUnanswered> {
     static HOSTS: std::sync::OnceLock<Mutex<HashMap<String, ClaimWrite>>> =
         std::sync::OnceLock::new();
     claim_write_cached(HOSTS.get_or_init(Default::default), tmux_host(loc), || {
         let probe = muxel_core::tmux::match_format_probe_args(&session.name);
-        let out = tmux_at(loc, session, &probe)?;
-        out.status.success().then(|| {
+        let out = tmux_at(loc, session, &probe)?.filter(|out| out.status.success());
+        Ok(out.map(|out| {
             muxel_core::tmux::claim_write_from_probe(&String::from_utf8_lossy(&out.stdout))
-        })
+        }))
     })
 }
 
@@ -5198,27 +5212,27 @@ fn tmux_host(loc: &RepoLoc) -> String {
 fn claim_write_cached(
     hosts: &Mutex<HashMap<String, ClaimWrite>>,
     host: String,
-    probe: impl FnOnce() -> Option<ClaimWrite>,
-) -> ClaimWrite {
+    probe: impl FnOnce() -> Result<Option<ClaimWrite>, TmuxUnanswered>,
+) -> Result<ClaimWrite, TmuxUnanswered> {
     if let Some(known) = hosts.lock().unwrap_or_else(|e| e.into_inner()).get(&host) {
-        return *known;
+        return Ok(*known);
     }
     // No lock across the probe: it may wait on SSH. Racing first probes of
     // one host learn the same answer.
-    let Some(found) = probe() else {
-        return ClaimWrite::Conditional;
+    let Some(found) = probe()? else {
+        return Ok(ClaimWrite::Conditional);
     };
     hosts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(host, found);
-    found
+    Ok(found)
 }
 
 /// Publish a claim through one tmux server command, conditionally where the
 /// server can compare it with the pre-paste observation. A false `if-shell`
 /// branch exits cleanly; the caller reads the option back to learn whether its
-/// nonce won.
+/// nonce won. One that fails with [`TmuxUnanswered`] may have been published.
 pub fn set_tmux_claim(
     loc: &RepoLoc,
     session: &SessionTarget,
@@ -5228,7 +5242,7 @@ pub fn set_tmux_claim(
     value: &str,
 ) -> Result<()> {
     let args = claim_write_args(session, option, write, expected_pattern, value)?;
-    let Some(out) = tmux_at(loc, session, &args) else {
+    let Some(out) = tmux_at(loc, session, &args)? else {
         bail!("tmux isn't reachable for session “{session}”");
     };
     if !out.status.success() {
@@ -5291,7 +5305,8 @@ fn publish_claim_until(
 
 /// Replace an unreadable or uncomparable claim only if its raw bytes have not
 /// changed. A unique temporary option holds the expected value outside the
-/// command string, where arbitrary option bytes cannot become tmux syntax.
+/// command string, where arbitrary option bytes cannot become tmux syntax. If tmux
+/// stops answering, that option can stay. Nothing reads it, and it goes with the session.
 pub fn normalize_tmux_option_if_raw(
     loc: &RepoLoc,
     session: &SessionTarget,
@@ -5301,7 +5316,7 @@ pub fn normalize_tmux_option_if_raw(
 ) -> Result<()> {
     let temp = format!("@muxel-ctl-expected-{}", uuid::Uuid::new_v4().simple());
     let set = muxel_core::tmux::set_option_args(&session.name, &temp, raw);
-    let Some(set_out) = tmux_at(loc, session, &set) else {
+    let Some(set_out) = tmux_at(loc, session, &set)? else {
         bail!("tmux isn't reachable for session “{session}”");
     };
     if !set_out.status.success() {
@@ -5321,10 +5336,10 @@ pub fn normalize_tmux_option_if_raw(
         format!("={}:", session.name),
         temp,
     ];
-    if tmux_at(loc, session, &cleanup).is_none_or(|out| !out.status.success()) {
+    if !matches!(tmux_at(loc, session, &cleanup), Ok(Some(out)) if out.status.success()) {
         log::warn!("muxel ctl: couldn't clean temporary claim comparison option for {session}");
     }
-    let Some(out) = updated else {
+    let Some(out) = updated? else {
         bail!("tmux isn't reachable for session “{session}” during claim repair");
     };
     if !out.status.success() {
@@ -5420,8 +5435,13 @@ impl<'a> BoundedTmux<'a> {
                 cmd.args(args);
                 Ok(cmd)
             }
-            None => tmux_command_at(self.loc, &self.session, args)
-                .ok_or_else(|| anyhow::anyhow!("tmux is unavailable")),
+            None => match self.loc {
+                RepoLoc::Remote(c) if !c.host.os.is_windows() => {
+                    let args = ssh::session_tmux_command(&self.session, args);
+                    Ok(remote_ssh_command(c, args))
+                }
+                _ => bail!("tmux is unavailable"),
+            },
         }
     }
 }
@@ -7998,30 +8018,105 @@ mod tests {
         assert_eq!(read.as_deref(), Some("v1-claim"));
     }
 
+    /// A host can take the connection and never say a word. `ctl` asks it who is using
+    /// the agent before a send, and takes no other send to that pane until this has ended.
+    #[test]
+    fn a_host_that_never_answers_ends_each_claim_command() {
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::sync::mpsc;
+        let mut ssh = command("ssh");
+        ssh.arg("-V").stdin(Stdio::null()).stdout(Stdio::null());
+        if ssh.stderr(Stdio::null()).status().is_err() {
+            eprintln!("ssh is not installed; skipping");
+            return;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut host = RemoteHost::new("fixture", "127.0.0.1");
+        host.port = Some(listener.local_addr().unwrap().port());
+        // By itself ssh would wait longer than this test does.
+        host.extra_options = vec!["ConnectTimeout=300".into()];
+        let (hung_up, hang_ups) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, hung_up) = (stream.unwrap(), hung_up.clone());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut stream, &mut std::io::sink());
+                    let _ = hung_up.send(());
+                });
+            }
+        });
+        let loc = RepoLoc::remote(host, "/work".into(), "/unused".into(), None);
+        let loc = std::sync::Arc::new(loc);
+        type Ask = fn(&RepoLoc, &SessionTarget) -> String;
+        let commands: [(&str, Ask); 4] = [
+            ("probe", |loc, session| {
+                format!("{:?}", tmux_claim_write(loc, session))
+            }),
+            ("read", |loc, session| {
+                format!("{:?}", tmux_option(loc, session, "@claim"))
+            }),
+            ("write", |loc, session| {
+                let write = ClaimWrite::Unconditional;
+                let written = set_tmux_claim(loc, session, "@claim", write, None, "mine");
+                format!("{written:?}")
+            }),
+            ("repair", |loc, session| {
+                let repaired = normalize_tmux_option_if_raw(loc, session, "@claim", "a", "b");
+                format!("{repaired:?}")
+            }),
+        ];
+        let asked = Instant::now();
+        let (answer, answers) = mpsc::channel();
+        for (name, run) in commands {
+            let (loc, answer) = (loc.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let session = SessionTarget::new("muxel_fixture", Some(Socket::Private));
+                let _ = answer.send((name, run(&loc, &session)));
+            });
+        }
+        for _ in commands {
+            let left = Duration::from_secs(30).saturating_sub(asked.elapsed());
+            let Ok((name, said)) = answers.recv_timeout(left) else {
+                panic!("a command was still waiting after {:?}", asked.elapsed());
+            };
+            eprintln!("{name} after {:?}: {said}", asked.elapsed());
+            assert!(said.starts_with("Err("), "{name}: {said}");
+            // Its ssh has gone too, so it can't reach the host any more.
+            hang_ups
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the ssh of a command that ended is still there");
+        }
+    }
+
     #[test]
     fn claim_write_is_probed_once_per_host_and_an_unanswered_probe_is_retried() {
         let hosts = Mutex::new(HashMap::new());
         let probes = std::cell::Cell::new(0);
         let probe = |answer: Option<ClaimWrite>| {
             probes.set(probes.get() + 1);
-            answer
+            Ok(answer)
         };
+        // One that ran out of time says nothing, and isn't remembered either.
+        assert_eq!(
+            claim_write_cached(&hosts, "ssh:old".into(), || Err(TmuxUnanswered)),
+            Err(TmuxUnanswered)
+        );
         // Unreachable tmux: try conditionally now, and probe again next time.
         assert_eq!(
             claim_write_cached(&hosts, "ssh:old".into(), || probe(None)),
-            ClaimWrite::Conditional
+            Ok(ClaimWrite::Conditional)
         );
         assert_eq!(
             claim_write_cached(&hosts, "ssh:old".into(), || probe(Some(
                 ClaimWrite::Unconditional
             ))),
-            ClaimWrite::Unconditional
+            Ok(ClaimWrite::Unconditional)
         );
         assert_eq!(
             claim_write_cached(&hosts, "ssh:old".into(), || probe(Some(
                 ClaimWrite::Conditional
             ))),
-            ClaimWrite::Unconditional,
+            Ok(ClaimWrite::Unconditional),
             "a host's answer is remembered"
         );
         assert_eq!(probes.get(), 2);
@@ -8029,7 +8124,7 @@ mod tests {
             claim_write_cached(&hosts, "local".into(), || probe(Some(
                 ClaimWrite::Conditional
             ))),
-            ClaimWrite::Conditional
+            Ok(ClaimWrite::Conditional)
         );
         assert_eq!(probes.get(), 3);
     }
