@@ -175,7 +175,8 @@ feature is added or changed, update the matching entry here in the same change**
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or
-  needs-input card.
+  needs-input card. If another computer docks the pane first, it stays in its window
+  here: its place in the layout says so, and Dock puts it there.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
@@ -2780,15 +2781,16 @@ feature is added or changed, update the matching entry here in the same change**
   for every remote project; no setup required. **Changes sync live**: while connected, each side re-reads the
   shared file every few seconds and applies a peer's changes in place — panes a peer
   adds appear, attached to their running tmux sessions; panes it closes go away;
-  renames carry over — without restarting any pane both sides share. An editor with
-  unsaved text is the exception: closed or popped out on the other machine, it stays
-  open on this one until you close it here, also after a restart. A note in the feed
-  says so, and it isn't put back over there. Reconnecting leaves unsaved text alone
-  too. Only real layout changes are pushed: a pane's size and agent status are
-  per-machine and never trigger one. A re-read that started before this machine's own
-  push is thrown away rather than mistaken for a peer's change, so a pane you just
-  closed never pops back on a slow connection. A failing push is reported once (not on
-  every retry) and retried in the background.
+  renames carry over — without restarting any pane both sides share. Only real
+  layout changes are pushed: a pane's size and agent status are per-machine and never
+  trigger one. A re-read that started before this machine's own push is thrown away
+  rather than mistaken for a peer's change, so a pane you just closed never pops back
+  on a slow connection. A failing push is reported once (not on every retry) and
+  retried in the background.
+  An editor with unsaved text stays open here when the other machine closes it or pops
+  it out, though its place can change, and a note in the feed says so. From then on
+  it's open on this machine only, after a restart too, until the other machine's layout
+  has it again. Reconnecting leaves unsaved text alone as well.
 - **Shareable local projects** — a *local* project also mirrors its layout to
   `<root>/.muxel/workspace.json` (and git-ignores `.muxel/`) when tmux mode is on,
   so its panes are tmux sessions a peer can attach to. The iOS companion app can

@@ -917,6 +917,8 @@ pub fn split(
 
 /// Split `target`'s pane, inserting `new_instance` before or after it.
 /// `before == true` places the new pane ahead of the target (left/top).
+/// Returns `false` if `target` isn't present or `new_instance` is already
+/// somewhere in the tree.
 pub fn split_beside(
     tree: &mut Option<PaneNode>,
     target: Uuid,
@@ -927,6 +929,9 @@ pub fn split_beside(
     let Some(root) = tree.as_mut() else {
         return false;
     };
+    if root.find_path(new_instance).is_some() {
+        return false; // never allow the same instance twice in the tree
+    }
     let Some(path) = root.find_path(target) else {
         return false;
     };

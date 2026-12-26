@@ -1,7 +1,9 @@
 //! What you typed in an editor stays when a pane is closed on another computer.
 
-use super::{MuxelApp, remote_editor_tests::with_app};
-use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
+use super::{
+    ConfirmAction, MuxelApp, SecondaryWindow, WorkspaceWindow, remote_editor_tests::with_app,
+};
+use gpui::{AppContext as _, EntityInputHandler, TestAppContext, WindowHandle};
 use muxel_core::{
     Instance, PaneNode, Project, RemoteLayout, SplitDirection, add_tab, remove, split,
 };
@@ -113,16 +115,49 @@ impl Shared {
         cx.run_until_parked();
     }
 
+    fn panes(&self, app: &MuxelApp) -> Vec<Uuid> {
+        app.workspace.project(self.pid).unwrap().instances()
+    }
+
     /// What `editor` holds, if it's open in the project.
     fn text(&self, app: &MuxelApp, editor: Uuid, cx: &gpui::App) -> Option<String> {
         app.workspace.instance(editor)?;
-        let panes = app.workspace.project(self.pid)?.instances();
+        let panes = self.panes(app);
         let view = app
             .editors
             .get(&editor)
             .filter(|_| panes.contains(&editor))?;
         Some(view.read(cx).text(cx))
     }
+}
+
+/// With unsaved text in it, `notes` is popped out there, then here, and docked there again.
+/// Returns the layout that has it.
+fn popped_out_here_and_docked_there(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Shared, RemoteLayout) {
+    let shared = Shared::open(cx, window);
+    let notes = shared.notes;
+    shared.type_in(cx, window, notes);
+    let first = window.read_with(cx, |app, _| shared.layout(app)).unwrap();
+    shared.save_elsewhere(first.clone(), &[notes], 2);
+    shared.look(cx, window);
+    window
+        .update(cx, |app, window, cx| {
+            app.pop_out_instance(notes, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    shared.save_elsewhere(first.clone(), &[], 3);
+    shared.look(cx, window);
+    window
+        .read_with(cx, |app, _| {
+            assert!(shared.panes(app).contains(&notes));
+            assert!(app.popouts.contains_key(&notes));
+        })
+        .unwrap();
+    (shared, first)
 }
 
 #[test]
@@ -214,6 +249,132 @@ fn unsaved_text_stays_when_its_project_connects_again() {
                     let same = app.workspace.instances.iter().filter(|i| i.id == editor);
                     assert_eq!(same.count(), 1);
                 }
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn save_writes_what_was_typed_in_an_editors_own_window() {
+    with_app(|cx, window| {
+        let (shared, _) = popped_out_here_and_docked_there(cx, window);
+        let notes = shared.notes;
+        window
+            .update(cx, |app, window, cx| {
+                app.save_editor(notes, window, cx);
+                let saved = std::fs::read_to_string(shared.root.join("notes.md")).unwrap();
+                assert_eq!(saved, "typed, saved");
+                app.request_close_instance(notes, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.workspace.instance(notes).is_none());
+                assert!(!app.popouts.contains_key(&notes));
+                assert!(!shared.panes(app).contains(&notes));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn close_asks_about_unsaved_text_in_an_editors_own_window() {
+    with_app(|cx, window| {
+        let (shared, _) = popped_out_here_and_docked_there(cx, window);
+        let notes = shared.notes;
+        window
+            .update(cx, |app, _, cx| {
+                app.request_close_instance(notes, cx);
+                let asked = app.confirm.as_ref().map(|confirm| &confirm.action);
+                assert!(matches!(
+                    asked,
+                    Some(ConfirmAction::SaveEditorBeforeClose { iid, .. }) if *iid == notes
+                ));
+                assert!(app.popouts.contains_key(&notes));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn an_editor_in_its_own_window_docks_where_the_layout_has_it() {
+    with_app(|cx, window| {
+        let (shared, first) = popped_out_here_and_docked_there(cx, window);
+        let notes = shared.notes;
+        // Closed there, it's still in its own window here.
+        let theirs = shared.save_elsewhere(first.clone(), &[notes], 4);
+        shared.look(cx, window);
+        window
+            .read_with(cx, |app, _| {
+                assert!(!shared.panes(app).contains(&notes));
+                assert!(app.workspace.instance(notes).is_some());
+                assert_eq!(shared.layout(app).content_key(), theirs);
+            })
+            .unwrap();
+
+        let theirs = shared.save_elsewhere(first, &[], 5);
+        shared.look(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                app.redock_popout(notes, cx);
+                app.drain_editor_redocks(window, cx);
+                let text = shared.text(app, notes, cx);
+                assert_eq!(text.as_deref(), Some("typed, saved"));
+                let panes = shared.panes(app);
+                assert_eq!(panes.iter().filter(|pane| **pane == notes).count(), 1);
+                assert_eq!(shared.layout(app).content_key(), theirs);
+            })
+            .unwrap();
+    });
+}
+
+/// The main window is minimized, so the editors of a project window you closed are still on
+/// their way to it.
+#[test]
+fn unsaved_text_stays_while_it_moves_to_the_main_window() {
+    with_app(|cx, window| {
+        let shared = Shared::open(cx, window);
+        let (pid, notes) = (shared.pid, shared.notes);
+        shared.type_in(cx, window, notes);
+        let first = window.read_with(cx, |app, _| shared.layout(app)).unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                let (this, display) = (cx.weak_entity(), Uuid::new_v4());
+                let view = cx.new(|cx| WorkspaceWindow::new(this, pid, display, window, cx));
+                let handle = window.window_handle();
+                app.secondary_windows.push(SecondaryWindow {
+                    pid,
+                    display_uuid: display,
+                    handle,
+                    window_id: handle.window_id(),
+                    focus_handle: view.read(cx).focus_handle.clone(),
+                    view,
+                    active: false,
+                });
+                app.handle_secondary_closed(handle.window_id(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shared.save_elsewhere(first, &[notes], 2);
+        shared.look(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                app.drain_editor_redocks(window, cx);
+                let text = shared.text(app, notes, cx);
+                assert_eq!(text.as_deref(), Some("typed, saved"));
             })
             .unwrap();
     });

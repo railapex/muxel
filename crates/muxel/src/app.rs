@@ -13297,6 +13297,7 @@ impl MuxelApp {
                 }) && !self.terminals.contains_key(&iid)
                     && !self.editors.contains_key(&iid)
                     && !self.browsers.contains_key(&iid)
+                    && !self.view_is_elsewhere(iid)
             });
         if !needs && !first_sync {
             if !is_remote {
@@ -14295,6 +14296,7 @@ impl MuxelApp {
                         }
                         if this.workspace.instance(iid).map(|i| i.kind)
                             == Some(InstanceKind::Terminal)
+                            && !this.view_is_elsewhere(iid)
                         {
                             Ok(this.prepare_terminal_spawn(iid, window, cx))
                         } else {
@@ -14698,6 +14700,11 @@ impl MuxelApp {
         let Some((kind, pid)) = self.workspace.instance(iid).map(|i| (i.kind, i.project_id)) else {
             return;
         };
+        // Another computer can dock a pane that is in its own window here. A second view of
+        // it would be the one that Save and Close find.
+        if self.view_is_elsewhere(iid) {
+            return;
+        }
         match kind {
             InstanceKind::Terminal => {
                 // A totally-failed launch (fallback shell included) shows an
@@ -27682,6 +27689,10 @@ impl MuxelApp {
         let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
             return;
         };
+        if self.popouts.contains_key(&iid) {
+            self.focus_resource(iid, OpenFocus::Focus, window, cx);
+            return;
+        }
         // Remember the original spot before removing, so Dock lands it back here.
         let redock = compute_redock_anchor(
             &self.workspace.project(pid).and_then(|p| p.layout.clone()),
@@ -32923,6 +32934,16 @@ impl MuxelApp {
                             }),
                         )
                         .child(bv.clone())
+                        .into_any_element()
+                } else if self.has_own_window(iid) {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t("Open in its own window"))
                         .into_any_element()
                 } else if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
                     && !self.terminal_launching.contains_key(&iid)
