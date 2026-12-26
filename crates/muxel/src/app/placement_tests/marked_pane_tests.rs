@@ -2,18 +2,22 @@
 //! closes it, also after a pane beside it closed, was maximized or was moved.
 
 use super::super::popout_lifecycle_tests::with_visual_app;
+use super::super::remote_reconnect_tests::Probes;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, LaunchTicket, OpenFocus, PasswordAction, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
-    MuxelApp, OnTerminal, add_project, focused, live_terminal, pop_out, text_file, to_front,
+    MuxelApp, OnTerminal, add_project, focused, live_terminal, pane, pop_out, record, text_file,
+    to_front,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Modifiers, MouseButton,
     Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
+use muxel_core::tmux::{RemoteSession, Socket};
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, TerminalLaunchReason, Worktree, add_tab, split,
+    PaneNode, RemoteHost, RemoteRef, Runner, SplitDirection, TerminalLaunchReason, Worktree,
+    add_tab, remove, set_active_tab, split,
 };
 use muxel_terminal::{CommandSpec, TerminalLaunch, TerminalSession, TerminalView};
 use std::sync::Arc;
@@ -370,26 +374,32 @@ fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_ther
     });
 }
 
+/// Open a page and a file beside pane `name`.
+fn page_and_file(cx: &mut TestAppContext, panes: &Panes, name: &str) -> [Uuid; 2] {
+    let on = panes.get(name);
+    let opened = cx
+        .update_window(on.window, |_, window, cx| {
+            panes.app.update(cx, |app, cx| {
+                let (pid, near) = (on.pid, ResourceOrigin::Pane(on.iid));
+                let url = "https://example.test/first".to_string();
+                let focus = OpenFocus::Focus;
+                let page = app.open_browser_in_project(pid, url, near, None, focus, window, cx);
+                let path = Some(text_file(app, pid, "notes.txt"));
+                let file = app.open_editor_at(pid, path, near, focus, window, cx);
+                [page.unwrap(), file.unwrap()]
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    opened
+}
+
 /// You go on in the box you were in, not in the text or the page beside it.
 #[test]
 fn a_box_in_a_pane_is_typed_in_again_after_the_dashboard() {
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-        let two = panes.get("two");
         let app = panes.app.clone();
-        let (page, file) = cx
-            .update_window(main, |_, window, cx| {
-                app.update(cx, |app, cx| {
-                    let (pid, near) = (two.pid, ResourceOrigin::Pane(two.iid));
-                    let url = "https://example.test/first".to_string();
-                    let focus = OpenFocus::Focus;
-                    let page = app.open_browser_in_project(pid, url, near, None, focus, window, cx);
-                    let path = Some(text_file(app, pid, "notes.txt"));
-                    let file = app.open_editor_at(pid, path, near, focus, window, cx);
-                    (page.unwrap(), file.unwrap())
-                })
-            })
-            .unwrap();
-        cx.run_until_parked();
+        let [page, file] = page_and_file(cx, panes, "two");
         for iid in [page, file] {
             cx.update_window(main, |_, window, cx| {
                 app.update(cx, |app, cx| app.focus_instance(iid, window, cx))
@@ -1641,6 +1651,415 @@ fn a_pane_that_reconnects_doesnt_get_the_typing_of_one_that_went() {
     });
 }
 
+/// Ask for a restart of pane `name` on its host. That takes a while. Hand the
+/// result to `complete_remote_restart` once it's done.
+fn restart_on_its_host(
+    cx: &mut TestAppContext,
+    panes: &Panes,
+    name: &str,
+) -> RemoteRestartCompletion {
+    let on = panes.get(name);
+    let restart = panes.app.update(cx, |app, _| {
+        let instance = app.workspace.instance(on.iid).unwrap().clone();
+        RemoteRestartCompletion {
+            instance: on.iid,
+            project: on.pid,
+            workspace: app.current_workspace,
+            token: app.terminal_restarts.begin(&instance).unwrap(),
+            owner_generation: app.terminal_restarts.owner_generation(on.iid),
+            host: "test host".into(),
+            session: "test session".into(),
+            killed: Ok(()),
+        }
+    });
+    // As the restart does when it's asked for.
+    pick(cx, panes, name);
+    restart
+}
+
+#[test]
+fn a_pane_restarted_on_its_host_behind_the_dashboard_is_typed_in_after_it() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let restart = restart_on_its_host(cx, panes, "two");
+        cx.simulate_keystrokes(main, DASHBOARD);
+        MuxelApp::complete_remote_restart(&panes.app.downgrade(), restart, cx);
+        wait_until_launched(cx, panes, "two");
+        let behind = panes.look(cx, main);
+        cx.simulate_keystrokes(main, DASHBOARD);
+        assert_eq!(
+            [behind, panes.look(cx, main)],
+            [
+                "active: two, typed in: none, closed: ",
+                "active: two, typed in: two, closed: "
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_pane_restarted_on_its_host_takes_the_keyboard_from_no_box() {
+    for open in [MuxelApp::open_search_palette, MuxelApp::open_find_panel] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            let restart = restart_on_its_host(cx, panes, "two");
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| open(app, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let typed_in = focused(cx, main);
+            MuxelApp::complete_remote_restart(&app.downgrade(), restart, cx);
+            wait_until_launched(cx, panes, "two");
+            assert_eq!(focused(cx, main), typed_in, "it took the keyboard");
+            cx.simulate_keystrokes(main, "escape");
+            assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+        });
+    }
+}
+
+/// The project in the main window connected to its host, which has the same panes.
+fn connected(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes) {
+    let (app, pid) = (panes.app.clone(), panes.get("one").pid);
+    cx.update_window(main, |_, window, cx| {
+        app.update(cx, |app, cx| app.land_after_connect(pid, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// You picked "two" while it connected, and maybe opened the palette as well.
+#[test]
+fn a_project_that_connected_is_typed_in_where_you_were() {
+    for palette in [false, true] {
+        in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+            pick(cx, panes, "two");
+            if palette {
+                cx.simulate_keystrokes(main, "ctrl-shift-p");
+            }
+            let typed_in = focused(cx, main);
+            connected(cx, main, panes);
+            assert_eq!(focused(cx, main), typed_in, "it took the keyboard");
+            if palette {
+                cx.simulate_keystrokes(main, "escape");
+            }
+            assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+        });
+    }
+}
+
+/// The project in the main window connected to its host, which no longer has the pane
+/// `gone`, and has the tab `front` in front.
+fn connected_without(
+    cx: &mut TestAppContext,
+    main: AnyWindowHandle,
+    panes: &Panes,
+    gone: &str,
+    front: &str,
+) {
+    let (app, pid) = (panes.app.clone(), panes.get("one").pid);
+    let [gone, shown] = [gone, front].map(|name| panes.get(name).iid);
+    cx.update_window(main, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let local = app.sync_capture(pid, 1).unwrap();
+            let mut remote = app.sync_capture(pid, 2).unwrap();
+            remove(&mut remote.layout, gone);
+            set_active_tab(&mut remote.layout, shown);
+            remote.instances.retain(|instance| instance.id != gone);
+            app.pull_remote_layout(pid, local, remote, window, cx);
+            app.spawn_project_terminals_now(pid, window, cx);
+            app.land_after_connect(pid, window, cx);
+        })
+    })
+    .unwrap();
+    wait_until_launched(cx, panes, front);
+}
+
+/// "two" was the one you used last, and the host no longer has it when the project
+/// connects. You go on in the next one, unless you were in the middle of typing.
+#[test]
+fn a_project_that_lost_a_pane_on_its_host_is_typed_in_unless_you_were_typing_in_that() {
+    for (typing, expected) in [
+        (false, "active: one, typed in: one, closed: two"),
+        (true, "active: one, typed in: none, closed: two"),
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let (app, two) = (panes.app.clone(), panes.get("two"));
+            if !typing {
+                app.update(cx, |app, _| {
+                    two.session.kill();
+                    app.terminals.remove(&two.iid);
+                });
+                pick(cx, panes, "two");
+            }
+            connected_without(cx, main, panes, "two", "one");
+            assert_eq!(panes.look(cx, main), expected);
+        });
+    }
+}
+
+/// The first tab of the two that are left isn't the one you see.
+#[test]
+fn a_project_that_lost_a_pane_on_its_host_is_typed_in_in_the_tab_in_front() {
+    for dictating in [false, true] {
+        in_the_main_window(&[&["one", "two"], &["three"]], |cx, main, panes| {
+            let (app, three) = (panes.app.clone(), panes.get("three"));
+            app.update(cx, |app, _| {
+                three.session.kill();
+                app.terminals.remove(&three.iid);
+            });
+            pick(cx, panes, "three");
+            if dictating {
+                app.update(cx, |app, _| record(app, false));
+            }
+            connected_without(cx, main, panes, "three", "two");
+            if dictating {
+                cx.update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| app.toggle_speech(window, cx))
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                panes.look(cx, main),
+                "active: two, typed in: two, closed: three",
+                "dictating: {dictating}"
+            );
+        });
+    }
+}
+
+/// You clicked the toolbar and popped "two" out. Then the project connects again.
+#[test]
+fn a_project_that_connected_after_the_pane_typed_in_popped_out_types_in_no_other_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        click_beside_the_panes(cx, main, panes);
+        pop_out(cx, &panes.app, main, panes.get("two").iid);
+        to_front(cx, main);
+        connected(cx, main, panes);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
+}
+
+/// You were typing in "two" and went to another workspace. A project there gets its
+/// first pane from its host.
+#[test]
+fn a_project_that_connected_in_another_workspace_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.enter_workspace(Uuid::new_v4(), window, cx);
+                assert!(app.terminals.is_empty(), "it's still in the old one");
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let keyboard = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let pid = add_project(app, main, "on a host");
+                    let (iid, view) = live_terminal(app, pid, window, cx);
+                    app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                    app.land_after_connect(pid, window, cx);
+                    view.read(cx).focus_handle(cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(focused(cx, main), Some(keyboard));
+    });
+}
+
+/// You entered the password of its host first. That was all there was to type.
+#[test]
+fn a_project_that_connected_with_a_password_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, pid) = (panes.app.clone(), panes.get("two").pid);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let connect = PasswordAction::Connect(pid);
+                app.prompt_password(Uuid::new_v4(), connect, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(main, "secret");
+        cx.simulate_keystrokes(main, "enter");
+        assert!(app.read_with(cx, |app, _| app.password_prompt.is_none()));
+        connected(cx, main, panes);
+        assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+    });
+}
+
+/// You had closed a text field, and were in no pane when it connected.
+#[test]
+fn a_project_that_connected_after_a_text_field_went_is_typed_in_nowhere() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, BROADCAST);
+        cx.simulate_keystrokes(main, "escape");
+        connected(cx, main, panes);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: two, typed in: none, closed: "
+        );
+    });
+}
+
+/// You used a page or a file last. At a start it's made a moment after its project
+/// connected.
+#[test]
+fn a_page_or_a_file_made_after_its_project_connected_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, pid) = (panes.app.clone(), panes.get("two").pid);
+        let both = page_and_file(cx, panes, "two");
+        for last in both {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.browsers.clear();
+                    app.editors.clear();
+                    app.focus_instance(last, window, cx);
+                    app.ensure_project_terminals_deferred(pid, window, cx);
+                    app.land_after_connect(pid, window, cx);
+                })
+            })
+            .unwrap();
+            wait_until(cx, panes, |app, _| {
+                let made =
+                    |iid: &Uuid| app.browsers.contains_key(iid) || app.editors.contains_key(iid);
+                both.iter().all(made)
+            });
+            cx.run_until_parked();
+            let keyboard = app.read_with(cx, |app, cx| match app.editors.get(&last) {
+                Some(file) => file.read(cx).focus_handle(cx),
+                None => app.browsers[&last].read(cx).focus_handle(cx),
+            });
+            assert_eq!(focused(cx, main), Some(keyboard));
+        }
+    });
+}
+
+/// An agent still runs on the host of a project that connects, and no pane shows
+/// it. It gets one, in the project you look at or in another one.
+#[test]
+fn an_agent_found_on_a_host_doesnt_take_the_keyboard() {
+    for shown in [true, false] {
+        // The look for its session on the host never gets an answer.
+        let probes = Probes::install();
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let app = panes.app.clone();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let pid = if shown {
+                        panes.get("one").pid
+                    } else {
+                        add_project(app, main, "on a host")
+                    };
+                    let count = |app: &MuxelApp| {
+                        let project = app.workspace.project(pid).unwrap();
+                        project.instances().len()
+                    };
+                    let before = count(app);
+                    let host = RemoteHost::new("fixture", "unused.invalid");
+                    app.workspace.project_mut(pid).unwrap().remote = Some(RemoteRef {
+                        host_id: host.id,
+                        remote_root: "/srv/app".into(),
+                    });
+                    app.remotes.push(host);
+                    app.remote_branch_poll_inflight = true;
+                    let session = RemoteSession {
+                        name: "muxel_app_0123abcd".into(),
+                        socket: Socket::Default,
+                        path: "/srv/app".into(),
+                        command: "bash".into(),
+                        title: String::new(),
+                    };
+                    app.adopt_remote_sessions(pid, &[session], window, cx);
+                    app.land_after_connect(pid, window, cx);
+                    assert_eq!(count(app), before + 1);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(probes.count(), 1, "nothing looked for its session");
+            assert_eq!(panes.look(cx, main), "active: two, typed in: two, closed: ");
+        });
+    }
+}
+
+/// At startup every host's projects connect, also those not on screen.
+#[test]
+fn close_pane_closes_none_of_a_project_that_connected_behind_the_one_on_screen() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let other = add_project(app, main, "on a host");
+                pane(app, other, None);
+                let [local, remote] = [1, 2].map(|at| app.sync_capture(other, at).unwrap());
+                app.pull_remote_layout(other, local, remote, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
+/// The window in front shows a project without a pane. The one in the window behind
+/// it gets a newer layout from its host, or its pane is launched again.
+#[test]
+fn close_pane_closes_none_of_a_project_in_the_window_behind_an_empty_one() {
+    for launched in [false, true] {
+        in_its_own_window(|cx, own, panes| {
+            let (app, four) = (panes.app.clone(), panes.get("four"));
+            let main = panes.get("one").window;
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let empty = add_project(app, main, "no pane");
+                    app.select_project(empty, window, cx);
+                })
+            })
+            .unwrap();
+            to_front(cx, main);
+            if launched {
+                app.update(cx, |app, cx| {
+                    four.session.kill();
+                    app.terminals.remove(&four.iid);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            cx.update_window(own, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    if launched {
+                        reconnect_to_its_host(app, four.iid, window, cx);
+                        return;
+                    }
+                    let [local, remote] = [1, 2].map(|at| app.sync_capture(four.pid, at).unwrap());
+                    app.pull_remote_layout(four.pid, local, remote, window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            if launched {
+                wait_until_launched(cx, panes, "four");
+            }
+            cx.simulate_keystrokes(main, CLOSE_PANE);
+            assert_eq!(
+                panes.look(cx, main),
+                "active: none, typed in: none, closed: "
+            );
+        });
+    }
+}
+
 /// "two" is restarted on its host, which takes a while. You go on in "one"
 /// meanwhile, and that ends.
 #[test]
@@ -1650,26 +2069,11 @@ fn a_pane_restarted_on_its_host_doesnt_get_the_typing_of_one_that_went() {
         (true, "active: two, typed in: none, closed: one"),
     ] {
         in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
-            let app = panes.app.clone();
-            let [one, two] = ["one", "two"].map(|name| panes.get(name));
-            let restart = app.update(cx, |app, _| {
-                let instance = app.workspace.instance(two.iid).unwrap().clone();
-                RemoteRestartCompletion {
-                    instance: two.iid,
-                    project: two.pid,
-                    workspace: app.current_workspace,
-                    token: app.terminal_restarts.begin(&instance).unwrap(),
-                    owner_generation: app.terminal_restarts.owner_generation(two.iid),
-                    host: "test host".into(),
-                    session: "test session".into(),
-                    killed: Ok(()),
-                }
-            });
-            // As the restart does when it's asked for.
-            pick(cx, panes, "two");
+            let (app, one) = (panes.app.clone(), panes.get("one").iid);
+            let restart = restart_on_its_host(cx, panes, "two");
             if goes_on {
                 pick(cx, panes, "one");
-                app.update(cx, |app, cx| app.close_instance(one.iid, cx));
+                app.update(cx, |app, cx| app.close_instance(one, cx));
                 cx.run_until_parked();
             }
             MuxelApp::complete_remote_restart(&app.downgrade(), restart, cx);
