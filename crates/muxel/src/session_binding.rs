@@ -1079,7 +1079,23 @@ pub(crate) fn hook_instance_from_args(
 
 pub(crate) fn run_claude_session_hook(instance_id: Uuid) -> Result<()> {
     let data_dir = muxel_store::data_dir().context("could not determine muxel data directory")?;
-    write_claude_binding_from_reader(&data_dir, instance_id, std::io::stdin().lock())
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_HOOK_INPUT_BYTES + 1)
+        .read_to_end(&mut input)
+        .context("reading Claude SessionStart input")?;
+    // Claude's daemon runs every background session in the environment of whichever
+    // pane started the daemon, so the pane id here can be another pane's. A `/fork`
+    // copy starts there too, while the person stays in the original. A pane whose
+    // conversation Claude moved there learns it from the old transcript (see
+    // [`claude_continued_in`]).
+    if std::env::var_os(muxel_core::child_env::CLAUDE_JOB_DIR_ENV)
+        .is_some_and(|dir| !dir.is_empty())
+    {
+        return Ok(());
+    }
+    write_claude_binding_from_reader(&data_dir, instance_id, input.as_slice())
 }
 
 /// The short id `claude attach` takes for the background session that has the
