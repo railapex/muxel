@@ -120,9 +120,12 @@ impl MuxelApp {
         let Some(id) = self.settings_ui.kb_recording.clone() else {
             return false;
         };
-        // While a question waits for an answer, in any window, a key binds
-        // nothing, even one typed into a field drawn above the question.
-        if self.confirm.is_some() || self.main_draws_quit() {
+        // While something waits in front, in any window, a key binds nothing, even one
+        // typed into its text box.
+        if self.confirm.is_some()
+            || self.auto_message_window_pid().is_some()
+            || !self.main_dialogs().is_empty()
+        {
             return false;
         }
         if !self.show_settings {
