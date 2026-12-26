@@ -33,6 +33,8 @@ feature is added or changed, update the matching entry here in the same change**
   ends, or a text field or a button outside the panes goes while you're in it, no pane
   gets what you type until you click somewhere or pick one. Shortcuts keep working. The
   same pane keeps the keyboard when its program is started again after a lost connection.
+- **Close pane and Clear scrollback shortcuts** — while another pane is maximized over the
+  active one, or a view such as the Dashboard is in its place, these shortcuts do nothing.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.
@@ -2474,6 +2476,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Command palette / global search** — quick navigation and search across the
   workspace. Typing an issue number (`#12`, `acme/widgets#12`) offers **Open
   issue**, in the active session's GitHub repository, opened as a link from it.
+  *Close pane*, *Restart agent*, *Clear scrollback*, *Copy as rich text* and reading
+  aloud are for the pane that was active when you opened it. If that has closed or
+  restarted when you pick, no other pane gets the command, and the notifications say so.
+  The first three also leave a pane alone that you don't see.
 - **Find in project** — search within the active project.
 
 ## Sidebar & projects
