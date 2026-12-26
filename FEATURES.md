@@ -1129,7 +1129,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Worktree or in place** — each run gets a new git worktree, or works in the
   project folder itself.
 - **Draft pull request on pass** — when every review passes, open a draft pull
-  request for the run's changes (a worktree run with at least one review).
+  request for the run's changes (a worktree run with at least one review). If a file
+  still has git's conflict markers in it, nothing is committed or pushed. The run's
+  details in the Workflows view say why a pull request couldn't be opened.
 - **Task on changes** — when a review still wants changes at the end of a run,
   file a task for it (a muxel Cloud feature).
 - **Keep the run's panes open** — leave a run's panes where they are once it ends.
@@ -2423,7 +2425,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Reviewed commit** — the commit dialog lists every changed/untracked file with
   a checkbox (all checked by default); only the checked files are committed, so
   stray files are never swept in. The button shows the count (e.g. *Commit (3)*),
-  and a clean tree just toasts “Nothing to commit”.
+  and a clean tree just toasts “Nothing to commit”. Neither this nor **Commit all** in
+  the Changes panel commits a file from a conflict while git's conflict markers are
+  still in it, unless you have staged it. When **Commit all** fails, you get your
+  message back.
 - **Reorder & rearrange** — reorder projects by dragging a row, or right-click a
   project → **Move up** / **Move down** (disabled at the ends) for an explicit,
   discoverable alternative; the order persists. Swap/move instances between panes
