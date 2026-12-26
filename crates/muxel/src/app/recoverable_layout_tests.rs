@@ -485,6 +485,62 @@ fn review_close_reconciles_the_peer_layout_before_replaying_a_kill() {
     });
 }
 
+/// Read with the greeting in front, the shared file would pass for none, and this computer's
+/// layout would go over a pane that another one has opened.
+#[test]
+fn a_push_to_a_host_that_greets_keeps_another_computers_pane() {
+    with_app(|cx, window, pid, iid| {
+        let _host = crate::integrations::HostHere::with("echo Welcome");
+        let theirs = Instance::shell(pid);
+        let pane = theirs.id;
+        let (file, root) = window
+            .update(cx, |app, window, cx| {
+                let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
+                let project = app.workspace.project_mut(pid).unwrap();
+                let folder = project.root_path.clone();
+                let root = folder.to_string_lossy().replace('\\', "/");
+                project.remote = Some(muxel_core::RemoteRef {
+                    host_id: host.id,
+                    remote_root: root.clone(),
+                });
+                app.remotes.push(host);
+                let mut shared = app.sync_capture(pid, 1).unwrap();
+                app.layout_synced_keys.insert(pid, shared.content_key());
+                assert!(muxel_core::add_tab(&mut shared.layout, iid, pane));
+                shared.instances.push(theirs);
+                let file = folder.join(".muxel/workspace.json");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, shared.to_json()).unwrap();
+
+                // A pane opened here since makes this computer's change the newer one.
+                let ours = Instance::shell(pid);
+                for id in [pane, ours.id] {
+                    app.failed_launches
+                        .insert(id, "fixture has no child".into());
+                }
+                let project = app.workspace.project_mut(pid).unwrap();
+                assert!(muxel_core::add_tab(&mut project.layout, iid, ours.id));
+                project.layout_updated_at = Some(2);
+                app.workspace.add_instance(ours);
+                app.push_remote_layout_now(pid, window, cx);
+                (file, root)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let left = std::fs::read_to_string(file).unwrap();
+        let left = muxel_core::RemoteLayout::parse(&left, &root).unwrap();
+        assert!(
+            left.instances.iter().any(|instance| instance.id == pane),
+            "their pane was written over"
+        );
+        window
+            .update(cx, |app, _, _| {
+                assert!(app.workspace.instance(pane).is_some());
+            })
+            .unwrap();
+    });
+}
+
 #[test]
 fn review_close_a_recreated_panes_new_intent_supersedes_its_inflight_close() {
     with_app(|cx, window, pid, iid| {

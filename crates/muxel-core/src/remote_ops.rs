@@ -281,23 +281,27 @@ pub fn read_file(os: RemoteOs, abs_path: &str, max_bytes: u64) -> String {
     }
 }
 
-/// Starts the line [`read_text`] prints ahead of a file's bytes.
+/// Starts the line [`read_text`] prints ahead of a file's bytes, before its `mark`.
 const TEXT_REPLY: &str = "MUXEL_FILE ";
 
-/// Read a regular file for the editor. Unlike [`read_file`] it says when there is
-/// no file or it is over `max_bytes`, since saving over an empty reply would wipe
-/// a file that has something in it. [`parse_text_reply`] reads the output.
-pub fn read_text(os: RemoteOs, abs_path: &str, max_bytes: u64) -> String {
+/// Read a regular file, for the editor and for muxel's own files. Unlike [`read_file`]
+/// it says when there is no file or it is over `max_bytes`, since saving over an empty
+/// reply would wipe a file that has something in it. [`parse_text_reply`] reads the
+/// output, and goes by `mark`: a new one for each run of muxel, so that no greeting can
+/// have a reply in it.
+pub fn read_text(os: RemoteOs, abs_path: &str, max_bytes: u64, mark: &str) -> String {
+    let [missing, large, text] =
+        ["missing", "large", "text"].map(|found| format!("{TEXT_REPLY}{mark} {found}"));
     match os {
         // Under `sh -c`, since the login shell may not be POSIX (fish).
         RemoteOs::Unix => {
             let p = sh_quote(abs_path);
             let script = format!(
-                "if [ ! -e {p} ]; then echo '{TEXT_REPLY}missing'; exit; fi; \
+                "if [ ! -e {p} ]; then echo '{missing}'; exit; fi; \
                  if [ ! -f {p} ]; then echo 'not a regular file' >&2; exit 1; fi; \
                  n=$(wc -c < {p}) || exit 1; \
-                 if [ \"$n\" -gt {max_bytes} ]; then echo '{TEXT_REPLY}large'; \
-                 else echo '{TEXT_REPLY}text'; cat {p}; fi"
+                 if [ \"$n\" -gt {max_bytes} ]; then echo '{large}'; \
+                 else echo '{text}'; cat {p}; fi"
             );
             format!("sh -c {}", sh_quote(&script))
         }
@@ -306,12 +310,12 @@ pub fn read_text(os: RemoteOs, abs_path: &str, max_bytes: u64) -> String {
             // Raw bytes, the reply line included: see `read_file`.
             ps(&format!(
                 "$bytes = New-Object byte[] 0; \
-                 if (-not (Test-Path -LiteralPath {p})) {{ $found = 'missing' }} else {{ \
+                 if (-not (Test-Path -LiteralPath {p})) {{ $found = '{missing}' }} else {{ \
                  $f = Get-Item -LiteralPath {p} -Force; \
                  if ($f.PSIsContainer) {{ throw 'not a regular file' }}; \
-                 if ($f.Length -gt {max_bytes}) {{ $found = 'large' }} else {{ $found = 'text'; \
+                 if ($f.Length -gt {max_bytes}) {{ $found = '{large}' }} else {{ $found = '{text}'; \
                  $bytes = [System.IO.File]::ReadAllBytes($f.FullName) }} }}; \
-                 $line = [System.Text.Encoding]::ASCII.GetBytes('{TEXT_REPLY}' + $found + \"`n\"); \
+                 $line = [System.Text.Encoding]::ASCII.GetBytes($found + \"`n\"); \
                  $stdout = [Console]::OpenStandardOutput(); \
                  $stdout.Write($line, 0, $line.Length); \
                  $stdout.Write($bytes, 0, $bytes.Length); $stdout.Flush()"
@@ -328,10 +332,11 @@ pub enum TextReply {
     Bytes(Vec<u8>),
 }
 
-/// Parse [`read_text`]'s output, past anything the host's shell printed first.
-/// `None` when the reply isn't in it.
-pub fn parse_text_reply(mut out: Vec<u8>) -> Option<TextReply> {
-    let marker = TEXT_REPLY.as_bytes();
+/// Parse the output of [`read_text`] with `mark`, past anything the host's shell printed
+/// first. `None` when the reply isn't in it.
+pub fn parse_text_reply(mut out: Vec<u8>, mark: &str) -> Option<TextReply> {
+    let marker = format!("{TEXT_REPLY}{mark} ");
+    let marker = marker.as_bytes();
     let start = out.windows(marker.len()).position(|w| w == marker)? + marker.len();
     let end = start + out[start..].iter().position(|&b| b == b'\n')?;
     match &out[start..end] {
@@ -973,7 +978,7 @@ mod tests {
         assert_opaque(&git(WIN, "C:/p", &["status"], Some("m1")));
         assert_opaque(&list_files(WIN, "C:/p", 10));
         assert_opaque(&read_file(WIN, "C:/p/a.txt", 10));
-        assert_opaque(&read_text(WIN, "C:/p/a.txt", 10));
+        assert_opaque(&read_text(WIN, "C:/p/a.txt", 10, "m1"));
         assert_opaque(&write_file(WIN, "C:/p/a.txt", 3));
         assert_opaque(&test_dir(WIN, "C:/p"));
         assert_opaque(&create_item(WIN, "C:/p/a.txt", false));
@@ -1019,7 +1024,7 @@ mod tests {
         // -Path would treat `[` and `]` in a project directory as wildcards.
         for cmd in [
             read_file(WIN, "C:/p[1]/a", 9),
-            read_text(WIN, "C:/p[1]/a", 9),
+            read_text(WIN, "C:/p[1]/a", 9, "m1"),
             write_file(WIN, "C:/p[1]/a", 3),
             test_dir(WIN, "C:/p[1]"),
             create_item(WIN, "C:/p[1]/a", false),
@@ -1173,7 +1178,7 @@ mod tests {
 
         for r in [
             read_file(WIN, "C:/p/a.json", 10),
-            read_text(WIN, "C:/p/a.json", 10),
+            read_text(WIN, "C:/p/a.json", 10, "m1"),
         ] {
             let r = script_of(&r);
             assert!(r.contains("ReadAllBytes"), "{r}");
@@ -1188,19 +1193,25 @@ mod tests {
     /// The Unix form itself runs in the app's tests (`integrations`).
     #[test]
     fn a_text_reply_is_read_past_what_the_shell_printed() {
-        let parse = |out: &str| parse_text_reply(out.as_bytes().to_vec());
+        let parse = |out: &str| parse_text_reply(out.as_bytes().to_vec(), "m1");
         let bytes = |text: &str| Some(TextReply::Bytes(text.as_bytes().to_vec()));
-        assert_eq!(parse("MUXEL_FILE text\na\nb\n"), bytes("a\nb\n"));
-        assert_eq!(parse("MUXEL_FILE text\n"), bytes(""));
-        assert_eq!(parse("Welcome!\nMUXEL_FILE text\na"), bytes("a"));
+        assert_eq!(parse("MUXEL_FILE m1 text\na\nb\n"), bytes("a\nb\n"));
+        assert_eq!(parse("MUXEL_FILE m1 text\n"), bytes(""));
+        assert_eq!(parse("Welcome!\nMUXEL_FILE m1 text\na"), bytes("a"));
         // A file that holds a reply line of its own is still all content.
         assert_eq!(
-            parse("MUXEL_FILE text\nMUXEL_FILE missing\n"),
-            bytes("MUXEL_FILE missing\n")
+            parse("MUXEL_FILE m1 text\nMUXEL_FILE m1 missing\n"),
+            bytes("MUXEL_FILE m1 missing\n")
         );
-        assert_eq!(parse("MUXEL_FILE missing\n"), Some(TextReply::Missing));
-        assert_eq!(parse("MUXEL_FILE large\n"), Some(TextReply::TooLarge));
-        for cut in ["", "Welcome!\n", "MUXEL_FILE te", "MUXEL_FILE other\n"] {
+        assert_eq!(parse("MUXEL_FILE m1 missing\n"), Some(TextReply::Missing));
+        assert_eq!(parse("MUXEL_FILE m1 large\n"), Some(TextReply::TooLarge));
+        for cut in [
+            "",
+            "Welcome!\n",
+            "MUXEL_FILE m1 te",
+            "MUXEL_FILE m1 other\n",
+            "MUXEL_FILE missing\n",
+        ] {
             assert_eq!(parse(cut), None, "{cut:?}");
         }
     }

@@ -390,7 +390,7 @@ pub(crate) fn read_remote_text(
     let RepoLoc::Remote(c) = loc else {
         return Err(Unreadable::Failed("not a remote file".into()));
     };
-    let cmd = remote_ops::read_text(c.host.os, abs_path, max_bytes);
+    let cmd = remote_ops::read_text(c.host.os, abs_path, max_bytes, &REPLY_MARK);
     let out = remote_ssh_command(c, cmd)
         .output()
         .map_err(|e| Unreadable::Failed(format!("{:#}", ssh_spawn_error(c.host.auth, e))))?;
@@ -402,7 +402,7 @@ fn editor_text(out: std::process::Output) -> std::result::Result<Option<String>,
     if !out.status.success() {
         return Err(Unreadable::Failed(ssh_error_message(&out)));
     }
-    match remote_ops::parse_text_reply(out.stdout) {
+    match remote_ops::parse_text_reply(out.stdout, &REPLY_MARK) {
         Some(TextReply::Missing) => Ok(None),
         Some(TextReply::TooLarge) => Err(Unreadable::TooLarge),
         Some(TextReply::Bytes(bytes)) => String::from_utf8(bytes)
@@ -414,16 +414,23 @@ fn editor_text(out: std::process::Output) -> std::result::Result<Option<String>,
     }
 }
 
-/// A remote file's bytes, exactly as on disk. `None` on failure or a local loc;
-/// a file over `max_bytes` reads as empty, since the host then prints nothing.
+/// A remote file's bytes, exactly as on disk, without anything that the host's shell
+/// printed ahead of them. Empty where there is no such file. `None` on failure, for a
+/// local loc, or for a file over `max_bytes`.
 fn read_remote_bytes(loc: &RepoLoc, abs_path: &str, max_bytes: u64) -> Option<Vec<u8>> {
     let RepoLoc::Remote(c) = loc else {
         return None;
     };
-    // Only read when it's a regular file within the size cap.
-    let cmd = remote_ops::read_file(c.host.os, abs_path, max_bytes);
+    let cmd = remote_ops::read_text(c.host.os, abs_path, max_bytes, &REPLY_MARK);
     let out = remote_ssh_command(c, cmd).output().ok()?;
-    out.status.success().then_some(out.stdout)
+    if !out.status.success() {
+        return None;
+    }
+    match remote_ops::parse_text_reply(out.stdout, &REPLY_MARK)? {
+        TextReply::Bytes(bytes) => Some(bytes),
+        TextReply::Missing => Some(Vec::new()),
+        TextReply::TooLarge => None,
+    }
 }
 
 /// Cap on a remote file copied down to be viewed locally, such as a PDF (64 MiB).
@@ -7858,6 +7865,58 @@ mod tests {
         }
     }
 
+    /// Taken for an old note, the greeting would be saved with the others at each read. A
+    /// full file then loses its oldest note every time.
+    #[test]
+    fn a_host_that_greets_keeps_its_notes_as_they_are() {
+        use muxel_core::memory::{MAX_ENTRIES, MemoryEntry, render_document};
+        let repo = crate::test_support::TestRepo::init();
+        let now = 1_800_000_000;
+        let notes: Vec<_> = (1..=MAX_ENTRIES)
+            .map(|n| MemoryEntry::new(format!("Note {n}"), "text", Vec::new(), now))
+            .collect();
+        std::fs::create_dir_all(repo.path().join(MEMORY_DIR)).unwrap();
+        let file = repo.path().join(MEMORY_DIR).join(MEMORY_FILE);
+        std::fs::write(&file, render_document(&notes)).unwrap();
+        let loc = on_a_host(&repo);
+        {
+            let _host = HostHere::with(GREETING);
+            maintain_memory(&loc, now).unwrap();
+        }
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let lost: Vec<_> = notes
+            .iter()
+            .map(|note| note.title.as_str())
+            .filter(|title| !saved.contains(&format!("## {title}\n")))
+            .collect();
+        assert_eq!((saved.contains("Welcome"), lost), (false, Vec::new()));
+
+        // Nothing came back: that is no empty file.
+        let _host = HostHere::with("exit 0");
+        assert!(maintain_memory(&loc, now).is_err());
+    }
+
+    /// The next save would put its own text in place of a file that passed for none.
+    #[test]
+    fn a_greeting_does_not_say_for_the_host_that_a_file_is_missing() {
+        let repo = crate::test_support::TestRepo::init();
+        let file = repo.path().join("notes.md");
+        std::fs::write(&file, "a note\n").unwrap();
+        let path = file.to_string_lossy().replace('\\', "/");
+        let mut hosts = vec![("echo 'MUXEL_FILE missing'", muxel_core::RemoteOs::Unix)];
+        if cfg!(windows) {
+            hosts.push(("echo MUXEL_FILE missing& ", muxel_core::RemoteOs::Windows));
+        }
+        for (greeting, os) in hosts {
+            let _host = HostHere::with(greeting);
+            let loc = on_host(&repo, os);
+            let read = read_remote_file(&loc, &path);
+            assert_eq!(read.as_deref(), Some("a note\n"), "{os:?}");
+            let read = read_remote_text(&loc, &path, 100);
+            assert_eq!(read, Ok(Some("a note\n".into())), "{os:?}");
+        }
+    }
+
     /// Restart and close wait for this answer. A pane there runs without tmux, and so
     /// may one that has a session on record: tmux is on by default for a new host.
     #[test]
@@ -7956,7 +8015,8 @@ mod tests {
     fn a_remote_read_tells_text_from_what_a_save_would_wipe() {
         let (root, file, spelled) = host_folder("it's a file.md");
         let read = || {
-            let script = remote_ops::read_text(muxel_core::RemoteOs::Unix, &spelled, 10);
+            let script =
+                remote_ops::read_text(muxel_core::RemoteOs::Unix, &spelled, 10, &REPLY_MARK);
             editor_text(run_on_host(&script, b"", &root.join("tmp")))
         };
         assert_eq!(read(), Ok(None), "no such file");
