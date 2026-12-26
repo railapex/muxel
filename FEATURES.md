@@ -2825,7 +2825,9 @@ feature is added or changed, update the matching entry here in the same change**
   nothing is written and the pane offers **Reload / Keep mine**. The host receives
   the whole text before it touches the file, so a dropped connection never leaves
   half of one, and what you type during an upload stays unsaved. Open-in-terminal
-  opens a remote shell in that directory.
+  opens a remote shell in that directory. muxel's own files on a host, such as the
+  project's notes and its shared layout, are read without what the host's shell
+  prints at startup.
 
 ## iOS companion
 
