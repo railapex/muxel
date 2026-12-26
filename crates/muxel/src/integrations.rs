@@ -4867,12 +4867,7 @@ const LONGEST_CONNECT: Duration = Duration::from_secs(70);
 /// waiting for good, so this gives it a second.
 #[cfg(unix)]
 fn shared_connection_is_up(control_path: &str) -> bool {
-    let path = control_path.to_owned();
-    let (up, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = up.send(std::os::unix::net::UnixStream::connect(path).is_ok());
-    });
-    answer.recv_timeout(Duration::from_secs(1)) == Ok(true)
+    std::os::unix::net::UnixStream::connect(control_path).is_ok()
 }
 
 /// ssh on Windows can't share a connection. Every command makes its own.
