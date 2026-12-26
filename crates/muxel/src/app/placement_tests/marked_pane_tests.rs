@@ -11,9 +11,9 @@ use super::{
     to_front,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
-    VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point,
+    TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use gpui_component::input::InputState;
 use muxel_core::{
@@ -370,6 +370,69 @@ fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_ther
             ]
         );
     });
+}
+
+/// Paste the rest of what you were typing, and press Enter. Returns the panes that got any
+/// of it.
+fn paste_the_rest(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panes: &Panes,
+) -> Vec<&'static str> {
+    let received = || panes.all.iter().map(|(_, on)| on.session.input_rev());
+    let before: Vec<_> = received().collect();
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("the/rest".into())));
+    cx.simulate_keystrokes(window, "ctrl-v");
+    cx.simulate_keystrokes(window, "enter");
+    let got = panes.all.iter().zip(received().zip(before));
+    let got = got.filter(|(_, (now, before))| now != before);
+    got.map(|((name, _), _)| *name).collect()
+}
+
+/// Show pane `on` alone, or all of them again, with the button in its strip.
+fn maximize_or_restore(cx: &mut TestAppContext, panes: &Panes, on: &OnTerminal) -> Option<Uuid> {
+    let button = drawn(cx, "max", on).center();
+    press(cx, on, button, MouseButton::Left);
+    panes.app.read_with(cx, |app, _| app.maximized)
+}
+
+/// A command waits for its Enter in "two", which you maximized over the pane you were in. You
+/// close that one with the toolbar. The Enter after it isn't for "two".
+#[test]
+fn an_enter_after_the_toolbars_close_button_sends_nothing_in_the_pane_you_see() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        cx.simulate_input(main, "half a command");
+        pick(cx, panes, "one");
+        assert_eq!(maximize_or_restore(cx, panes, two), Some(two.iid));
+        let close = drawn_in(cx, main, "toolbar-close".into()).center();
+        press(cx, two, close, MouseButton::Left);
+        assert_eq!(panes.closed(cx), "closed: one");
+        let got = paste_the_rest(cx, main, panes);
+        assert!(got.is_empty(), "it went to {got:?}");
+    });
+}
+
+/// The buttons of a strip leave the keyboard where it is, so you go on in the pane you were in.
+/// Not once you clicked the toolbar.
+#[test]
+fn a_pane_behind_a_maximized_one_is_typed_in_again_until_you_click_the_toolbar() {
+    for (click, typed_in) in [(false, "one"), (true, "none")] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let two = panes.get("two");
+            pick(cx, panes, "one");
+            assert_eq!(maximize_or_restore(cx, panes, two), Some(two.iid));
+            assert!(panes.look(cx, main).contains("typed in: none"));
+            if click {
+                click_beside_the_panes(cx, main, panes);
+            }
+            assert_eq!(maximize_or_restore(cx, panes, two), None);
+            assert_eq!(
+                panes.look(cx, main),
+                format!("active: one, typed in: {typed_in}, closed: ")
+            );
+        });
+    }
 }
 
 /// You go on in the box you were in, not in the text or the page beside it.

@@ -15845,6 +15845,9 @@ impl MuxelApp {
     /// instead of going to the focused terminal. Triggered by clicking app chrome.
     fn deselect_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         ui_profile::focus_action(ui_profile::FocusActionReason::AppRootChrome, None, window);
+        // Nor does a hidden one get it back later.
+        self.keyboard_waits
+            .remove(&window.window_handle().window_id());
         let root = self.window_root(window).clone();
         window.focus(&root, cx);
         cx.notify();
