@@ -2476,6 +2476,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Command palette / global search** — quick navigation and search across the
   workspace. Typing an issue number (`#12`, `acme/widgets#12`) offers **Open
   issue**, in the active session's GitHub repository, opened as a link from it.
+  *Close pane*, *Restart agent*, *Clear scrollback*, *Copy as rich text* and reading
+  aloud are for the pane that was active when you opened it. If that has closed or
+  restarted when you pick, no other pane gets the command, and the notifications say so.
+  The first three also leave a pane alone that you don't see.
 - **Find in project** — search within the active project.
 
 ## Sidebar & projects

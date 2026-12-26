@@ -9,9 +9,9 @@ mod marked_pane_tests;
 use super::hotbar::MainView;
 use super::popout_lifecycle_tests::{with_app, with_app_drawing, with_visual_app};
 use super::{
-    AgentPreset, ConfirmAction, Instance, MuxelApp, NotifKind, OpenFocus, PaneNode, PaneView,
-    PendingConfirm, PlacementMode, Project, ResourceOrigin, SecondaryWindow, SttState,
-    WorkspaceWindow,
+    AgentPreset, ConfirmAction, Instance, MuxelApp, NotifKind, OpenFocus, PaletteCommand, PaneNode,
+    PaneReading, PaneView, PendingConfirm, PlacementMode, Project, ReadState, ResourceOrigin,
+    SearchItem, SecondaryWindow, SttState, WorkspaceWindow,
 };
 use gpui::{
     AnyWindowHandle, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -3119,6 +3119,44 @@ enum Meanwhile {
     Dies,
     Restarts,
     PopsOut,
+    /// The Dashboard takes its place.
+    Hides,
+}
+
+/// Let `meanwhile` happen to the agent of `on`, and wait until the pane shows it.
+fn let_happen(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    on: &OnTerminal,
+    meanwhile: Meanwhile,
+) {
+    cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| match meanwhile {
+            Meanwhile::Nothing => {}
+            // As the tick does when its program has ended.
+            Meanwhile::Closes => app.close_pane(on.iid, "auto-close (exit)", false, cx),
+            Meanwhile::Dies => on.session.kill(),
+            Meanwhile::Restarts => {
+                let spec = CommandSpec::program("cmd.exe", WAIT.map(String::from).to_vec());
+                let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+                let view =
+                    cx.new(|cx| TerminalView::new(launch, on.iid, Instant::now(), window, cx));
+                app.terminals.insert(on.iid, view);
+            }
+            Meanwhile::PopsOut => app.pop_out_instance(on.iid, window, cx),
+            Meanwhile::Hides => app.set_main_view(MainView::Dashboard, window, cx),
+        });
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while meanwhile == Meanwhile::Dies
+        && !app.read_with(cx, |app, cx| app.terminals[&on.iid].read(cx).exited())
+    {
+        assert!(Instant::now() < deadline, "the pane didn't see the exit");
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Open the palette on the second terminal, let `meanwhile` happen to that, then pick
@@ -3137,32 +3175,7 @@ fn snippet_picked_after(own_window: bool, meanwhile: Meanwhile) -> ([u64; 2], bo
         app.update(cx, |app, _| app.snippets = vec![zebra()]);
         cx.simulate_keystrokes(on.window, "ctrl-shift-p");
         cx.simulate_input(main, "zebra");
-        cx.update_window(on.window, |_, window, cx| {
-            app.update(cx, |app, cx| match meanwhile {
-                Meanwhile::Nothing => {}
-                // As the tick does when its program has ended.
-                Meanwhile::Closes => app.close_pane(on.iid, "auto-close (exit)", false, cx),
-                Meanwhile::Dies => on.session.kill(),
-                Meanwhile::Restarts => {
-                    let spec = CommandSpec::program("cmd.exe", WAIT.map(String::from).to_vec());
-                    let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
-                    let view =
-                        cx.new(|cx| TerminalView::new(launch, on.iid, Instant::now(), window, cx));
-                    app.terminals.insert(on.iid, view);
-                }
-                Meanwhile::PopsOut => app.pop_out_instance(on.iid, window, cx),
-            });
-        })
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while meanwhile == Meanwhile::Dies
-            && !app.read_with(cx, |app, cx| app.terminals[&on.iid].read(cx).exited())
-        {
-            assert!(Instant::now() < deadline, "the pane didn't see the exit");
-            cx.executor().advance_clock(Duration::from_millis(10));
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let_happen(cx, &app, &on, meanwhile);
         to_front(cx, main);
 
         // The one in the pane now, if it's still there.
@@ -3218,6 +3231,130 @@ fn press_snippets(cx: &mut TestAppContext, app: &Entity<MuxelApp>, window: AnyWi
         })
     })
     .unwrap();
+}
+
+/// What the palette's commands change in a pane: whether it closes, what runs in it,
+/// whether it still has the scrollback the test gave it, and its reading aloud.
+type PaneState = (bool, Option<*const TerminalSession>, bool, ReadState);
+
+fn pane_state(app: &MuxelApp, cx: &gpui::App, iid: Uuid) -> PaneState {
+    let session = app
+        .terminal_view(iid)
+        .map(|view| view.read(cx).session().clone());
+    (
+        app.is_closing(iid),
+        session.as_ref().map(Arc::as_ptr),
+        session.is_some_and(|session| session.grid_metrics().0 > 100),
+        app.readings.state(iid),
+    )
+}
+
+/// Open the palette on the second of two panes, let `meanwhile` happen to that, then run
+/// `command`. Returns which of the two panes it changed, and whether the feed says that it
+/// wasn't run.
+fn command_run_after(command: PaletteCommand, meanwhile: Meanwhile) -> ([bool; 2], bool) {
+    let mut result = ([false; 2], false);
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = side_by_side(cx, &app, main);
+        app.update(cx, |app, _| {
+            for on in &panes {
+                on.session
+                    .process_probe_output("a line\r\n".repeat(300).as_bytes());
+                // Paused at its start.
+                let pieces = vec!["One.".to_string()];
+                let reading = PaneReading { pieces, next: 0 };
+                app.readings.panes.insert(on.iid, reading);
+            }
+        });
+        cx.simulate_keystrokes(main, "ctrl-shift-p");
+        let_happen(cx, &app, &panes[1], meanwhile);
+        to_front(cx, main);
+
+        let states =
+            |app: &MuxelApp, cx: &gpui::App| panes.each_ref().map(|on| pane_state(app, cx, on.iid));
+        // Kept, so that no later session gets its address.
+        let (before, _kept) = app.read_with(cx, |app, cx| {
+            assert!(app.show_search_palette);
+            let view = app.terminal_view(panes[1].iid);
+            let second = view.map(|view| view.read(cx).session().clone());
+            (states(app, cx), second)
+        });
+        let read = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.activate_search_item(SearchItem::RunCommand(command), window, cx);
+                    let read = panes.each_ref().map(|on| app.readings.state(on.iid));
+                    // Before the voice starts, so that no test speaks.
+                    app.readings.current = None;
+                    read
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        result = app.read_with(cx, |app, cx| {
+            let after = states(app, cx);
+            let changed = |i: usize| {
+                let (closing, session, lines, _) = after[i];
+                (closing, session, lines, read[i]) != before[i]
+            };
+            let said = |note: &super::Notification| note.title == "Command not run";
+            ([0, 1].map(changed), app.notifications.iter().any(said))
+        });
+    });
+    result
+}
+
+/// Close pane, Restart agent and the others are for the pane the palette was opened on.
+/// If that has closed or restarted by the time you pick, no other one gets them. A
+/// crashed one is still there to be closed or restarted. One you don't see isn't closed,
+/// restarted or cleared.
+#[test]
+fn a_command_in_the_palette_is_for_the_pane_it_was_opened_on_or_for_none() {
+    use Meanwhile::{Closes, Dies, Hides, Nothing, PopsOut, Restarts};
+    use PaletteCommand::{
+        ClearScrollback, ClosePane, ReadAloud, ReadAloudRestart, ReadAloudStop, RestartAgent,
+    };
+    let (run, refused) = (([false, true], false), ([false, false], true));
+    let expected = [
+        ("restart", RestartAgent, Nothing, run),
+        ("read", ReadAloud, Nothing, run),
+        ("read from the start", ReadAloudRestart, Nothing, run),
+        ("stop reading", ReadAloudStop, Nothing, run),
+        ("close", ClosePane, Closes, refused),
+        ("restart", RestartAgent, Closes, refused),
+        ("clear", ClearScrollback, Closes, refused),
+        ("read", ReadAloud, Closes, refused),
+        ("read from the start", ReadAloudRestart, Closes, refused),
+        // Nothing left to stop, so nothing to say.
+        (
+            "stop reading",
+            ReadAloudStop,
+            Closes,
+            ([false, false], false),
+        ),
+        ("close", ClosePane, Restarts, refused),
+        ("restart", RestartAgent, Restarts, refused),
+        ("close", ClosePane, Dies, run),
+        ("restart", RestartAgent, Dies, run),
+        ("close", ClosePane, PopsOut, run),
+        ("restart", RestartAgent, PopsOut, run),
+        ("clear", ClearScrollback, PopsOut, run),
+        ("close", ClosePane, Hides, refused),
+        ("restart", RestartAgent, Hides, refused),
+        ("clear", ClearScrollback, Hides, refused),
+        // It ends nothing, and the shortcut does it too.
+        ("read", ReadAloud, Hides, run),
+    ];
+    let wrong: Vec<String> = expected
+        .into_iter()
+        .filter_map(|(name, command, meanwhile, expected)| {
+            let got = command_run_after(command, meanwhile);
+            (got != expected).then(|| format!("{name}, {meanwhile:?}: {got:?}, not {expected:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// The same for the toolbar's Snippets menu.
