@@ -35,7 +35,7 @@ feature is added or changed, update the matching entry here in the same change**
   text field or a button outside the panes goes, whoever closed it, no pane gets the
   keyboard until you pick one, but shortcuts work. Escape in the text field of the
   palette, Find in project, Run task or the terminal search gives it back to the pane you
-  were in.
+  were in, and so does the SSH password prompt when it closes.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.
@@ -2567,7 +2567,9 @@ feature is added or changed, update the matching entry here in the same change**
   and fed to ssh via `sshpass`. Password auth requires `sshpass` (Linux/macOS only;
   the panel warns when it's missing) — Windows uses key-file or ssh-agent auth,
   which work everywhere. muxel asks for a password that isn't saved in its main
-  window, with the keyboard in the box, whichever of its windows needs it.
+  window, with the keyboard in the box, whichever of its windows needs it. Only
+  the question about an outside terminal can be in front of it, Tab stays in it,
+  and once it closes the keyboard is back where it was.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. A host's panes share multiplexed SSH connections across all
@@ -2871,9 +2873,10 @@ feature is added or changed, update the matching entry here in the same change**
   worktree's changes keeps them too. Esc there keeps the worktree, like a click beside
   the question. The list of closing terminals keeps them as well, except `Ctrl+Alt+Z`,
   and Esc closes it. With several of these open, the one in front gets the key. The
-  Quit question is in front of the dialogs you type into, such as *Run task* or the
-  SSH password prompt. If you cancel it, what you typed is still there, and you can go
-  on.
+  Quit question is in front of the dialogs you type into, such as *Run task*. If you
+  cancel it, what you typed is still there, and you can go on. The SSH password prompt
+  is the exception: ask to quit with that open, and the question shows once the prompt
+  is gone.
   A text field of the one in front, such as a commit message, keeps its keys while
   it has focus, and the window's shortcuts work meanwhile, except those for panes (see
   Typing in a dialog). If nothing has focus, the main and project workspace roots take

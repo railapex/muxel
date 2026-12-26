@@ -2426,7 +2426,7 @@ fn keys_go_to_what_the_window_draws_on_top() {
         });
 
         let project = showing_a_project(cx, window.clone());
-        let (pane, _) = cx
+        let (pane, view) = cx
             .update_window(main, |_, window, cx| {
                 focused_pane(&app, project, window, cx)
             })
@@ -2469,8 +2469,8 @@ fn keys_go_to_what_the_window_draws_on_top() {
         cx.run_until_parked();
         assert!(app.read_with(cx, |app, _| app.confirm.is_none()));
 
-        // The Quit question draws over the SSH password prompt. The prompt gets nothing
-        // that is typed then, and has the keyboard again once the question goes.
+        // The SSH password prompt draws over every question, and keeps what is typed. The
+        // Quit question asked for meanwhile waits until it is gone.
         window.update_app(cx, |app, window, cx| {
             let action = super::PasswordAction::Connect(project);
             app.prompt_password(Uuid::new_v4(), action, window, cx);
@@ -2482,22 +2482,37 @@ fn keys_go_to_what_the_window_draws_on_top() {
             cx.notify();
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes(main, "x escape w");
+        cx.simulate_keystrokes(main, "w");
         cx.run_until_parked();
         app.read_with(cx, |app, cx| {
-            assert!(!app.show_quit_confirm);
             assert_eq!(app.password_prompt_input.read(cx).value().to_string(), "pw");
+            assert!(app.show_quit_confirm && !app.main_draws_quit());
         });
-        // A confirm draws over the prompt, and keeps the keys from it.
+        // It keeps the keyboard while it shows, also from a pane that is picked.
+        cx.update_window(main, |_, window, cx| {
+            let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
+            window.focus(&focus, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            types_into(cx, main, &view),
+            Vec::<&str>::new(),
+            "keys reached the terminal under the password prompt"
+        );
+        // A confirm waits under the prompt too, and has the keys after it.
         window.update_app(cx, |app, _, cx| {
             let action = super::ConfirmAction::DeleteProject(project);
             app.request_confirm("Remove?", "", "Remove", action, cx);
         });
         cx.run_until_parked();
         assert!(
-            shows_dialog(cx),
-            "the prompt took keys from the confirm over it"
+            !shows_dialog(cx),
+            "the confirm took keys from the prompt over it"
         );
+        window.update_app(cx, |app, window, cx| app.close_password_prompt(window, cx));
+        cx.run_until_parked();
+        assert!(shows_dialog(cx), "the confirm has no keys after the prompt");
     });
 }
 
