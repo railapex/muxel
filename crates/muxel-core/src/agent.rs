@@ -1153,7 +1153,6 @@ pub fn find_claude_session_path(
     let Ok(session_id) = Uuid::parse_str(session_id) else {
         return Ok(None);
     };
-    let filename = format!("{}.jsonl", session_id.hyphenated());
     if let Some(cwd) = preferred_cwd {
         let preferred = claude_session_path(home, cwd, &session_id.to_string());
         match std::fs::metadata(&preferred) {
@@ -1164,26 +1163,43 @@ pub fn find_claude_session_path(
         }
     }
 
-    let projects = home.join(".claude").join("projects");
-    let entries = match std::fs::read_dir(&projects) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    claude_transcripts(&home.join(".claude").join("projects"), session_id)?
+        .next()
+        .transpose()
+}
+
+/// Conversation `session_id`'s transcripts in the project directories of `projects`,
+/// which is `~/.claude/projects` unless `CLAUDE_CONFIG_DIR` moved it. There can be
+/// several, such as a restored copy where a `/cd` took the transcript away.
+/// A failed scan is distinct from a confirmed miss here too. Only a project that
+/// muxel isn't let into is left out: a Claude of the same user isn't either.
+pub fn claude_transcripts(
+    projects: &Path,
+    session_id: Uuid,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<PathBuf>> + use<>> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let filename = format!("{}.jsonl", session_id.hyphenated());
+    let projects = match std::fs::read_dir(projects) {
+        Ok(projects) => Some(projects),
+        Err(error) if error.kind() == NotFound => None,
         Err(error) => return Err(error),
     };
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
+    let transcript = move |project: std::io::Result<std::fs::DirEntry>| {
+        let project = project?;
+        if !project.file_type()?.is_dir() {
+            return Ok(None);
         }
-        let candidate = entry.path().join(&filename);
+        let candidate = project.path().join(&filename);
         match std::fs::metadata(&candidate) {
-            Ok(metadata) if metadata.is_file() => return Ok(Some(candidate)),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Ok(metadata) => Ok(metadata.is_file().then_some(candidate)),
+            Err(error) if matches!(error.kind(), NotFound | PermissionDenied) => Ok(None),
+            Err(error) => Err(error),
         }
-    }
-    Ok(None)
+    };
+    Ok(projects
+        .into_iter()
+        .flatten()
+        .filter_map(move |project| transcript(project).transpose()))
 }
 
 /// Read the most recent working directory Claude recorded in a transcript.
