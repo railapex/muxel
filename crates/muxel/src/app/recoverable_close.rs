@@ -677,6 +677,10 @@ impl MuxelApp {
             self.clear_notifications_for(iid);
             self.readings.queue.retain(|&queued| queued != iid);
             self.stop_reading(iid, cx);
+            // Undo brings the pane back, but not the search in it.
+            if self.term_search.as_ref().is_some_and(|s| s.pane == iid) {
+                self.end_term_search(cx);
+            }
             if let Some(view) = self.terminal_view(iid) {
                 view.read(cx).session().hold_input();
             }
