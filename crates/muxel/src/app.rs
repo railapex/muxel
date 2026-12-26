@@ -7718,6 +7718,9 @@ pub struct MuxelApp {
     loops_menu: Option<Point<Pixels>>,
     /// Anchor point for the toolbar "Snippets" popup, when open.
     snippets_menu: Option<Point<Pixels>>,
+    /// The agent that a snippet picked there or in the palette is for: the one that
+    /// was active when it opened. If that has ended since, another one is active.
+    snippet_target: Option<TerminalInputAdmission>,
     /// Scroll state of the toolbar drop-down lists; reset when a popup opens.
     runners_menu_scroll: ScrollHandle,
     loops_menu_scroll: ScrollHandle,
@@ -10436,6 +10439,7 @@ impl MuxelApp {
             runners_menu: None,
             loops_menu: None,
             snippets_menu: None,
+            snippet_target: None,
             runners_menu_scroll: ScrollHandle::new(),
             loops_menu_scroll: ScrollHandle::new(),
             snippets_menu_scroll: ScrollHandle::new(),
@@ -21152,6 +21156,7 @@ impl MuxelApp {
             return;
         }
         self.show_search_palette = true;
+        self.snippet_target = self.active_agent(cx);
         self.search_selected = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -21266,12 +21271,8 @@ impl MuxelApp {
             cmds.push(CopyRichText);
         }
         cmds.extend(self.runners.iter().map(|r| RunRunner(r.id)));
-        // Snippets target the focused pane, so only offer them when one is a live
-        // terminal ready to receive typed text.
-        if self
-            .active_instance
-            .is_some_and(|iid| self.terminals.contains_key(&iid))
-        {
+        // Snippets are for the agent the palette was opened on.
+        if self.snippet_target.is_some() {
             cmds.extend(self.snippets.iter().map(|s| SendSnippet(s.id)));
         }
         cmds.extend([OpenChat, PopOutChat]);
@@ -21410,7 +21411,7 @@ impl MuxelApp {
             }
             PaletteCommand::NewWindow => self.open_new_window(None),
             PaletteCommand::RunRunner(id) => self.run_runner(id, String::new(), window, cx),
-            PaletteCommand::SendSnippet(id) => self.send_snippet_to_active(id, window, cx),
+            PaletteCommand::SendSnippet(id) => self.send_picked_snippet(id, window, cx),
             PaletteCommand::OpenChat => self.set_main_view(hotbar::MainView::Chat, window, cx),
             PaletteCommand::PopOutChat => self.pop_out_chat(None, cx),
             PaletteCommand::OpenWorkflows => {
@@ -28416,12 +28417,8 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Only live terminal panes are in `terminals`; editors/missing → no-op.
-        let Some(session) = self
-            .terminals
-            .get(&iid)
-            .map(|v| v.read(cx).session().clone())
-        else {
+        // Only live terminal panes have one; editors/missing → no-op.
+        let Some(session) = self.paste_session(iid, cx) else {
             return;
         };
         let mut supplied_prompt = false;
@@ -28454,10 +28451,57 @@ impl MuxelApp {
         self.focus_resource(iid, OpenFocus::Focus, window, cx);
     }
 
-    /// Send snippet `id` to the active pane (toolbar / command-palette entry).
-    fn send_snippet_to_active(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(iid) = self.active_instance {
-            self.send_snippet_to(iid, id, window, cx);
+    /// The active agent, for a snippet that is picked later.
+    fn active_agent(&self, cx: &App) -> Option<TerminalInputAdmission> {
+        self.terminal_input_admission(self.active_instance?, cx)
+            .filter(|agent| self.still_runs(agent, cx))
+    }
+
+    /// Whether `agent` still runs in its pane: that launch of it, and it hasn't ended.
+    fn still_runs(&self, agent: &TerminalInputAdmission, cx: &App) -> bool {
+        let view = self.terminal_view(agent.iid);
+        self.admitted_terminal(agent, cx).is_some()
+            && view.is_some_and(|view| !view.read(cx).exited())
+    }
+
+    /// The pane that a picked snippet goes to, while the agent it is for runs in it.
+    fn snippet_pane(&self, cx: &App) -> Option<Uuid> {
+        let agent = self.snippet_target.as_ref()?;
+        self.still_runs(agent, cx).then_some(agent.iid)
+    }
+
+    fn open_snippets_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.snippets_menu = Some(at);
+        self.snippets_menu_scroll.set_offset(Point::default());
+        self.snippet_target = self.active_agent(cx);
+        cx.notify();
+    }
+
+    /// Send snippet `id`, picked in the toolbar's menu or in the command palette.
+    fn send_picked_snippet(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(snip) = self.snippets.iter().find(|s| s.id == id) {
+            let steps = snippet_send_action(&snip.text, snip.submit);
+            self.send_picked_steps(&steps, window, cx);
+        }
+    }
+
+    /// Send a picked snippet's `steps` to the agent it is for. No other one gets them.
+    fn send_picked_steps(
+        &mut self,
+        steps: &[SnippetStep],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.snippet_pane(cx) {
+            Some(iid) => self.send_snippet_steps(iid, steps, window, cx),
+            None => {
+                self.add_event(
+                    NotifKind::Error,
+                    t("Snippet not sent"),
+                    t("The agent it was for has ended or restarted. Nothing was typed."),
+                );
+                cx.notify();
+            }
         }
     }
 
@@ -35194,9 +35238,7 @@ impl MuxelApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &MouseDownEvent, _w, cx| {
-                            this.snippets_menu = Some(e.position);
-                            this.snippets_menu_scroll.set_offset(Point::default());
-                            cx.notify();
+                            this.open_snippets_menu(e.position, cx)
                         }),
                     ),
             )
@@ -38131,15 +38173,13 @@ impl MuxelApp {
             .into_any_element()
     }
 
-    /// The toolbar "Snippets" popup: pick a saved snippet to type into the active
-    /// pane. Rows are inert (and a hint shows) when no terminal pane is focused.
+    /// The toolbar "Snippets" popup: pick a saved snippet to type into the pane that
+    /// was active when it opened. Rows are inert (and a hint shows) without one.
     fn render_snippets_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(pos) = self.snippets_menu else {
             return div().into_any_element();
         };
-        let target = self
-            .active_instance
-            .filter(|iid| self.terminals.contains_key(iid));
+        let target = self.snippet_pane(cx);
         let has_target = target.is_some();
         let target_label = target
             .and_then(|iid| self.workspace.instance(iid))
@@ -38203,7 +38243,7 @@ impl MuxelApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().accent))
                     .on_click(cx.listener(move |this, _e, window, cx| {
-                        this.send_snippet_to_active(id, window, cx)
+                        this.send_picked_snippet(id, window, cx)
                     }));
             }
             list = list.child(

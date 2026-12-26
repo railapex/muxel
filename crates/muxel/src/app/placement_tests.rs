@@ -2810,6 +2810,147 @@ fn typed_in_main(cx: &mut TestAppContext, panes: &[OnTerminal; 2]) -> [bool; 2] 
     [0, 1].map(|i| after[i] != before[i])
 }
 
+/// What becomes of an agent while the palette is open on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    Closes,
+    Dies,
+    Restarts,
+    PopsOut,
+}
+
+/// Open the palette on the second terminal, let `meanwhile` happen to that, then pick
+/// a snippet that presses Enter. Returns how often the first terminal and the second
+/// pane were written to, and whether the feed says that nothing was sent.
+fn snippet_picked_after(own_window: bool, meanwhile: Meanwhile) -> ([u64; 2], bool) {
+    let mut result = ([0; 2], false);
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [beside, on] = if own_window {
+            two_terminals(cx, &app, main)
+        } else {
+            side_by_side(cx, &app, main)
+        };
+        app.update(cx, |app, _| {
+            app.snippets = vec![muxel_core::Snippet {
+                id: Uuid::new_v4(),
+                name: "Zebra".into(),
+                text: "run the tests".into(),
+                submit: true,
+            }];
+        });
+        cx.simulate_keystrokes(on.window, "ctrl-shift-p");
+        cx.simulate_input(main, "zebra");
+        cx.update_window(on.window, |_, window, cx| {
+            app.update(cx, |app, cx| match meanwhile {
+                Meanwhile::Nothing => {}
+                // As the tick does when its program has ended.
+                Meanwhile::Closes => app.close_pane(on.iid, "auto-close (exit)", false, cx),
+                Meanwhile::Dies => on.session.kill(),
+                Meanwhile::Restarts => {
+                    let spec = CommandSpec::program("cmd.exe", WAIT.map(String::from).to_vec());
+                    let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
+                    let view =
+                        cx.new(|cx| TerminalView::new(launch, on.iid, Instant::now(), window, cx));
+                    app.terminals.insert(on.iid, view);
+                }
+                Meanwhile::PopsOut => app.pop_out_instance(on.iid, window, cx),
+            });
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while meanwhile == Meanwhile::Dies
+            && !app.read_with(cx, |app, cx| app.terminals[&on.iid].read(cx).exited())
+        {
+            assert!(Instant::now() < deadline, "the pane didn't see the exit");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        to_front(cx, main);
+
+        // The one in the pane now, if it's still there.
+        let second = app.read_with(cx, |app, cx| {
+            let view = app.terminal_view(on.iid);
+            view.map_or(on.session.clone(), |view| view.read(cx).session().clone())
+        });
+        let written = || [&beside.session, &second].map(|session| session.input_rev());
+        let before = written();
+        cx.simulate_keystrokes(main, "enter");
+        cx.run_until_parked();
+        let after = written();
+        result = app.read_with(cx, |app, _| {
+            assert!(!app.show_search_palette, "nothing was picked");
+            let said = |note: &super::Notification| note.title == "Snippet not sent";
+            (
+                [0, 1].map(|i| after[i] - before[i]),
+                app.notifications.iter().any(said),
+            )
+        });
+    });
+    result
+}
+
+/// A snippet is for the agent the palette was opened on, in whatever window that is by
+/// now. If it has ended or restarted when you pick, no other one gets the text and the
+/// Enter.
+#[test]
+fn a_snippet_goes_to_the_agent_the_palette_was_opened_on_or_to_none() {
+    use Meanwhile::{Closes, Dies, Nothing, PopsOut, Restarts};
+    let (sent, kept) = (([0, 2], false), ([0, 0], true));
+    let expected = [
+        (false, Nothing, sent),
+        (false, Closes, kept),
+        (false, Dies, kept),
+        (false, Restarts, kept),
+        (true, Nothing, sent),
+        (true, Closes, kept),
+        (true, PopsOut, sent),
+    ];
+    let got = expected.map(|(own_window, meanwhile, _)| {
+        let picked = snippet_picked_after(own_window, meanwhile);
+        (own_window, meanwhile, picked)
+    });
+    assert_eq!(got, expected);
+}
+
+/// The same for the toolbar's Snippets menu.
+#[test]
+fn a_snippet_in_the_toolbars_menu_goes_to_no_other_agent_either() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let panes = side_by_side(cx, &app, main);
+        let written = || panes.each_ref().map(|on| on.session.input_rev());
+        let before = written();
+        let snippet = muxel_core::Snippet {
+            id: Uuid::new_v4(),
+            name: "Zebra".into(),
+            text: "run the tests".into(),
+            submit: true,
+        };
+        let id = snippet.id;
+        for closes in [false, true] {
+            app.update(cx, |app, cx| {
+                app.snippets = vec![snippet.clone()];
+                app.open_snippets_menu(gpui::Point::default(), cx);
+                if closes {
+                    app.close_pane(panes[1].iid, "auto-close (exit)", false, cx);
+                }
+            });
+            cx.run_until_parked();
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.send_picked_snippet(id, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(written(), [before[0], before[1] + 2], "closes: {closes}");
+        }
+    });
+}
+
 /// Back in the main window without a click in a pane, as after Alt+Tab, what is
 /// typed is for the pane that is shown as the active one.
 #[test]
