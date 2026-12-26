@@ -3353,8 +3353,17 @@ fn a_palette_command_leaves_the_pane_of_the_window_in_front_active() {
         cx.simulate_input(main, "clear scrollback");
         cx.simulate_keystrokes(main, "enter");
         assert_eq!(have_history(&windows), [true, false]);
-        let active = app.read_with(cx, |app, _| app.active_instance);
-        assert_eq!(active, Some(windows[0].iid));
+        let (active, open) =
+            app.read_with(cx, |app, _| (app.active_instance, app.show_search_palette));
+        let in_front = windows.each_ref().map(|on| {
+            cx.update_window(on.window, |_, window, _| window.is_window_active())
+                .unwrap()
+        });
+        assert_eq!(
+            active,
+            Some(windows[0].iid),
+            "main and second window active: {in_front:?}, palette open: {open}"
+        );
     });
 }
 
