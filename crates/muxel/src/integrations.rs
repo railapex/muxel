@@ -149,9 +149,48 @@ impl RepoLoc {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static HOST_STARTUP: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Until it's dropped, every host is this machine: the thread's commands for one run here,
+/// in a shell that does `startup` first, as from a host's startup files.
+#[cfg(test)]
+pub(crate) struct HostHere(());
+
+#[cfg(test)]
+impl HostHere {
+    pub(crate) fn with(startup: &'static str) -> Self {
+        HOST_STARTUP.set(Some(startup));
+        Self(())
+    }
+
+    fn command(remote_cmd: &str) -> Option<Command> {
+        let startup = HOST_STARTUP.get()?;
+        let mut cmd = tests::host_sh();
+        // Git Bash would take an argument like `:/` for a path.
+        cmd.env("MSYS_NO_PATHCONV", "1");
+        cmd.arg("-c").arg(format!("{startup}; {remote_cmd}"));
+        Some(cmd)
+    }
+}
+
+#[cfg(test)]
+impl Drop for HostHere {
+    fn drop(&mut self) {
+        HOST_STARTUP.set(None);
+    }
+}
+
 /// Build the local `ssh`/`sshpass` Command that runs `remote_cmd` (one shell
 /// string) on the connection's host, reusing its ControlMaster.
 pub(crate) fn remote_ssh_command(c: &RemoteConn, remote_cmd: String) -> Command {
+    #[cfg(test)]
+    if let Some(cmd) = HostHere::command(&remote_cmd) {
+        return cmd;
+    }
     let mut argv = ssh::connection_args(&c.host, &c.control_path);
     // `ConnectTimeout` comes from `base_args`; `BatchMode` makes a key/agent
     // failure fail fast instead of blocking on a password prompt to a non-tty.
@@ -215,12 +254,44 @@ impl ProfiledOutput for Command {
 /// Run `git <args>` at a [`RepoLoc`]: locally (`git -C <path>`) or on the host
 /// over SSH (`ssh … -- git -C <remote_path> …`, fed as one quoted command).
 fn git_output(loc: &RepoLoc, args: &[&str]) -> std::io::Result<std::process::Output> {
-    git_command_at(loc, args, true).profiled_output()
+    git_answer(loc, args, true)
 }
 
 /// Mutations deliberately keep git's normal locking behavior.
 fn git_write_output(loc: &RepoLoc, args: &[&str]) -> std::io::Result<std::process::Output> {
-    git_command_at(loc, args, false).profiled_output()
+    git_answer(loc, args, false)
+}
+
+/// The mark a host prints ahead of git's output (see [`remote_ops::git_reply`]).
+static GIT_MARK: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+/// What git itself said and ended with. A host's shell can print something first, as from
+/// its startup files, and that would be read as a branch or as a file in conflict.
+fn git_answer(
+    loc: &RepoLoc,
+    args: &[&str],
+    read_only: bool,
+) -> std::io::Result<std::process::Output> {
+    let mut out = git_command_at(loc, args, read_only).profiled_output()?;
+    if matches!(loc, RepoLoc::Local(_)) {
+        return Ok(out);
+    }
+    match remote_ops::git_reply(std::mem::take(&mut out.stdout), &GIT_MARK) {
+        Some(reply) => out.stdout = reply,
+        // ssh failed, which this code says.
+        None if out.status.code() == Some(255) => {}
+        // The shell ended first, and its code would pass for git's.
+        None => {
+            let error = String::from_utf8_lossy(&out.stderr);
+            let said = tf(
+                "Nothing came back from git on the host. {error}",
+                &[("error", error.trim())],
+            );
+            return Err(std::io::Error::other(said.trim_end()));
+        }
+    }
+    Ok(out)
 }
 
 const READ_ONLY_GIT_CONFIG: &str = "diff.autoRefreshIndex=false";
@@ -238,9 +309,9 @@ fn git_command_at(loc: &RepoLoc, args: &[&str], read_only: bool) -> Command {
         }
         RepoLoc::Remote(c) => {
             let remote = if read_only {
-                remote_ops::git_read_only(c.host.os, &c.remote_path, args)
+                remote_ops::git_read_only(c.host.os, &c.remote_path, args, &GIT_MARK)
             } else {
-                remote_ops::git(c.host.os, &c.remote_path, args)
+                remote_ops::git(c.host.os, &c.remote_path, args, &GIT_MARK)
             };
             remote_ssh_command(c, remote)
         }
@@ -7573,7 +7644,7 @@ mod tests {
     /// Windows' bash, found where the Git Bash preset finds it: a bare `sh` is
     /// on PATH only in a shell that put Git's `bin` there, and without it every
     /// spawn would fail and read as ssh's failure.
-    fn host_sh() -> Command {
+    pub(super) fn host_sh() -> Command {
         if !cfg!(windows) {
             return command("sh");
         }
@@ -7612,6 +7683,93 @@ mod tests {
         let file = root.join(name);
         let spelled = file.to_string_lossy().replace('\\', "/");
         (root, file, spelled)
+    }
+
+    /// `repo` as a project on a host.
+    fn on_a_host(repo: &crate::test_support::TestRepo) -> RepoLoc {
+        RepoLoc::remote(
+            RemoteHost::new("test", "test.example"),
+            repo.path().to_string_lossy().replace('\\', "/"),
+            "/control".into(),
+            None,
+        )
+    }
+
+    /// Startup files that print a line, and one more thing without a line break.
+    const GREETING: &str = "printf 'Welcome\\nshop> '";
+
+    fn repo_with_an_edit() -> crate::test_support::TestRepo {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("a.txt", "one\n"), ("b.txt", "one\n")], "seed");
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.path().join("b.txt"), "two\n").unwrap();
+        repo
+    }
+
+    /// Read as a file in conflict, the greeting would have `git merge --abort` drop what
+    /// somebody staged on the host meanwhile.
+    #[test]
+    fn a_merge_on_a_host_that_greets_ends_and_is_undone_as_anywhere() {
+        let repo = crate::test_support::TestRepo::init();
+        // The hook is there from now on, and stages new.txt again.
+        let meanwhile = "echo hand > new.txt; git add new.txt";
+        refused_merge(&repo, "pre-merge-commit", meanwhile, &[]);
+        repo.git(&["reset", "-q", "--", "new.txt"]);
+        repo.git(&["switch", "-q", "topic"]);
+        let _host = HostHere::with(GREETING);
+        let loc = on_a_host(&repo);
+
+        checkout_branch(&loc, "main").unwrap();
+        let said = merge_branch(&loc, "topic").unwrap_err().to_string();
+        let status = repo.git(&["status", "--porcelain"]);
+        assert_eq!(status, "A  new.txt\n M other.txt", "{said}");
+        assert!(!repo.path().join(".git/MERGE_HEAD").exists(), "{said}");
+
+        repo.git(&["commit", "-q", "-m", "by hand"]);
+        repo.git(&["config", "core.hooksPath", "/dev/null"]);
+        merge_branch(&loc, "topic").unwrap();
+        assert_eq!(repo.git(&["branch", "--no-merged"]), "");
+    }
+
+    #[test]
+    fn a_host_that_greets_lists_every_changed_file() {
+        let (repo, _host) = (repo_with_an_edit(), HostHere::with(GREETING));
+        let files = git_status(&on_a_host(&repo)).unwrap();
+        let files: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(files, ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn a_host_that_greets_names_its_branch() {
+        let (repo, _host) = (repo_with_an_edit(), HostHere::with(GREETING));
+        let branch = repo_current_branch(&on_a_host(&repo));
+        assert_eq!(branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_diff_from_a_host_that_greets_is_gits_alone() {
+        let (repo, _host) = (repo_with_an_edit(), HostHere::with(GREETING));
+        let diff = git_diff_for(&on_a_host(&repo), "a.txt");
+        assert!(diff.starts_with("diff --git "), "{diff}");
+    }
+
+    /// A shell that ends first says nothing of git: not that no file is changed, and not
+    /// that a branch isn't there.
+    #[test]
+    fn a_host_where_git_never_ran_has_no_answer() {
+        let repo = repo_with_an_edit();
+        for (startup, says) in [
+            ("echo Welcome; exit 0", "Nothing came back from git"),
+            ("echo no modules here >&2; exit 1", "no modules here"),
+            ("echo no route >&2; exit 255", "no route"),
+        ] {
+            let _host = HostHere::with(startup);
+            let loc = on_a_host(&repo);
+            let status = git_status(&loc).unwrap_err().to_string();
+            assert!(status.contains(says), "{startup}: {status}");
+            let branch = verified_ref(&loc, &["refs/heads/main"]);
+            assert!(branch.is_err(), "{startup}: {branch:?}");
+        }
     }
 
     /// Restart and close wait for this answer. A pane there runs without tmux, and so
