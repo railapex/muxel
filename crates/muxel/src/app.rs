@@ -36487,9 +36487,17 @@ impl MuxelApp {
             .child(
                 div()
                     .debug_selector(|| "toolbar-close".into())
-                    // The pane keeps the keyboard until it closes, so the next one
-                    // gets it.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // A pane keeps the keyboard until it closes, so the next one
+                    // gets it. Anything else loses it, as with any press on the toolbar:
+                    // Restart agent, or a line for Broadcast, would be for other panes then.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if this.pane_with_keyboard(window, cx).is_some() {
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
                     .child(
                         Button::new("close")
                             .ghost()

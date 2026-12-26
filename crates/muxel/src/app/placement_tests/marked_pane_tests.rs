@@ -581,31 +581,35 @@ fn restart_button(
     off.unwrap().expect("every button works on a file")
 }
 
-/// You go to Restart agent with Tab, and then close that agent with the mouse. A file comes
-/// next, which can't be restarted, and then another agent. Your Enter doesn't restart that one.
+/// You go to Restart agent with Tab, and then close that agent with the mouse. Your Enter
+/// doesn't restart the next one, also when a file, which can't be restarted, came before that.
+/// As after any click on the toolbar, no pane is typed in.
 #[test]
-fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
-    for closed in [false, true] {
+fn a_button_you_were_on_isnt_pressed_for_the_next_agent() {
+    for next in ["nothing is closed", "a file, then an agent", "an agent"] {
         in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
             let (app, one, two) = (panes.app.clone(), panes.get("one"), panes.get("two"));
             open_a_file(cx, &app, two);
             let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
             let file = active(cx).unwrap();
+            let (tabs, comes_next) = match next {
+                "an agent" => ([one.iid, file], vec![one.iid]),
+                "nothing is closed" => ([file, one.iid], vec![]),
+                _ => ([file, one.iid], vec![file, one.iid]),
+            };
             app.update(cx, |app, _| {
                 let layout = &mut app.workspace.project_mut(two.pid).unwrap().layout;
                 *layout = Some(PaneNode::leaf(two.iid));
-                assert!(add_tab(layout, two.iid, file) && add_tab(layout, two.iid, one.iid));
+                assert!(tabs.iter().all(|tab| add_tab(layout, two.iid, *tab)));
             });
             let button = restart_button(cx, main, panes, file, two.iid);
             cx.update_window(main, |_, window, cx| window.focus(&button, cx))
                 .unwrap();
             cx.run_until_parked();
-            if closed {
-                for next in [file, one.iid] {
-                    let close = drawn_in(cx, main, "toolbar-close".into()).center();
-                    press(cx, two, close, MouseButton::Left);
-                    assert_eq!(active(cx), Some(next));
-                }
+            for tab in &comes_next {
+                let close = drawn_in(cx, main, "toolbar-close".into()).center();
+                press(cx, two, close, MouseButton::Left);
+                assert_eq!(active(cx), Some(*tab));
             }
             press_enter(cx, main);
             let still_runs = |on: &OnTerminal| {
@@ -614,11 +618,38 @@ fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
                     view.is_some_and(|view| Arc::ptr_eq(view.read(cx).session(), &on.session))
                 })
             };
-            if closed {
-                assert!(still_runs(one), "the other agent was restarted");
-            } else {
+            if comes_next.is_empty() {
                 assert!(!still_runs(two), "that wasn't Restart agent");
+                return;
             }
+            assert!(still_runs(one), "{next}: it was restarted");
+            let typed_in = panes.look(cx, main);
+            assert!(typed_in.contains("typed in: none"), "{next}: {typed_in}");
+        });
+    }
+}
+
+/// You write a line for Broadcast, and then close an agent with the mouse. Your Enter doesn't
+/// send the half of it to the others.
+#[test]
+fn half_a_broadcast_isnt_sent_after_the_toolbars_close_button() {
+    for closed in [false, true] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let (app, one) = (panes.app.clone(), panes.get("one"));
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.toggle_broadcast(window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_input(main, "half a line");
+            if closed {
+                let close = drawn_in(cx, main, "toolbar-close".into()).center();
+                press(cx, one, close, MouseButton::Left);
+                assert_eq!(panes.closed(cx), "closed: two");
+            }
+            let before = one.session.input_rev();
+            cx.simulate_keystrokes(main, "enter");
+            assert_eq!(one.session.input_rev() == before, closed, "{closed}");
         });
     }
 }
