@@ -2782,12 +2782,13 @@ feature is added or changed, update the matching entry here in the same change**
   adds appear, attached to their running tmux sessions; panes it closes go away;
   renames carry over — without restarting any pane both sides share. An editor with
   unsaved text is the exception: closed or popped out on the other machine, it stays
-  open on this one, a note in the feed says so, and it isn't put back over there.
-  Reconnecting leaves unsaved text alone too. Only real layout changes are pushed: a
-  pane's size and agent status are per-machine and never trigger one. A re-read that
-  started before this machine's own push is thrown away rather than mistaken for a
-  peer's change, so a pane you just closed never pops back on a slow connection. A
-  failing push is reported once (not on every retry) and retried in the background.
+  open on this one until you close it here, also after a restart. A note in the feed
+  says so, and it isn't put back over there. Reconnecting leaves unsaved text alone
+  too. Only real layout changes are pushed: a pane's size and agent status are
+  per-machine and never trigger one. A re-read that started before this machine's own
+  push is thrown away rather than mistaken for a peer's change, so a pane you just
+  closed never pops back on a slow connection. A failing push is reported once (not on
+  every retry) and retried in the background.
 - **Shareable local projects** — a *local* project also mirrors its layout to
   `<root>/.muxel/workspace.json` (and git-ignores `.muxel/`) when tmux mode is on,
   so its panes are tmux sessions a peer can attach to. The iOS companion app can

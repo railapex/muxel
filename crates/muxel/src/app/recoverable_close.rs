@@ -793,15 +793,9 @@ impl MuxelApp {
         Some(Cow::Owned(project))
     }
 
-    /// The layout document layout sync compares and pushes for `pid`. An editor that is
-    /// only open here ([`Self::keep_unsaved_editors`]) isn't in it.
+    /// The layout document layout sync compares and pushes for `pid`.
     pub(super) fn sync_capture(&self, pid: Uuid, now: u64) -> Option<RemoteLayout> {
-        let mut project = self.durable_project(pid)?;
-        for iid in project.instances() {
-            if self.open_only_here.contains(&iid) {
-                remove(&mut project.to_mut().layout, iid);
-            }
-        }
+        let project = self.durable_project(pid)?;
         Some(RemoteLayout::capture(&project, &self.workspace, now))
     }
 

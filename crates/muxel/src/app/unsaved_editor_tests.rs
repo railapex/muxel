@@ -95,6 +95,24 @@ impl Shared {
         cx.run_until_parked();
     }
 
+    /// Quit muxel and start it again with what it saved.
+    fn restart(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+        window
+            .update(cx, |app, window, cx| {
+                let id = Uuid::new_v4();
+                app.current_workspace = Some(id);
+                assert!(app.save_workspace_now());
+                let saved = muxel_store::workspace_doc_path(id).unwrap();
+                *app = MuxelApp::new(window, cx);
+                app._status_timer = gpui::Task::ready(());
+                app.use_tmux = true;
+                let saved = muxel_store::load_workspace_from(&saved).unwrap();
+                app.restore(saved, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
     /// What `editor` holds, if it's open in the project.
     fn text(&self, app: &MuxelApp, editor: Uuid, cx: &gpui::App) -> Option<String> {
         app.workspace.instance(editor)?;
@@ -143,6 +161,34 @@ fn unsaved_text_stays_when_its_pane_is_closed_on_another_computer() {
                 assert_eq!(shared.layout(app).content_key(), theirs);
             })
             .unwrap();
+    });
+}
+
+/// It was closed on the other computer, so a restart here doesn't open it there again.
+#[test]
+fn an_editor_that_stayed_is_only_open_here_after_a_restart_too() {
+    with_app(|cx, window| {
+        let shared = Shared::open(cx, window);
+        let (pid, notes, todo) = (shared.pid, shared.notes, shared.todo);
+        shared.type_in(cx, window, notes);
+        let first = window.read_with(cx, |app, _| shared.layout(app)).unwrap();
+        let mut theirs = shared.save_elsewhere(first.clone(), &[notes], 2);
+        shared.look(cx, window);
+        shared.restart(cx, window);
+        for revision in [2, 3] {
+            window
+                .read_with(cx, |app, _| {
+                    let panes = app.workspace.project(pid).unwrap().instances();
+                    assert!(panes.contains(&notes), "{revision}");
+                    assert_eq!(panes.contains(&todo), revision == 2);
+                    assert_eq!(shared.layout(app).content_key(), theirs, "{revision}");
+                    assert!(!app.remote_push_due.contains_key(&pid), "{revision}");
+                })
+                .unwrap();
+            // Then another pane is closed there.
+            theirs = shared.save_elsewhere(first.clone(), &[notes, todo], 3);
+            shared.look(cx, window);
+        }
     });
 }
 

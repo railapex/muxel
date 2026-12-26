@@ -643,6 +643,11 @@ pub struct Instance {
     /// Tab is pinned: kept in the leftmost block of its pane. App-enforced order.
     #[serde(default)]
     pub pinned: bool,
+    /// Only open on this machine, so [`RemoteLayout::capture`] leaves it out: an editor
+    /// that stayed for its unsaved text when another machine closed it. Not set in what a
+    /// peer shares, so it ends when a peer's layout has the pane again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_here: bool,
     /// Registry id of the [`Worktree`] this instance runs in (None = none, or a
     /// legacy instance before migration).
     #[serde(default)]
@@ -862,6 +867,7 @@ impl Instance {
             // to false (so restored runners re-type without auto-submitting).
             auto_submit: true,
             pinned: false,
+            only_here: false,
             worktree_id: None,
             session_id: None,
             session_path: None,
@@ -959,6 +965,7 @@ impl Instance {
             auto_submit: false,
             control_created: false,
             pinned: false,
+            only_here: false,
             worktree_id: None,
             session_id: None,
             session_path: None,
@@ -1779,7 +1786,8 @@ fn serialize_shared_instances<S: serde::Serializer>(
 impl RemoteLayout {
     /// Snapshot `project`'s layout plus the instances it references and the
     /// worktrees those instances use, in a canonical (id-sorted) order so two
-    /// captures of identical content compare equal. `updated_at` is the project's
+    /// captures of identical content compare equal. A pane that is
+    /// [only open here](Instance::only_here) isn't in it. `updated_at` is the project's
     /// `layout_updated_at`, falling back to `now` when it has never been stamped.
     pub fn capture(project: &Project, workspace: &Workspace, now: u64) -> Self {
         // A remote project is identified by its path on the host; a local project
@@ -1790,11 +1798,16 @@ impl RemoteLayout {
             .map(|r| r.remote_root.clone())
             .unwrap_or_else(|| project.root_path.display().to_string());
 
-        let mut instances: Vec<Instance> = project
-            .instances()
-            .iter()
-            .filter_map(|id| workspace.instance(*id).cloned())
-            .collect();
+        let mut layout = project.layout.clone();
+        let mut instances: Vec<Instance> = Vec::new();
+        for id in project.instances() {
+            match workspace.instance(id) {
+                Some(pane) if pane.only_here => {
+                    remove(&mut layout, id);
+                }
+                pane => instances.extend(pane.cloned()),
+            }
+        }
         instances.sort_by_key(|i| i.id);
 
         let mut wt_ids: Vec<Uuid> = instances.iter().filter_map(|i| i.worktree_id).collect();
@@ -1810,7 +1823,7 @@ impl RemoteLayout {
             version: REMOTE_LAYOUT_VERSION,
             updated_at: project.layout_updated_at.unwrap_or(now),
             remote_root,
-            layout: project.layout.clone(),
+            layout,
             instances,
             worktrees,
             memory_enabled: Some(project.memory_enabled),
@@ -5076,6 +5089,23 @@ mod remote_layout_tests {
         emptied.layout = None;
         let json = RemoteLayout::capture(&emptied, &ws, 60).to_json();
         assert!(!RemoteLayout::parse(&json, "/srv/app").unwrap().has_panes());
+    }
+
+    #[test]
+    fn a_pane_that_is_only_open_here_is_not_in_the_shared_layout() {
+        let mut ws = Workspace::default();
+        let mut proj = remote_project("/srv/app");
+        let shared = Instance::editor(proj.id, None);
+        proj.layout = Some(PaneNode::leaf(shared.id));
+        let mut kept = Instance::editor(proj.id, None);
+        kept.only_here = true;
+        let across = SplitDirection::Horizontal;
+        ws.instances = vec![shared.clone(), kept.clone()];
+        let without = RemoteLayout::capture(&proj, &ws, 1).to_json();
+        assert!(split(&mut proj.layout, shared.id, across, kept.id));
+        assert_eq!(RemoteLayout::capture(&proj, &ws, 1).to_json(), without);
+        // Nothing of it is in the file that other machines read.
+        assert!(!without.contains("only_here"), "{without}");
     }
 
     #[test]

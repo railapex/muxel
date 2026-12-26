@@ -7535,9 +7535,6 @@ pub struct MuxelApp {
     /// Remote projects whose layout we've reconciled with the host this session
     /// (the connect-time pull/push decision runs once each, like `memory_ensured`).
     remote_synced: HashSet<Uuid>,
-    /// Editors that stayed open here for their unsaved text when another computer's
-    /// layout came without them (see `keep_unsaved_editors`), until they are closed here.
-    open_only_here: HashSet<Uuid>,
     /// Remote projects with a connect in flight. `remote_synced` can't serve here:
     /// it isn't set until the ssh check *returns*, so two connects could otherwise
     /// overlap — each carrying the layout it fetched before the other landed.
@@ -10679,7 +10676,6 @@ impl MuxelApp {
             memory_ensured: HashSet::new(),
             accomplishments_ensured: HashSet::new(),
             remote_synced: HashSet::new(),
-            open_only_here: HashSet::new(),
             remote_connecting: HashSet::new(),
             host_connects: HostConnects::default(),
             layout_keys: HashMap::new(),
@@ -24949,7 +24945,6 @@ impl MuxelApp {
             }
         }
         for instance in instances {
-            self.open_only_here.remove(&instance.id);
             self.workspace.remove_instance_meta(instance.id);
             self.workspace.add_instance(instance);
         }
@@ -29211,6 +29206,7 @@ impl MuxelApp {
             inst.use_tmux = false;
         }
         inst.pinned = false; // a duplicate starts unpinned
+        inst.only_here = false; // and is shared, as any new pane
         // A pane owns one resumable conversation. Reusing the source session id
         // lets two live Claudes create branches in one transcript; after restart
         // there is only one resumable id, so one pane appears to vanish. Start the
