@@ -185,6 +185,9 @@ mod unreadable_workspace_tests;
 use claude_launch::TerminalPreparation;
 use markdown_links::markdown;
 mod tmux_install_modal;
+#[cfg(test)]
+mod unsaved_editor_tests;
+mod unsaved_editors;
 mod upkeep;
 mod watching;
 mod work_facts;
@@ -7532,6 +7535,9 @@ pub struct MuxelApp {
     /// Remote projects whose layout we've reconciled with the host this session
     /// (the connect-time pull/push decision runs once each, like `memory_ensured`).
     remote_synced: HashSet<Uuid>,
+    /// Editors that stayed open here for their unsaved text when another computer's
+    /// layout came without them (see `keep_unsaved_editors`), until they are closed here.
+    open_only_here: HashSet<Uuid>,
     /// Remote projects with a connect in flight. `remote_synced` can't serve here:
     /// it isn't set until the ssh check *returns*, so two connects could otherwise
     /// overlap — each carrying the layout it fetched before the other landed.
@@ -10673,6 +10679,7 @@ impl MuxelApp {
             memory_ensured: HashSet::new(),
             accomplishments_ensured: HashSet::new(),
             remote_synced: HashSet::new(),
+            open_only_here: HashSet::new(),
             remote_connecting: HashSet::new(),
             host_connects: HostConnects::default(),
             layout_keys: HashMap::new(),
@@ -17462,6 +17469,7 @@ impl MuxelApp {
         };
         let name = project.name.clone();
         let before = project.instances();
+        let old_layout = project.layout.clone();
         let local: Vec<Instance> = before
             .iter()
             .filter_map(|id| self.workspace.instance(*id).cloned())
@@ -17495,7 +17503,7 @@ impl MuxelApp {
         let closed: Vec<Uuid> = before
             .iter()
             .copied()
-            .filter(|id| !keep.contains(id))
+            .filter(|id| !keep.contains(id) && !self.stays_open_here(*id, cx))
             .collect();
         let added = instances.iter().filter(|i| !before.contains(&i.id)).count();
         // A pane the peer closed: drop only this side's view. Closing it on the peer
@@ -17544,6 +17552,7 @@ impl MuxelApp {
                 p.reminders_enabled = enabled;
             }
         }
+        self.keep_unsaved_editors(pid, old_layout, cx);
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
         if self.active_instance.is_some_and(|a| closed.contains(&a)) {
@@ -24940,6 +24949,7 @@ impl MuxelApp {
             }
         }
         for instance in instances {
+            self.open_only_here.remove(&instance.id);
             self.workspace.remove_instance_meta(instance.id);
             self.workspace.add_instance(instance);
         }
@@ -25104,8 +25114,11 @@ impl MuxelApp {
         self.show_held_panes(pid);
         let remote_key = remote.content_key();
 
+        let old_layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
+
         // Light teardown: drop the local views (kill the ssh client / local PTY),
         // but don't mutate the layout or dispose worktrees — we replace wholesale.
+        // Only an editor with unsaved text keeps its view, listed there or not.
         for iid in self
             .workspace
             .project(pid)
@@ -25116,10 +25129,12 @@ impl MuxelApp {
             if let Some(view) = self.terminals.remove(&iid) {
                 view.read(cx).session().kill();
             }
-            self.editors.remove(&iid);
+            if !self.stays_open_here(iid, cx) {
+                self.editors.remove(&iid);
+                self.workspace.remove_instance_meta(iid);
+            }
             self.browsers.remove(&iid);
             self.last_status.remove(&iid);
-            self.workspace.remove_instance_meta(iid);
         }
 
         let RemoteLayout {
@@ -25166,12 +25181,14 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
+            self.workspace.remove_instance_meta(inst.id);
             self.workspace.add_instance(inst);
         }
         if let Some(p) = self.workspace.project_mut(pid) {
             p.layout = layout;
             p.layout_updated_at = Some(updated_at);
         }
+        self.keep_unsaved_editors(pid, old_layout, cx);
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
         self.active_instance = self
