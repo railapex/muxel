@@ -876,6 +876,12 @@ mod imp {
             address.focus(window, cx);
         }
 
+        /// Whether the page is on screen, and not hidden below something open.
+        #[cfg(all(test, windows))]
+        pub(crate) fn shown_for_test(&self) -> bool {
+            self.native_visible
+        }
+
         #[cfg(all(test, windows))]
         pub(crate) fn reloads_for_test(&self) -> usize {
             self.reloads_for_test
