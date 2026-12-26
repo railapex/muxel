@@ -185,6 +185,8 @@ mod unreadable_workspace_tests;
 use claude_launch::TerminalPreparation;
 use markdown_links::markdown;
 mod tmux_install_modal;
+#[cfg(test)]
+mod unsaved_editor_tests;
 mod upkeep;
 mod watching;
 mod work_facts;
