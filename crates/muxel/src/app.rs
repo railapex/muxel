@@ -15845,6 +15845,9 @@ impl MuxelApp {
     /// instead of going to the focused terminal. Triggered by clicking app chrome.
     fn deselect_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         ui_profile::focus_action(ui_profile::FocusActionReason::AppRootChrome, None, window);
+        // Nor does a hidden one get it back later.
+        self.keyboard_waits
+            .remove(&window.window_handle().window_id());
         let root = self.window_root(window).clone();
         window.focus(&root, cx);
         cx.notify();
@@ -36487,9 +36490,21 @@ impl MuxelApp {
             .child(
                 div()
                     .debug_selector(|| "toolbar-close".into())
-                    // The pane keeps the keyboard until it closes, so the next one
-                    // gets it.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // A pane or a text field keeps the keyboard. If the pane is the one that
+                    // closes, the next one gets it. A button doesn't: Restart agent would
+                    // be for the next agent then, and so would the Enter that presses it.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if this.pane_with_keyboard(window, cx).is_some()
+                                || in_a_text_box(window, cx)
+                            {
+                                cx.stop_propagation();
+                            } else if !this.keyboard_on_nothing(window, cx) {
+                                this.cut_off_typing(window, cx);
+                            }
+                        }),
+                    )
                     .child(
                         Button::new("close")
                             .ghost()

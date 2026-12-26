@@ -372,6 +372,53 @@ fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_ther
     });
 }
 
+/// Show pane `on` alone, or all of them again, with the button in its strip.
+fn maximize_or_restore(cx: &mut TestAppContext, panes: &Panes, on: &OnTerminal) -> Option<Uuid> {
+    let button = drawn(cx, "max", on).center();
+    press(cx, on, button, MouseButton::Left);
+    panes.app.read_with(cx, |app, _| app.maximized)
+}
+
+/// A command waits for its Enter in "two", which you maximized over the pane you were in. You
+/// close that one with the toolbar. The Enter after it isn't for "two".
+#[test]
+fn an_enter_after_the_toolbars_close_button_sends_nothing_in_the_pane_you_see() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        cx.simulate_input(main, "half a command");
+        pick(cx, panes, "one");
+        assert_eq!(maximize_or_restore(cx, panes, two), Some(two.iid));
+        let close = drawn_in(cx, main, "toolbar-close".into()).center();
+        press(cx, two, close, MouseButton::Left);
+        assert_eq!(panes.closed(cx), "closed: one");
+        let before = two.session.input_rev();
+        cx.simulate_keystrokes(main, "enter");
+        assert_eq!(two.session.input_rev(), before, "it was sent");
+    });
+}
+
+/// The buttons of a strip leave the keyboard where it is, so you go on in the pane you were in.
+/// Not once you clicked the toolbar.
+#[test]
+fn a_pane_behind_a_maximized_one_is_typed_in_again_until_you_click_the_toolbar() {
+    for (click, typed_in) in [(false, "one"), (true, "none")] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let two = panes.get("two");
+            pick(cx, panes, "one");
+            assert_eq!(maximize_or_restore(cx, panes, two), Some(two.iid));
+            assert!(panes.look(cx, main).contains("typed in: none"));
+            if click {
+                click_beside_the_panes(cx, main, panes);
+            }
+            assert_eq!(maximize_or_restore(cx, panes, two), None);
+            assert_eq!(
+                panes.look(cx, main),
+                format!("active: one, typed in: {typed_in}, closed: ")
+            );
+        });
+    }
+}
+
 /// You go on in the box you were in, not in the text or the page beside it.
 #[test]
 fn a_box_in_a_pane_is_typed_in_again_after_the_dashboard() {
@@ -581,31 +628,35 @@ fn restart_button(
     off.unwrap().expect("every button works on a file")
 }
 
-/// You go to Restart agent with Tab, and then close that agent with the mouse. A file comes
-/// next, which can't be restarted, and then another agent. Your Enter doesn't restart that one.
+/// You go to Restart agent with Tab, and then close that agent with the mouse. Your Enter
+/// doesn't restart the next one, also when a file, which can't be restarted, came before that.
+/// As after any click on the toolbar, no pane is typed in.
 #[test]
-fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
-    for closed in [false, true] {
+fn a_button_you_were_on_isnt_pressed_for_the_next_agent() {
+    for next in ["nothing is closed", "a file, then an agent", "an agent"] {
         in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
             let (app, one, two) = (panes.app.clone(), panes.get("one"), panes.get("two"));
             open_a_file(cx, &app, two);
             let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
             let file = active(cx).unwrap();
+            let (tabs, comes_next) = match next {
+                "an agent" => ([one.iid, file], vec![one.iid]),
+                "nothing is closed" => ([file, one.iid], vec![]),
+                _ => ([file, one.iid], vec![file, one.iid]),
+            };
             app.update(cx, |app, _| {
                 let layout = &mut app.workspace.project_mut(two.pid).unwrap().layout;
                 *layout = Some(PaneNode::leaf(two.iid));
-                assert!(add_tab(layout, two.iid, file) && add_tab(layout, two.iid, one.iid));
+                assert!(tabs.iter().all(|tab| add_tab(layout, two.iid, *tab)));
             });
             let button = restart_button(cx, main, panes, file, two.iid);
             cx.update_window(main, |_, window, cx| window.focus(&button, cx))
                 .unwrap();
             cx.run_until_parked();
-            if closed {
-                for next in [file, one.iid] {
-                    let close = drawn_in(cx, main, "toolbar-close".into()).center();
-                    press(cx, two, close, MouseButton::Left);
-                    assert_eq!(active(cx), Some(next));
-                }
+            for tab in &comes_next {
+                let close = drawn_in(cx, main, "toolbar-close".into()).center();
+                press(cx, two, close, MouseButton::Left);
+                assert_eq!(active(cx), Some(*tab));
             }
             press_enter(cx, main);
             let still_runs = |on: &OnTerminal| {
@@ -614,11 +665,63 @@ fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
                     view.is_some_and(|view| Arc::ptr_eq(view.read(cx).session(), &on.session))
                 })
             };
-            if closed {
-                assert!(still_runs(one), "the other agent was restarted");
-            } else {
+            if comes_next.is_empty() {
                 assert!(!still_runs(two), "that wasn't Restart agent");
+                return;
             }
+            assert!(still_runs(one), "{next}: it was restarted");
+            let typed_in = panes.look(cx, main);
+            assert!(typed_in.contains("typed in: none"), "{next}: {typed_in}");
+        });
+    }
+}
+
+/// "one" is still starting when you close "two" with the toolbar, from the search or from
+/// Restart agent. It's the active pane then, but you weren't typing in one.
+#[test]
+fn a_pane_that_starts_after_the_toolbars_close_button_isnt_typed_in() {
+    for from in ["the search", "Restart agent"] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let (app, one, two) = (panes.app.clone(), panes.get("one"), panes.get("two"));
+            let button = (from == "Restart agent").then(|| {
+                open_a_file(cx, &app, two);
+                let file = app.read_with(cx, |app, _| app.active_instance.unwrap());
+                let button = restart_button(cx, main, panes, file, two.iid);
+                app.update(cx, |app, cx| app.close_instance(file, cx));
+                cx.run_until_parked();
+                button
+            });
+            end(cx, panes, "one");
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.terminals.remove(&one.iid);
+                    app.spawn_terminal_deferred(
+                        one.iid,
+                        TerminalLaunchReason::Recovery,
+                        window,
+                        cx,
+                    );
+                })
+            })
+            .unwrap();
+            pick(cx, panes, "two");
+            if let Some(button) = button {
+                cx.update_window(main, |_, window, cx| window.focus(&button, cx))
+                    .unwrap();
+                cx.run_until_parked();
+            } else {
+                cx.simulate_keystrokes(main, SEARCH);
+                cx.simulate_input(main, "half a que");
+            }
+            let close = drawn_in(cx, main, "toolbar-close".into()).center();
+            press(cx, two, close, MouseButton::Left);
+            assert!(app.read_with(cx, |app, _| app.terminal_launching.contains_key(&one.iid)));
+            wait_until_launched(cx, panes, "one");
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: none, closed: two",
+                "{from}"
+            );
         });
     }
 }
