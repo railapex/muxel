@@ -7781,6 +7781,8 @@ pub struct MuxelApp {
     deferred_worktree_dispose: HashMap<Uuid, HashMap<Uuid, WorktreeAnswer>>,
     /// Reused commit-message input for the worktree dispose modal.
     dispose_commit_input: Entity<InputState>,
+    /// The worktree its text is for. `None` once that text is in a commit.
+    dispose_commit_for: Option<Uuid>,
     /// Project git modal (commit / new branch / git command) + its reused input.
     git_modal: Option<GitModal>,
     git_action_input: Entity<InputState>,
@@ -10588,6 +10590,7 @@ impl MuxelApp {
             pending_worktree_dispose: std::collections::VecDeque::new(),
             deferred_worktree_dispose: HashMap::new(),
             dispose_commit_input,
+            dispose_commit_for: None,
             git_modal: None,
             git_command_seq: 0,
             git_action_input,
@@ -24162,7 +24165,11 @@ impl MuxelApp {
     /// Commit everything in the worktree a question is about. Not with a conflict
     /// that nobody has marked resolved, as staging it would commit its markers. Nor
     /// with no branch checked out, as only the worktree would hold the commit.
-    fn commit_disposed_worktree(d: &WorktreeDispose, message: &str) -> anyhow::Result<()> {
+    fn commit_disposed_worktree(
+        &mut self,
+        d: &WorktreeDispose,
+        message: &str,
+    ) -> anyhow::Result<()> {
         let worktree = integrations::RepoLoc::Local(d.path.clone());
         anyhow::ensure!(
             !integrations::has_conflicts(&worktree)?,
@@ -24180,7 +24187,10 @@ impl MuxelApp {
                 &[("name", &d.name)],
             )
         );
-        integrations::git_commit(&worktree, message).map(|_| ())
+        integrations::git_commit(&worktree, message)?;
+        // What changes there after this needs a message of its own.
+        self.dispose_commit_for.take_if(|wid| *wid == d.wid);
+        Ok(())
     }
 
     fn execute_worktree_dispose(
@@ -24198,7 +24208,7 @@ impl MuxelApp {
         let result = match &action {
             WorktreeDisposeAction::Keep => Ok(()),
             WorktreeDisposeAction::Discard => Ok(()),
-            WorktreeDisposeAction::Commit(message) => Self::commit_disposed_worktree(&d, message),
+            WorktreeDisposeAction::Commit(message) => self.commit_disposed_worktree(&d, message),
             WorktreeDisposeAction::Merge(message) => {
                 let root = integrations::RepoLoc::Local(d.root.clone());
                 // On no branch, nothing would hold the merge once this one goes.
@@ -24234,7 +24244,7 @@ impl MuxelApp {
                             );
                             // Recheck at execution: the agent could edit during its hold.
                             if integrations::uncommitted_files(&worktree)? > 0 {
-                                Self::commit_disposed_worktree(&d, message)?;
+                                self.commit_disposed_worktree(&d, message)?;
                             }
                         }
                         integrations::merge_branch(&root, &d.branch)?;
@@ -24297,23 +24307,38 @@ impl MuxelApp {
         }
     }
 
+    /// The message box is one for every worktree that is asked about. Empty it when the
+    /// question is about another one than its text is for.
+    fn start_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asked) = self.pending_worktree_dispose.front() else {
+            return;
+        };
+        let wid = Some(asked.wid);
+        if asked.changed > 0 && self.dispose_commit_for != wid {
+            self.dispose_commit_for = wid;
+            self.dispose_commit_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    /// The message to commit `d`'s changes with: the input, or its name. A question about
+    /// commits alone draws no box, so what is in it was typed for another one. An agent can
+    /// still change a file before the answer.
+    fn message_for_changes(&self, d: &WorktreeDispose, cx: &App) -> String {
+        let typed = self.dispose_commit_input.read(cx).value();
+        match typed.trim() {
+            typed if d.changed > 0 && !typed.is_empty() => typed.to_string(),
+            _ => d.name.clone(),
+        }
+    }
+
     /// Commit the front pending worktree (message = the input, or its name), then
     /// remove it. On commit failure, keep it on disk so no work is lost.
     fn dispose_worktree_commit(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.take_worktree_dispose(cx) else {
             return;
         };
-        let typed = self
-            .dispose_commit_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let msg = if typed.is_empty() {
-            d.name.clone()
-        } else {
-            typed
-        };
+        let msg = self.message_for_changes(&d, cx);
         self.choose_worktree_dispose(d, WorktreeDisposeAction::Commit(msg), cx);
     }
 
@@ -24333,17 +24358,7 @@ impl MuxelApp {
         let Some(d) = self.take_worktree_dispose(cx) else {
             return;
         };
-        let typed = self
-            .dispose_commit_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let msg = if typed.is_empty() {
-            d.name.clone()
-        } else {
-            typed
-        };
+        let msg = self.message_for_changes(&d, cx);
         self.choose_worktree_dispose(d, WorktreeDisposeAction::Merge(msg), cx);
     }
 
@@ -41248,6 +41263,7 @@ impl Render for MuxelApp {
         // Before any early return: a render that shows no panes hides them all.
         self.shown.advance();
         let shown = self.shown.clone();
+        self.start_commit_message(window, cx);
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Main);
         let prep = ui_profile::region_scope(ui_profile::Region::Prep);
         // Native browser webviews draw above all gpui content in their bounds —

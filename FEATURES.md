@@ -925,7 +925,9 @@ feature is added or changed, update the matching entry here in the same change**
   rename a worktree inline or from the context menu.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently; otherwise a modal offers **Commit & close**,
-  **Merge & close**, **Discard**, or **Keep**. All but Keep also remove files git
+  **Merge & close**, **Discard**, or **Keep**. The commit message starts empty for each
+  worktree. If you keep one, what you typed is still there the next time, unless muxel
+  asked about another one in between. All but Keep also remove files git
   ignores. Merge & close needs the project on the branch it names and the worktree
   on its own, and keeps a worktree that still holds other work. Commit & close
   needs a branch checked out in the worktree, to hold the commit. Neither commits
