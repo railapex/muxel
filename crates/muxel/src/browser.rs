@@ -1007,8 +1007,14 @@ mod imp {
 
         /// Pull the webview's current URL (the user may have clicked links);
         /// returns it when it changed since the last sync. Called from the app's
-        /// tick so `Instance.browser_url` and the address bar stay fresh.
-        pub fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        /// tick so `Instance.browser_url` and the address bar stay fresh. `back_to` gets the
+        /// keyboard back once it's shown again.
+        pub fn sync(
+            &mut self,
+            back_to: Option<&FocusHandle>,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Option<String> {
             let current = self.committed(cx)?;
             if !self.says_where(&current) {
                 return None;
@@ -1025,11 +1031,12 @@ mod imp {
             if changed {
                 self.url = current.clone();
             }
-            // Don't stomp the address bar while the user is editing it. The new
-            // address waits for a draw: `window` is the main one when no window shows
-            // the page.
+            // Don't stomp the address bar while the user is editing it, or goes on with
+            // that in a moment. The new address waits for a draw: `window` is the main one
+            // when no window shows the page.
             let was_stale = self.address_stale;
-            if !self.address_focused(window, cx) {
+            let address = self.address.read(cx).focus_handle(cx);
+            if back_to != Some(&address) && !address.is_focused(window) {
                 self.address_stale = self.address.read(cx).value() != current;
             }
             if changed || (self.address_stale && !was_stale) {
@@ -1259,7 +1266,12 @@ mod imp {
             cx.notify();
         }
 
-        pub fn sync(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
+        pub fn sync(
+            &mut self,
+            _back_to: Option<&FocusHandle>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<String> {
             None
         }
 

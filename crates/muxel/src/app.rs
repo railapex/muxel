@@ -15961,6 +15961,33 @@ impl MuxelApp {
         self.window_active_instance(self.workspace.project(pid?)?)
     }
 
+    /// Whether the shortcuts for Close pane and Clear scrollback may act on the active pane.
+    /// They work in a window whose keyboard is on nothing too, and so with that pane hidden.
+    fn active_pane_on_screen(&self) -> bool {
+        self.active_instance.is_some_and(|iid| self.on_screen(iid))
+    }
+
+    /// Whether pane `iid` is in sight: it has a window of its own, or the one showing its
+    /// project has its tab in front, with no other pane maximized over it and no Dashboard or
+    /// other view in its place.
+    fn on_screen(&self, iid: Uuid) -> bool {
+        if self.popouts.contains_key(&iid) {
+            return true;
+        }
+        let project = self.workspace.instance(iid).map(|i| i.project_id);
+        let Some(project) = project.and_then(|pid| self.workspace.project(pid)) else {
+            return false;
+        };
+        let own_window = self.secondary_windows.iter().any(|s| s.pid == project.id);
+        let in_main = self.workspace.active_project == Some(project.id);
+        let layout = project.layout.as_ref();
+        (own_window || (in_main && !self.main_panes_covered()))
+            && layout.is_some_and(|layout| {
+                let shown = layout.shown_tabs(self.active_instance, self.maximized);
+                shown.contains(&iid)
+            })
+    }
+
     /// Whether the sidebar is hidden in the window showing `pid` (`None` = the
     /// main window) — either collapsed, or forced away by fullscreen until the
     /// user pulls it back for that stint.
@@ -17973,13 +18000,19 @@ impl MuxelApp {
                     .and_then(|i| self.window_showing(i.project_id))
                     .filter(|shown_in| shown_in.window_id() != here);
                 let synced = match elsewhere {
-                    None => view.update(cx, |v, cx| v.sync(window, cx)),
-                    Some(shown_in) => shown_in
-                        .update(cx, |_, window, cx| {
-                            view.update(cx, |v, cx| v.sync(window, cx))
-                        })
-                        .ok()
-                        .flatten(),
+                    None => {
+                        let back_to = self.box_waiting(here);
+                        view.update(cx, |v, cx| v.sync(back_to.as_ref(), window, cx))
+                    }
+                    Some(shown_in) => {
+                        let back_to = self.box_waiting(shown_in.window_id());
+                        shown_in
+                            .update(cx, |_, window, cx| {
+                                view.update(cx, |v, cx| v.sync(back_to.as_ref(), window, cx))
+                            })
+                            .ok()
+                            .flatten()
+                    }
                 };
                 if let Some(url) = synced
                     && let Some(inst) = self.workspace.instance_mut(iid)
@@ -18055,7 +18088,7 @@ impl MuxelApp {
         let mut changed = false;
         for (iid, target, view) in popped_out {
             let synced = target.update(cx, |_, window, cx| {
-                let url = view.update(cx, |v, cx| v.sync(window, cx));
+                let url = view.update(cx, |v, cx| v.sync(None, window, cx));
                 // A click into the page. A pop-out shows one pane, so no active
                 // pane moves. An address bar that was typed in would keep GPUI's
                 // focus, so it's blurred once, as above.
@@ -26802,6 +26835,13 @@ impl MuxelApp {
         }
     }
 
+    /// The box in a pane that gets `window`'s keyboard back once that pane is shown again.
+    fn box_waiting(&self, window: WindowId) -> Option<FocusHandle> {
+        let last = self.noted(window)?;
+        let waits = self.keyboard_waits.contains(&window);
+        waits.then(|| last.focus.as_ref()?.upgrade()).flatten()
+    }
+
     /// The project `window` shows, the main one or a project's own.
     fn project_in(&self, window: WindowId) -> Option<&Project> {
         let own = self
@@ -27374,7 +27414,11 @@ impl MuxelApp {
             .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
                 this.add_agent(SplitDirection::Vertical, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ClosePane, window, cx| this.close_active(window, cx)))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+                if this.active_pane_on_screen() {
+                    this.close_active(window, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &UndoClose, window, cx| this.undo_latest_close(window, cx)),
             )
@@ -27415,9 +27459,11 @@ impl MuxelApp {
             .on_action(cx.listener(|this, _: &SaveFileAs, window, cx| {
                 this.save_as_active_editor(window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &ClearTerminal, _w, cx| this.clear_active_terminal(cx)),
-            )
+            .on_action(cx.listener(|this, _: &ClearTerminal, _w, cx| {
+                if this.active_pane_on_screen() {
+                    this.clear_active_terminal(cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &FocusAttention, window, cx| {
                     this.focus_attention(window, cx)

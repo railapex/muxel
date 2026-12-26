@@ -562,6 +562,45 @@ fn closing_find_in_project_leaves_the_keyboard_in_the_address_bar() {
     leave_half_an_address_for("ctrl-shift-f", |app| app.show_find_panel);
 }
 
+/// You maximize the terminal beside the page for a while, with the button in its strip, which
+/// leaves the keyboard in the bar. The tick runs meanwhile. What you typed is still there then,
+/// as long as you're in no other pane.
+#[test]
+fn half_an_address_outlasts_a_pane_that_was_maximized_over_it() {
+    for goes_on_in_the_terminal in [false, true] {
+        with_terminal(|cx, fx| {
+            let address = "https://example.test/first";
+            let page = fx.page(cx, address);
+            move_page(cx, fx, &page, address);
+            type_address(cx, &page, "example.test/th");
+            let bar = page.read_with(cx, |page, _| page.address_input_for_test());
+            let maximize_or_restore = |cx: &mut VisualTestContext| {
+                fx.app
+                    .update(cx, |app, cx| app.toggle_maximize(fx.terminal, cx));
+                cx.run_until_parked();
+            };
+            maximize_or_restore(cx);
+            assert!(!is_focused(cx, &bar));
+            if goes_on_in_the_terminal {
+                fx.focus(cx, fx.terminal);
+            }
+            for _ in 0..2 {
+                commit(cx, fx, &page, address);
+            }
+            maximize_or_restore(cx);
+            let kept = page.read_with(cx, |page, cx| page.address_for_test(cx));
+            assert_eq!(
+                (kept.as_str(), is_focused(cx, &bar)),
+                if goes_on_in_the_terminal {
+                    (address, false)
+                } else {
+                    ("example.test/th", true)
+                }
+            );
+        });
+    }
+}
+
 /// Each window has a bar of its own for the page, and gets it back with the page. The
 /// project that comes back is typed in in its active pane, until the user clicks the bar.
 #[test]
