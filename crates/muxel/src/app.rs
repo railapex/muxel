@@ -3962,10 +3962,62 @@ macro_rules! ignore_actions {
     };
 }
 
+/// The backdrop of a dialog, with the dialog in it. From a box or a button there, Tab
+/// stays in the dialog: what is behind it is still drawn, and Tab would go on to it.
+#[derive(IntoElement)]
+struct Backdrop {
+    /// Where in the code it is drawn, which tells dialogs over each other apart.
+    id: ElementId,
+    base: Div,
+}
+
+impl Backdrop {
+    #[track_caller]
+    fn new(base: Div) -> Self {
+        let id = ElementId::CodeLocation(*std::panic::Location::caller());
+        Self { id, base }
+    }
+}
+
+impl Styled for Backdrop {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl InteractiveElement for Backdrop {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl ParentElement for Backdrop {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.base.extend(elements);
+    }
+}
+
+impl RenderOnce for Backdrop {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        // Around the backdrop, which takes every press: on it, one beside the dialog
+        // would put the keyboard there.
+        div()
+            .absolute()
+            .inset_0()
+            .child(self.base)
+            .focus_trap(self.id, &focus)
+    }
+}
+
 /// Backdrop of a dialog. Text typed while it shows never reaches what is
 /// behind it ([`no_text_behind`]), and from a box in the dialog no shortcut
 /// opens anything there or moves the keyboard there.
-fn modal_backdrop() -> Div {
+#[track_caller]
+fn modal_backdrop() -> Backdrop {
     ignore_actions!(
         settings_backdrop(),
         GlobalSearch,
@@ -3977,8 +4029,9 @@ fn modal_backdrop() -> Div {
 
 /// [`modal_backdrop`] for docked Settings, which the palette, Find in Project
 /// and the broadcast bar open in front of.
-fn settings_backdrop() -> Div {
-    without_pane_shortcuts(
+#[track_caller]
+fn settings_backdrop() -> Backdrop {
+    let base = without_pane_shortcuts(
         div()
             .absolute()
             .inset_0()
@@ -3987,8 +4040,8 @@ fn settings_backdrop() -> Div {
             .items_center()
             .justify_center()
             .bg(rgba(0x0000_0099)),
-    )
-    .child(no_text_behind())
+    );
+    Backdrop::new(base.child(no_text_behind()))
 }
 
 /// Keep the shortcuts for tabs, panes and projects from a dialog's box. They
@@ -4121,8 +4174,9 @@ impl InputHandler for NoText {
 /// Backdrop for top-anchored palettes (project search, terminal find): a
 /// lighter scrim than [`modal_backdrop`] — the palette floats near the top of
 /// the window and the workspace behind it should stay readable.
-fn palette_backdrop() -> Div {
-    without_pane_shortcuts(
+#[track_caller]
+fn palette_backdrop() -> Backdrop {
+    let base = without_pane_shortcuts(
         div()
             .absolute()
             .inset_0()
@@ -4132,8 +4186,8 @@ fn palette_backdrop() -> Div {
             .items_center()
             .pt(px(80.0))
             .bg(rgba(0x0000_0066)),
-    )
-    .child(no_text_behind())
+    );
+    Backdrop::new(base.child(no_text_behind()))
 }
 
 /// Display title for a shell pane. A shell's OSC title is usually
@@ -25644,9 +25698,7 @@ impl MuxelApp {
                                 }),
                             )),
                     )
-                    // Tab stays in here: a letter typed anywhere else would show,
-                    // and from the broadcast bar it goes to every agent.
-                    .focus_trap("password-prompt", &self.password_prompt_focus),
+                    .track_focus(&self.password_prompt_focus),
             )
             .into_any_element()
     }
