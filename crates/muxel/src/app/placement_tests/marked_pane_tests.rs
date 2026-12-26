@@ -4,16 +4,16 @@
 use super::super::hotbar::MainView;
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, LaunchTicket, OpenFocus, PlacementMode, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
     to_front,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
-    VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use gpui_component::input::InputState;
 use muxel_core::{
@@ -236,10 +236,14 @@ fn pick(cx: &mut TestAppContext, panes: &Panes, name: &str) {
 
 /// Open a file near the pane `on`, and be in it.
 fn open_a_file(cx: &mut TestAppContext, app: &Entity<MuxelApp>, on: &OnTerminal) {
+    open_a_file_named(cx, app, on, "notes.txt");
+}
+
+fn open_a_file_named(cx: &mut TestAppContext, app: &Entity<MuxelApp>, on: &OnTerminal, name: &str) {
     cx.update_window(on.window, |_, window, cx| {
         app.update(cx, |app, cx| {
             let (near, focus) = (ResourceOrigin::Pane(on.iid), OpenFocus::Focus);
-            let path = Some(text_file(app, on.pid, "notes.txt"));
+            let path = Some(text_file(app, on.pid, name));
             app.open_editor_at(on.pid, path, near, focus, window, cx)
         })
     })
@@ -369,6 +373,114 @@ fn a_pane_that_goes_by_itself_in_a_projects_own_window_leaves_its_shortcuts_ther
                 "closed: three four"
             ]
         );
+    });
+}
+
+/// Paste the rest of what you were typing, and press Enter. Returns the panes that got any
+/// of it.
+fn paste_the_rest(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panes: &Panes,
+) -> Vec<&'static str> {
+    let received = || panes.all.iter().map(|(_, on)| on.session.input_rev());
+    let before: Vec<_> = received().collect();
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("the/rest".into())));
+    cx.simulate_keystrokes(window, "ctrl-v");
+    cx.simulate_keystrokes(window, "enter");
+    let got = panes.all.iter().zip(received().zip(before));
+    let got = got.filter(|(_, (now, before))| now != before);
+    got.map(|((name, _), _)| *name).collect()
+}
+
+/// Open a page beside the pane `on`, click straight into its address bar and type half an
+/// address. The pane beside it stays the active one.
+fn half_an_address(cx: &mut TestAppContext, panes: &Panes, on: &OnTerminal) -> Uuid {
+    let app = &panes.app;
+    let page = cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let url = "https://example.test/first".to_string();
+            let near = ResourceOrigin::Pane(on.iid);
+            let beside = Some(PlacementMode::Split(SplitDirection::Horizontal));
+            let focus = OpenFocus::Background;
+            app.open_browser_in_project(on.pid, url, near, beside, focus, window, cx)
+        })
+    });
+    let page = page.unwrap().unwrap();
+    cx.run_until_parked();
+    let bar = drawn_in(cx, on.window, "address-bar".into()).center();
+    press(cx, on, bar, MouseButton::Left);
+    cx.simulate_keystrokes(on.window, "ctrl-a");
+    cx.simulate_input(on.window, "example.test/");
+    app.read_with(cx, |app, cx| {
+        assert_eq!(
+            app.browsers[&page].read(cx).address_for_test(cx),
+            "example.test/"
+        );
+        assert_eq!(app.active_instance, Some(on.iid));
+    });
+    page
+}
+
+/// The X in the page's strip leaves the keyboard in its address bar. The agent beside it is the
+/// active pane, but you weren't typing in it.
+#[test]
+fn the_rest_of_an_address_goes_to_no_other_pane_after_you_close_its_page() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let page = half_an_address(cx, panes, one);
+        let close = drawn_in(cx, main, format!("close-{}", page.simple())).center();
+        press(cx, one, close, MouseButton::Left);
+        assert!(panes.app.read_with(cx, |app, _| app.browsers.is_empty()));
+        let got = paste_the_rest(cx, main, panes);
+        assert!(got.is_empty(), "it went to {got:?}");
+    });
+}
+
+/// You close the file from its Find bar.
+#[test]
+fn the_rest_of_a_search_goes_to_no_other_pane_after_you_close_its_file() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        open_a_file(cx, &panes.app, panes.get("one"));
+        cx.simulate_keystrokes(main, "ctrl-f");
+        cx.simulate_input(main, "half a que");
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert!(panes.app.read_with(cx, |app, _| app.editors.is_empty()));
+        let got = paste_the_rest(cx, main, panes);
+        assert!(got.is_empty(), "it went to {got:?}");
+    });
+}
+
+/// You copied a word of a rendered file before you closed it. The word had the keyboard, but
+/// you weren't typing there.
+#[test]
+fn closing_a_file_with_selected_text_leaves_the_keyboard_to_the_pane_beside_it() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        open_a_file_named(cx, &panes.app, one, "notes.md");
+        let of_the_pane = focused(cx, main);
+        let text = drawn_in(cx, main, "md-view".into()).origin + point(px(20.0), px(26.0));
+        let mut visual = VisualTestContext::from_window(main, cx);
+        for click_count in [1, 2] {
+            visual.simulate_event(MouseDownEvent {
+                position: text,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count,
+                first_mouse: false,
+            });
+            visual.simulate_event(MouseUpEvent {
+                position: text,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count,
+            });
+        }
+        drawn_in(cx, main, "md-view".into());
+        assert_ne!(focused(cx, main), of_the_pane, "no text was selected");
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert!(panes.app.read_with(cx, |app, _| app.editors.is_empty()));
+        assert_eq!(panes.look(cx, main), "active: one, typed in: one, closed: ");
     });
 }
 

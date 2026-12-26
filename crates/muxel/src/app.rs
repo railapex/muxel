@@ -8368,6 +8368,8 @@ struct KeyboardPane {
     /// What in it had the keyboard: the pane's own, or a box in it, such as a
     /// page's address bar. None if the pane was only picked so far.
     focus: Option<WeakFocusHandle>,
+    /// That was a page's address bar or a file's find bar.
+    in_box: bool,
     /// Something outside the panes had the keyboard after it, and went: see
     /// [`MuxelApp::cut_off_typing`].
     cut_off: bool,
@@ -21799,7 +21801,7 @@ impl MuxelApp {
                 // The pane itself: you were in none of its boxes.
                 let here = window.window_handle().window_id();
                 if let Some(last) = self.keyboard_panes.get_mut(&here) {
-                    last.focus = None;
+                    (last.focus, last.in_box) = (None, false);
                 }
                 self.pass_keyboard_on(window, cx);
             }
@@ -26733,6 +26735,7 @@ impl MuxelApp {
                 pid,
                 iid: None,
                 focus: None,
+                in_box: false,
                 cut_off: true,
             });
             last.cut_off = true;
@@ -26822,6 +26825,7 @@ impl MuxelApp {
                 pid,
                 iid: Some(iid),
                 focus,
+                in_box: false,
                 cut_off: false,
             };
             self.keyboard_panes.insert(window, last);
@@ -26859,12 +26863,14 @@ impl MuxelApp {
     }
 
     /// The windows that have one of `panes` noted, which the person is about to close.
-    /// Once they are, call [`Self::go_on_in_the_next_pane`] with them.
+    /// Once they are, call [`Self::go_on_in_the_next_pane`] with them. Not those where the
+    /// person is in a box of it: the rest of an address isn't for a shell.
     fn windows_typing_in(&self, panes: &[Uuid]) -> Vec<WindowId> {
         let windows = self.keyboard_panes.keys().copied();
         windows
             .filter(|w| {
-                let last = self.noted(*w).and_then(|last| last.iid);
+                let last = self.noted(*w).filter(|last| !last.in_box);
+                let last = last.and_then(|last| last.iid);
                 last.is_some_and(|iid| panes.contains(&iid) && !self.has_gone(iid))
             })
             .collect()
@@ -27019,6 +27025,10 @@ impl MuxelApp {
             self.safe_focus.insert(here, focus);
         }
         self.note_pane(iid, focus, here);
+        let in_box = self.in_box_of(iid, window, cx);
+        if let Some(last) = self.keyboard_panes.get_mut(&here) {
+            last.in_box = in_box;
+        }
     }
 
     /// The pane that has the keyboard in `window`. Only the tabs on screen are
@@ -27985,14 +27995,20 @@ impl MuxelApp {
         });
     }
 
+    /// Whether `window`'s keyboard is in the address bar of page `iid` or the find bar of
+    /// file `iid`. Selected text in a rendered file has it too, but nobody types there.
+    fn in_box_of(&self, iid: Uuid, window: &Window, cx: &App) -> bool {
+        let page = self.browsers.get(&iid);
+        let file = self.editors.get(&iid);
+        page.is_some_and(|page| page.read(cx).address_focused(window, cx))
+            || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx))
+    }
+
     /// Whether `window`'s keyboard is in a text box or a dialog. A page's address
     /// bar and a file's find bar are such boxes, though they are in a pane.
     fn typing_in_a_box(&self, window: &Window, cx: &App) -> bool {
         if let Some(iid) = self.pane_with_keyboard(window, cx) {
-            let page = self.browsers.get(&iid);
-            let file = self.editors.get(&iid);
-            return page.is_some_and(|page| page.read(cx).address_focused(window, cx))
-                || file.is_some_and(|file| file.read(cx).find_bar_focused(window, cx));
+            return self.in_box_of(iid, window, cx);
         }
         window.focused(cx).is_some_and(|focus| {
             !self.is_window_root(&focus, window)
