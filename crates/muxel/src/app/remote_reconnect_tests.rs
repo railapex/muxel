@@ -1,4 +1,4 @@
-use super::{MuxelApp, SessionLeft, launch_token_current};
+use super::{ClaudeBackgroundLaunch, MuxelApp, SessionLeft, launch_token_current};
 use crate::theme;
 use gpui::{Context, TestAppContext, Window, WindowHandle};
 use muxel_core::ssh::PANE_NO_TMUX_EXIT;
@@ -322,6 +322,11 @@ fn asked_after_a_clean_end(
     runs: StillRuns,
 ) -> Uuid {
     let iid = remote_pane_ended_with(cx, window, 0, true);
+    ask_after(cx, window, iid, runs);
+    iid
+}
+
+fn ask_after(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, iid: Uuid, runs: StillRuns) {
     window
         .update(cx, |app, window, cx| {
             app.settings.close_on_exit = true;
@@ -335,7 +340,6 @@ fn asked_after_a_clean_end(
     assert_eq!(asked.len(), 1, "how often the session's owner was asked");
     asked[0].try_send(runs).unwrap();
     cx.run_until_parked();
-    iid
 }
 
 /// tmux's client ends with 0 when its program does, and also when somebody detaches it to
@@ -376,6 +380,50 @@ fn a_pane_that_closes_by_itself_ends_no_session() {
                     // What a close asks the host to end, now or when it connects.
                     let pid = app.workspace.active_project.unwrap();
                     assert!(app.closed_sessions_of(pid).is_empty());
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Claude couldn't open a conversation that it has in a background session, and the pane
+/// has to say so. In tmux the client ends with 0 then, as when somebody quits Claude. Only
+/// the early end tells them apart, however late the session's owner answers.
+#[test]
+fn a_pane_whose_background_conversation_didnt_open_stays() {
+    for (in_tmux, code, seconds, stays) in [
+        (false, 1, 60, true),
+        (false, 0, 60, false),
+        (true, 0, 0, true),
+        (true, 0, 60, false),
+    ] {
+        with_app(|cx, window, _| {
+            let iid = remote_pane_ended_with(cx, window, code, in_tmux);
+            let started = |app: &mut MuxelApp, seconds| {
+                let at = Instant::now() - Duration::from_secs(seconds);
+                app.terminal_launches.insert(iid, (at, true));
+            };
+            window
+                .update(cx, |app, _, _| {
+                    started(app, seconds);
+                    let launch = ClaudeBackgroundLaunch::after(None);
+                    app.claude_background.insert(iid, launch);
+                })
+                .unwrap();
+            if in_tmux {
+                ask_after(cx, window, iid, Ok(false));
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    app.settings.close_on_exit = true;
+                    started(app, 60);
+                    app.tick(window, cx);
+                    let case = format!("tmux {in_tmux}, code {code}, after {seconds} s");
+                    let open = app.workspace.instance(iid).is_some();
+                    assert_eq!(open, stays, "whether it stays: {case}");
+                    let launch = app.claude_background.get(&iid);
+                    let advice = launch.and_then(|launch| launch.advice());
+                    assert_eq!(advice.is_some(), stays, "whether it says why: {case}");
                 })
                 .unwrap();
         });
