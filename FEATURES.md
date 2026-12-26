@@ -2815,7 +2815,9 @@ feature is added or changed, update the matching entry here in the same change**
   read on that host succeeded. A read that fails, git's or ssh's, keeps the
   branch last shown, with no expiry, until a read succeeds. The switch-branch
   menu lists branches only, with no line for a detached HEAD, a rebase or a
-  bisect.
+  bisect. What the host's shell prints at startup isn't taken for git's answer in the
+  Changes panel, a diff or a merge, and the Changes panel says so when nothing comes
+  back from git.
 - **Remote files** — the file browser lists a remote project's files over SSH
   (gitignore-aware via `git ls-files`, else `find`); opening a file reads it over
   SSH into the editor (up to 8 MB, as for a local file) and Ctrl+S writes it back.
