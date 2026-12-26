@@ -37,16 +37,38 @@ fn root_of(root: &str) -> &str {
     root.trim_end_matches('/')
 }
 
-/// `git -C <repo> <args…>`.
+/// Starts the line a host prints right ahead of git's output: its shell can print
+/// something of its own before that, as from its startup files.
+const GIT_REPLY: &str = "MUXEL_GIT ";
+
+/// `git -C <repo> <args…>`, for a command that changes something. The same binary on both
+/// sides; only the quoting differs.
 ///
-/// The same binary on both sides; only the quoting differs.
-pub fn git(os: RemoteOs, repo: &str, args: &[&str]) -> String {
-    git_with_policy(os, repo, args, false)
+/// Its output only counts with a `mark` (see [`git_reply`]). Without one, nothing goes
+/// ahead of git: a commit can name so many files that the command just fits a Windows
+/// host's shell, and by the time it doesn't, all of them are staged.
+pub fn git(os: RemoteOs, repo: &str, args: &[&str], mark: Option<&str>) -> String {
+    git_with_policy(os, repo, args, false, mark)
 }
 
-/// Display reads avoid optional locks without requiring Git 2.15's CLI flag.
-pub fn git_read_only(os: RemoteOs, repo: &str, args: &[&str]) -> String {
-    git_with_policy(os, repo, args, true)
+/// Display reads avoid optional locks without requiring Git 2.15's CLI flag. [`git_reply`]
+/// has what git printed.
+pub fn git_read_only(os: RemoteOs, repo: &str, args: &[&str], mark: &str) -> String {
+    git_with_policy(os, repo, args, true, Some(mark))
+}
+
+/// What git printed, from all that came back of a command with `mark`. `None` without the
+/// line that has it: then nobody can say what git answered. A new `mark` for each run of
+/// muxel is in nobody's startup files.
+pub fn git_reply(mut out: Vec<u8>, mark: &str) -> Option<Vec<u8>> {
+    let line = format!("{GIT_REPLY}{mark}");
+    let found = out.windows(line.len()).position(|w| w == line.as_bytes())?;
+    let end = found + line.len();
+    // PowerShell ends a line its own way.
+    let line_end = [&b"\r\n"[..], b"\n"]
+        .into_iter()
+        .find(|line_end| out[end..].starts_with(line_end))?;
+    Some(out.split_off(end + line_end.len()))
 }
 
 /// The environment a git command the user typed runs in. No terminal is
@@ -83,15 +105,37 @@ pub fn git_unattended(os: RemoteOs, repo: &str, args: &[&str]) -> String {
     }
 }
 
-fn git_with_policy(os: RemoteOs, repo: &str, args: &[&str], read_only: bool) -> String {
+/// Git only runs once the line with `mark` is out: without it, muxel would say that git
+/// did nothing. The Unix command has that line in two pieces, so a shell that prints its
+/// commands doesn't print the line.
+fn git_with_policy(
+    os: RemoteOs,
+    repo: &str,
+    args: &[&str],
+    read_only: bool,
+    mark: Option<&str>,
+) -> String {
     match os {
-        RemoteOs::Unix => sh_git(repo, args, read_only),
-        // git signals failure by exit code, not a PowerShell error, so the
-        // strict prelude alone would not surface it.
-        RemoteOs::Windows => ps(&format!(
-            "{}; exit $LASTEXITCODE",
-            ps_git(repo, args, read_only)
-        )),
+        RemoteOs::Unix => {
+            let git = sh_git(repo, args, read_only);
+            match mark {
+                Some(mark) => format!("printf '{GIT_REPLY}%s\\n' {} && {git}", sh_quote(mark)),
+                None => git,
+            }
+        }
+        RemoteOs::Windows => {
+            // A string by itself is printed. A locked-down host lets PowerShell do that, but
+            // not call `[Console]`.
+            let line = mark
+                .map(|mark| format!("{}; ", ps_quote(&format!("{GIT_REPLY}{mark}"))))
+                .unwrap_or_default();
+            // git signals failure by exit code, not a PowerShell error, so the
+            // strict prelude alone would not surface it.
+            ps(&format!(
+                "{line}{}; exit $LASTEXITCODE",
+                ps_git(repo, args, read_only)
+            ))
+        }
     }
 }
 
@@ -701,6 +745,7 @@ pub fn parse_found_programs(out: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::create_item;
+    use super::git_reply;
     use super::{
         BRANCHES_FAILED, TextReply, branches, ensure_seeded_file, find_programs, git,
         git_read_only, git_unattended, list_files, parse_found_programs, parse_text_reply,
@@ -785,7 +830,10 @@ mod tests {
     fn unix_forms_are_unchanged() {
         // These are the exact strings the app built before this module existed;
         // a remote Linux host must see no difference at all.
-        assert_eq!(git(UNIX, "/srv/app", &["status"]), "git -C /srv/app status");
+        assert_eq!(
+            git(UNIX, "/srv/app", &["status"], None),
+            "git -C /srv/app status"
+        );
         assert_eq!(test_dir(UNIX, "/srv/app"), "test -d /srv/app");
         assert_eq!(test_file(UNIX, "/srv/a b"), "test -f '/srv/a b'");
         assert!(read_file(UNIX, "/tmp/x", 2_000_000).starts_with("if [ -f /tmp/x ]"));
@@ -922,7 +970,7 @@ mod tests {
     #[test]
     fn windows_commands_are_all_opaque_base64() {
         assert_opaque(&branches(WIN, "C:/p"));
-        assert_opaque(&git(WIN, "C:/p", &["status"]));
+        assert_opaque(&git(WIN, "C:/p", &["status"], Some("m1")));
         assert_opaque(&list_files(WIN, "C:/p", 10));
         assert_opaque(&read_file(WIN, "C:/p/a.txt", 10));
         assert_opaque(&read_text(WIN, "C:/p/a.txt", 10));
@@ -987,23 +1035,70 @@ mod tests {
     fn windows_git_propagates_its_exit_code() {
         // git reports failure with an exit code, which the strict prelude alone
         // would not turn into a failed command.
-        let s = script_of(&git(WIN, "C:/p", &["rev-parse", "HEAD"]));
+        let s = script_of(&git(WIN, "C:/p", &["rev-parse", "HEAD"], Some("m1")));
         assert!(s.contains("exit $LASTEXITCODE"), "{s}");
         assert!(s.contains("& git -C 'C:/p' 'rev-parse' 'HEAD'"), "{s}");
+    }
+
+    /// The shell's greeting and a command it prints are ahead of the mark; a file that
+    /// has the same line in it comes after.
+    #[test]
+    fn gits_reply_starts_after_the_first_mark() {
+        let line = "MUXEL_GIT m1\n";
+        let command = git(UNIX, "/srv/app", &["diff"], Some("m1"));
+        assert_eq!(
+            command,
+            "printf 'MUXEL_GIT %s\\n' m1 && git -C /srv/app diff"
+        );
+        let git_said = format!("diff --git a/log b/log\n+{line}");
+        let all = format!("Welcome\n+ {command}\nshop> {line}{git_said}");
+        assert_eq!(
+            git_reply(all.into_bytes(), "m1"),
+            Some(git_said.into_bytes())
+        );
+        // Nothing is an answer too, but only behind the mark.
+        assert_eq!(git_reply(line.into(), "m1"), Some(Vec::new()));
+        for none in ["", "Welcome\n", "MUXEL_GIT m1", "MUXEL_GIT m2\n"] {
+            assert_eq!(git_reply(none.into(), "m1"), None, "{none:?}");
+        }
+    }
+
+    /// In Constrained Language mode, PowerShell calls no .NET method.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_down_windows_host_answers_a_git_read() {
+        use std::os::windows::process::CommandExt as _;
+        let read = script_of(&git_read_only(WIN, "C:/", &["version"], "m1"));
+        let command = crate::winshell::script_command(&format!(
+            "$ExecutionContext.SessionState.LanguageMode='ConstrainedLanguage'; {read}"
+        ));
+        let mut words = command.split(' ');
+        let out = std::process::Command::new(words.next().unwrap())
+            .args(words)
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let reply = git_reply(out.stdout.clone(), "m1");
+        assert!(
+            reply.is_some_and(|reply| reply.starts_with(b"git version ")),
+            "{out:?}"
+        );
     }
 
     #[test]
     fn remote_git_reads_use_environment_policy_without_new_git_flags() {
         assert_eq!(
-            git_read_only(UNIX, "/srv/a b", &["status", "--porcelain"]),
-            "GIT_OPTIONAL_LOCKS=0 git -c diff.autoRefreshIndex=false -C '/srv/a b' status --porcelain"
+            git_read_only(UNIX, "/srv/a b", &["status", "--porcelain"], "m1"),
+            "printf 'MUXEL_GIT %s\\n' m1 && GIT_OPTIONAL_LOCKS=0 git -c diff.autoRefreshIndex=false -C '/srv/a b' status --porcelain"
         );
-        let s = script_of(&git_read_only(WIN, "C:/a b", &["status"]));
+        let s = script_of(&git_read_only(WIN, "C:/a b", &["status"], "m1"));
         assert!(s.contains("$env:GIT_OPTIONAL_LOCKS='0'; & git -c diff.autoRefreshIndex=false -C 'C:/a b' 'status'"), "{s}");
         assert!(s.contains("exit $LASTEXITCODE"), "{s}");
         for cmd in [
-            git(UNIX, "/srv/app", &["add", "."]),
-            script_of(&git(WIN, "C:/p", &["add", "."])),
+            git(UNIX, "/srv/app", &["add", "."], None),
+            script_of(&git(WIN, "C:/p", &["add", "."], None)),
         ] {
             assert!(!cmd.contains("GIT_OPTIONAL_LOCKS"), "mutation: {cmd}");
         }
