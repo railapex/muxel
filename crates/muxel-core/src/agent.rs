@@ -1153,7 +1153,6 @@ pub fn find_claude_session_path(
     let Ok(session_id) = Uuid::parse_str(session_id) else {
         return Ok(None);
     };
-    let filename = format!("{}.jsonl", session_id.hyphenated());
     if let Some(cwd) = preferred_cwd {
         let preferred = claude_session_path(home, cwd, &session_id.to_string());
         match std::fs::metadata(&preferred) {
@@ -1164,8 +1163,18 @@ pub fn find_claude_session_path(
         }
     }
 
-    let projects = home.join(".claude").join("projects");
-    let entries = match std::fs::read_dir(&projects) {
+    find_claude_transcript(&home.join(".claude").join("projects"), session_id)
+}
+
+/// Find conversation `session_id`'s transcript in any project directory of
+/// `projects`, which is `~/.claude/projects` unless `CLAUDE_CONFIG_DIR` moved it.
+/// A failed scan is distinct from a confirmed miss here too.
+pub fn find_claude_transcript(
+    projects: &Path,
+    session_id: Uuid,
+) -> std::io::Result<Option<PathBuf>> {
+    let filename = format!("{}.jsonl", session_id.hyphenated());
+    let entries = match std::fs::read_dir(projects) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),

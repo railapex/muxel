@@ -66,9 +66,9 @@ pub use agent::{
     codex_prompt_argument_is_free, codex_resume_path, codex_rollout_by_walk,
     codex_session_from_hint, codex_session_hint_from_title, codex_session_id_from_hint,
     codex_session_names, codex_terminal_title_override, discover_claude_sessions,
-    file_link_instruction, find_claude_session_path, git_bash_program, has_verified_startup,
-    is_antigravity_program, is_codex_program, is_known_agent_program, launch_value_ok,
-    launches_known_agent, memory_header, memory_instruction, memory_reference,
+    file_link_instruction, find_claude_session_path, find_claude_transcript, git_bash_program,
+    has_verified_startup, is_antigravity_program, is_codex_program, is_known_agent_program,
+    launch_value_ok, launches_known_agent, memory_header, memory_instruction, memory_reference,
     muxel_file_reference, opens_with_codex_command, prepend_codex_pane_env, reminders_header,
     reminders_instruction, resolve_launch, resolve_launch_for_session, resolved_git_bash_program,
     session_resume_args, stored_claude_session_path,
@@ -91,6 +91,7 @@ pub use worktree::Worktree;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 pub use uuid::Uuid;
 
 /// What a pane holds. Defaults to `Terminal` so instances persisted before
@@ -130,6 +131,18 @@ pub struct AgentActivity {
     /// Older workspaces infer it from their existing transition timestamps.
     #[serde(default)]
     pub last_state: Option<AgentActivityState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_entered: Option<ConversationEntry>,
+}
+
+/// The last time muxel saw a Claude pane go to another conversation. It names
+/// that conversation: a pane can get one in other ways, such as from another
+/// machine's layout, and then this says nothing about the new one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationEntry {
+    pub session_id: String,
+    /// Unix microseconds, as in the hook's own record.
+    pub at_us: u64,
 }
 
 /// Provider-neutral lifecycle state used by the persisted activity reducer.
@@ -314,6 +327,7 @@ mod agent_activity_tests {
         .unwrap();
 
         assert_eq!(activity.last_state, None);
+        assert_eq!(activity.conversation_entered, None);
         assert_eq!(activity.current_state(), Some(AgentActivityState::Done));
         assert!(!activity.has_unattended_completion());
     }
@@ -758,6 +772,27 @@ impl Instance {
         }
         self.auto_name = Some(name);
         true
+    }
+
+    /// Note that the pane went to its conversation at `at`.
+    pub fn enter_conversation(&mut self, at: SystemTime) {
+        let at_us = at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        self.activity.conversation_entered = self
+            .session_id
+            .clone()
+            .map(|session_id| ConversationEntry { session_id, at_us });
+    }
+
+    /// When the pane went to the conversation it has, if muxel saw that.
+    pub fn conversation_entered(&self) -> Option<SystemTime> {
+        let entry = self.activity.conversation_entered.as_ref()?;
+        if self.session_id.as_ref() != Some(&entry.session_id) {
+            return None;
+        }
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_micros(entry.at_us))
     }
 
     /// A duplicated pane copies launch settings, not the source conversation.
