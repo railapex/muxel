@@ -4,8 +4,9 @@ use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_o
 use super::merge_into_tests::set_up_submodule;
 use super::{ConfirmAction, WorktreeDispose, WorktreeDisposeAction};
 use crate::test_support::git_out;
-use gpui::TestAppContext;
+use gpui::{Focusable as _, TestAppContext};
 use muxel_core::{Instance, PaneNode};
+use uuid::Uuid;
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
 fn there(cx: &mut TestAppContext, main: &Main, fx: &Fixture, wt: &WorktreeOfA) -> [bool; 3] {
@@ -875,5 +876,171 @@ fn a_worktree_on_a_host_stays_listed_when_the_host_does_not_answer() {
         let notice = last_notice(cx, main);
         let told = notice.starts_with("Worktree removal not confirmed: ");
         assert!(told, "{notice}");
+    });
+}
+
+/// Write `text` into the message box of the question that is showing, after what is there.
+fn write_message(cx: &mut TestAppContext, main: &Main, text: &str) {
+    let before = message(cx, main);
+    main.update(cx, |app, window, cx| {
+        let field = app.commit_message_box().unwrap().read(cx).focus_handle(cx);
+        window.focus(&field, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input(main.window.into(), text);
+    assert_eq!(message(cx, main), format!("{before}{text}"));
+}
+
+/// What is in the message box of the question that is showing.
+fn message(cx: &mut TestAppContext, main: &Main) -> String {
+    cx.run_until_parked();
+    main.update(cx, |app, _, cx| {
+        let field = app.commit_message_box().expect("it draws no box");
+        field.read(cx).value().to_string()
+    })
+}
+
+/// A question about another worktree with a file to commit, behind any that wait already.
+fn ask_about_another(cx: &mut TestAppContext, main: &Main, fx: &Fixture) {
+    main.update(cx, |app, _, cx| {
+        app.pending_worktree_dispose.push_back(WorktreeDispose {
+            project_id: fx.pid,
+            close_after: Vec::new(),
+            close_rest: Vec::new(),
+            wid: Uuid::new_v4(),
+            name: "another".into(),
+            color: 0,
+            path: "another".into(),
+            root: fx.a.path().to_path_buf(),
+            branch: "muxel/another".into(),
+            changed: 1,
+            unmerged: 0,
+            base_label: "main".into(),
+        });
+        cx.notify();
+    });
+}
+
+fn keep(cx: &mut TestAppContext, main: &Main) {
+    main.update(cx, |app, _, cx| app.dispose_worktree_keep(cx));
+}
+
+fn merge_and_close(cx: &mut TestAppContext, main: &Main) {
+    main.update(cx, |app, window, cx| app.dispose_worktree_merge(window, cx));
+}
+
+/// What you wrote for one worktree was there as the message for the next one, and
+/// **Commit & close** took it.
+#[test]
+fn a_commit_message_is_for_one_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        last_pane_closed(cx, main, &wt);
+        write_message(cx, main, "fix the login");
+        ask_about_another(cx, main, fx);
+        assert_eq!(message(cx, main), "fix the login", "another one waits");
+        keep(cx, main);
+        assert_eq!(asked(cx, main), Some((1, 0)));
+        assert_eq!(message(cx, main), "", "the other one's question");
+        write_message(cx, main, "fix the logout");
+        keep(cx, main);
+        review(cx, main, &wt);
+        assert_eq!(message(cx, main), "fix the login", "asked again");
+    });
+}
+
+/// Git can refuse the merge once the changes are committed. The message is in that commit,
+/// and what changes there afterwards isn't what it was about.
+#[test]
+fn a_commit_message_is_used_once() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.commit(&[("notes.txt", "other\n")], "in the way");
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        last_pane_closed(cx, main, &wt);
+        write_message(cx, main, "fix the login");
+        merge_and_close(cx, main);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        let subject = fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]);
+        assert_eq!(subject.trim(), "fix the login");
+
+        std::fs::write(wt.path.join("more.txt"), "more\n").unwrap();
+        review(cx, main, &wt);
+        assert_eq!(asked(cx, main), Some((1, 2)));
+        assert_eq!(message(cx, main), "");
+    });
+}
+
+/// An answer waits while the closed panes can still be brought back. The sidebar can ask
+/// again meanwhile, and what you write then is for the next commit.
+#[test]
+fn a_commit_leaves_the_message_you_wrote_after_that_answer() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.commit(&[("notes.txt", "other\n")], "in the way");
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        last_pane_closed(cx, main, &wt);
+        write_message(cx, main, "fix the login");
+        let (question, answer) = main.update(cx, |app, _, cx| {
+            let question = app.pending_worktree_dispose.pop_front().unwrap();
+            let message = app.message_for_changes(&question, cx);
+            (question, WorktreeDisposeAction::Merge(message))
+        });
+        review(cx, main, &wt);
+        write_message(cx, main, " and the logout");
+        main.update(cx, |app, _, cx| {
+            app.execute_worktree_dispose(question, answer, cx)
+        });
+        let subject = fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]);
+        assert_eq!(subject.trim(), "fix the login");
+        assert_eq!(message(cx, main), "fix the login and the logout");
+    });
+}
+
+/// Without a commit it is still to be used.
+#[test]
+fn a_commit_message_is_kept_when_nothing_was_committed() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        git_out(&wt.path, &["switch", "-q", "--detach"]);
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        last_pane_closed(cx, main, &wt);
+        write_message(cx, main, "fix the login");
+        main.update(cx, |app, _, cx| app.dispose_worktree_commit(cx));
+        let notice = last_notice(cx, main);
+        assert!(notice.contains("Nothing was committed"), "{notice}");
+        review(cx, main, &wt);
+        assert_eq!(message(cx, main), "fix the login");
+    });
+}
+
+/// The agent can commit its changes itself after you wrote a message for them, and change
+/// a file while muxel asks about the commits. That question has no message box, so nobody
+/// saw what is still in it.
+#[test]
+fn a_question_without_a_message_box_commits_under_the_worktrees_name() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        last_pane_closed(cx, main, &wt);
+        write_message(cx, main, "fix the login");
+        keep(cx, main);
+        git_out(&wt.path, &["add", "draft.txt"]);
+        git_out(&wt.path, &["commit", "-q", "-m", "by the agent"]);
+        review(cx, main, &wt);
+        assert_eq!(asked(cx, main), Some((0, 2)));
+        std::fs::write(wt.path.join("late.txt"), "late\n").unwrap();
+        merge_and_close(cx, main);
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+        let late = [
+            "log",
+            "--diff-filter=A",
+            "--format=%s",
+            "main",
+            "--",
+            "late.txt",
+        ];
+        assert_eq!(fx.a.git(&late).trim(), "fixture");
     });
 }
