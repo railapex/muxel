@@ -845,7 +845,7 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
 }
 
 /// A recording in which nobody speaks, started with the hold key or the button.
-fn record(app: &mut MuxelApp, held: bool) {
+pub(super) fn record(app: &mut MuxelApp, held: bool) {
     let pending = app
         .pending_inputs
         .begin(super::pending_input::PendingKind::Dictation, None)
@@ -3703,5 +3703,29 @@ fn ctrl_p_opens_the_palette_before_the_program_is_there() {
             open
         });
         assert_eq!(opened, [true; 2]);
+    });
+}
+
+/// With a question in front, the next key is your answer. The words still go to their agent.
+#[test]
+fn dictated_words_leave_the_keyboard_to_a_question() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [_, there] = two_terminals(cx, &app, main);
+        to_front(cx, main);
+        app.update(cx, |app, cx| app.open_quit_dialog(cx));
+        cx.run_until_parked();
+        let before = there.session.input_rev();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let target = app.terminal_input_admission(there.iid, cx);
+                app.insert_transcript(target, "words", false, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_ne!(there.session.input_rev(), before, "the words are lost");
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main));
     });
 }

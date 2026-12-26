@@ -122,10 +122,7 @@ impl MuxelApp {
         };
         // While something waits in front, in any window, a key binds nothing, even one
         // typed into its text box.
-        if self.confirm.is_some()
-            || self.auto_message_window_pid().is_some()
-            || !self.main_dialogs().is_empty()
-        {
+        if self.something_waits_in_front() {
             return false;
         }
         if !self.show_settings {

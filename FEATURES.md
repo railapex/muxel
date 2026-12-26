@@ -2875,7 +2875,11 @@ feature is added or changed, update the matching entry here in the same change**
   has focus keeps the ones that work it: Enter and Space press it, Tab goes on to the
   next. The close and Quit questions' buttons only take a click. If nothing has
   focus, the main and project workspace roots take it so shortcuts work after
-  dismissal. Releasing a push-to-hold dictation chord still ends the recording.
+  dismissal. Releasing a push-to-hold dictation chord still ends the recording. In the
+  main and project windows, the shortcuts that stop a dictation or reading aloud also
+  work with any of these in front, if they are one key press, and start nothing from
+  there. In the text field of the one in front they start one as usual. Dictated words
+  that arrive meanwhile go to their agent and leave the keyboard to the question.
 - **Local tmux by default** — General → "Run in a tmux session" defaults **on**
   whenever `tmux` is installed, so local panes survive a muxel restart and reattach
   (matching remote panes); the toggle greys out and has no effect when tmux isn't

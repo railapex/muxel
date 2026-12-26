@@ -27591,6 +27591,14 @@ impl MuxelApp {
         .collect()
     }
 
+    /// Whether a question, or one of the other dialogs that keep the keys, waits for you in
+    /// some window.
+    fn something_waits_in_front(&self) -> bool {
+        self.confirm.is_some()
+            || self.auto_message_window_pid().is_some()
+            || !self.main_dialogs().is_empty()
+    }
+
     /// Whether the text box of the dialog in front has `window`'s keyboard, so the
     /// keys are its.
     fn text_box_in_front(&self, window: &Window, cx: &App) -> bool {
@@ -27660,13 +27668,42 @@ impl MuxelApp {
                 .is_some_and(|buttons| contexts.iter().any(|context| context.contains(buttons)))
     }
 
+    /// Stop the dictation or the reading aloud that is going on if `event` is the shortcut for
+    /// it, and say whether it was. The Stop button is behind the question, so this is done
+    /// right here, before anything else can take the key: a reminder that takes none yet, or
+    /// a row in Settings that waits for its new shortcut.
+    fn stop_a_voice(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (bindings, _) = cx
+            .key_bindings()
+            .borrow()
+            .bindings_for_input(std::slice::from_ref(&event.keystroke), &event.context_stack);
+        let Some(binding) = bindings.first() else {
+            return false;
+        };
+        if self.stt_state == SttState::Recording && binding.action().partial_eq(&ToggleSpeechToText)
+        {
+            self.toggle_speech(window, cx);
+        } else if self.readings.current.is_some() && binding.action().partial_eq(&ReadAloudStop) {
+            self.stop_read_aloud_now(cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Handle a key-down event before GPUI matches bindings or calls key-down
     /// listeners. While a dialog keeps the keys, Escape cancels the one in front and
     /// the Quit shortcut still asks (a second press answers the question), except
     /// while the reminder popup waits. The shortcut that opened the shortcut list
     /// closes it, and Undo works in the list of closing terminals. A button that has the
-    /// keyboard keeps the keys that work it. Return true to consume Escape and every
-    /// other key-down event.
+    /// keyboard keeps the keys that work it. The shortcut that stops a dictation or reading
+    /// aloud does that at once. Return true to consume it, Escape and every other key-down
+    /// event.
     fn dialog_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -27675,6 +27712,9 @@ impl MuxelApp {
     ) -> bool {
         if !self.dialog_shown_in(window, cx) {
             return false;
+        }
+        if self.stop_a_voice(event, window, cx) {
+            return true;
         }
         let keystroke = &event.keystroke;
         if self.for_button_in_front(keystroke, &event.context_stack, window) {
@@ -29835,6 +29875,10 @@ impl MuxelApp {
         if submit {
             session.mark_prompt_submitted();
             session.write_input(b"\r");
+        }
+        // The next keys are the answer to a question that came up meanwhile.
+        if self.something_waits_in_front() {
+            return;
         }
         // From the window in front, which raises the agent's. With none in front,
         // you are in another app by now, which stays there, or in a popped-out

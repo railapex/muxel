@@ -3084,3 +3084,84 @@ fn a_letter_or_a_shortcut_on_a_dialogs_button_does_nothing() {
         });
     }
 }
+
+/// A dictation's Stop button is behind the question, so the shortcut has to work, and at
+/// once: a reminder takes no other key yet. The same goes for reading aloud. Neither starts
+/// one from there.
+#[test]
+fn a_question_doesnt_keep_the_microphone_on() {
+    for question in ["reminder", "worktree", "shortcut list", "quit"] {
+        with_app_drawing(true, |cx, window| {
+            app_keymap(cx);
+            let app = window.entity(&*cx).unwrap();
+            let project = showing_a_project(cx, window);
+            if question == "worktree" {
+                ask_about_a_worktree(cx, &app, project);
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    match question {
+                        "reminder" => a_reminder_rings(app, project, window, cx),
+                        "shortcut list" => app.show_keys = true,
+                        "quit" => app.open_quit_dialog(cx),
+                        _ => {}
+                    }
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let both = "ctrl-shift-m ctrl-alt-s";
+            let quiet = |cx: &TestAppContext| {
+                app.read_with(cx, |app, _| {
+                    app.stt_recording.is_none() && app.readings.current.is_none()
+                })
+            };
+
+            cx.simulate_keystrokes(window.into(), both);
+            assert!(quiet(cx), "{question}: one started");
+            let idle = app.read_with(cx, |app, _| app.stt_state == super::SttState::Idle);
+            assert!(idle, "{question}: a dictation was tried");
+
+            let off = app.update(cx, |app, _| {
+                super::placement_tests::record(app, false);
+                app.readings.begin(None);
+                app.stt_recording.as_ref().unwrap().0.off()
+            });
+            cx.simulate_keystrokes(window.into(), both);
+            assert!(
+                off.load(std::sync::atomic::Ordering::Relaxed),
+                "{question}: the microphone is still on"
+            );
+            assert!(quiet(cx), "{question}: still reading aloud");
+        });
+    }
+}
+
+/// A row in Settings that waits for its new shortcut doesn't get the one that stops a
+/// dictation while a question is in front.
+#[test]
+fn the_shortcut_recorder_leaves_the_microphones_shortcut_alone() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let project = showing_a_project(cx, window.clone());
+        let off = window.update_app(cx, |app, window, cx| {
+            app.settings.settings_floating = false;
+            app.show_settings = true;
+            app.start_key_recording("ToggleSidebar".into(), cx);
+            super::placement_tests::record(app, false);
+            a_reminder_rings(app, project, window, cx);
+            app.stt_recording.as_ref().unwrap().0.off()
+        });
+        cx.run_until_parked();
+        let bound = |cx: &TestAppContext| {
+            window.read_app(cx, |app, _| app.effective_keystroke("ToggleSidebar"))
+        };
+        let before = bound(cx);
+        cx.simulate_keystrokes(window.handle(), "ctrl-shift-m");
+        assert!(
+            off.load(std::sync::atomic::Ordering::Relaxed),
+            "the microphone is still on"
+        );
+        assert_eq!(bound(cx), before, "Settings took it");
+    });
+}
