@@ -2949,3 +2949,138 @@ fn a_shortcut_row_records_the_quit_chord_when_the_selector_draws_no_question() {
         );
     });
 }
+
+/// Press `key` in `window` and let it go, as a button needs it.
+fn press_and_let_go(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, key: &str) {
+    let mut cx = gpui::VisualTestContext::from_window(window, cx);
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+/// With `dialog` in front of an agent and the keyboard on its last button: the main
+/// window, the agent, and whether the dialog is still there.
+fn on_the_last_button(
+    dialog: &'static str,
+    run: impl FnOnce(
+        &mut TestAppContext,
+        InRoot,
+        Arc<TerminalSession>,
+        &dyn Fn(&TestAppContext) -> bool,
+    ),
+) {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (pane, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let agent = view.read_with(cx, |view, _| view.session().clone());
+        if matches!(dialog, "worktree" | "message") {
+            ask_about_a_worktree(cx, &app, project);
+        }
+        window.update_app(cx, |app, window, cx| {
+            match dialog {
+                "worktree" => {}
+                "message" => app.open_auto_message_popup(pane, window, cx),
+                "reminder" => a_reminder_rings(app, project, window, cx),
+                _ => {
+                    app.hold_closes(vec![(pane, true)], None, cx)
+                        .expect("the pane is closing");
+                    app.show_close_list = true;
+                }
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Past the reminder's wait.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        // Nothing is drawn after the dialog in front.
+        window.update_app(cx, |app, window, cx| {
+            window.focus(&app.focus_handle, cx);
+            window.focus_prev(cx);
+        });
+        cx.run_until_parked();
+        let open = |cx: &TestAppContext| {
+            app.read_with(cx, |app, _| match dialog {
+                "worktree" => !app.pending_worktree_dispose.is_empty(),
+                "message" => app.auto_message_popup.is_some(),
+                "reminder" => app.reminders.popup,
+                _ => app.show_close_list,
+            })
+        };
+        assert!(open(cx), "{dialog} isn't there");
+        run(cx, window, agent, &open);
+    });
+}
+
+/// The dialogs whose buttons take keys. The auto-message editor alone keeps none from the
+/// panes, so here it is over the question about a worktree.
+const DIALOGS_WITH_BUTTONS: [&str; 4] = ["worktree", "message", "reminder", "closing"];
+
+/// Tab and Shift+Tab go from one to the next, and Enter and Space press it.
+#[test]
+fn the_buttons_of_a_dialog_work_by_keyboard() {
+    for dialog in DIALOGS_WITH_BUTTONS {
+        for press in ["enter", "space"] {
+            on_the_last_button(dialog, |cx, window, _, open| {
+                let main = window.handle();
+                let on = |cx: &mut TestAppContext| {
+                    cx.update_window(main, |_, window, cx| window.focused(cx))
+                        .unwrap()
+                };
+                let last = on(cx);
+                press_and_let_go(cx, main, "shift-tab");
+                assert_ne!(on(cx), last, "{dialog}: Shift+Tab did nothing");
+                press_and_let_go(cx, main, "tab");
+                assert_eq!(on(cx), last, "{dialog}: Tab didn't come back");
+                press_and_let_go(cx, main, press);
+                assert!(!open(cx), "{dialog}: {press} did nothing");
+            });
+        }
+    }
+}
+
+/// Nothing else you press there does anything, in the agent behind it or in muxel.
+#[test]
+fn a_letter_or_a_shortcut_on_a_dialogs_button_does_nothing() {
+    for dialog in DIALOGS_WITH_BUTTONS {
+        on_the_last_button(dialog, |cx, window, agent, open| {
+            let main = window.handle();
+            let seen = |cx: &mut TestAppContext| {
+                let on = cx
+                    .update_window(main, |_, window, cx| window.focused(cx))
+                    .unwrap();
+                let app = window.read_app(cx, |app, _| {
+                    let panes = app.workspace.instances.len();
+                    (panes, app.show_search_palette, app.main_panes_covered())
+                });
+                (on, app, agent.input_rev())
+            };
+            let before = seen(cx);
+            for key in [
+                "x",
+                "ctrl-enter",
+                "ctrl-tab",
+                "ctrl-t",
+                "ctrl-shift-p",
+                "ctrl-shift-e",
+            ] {
+                press_and_let_go(cx, main, key);
+                assert!(open(cx), "{dialog}: {key} answered it");
+                assert_eq!(seen(cx), before, "{dialog}: {key} did something");
+            }
+        });
+    }
+}

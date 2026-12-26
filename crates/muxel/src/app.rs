@@ -5519,6 +5519,21 @@ enum Dialog {
     Quit,
 }
 
+impl Dialog {
+    /// The key context of its card, if its buttons take keys: see
+    /// [`MuxelApp::for_button_in_front`]. Those of a confirm and of the Quit question
+    /// only take a click, and the shortcut list has none.
+    fn buttons(self) -> Option<&'static str> {
+        match self {
+            Self::Reminder => Some("Reminder"),
+            Self::AutoMessage => Some("AutoMessage"),
+            Self::ClosingTerminals => Some("ClosingTerminals"),
+            Self::Worktree => Some("WorktreeQuestion"),
+            Self::Confirm | Self::ShortcutList | Self::Quit => None,
+        }
+    }
+}
+
 /// The runner whose "Run task" details dialog is open.
 #[derive(Clone, Debug, PartialEq)]
 enum ActiveRunner {
@@ -18326,6 +18341,7 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .key_context("AutoMessage")
                     .w(px(420.0))
                     .flex()
                     .flex_col()
@@ -26615,8 +26631,10 @@ impl MuxelApp {
             // Behind the app's keystroke interceptor (`dialog_keystroke`): gpui
             // replays a timed-out multi-key prefix without calling
             // interceptors, and this keeps such a key from the panes.
-            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, window, cx| {
-                if this.dialog_shown_in(window, cx) {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.dialog_shown_in(window, cx)
+                    && !this.for_button_in_front(&ev.keystroke, &window.context_stack(), window)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -27620,12 +27638,35 @@ impl MuxelApp {
             && !self.text_box_in_front(window, cx)
     }
 
+    /// Whether a button of the dialog in front has `window`'s keyboard, and `keystroke` is
+    /// for it: Enter and Space press it, Tab and Shift+Tab go on to the next one.
+    /// `contexts` are those around what has the keyboard.
+    fn for_button_in_front(
+        &self,
+        keystroke: &Keystroke,
+        contexts: &[KeyContext],
+        window: &Window,
+    ) -> bool {
+        let held = keystroke.modifiers;
+        let works_it = match keystroke.key.as_str() {
+            "enter" | "space" => !held.modified(),
+            "tab" => !(held.control || held.alt || held.platform || held.function),
+            _ => false,
+        };
+        let front = self.dialogs_in(window).first().copied();
+        works_it
+            && front
+                .and_then(Dialog::buttons)
+                .is_some_and(|buttons| contexts.iter().any(|context| context.contains(buttons)))
+    }
+
     /// Handle a key-down event before GPUI matches bindings or calls key-down
     /// listeners. While a dialog keeps the keys, Escape cancels the one in front and
     /// the Quit shortcut still asks (a second press answers the question), except
     /// while the reminder popup waits. The shortcut that opened the shortcut list
-    /// closes it, and Undo works in the list of closing terminals. Return true to
-    /// consume Escape and every other key-down event.
+    /// closes it, and Undo works in the list of closing terminals. A button that has the
+    /// keyboard keeps the keys that work it. Return true to consume Escape and every
+    /// other key-down event.
     fn dialog_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -27636,6 +27677,9 @@ impl MuxelApp {
             return false;
         }
         let keystroke = &event.keystroke;
+        if self.for_button_in_front(keystroke, &event.context_stack, window) {
+            return false;
+        }
         let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
         let front = self.dialogs_in(window).first().copied();
         if front == Some(Dialog::Reminder) && self.reminder_popup_waits(escape, cx) {
@@ -39110,6 +39154,7 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .key_context("WorktreeQuestion")
                     .w(px(480.0))
                     .flex()
                     .flex_col()

@@ -2871,7 +2871,9 @@ feature is added or changed, update the matching entry here in the same change**
   SSH password prompt. If you cancel it, what you typed is still there, and you can go
   on.
   A text field of the one in front, such as a commit message, keeps its keys while
-  it has focus, and the window's shortcuts work as usual meanwhile. If nothing has
+  it has focus, and the window's shortcuts work as usual meanwhile. A button there that
+  has focus keeps the ones that work it: Enter and Space press it, Tab goes on to the
+  next. The close and Quit questions' buttons only take a click. If nothing has
   focus, the main and project workspace roots take it so shortcuts work after
   dismissal. Releasing a push-to-hold dictation chord still ends the recording.
 - **Local tmux by default** — General → "Run in a tmux session" defaults **on**

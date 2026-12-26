@@ -431,6 +431,7 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .key_context("ClosingTerminals")
                     .w(px(480.0))
                     .max_w(relative(0.95))
                     .max_h(relative(0.9))

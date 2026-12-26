@@ -953,6 +953,7 @@ impl MuxelApp {
             )
             .child(
                 div()
+                    .key_context("Reminder")
                     .w(px(460.0))
                     .flex()
                     .flex_col()
