@@ -26100,13 +26100,16 @@ impl MuxelApp {
         }
     }
 
-    /// Take the keyboard from the pane that has it in `window`, before another
-    /// window comes forward to have it. A desktop can refuse that, as Wayland
-    /// may, and what is typed next is then not for the pane left in front.
-    /// [`Self::take_back_keyboard`] gives it back.
+    /// Take the keyboard from the pane that has it in `window`, or from a field of
+    /// Settings, before another window comes forward to have it. A desktop can
+    /// refuse that, as Wayland may, and what is typed next is then not for what is
+    /// left in front. [`Self::take_back_keyboard`] gives it back.
     fn give_up_keyboard(&mut self, window: &mut Window, cx: &mut App) {
-        if self.pane_with_keyboard(window, cx).is_some()
+        let in_use =
+            self.pane_with_keyboard(window, cx).is_some() || self.is_settings_window(window);
+        if in_use
             && let Some(focus) = window.focused(cx)
+            && focus != self.given_up_focus
         {
             let here = window.window_handle().window_id();
             self.gave_up.insert(here, focus.downgrade());
@@ -26114,9 +26117,10 @@ impl MuxelApp {
         }
     }
 
-    /// If `window` gave up its keyboard, put it back where it was: in a pane,
-    /// or in a box inside one, such as a page's address bar. If that is no longer
-    /// shown, [`Self::pass_keyboard_on`] decides. The active pane stays as it is.
+    /// If `window` gave up its keyboard, put it back where it was: in a pane, in a
+    /// box inside one, such as a page's address bar, or in a field of Settings. If a
+    /// pane is no longer shown, [`Self::pass_keyboard_on`] decides. The active pane
+    /// stays as it is.
     fn take_back_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.given_up_focus.is_focused(window) {
             return;
@@ -26127,6 +26131,9 @@ impl MuxelApp {
             if self.pane_with_keyboard(window, cx).is_some() {
                 return;
             }
+        }
+        if self.is_settings_window(window) {
+            return;
         }
         let active = self.active_instance;
         self.pass_keyboard_on(window, cx);
