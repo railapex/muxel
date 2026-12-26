@@ -4,7 +4,7 @@
 use super::super::hotbar::MainView;
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, LaunchTicket, OpenFocus, PlacementMode, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
@@ -387,6 +387,64 @@ fn paste_the_rest(
     let got = panes.all.iter().zip(received().zip(before));
     let got = got.filter(|(_, (now, before))| now != before);
     got.map(|((name, _), _)| *name).collect()
+}
+
+/// Open a page beside the pane `on`, click straight into its address bar and type half an
+/// address. The pane beside it stays the active one.
+fn half_an_address(cx: &mut TestAppContext, panes: &Panes, on: &OnTerminal) -> Uuid {
+    let app = &panes.app;
+    let page = cx.update_window(on.window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let url = "https://example.test/first".to_string();
+            let near = ResourceOrigin::Pane(on.iid);
+            let beside = Some(PlacementMode::Split(SplitDirection::Horizontal));
+            let focus = OpenFocus::Background;
+            app.open_browser_in_project(on.pid, url, near, beside, focus, window, cx)
+        })
+    });
+    let page = page.unwrap().unwrap();
+    cx.run_until_parked();
+    let bar = drawn_in(cx, on.window, "address-bar".into()).center();
+    press(cx, on, bar, MouseButton::Left);
+    cx.simulate_keystrokes(on.window, "ctrl-a");
+    cx.simulate_input(on.window, "example.test/");
+    app.read_with(cx, |app, cx| {
+        assert_eq!(
+            app.browsers[&page].read(cx).address_for_test(cx),
+            "example.test/"
+        );
+        assert_eq!(app.active_instance, Some(on.iid));
+    });
+    page
+}
+
+/// The X in the page's strip leaves the keyboard in its address bar. The agent beside it is the
+/// active pane, but you weren't typing in it.
+#[test]
+fn the_rest_of_an_address_goes_to_no_other_pane_after_you_close_its_page() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let one = panes.get("one");
+        let page = half_an_address(cx, panes, one);
+        let close = drawn_in(cx, main, format!("close-{}", page.simple())).center();
+        press(cx, one, close, MouseButton::Left);
+        assert!(panes.app.read_with(cx, |app, _| app.browsers.is_empty()));
+        let got = paste_the_rest(cx, main, panes);
+        assert!(got.is_empty(), "it went to {got:?}");
+    });
+}
+
+/// You close the file from its Find bar.
+#[test]
+fn the_rest_of_a_search_goes_to_no_other_pane_after_you_close_its_file() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        open_a_file(cx, &panes.app, panes.get("one"));
+        cx.simulate_keystrokes(main, "ctrl-f");
+        cx.simulate_input(main, "half a que");
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert!(panes.app.read_with(cx, |app, _| app.editors.is_empty()));
+        let got = paste_the_rest(cx, main, panes);
+        assert!(got.is_empty(), "it went to {got:?}");
+    });
 }
 
 /// Show pane `on` alone, or all of them again, with the button in its strip.

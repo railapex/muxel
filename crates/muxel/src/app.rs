@@ -26862,13 +26862,22 @@ impl MuxelApp {
     }
 
     /// The windows that have one of `panes` noted, which the person is about to close.
-    /// Once they are, call [`Self::go_on_in_the_next_pane`] with them.
-    fn windows_typing_in(&self, panes: &[Uuid]) -> Vec<WindowId> {
+    /// Once they are, call [`Self::go_on_in_the_next_pane`] with them. Not those where a box
+    /// in it had the keyboard, such as a page's address bar: the rest of an address isn't for
+    /// a shell.
+    fn windows_typing_in(&self, panes: &[Uuid], cx: &App) -> Vec<WindowId> {
+        let in_a_box = |iid, last: &KeyboardPane| {
+            let focus = last.focus.as_ref().and_then(|focus| focus.upgrade());
+            focus.is_some_and(|focus| self.focus_of(iid, cx) != Some(focus))
+        };
         let windows = self.keyboard_panes.keys().copied();
         windows
             .filter(|w| {
-                let last = self.noted(*w).and_then(|last| last.iid);
-                last.is_some_and(|iid| panes.contains(&iid) && !self.has_gone(iid))
+                self.noted(*w).is_some_and(|last| {
+                    let closing = |iid| panes.contains(&iid) && !self.has_gone(iid);
+                    last.iid
+                        .is_some_and(|iid| closing(iid) && !in_a_box(iid, last))
+                })
             })
             .collect()
     }
@@ -27034,17 +27043,21 @@ impl MuxelApp {
             .as_ref()?
             .shown_tabs(self.active_instance, self.maximized);
         front.into_iter().find(|iid| {
-            let focus = if let Some(view) = self.terminals.get(iid) {
-                view.read(cx).focus_handle(cx)
-            } else if let Some(editor) = self.editors.get(iid) {
-                editor.read(cx).focus_handle(cx)
-            } else if let Some(page) = self.browsers.get(iid) {
-                page.read(cx).focus_handle(cx)
-            } else {
-                return false;
-            };
-            focus.contains_focused(window, cx)
+            self.focus_of(*iid, cx)
+                .is_some_and(|focus| focus.contains_focused(window, cx))
         })
+    }
+
+    /// What has the keyboard while pane `iid` itself does, and not a box in it.
+    fn focus_of(&self, iid: Uuid, cx: &App) -> Option<FocusHandle> {
+        if let Some(view) = self.terminals.get(&iid) {
+            Some(view.read(cx).focus_handle(cx))
+        } else if let Some(editor) = self.editors.get(&iid) {
+            Some(editor.read(cx).focus_handle(cx))
+        } else {
+            let page = self.browsers.get(&iid)?;
+            Some(page.read(cx).focus_handle(cx))
+        }
     }
 
     /// Whether the OS window SHOWING `iid`'s project is currently focused
@@ -28396,7 +28409,7 @@ impl MuxelApp {
             }
             _ => Vec::new(),
         };
-        let typing = self.windows_typing_in(&closing);
+        let typing = self.windows_typing_in(&closing, cx);
         match pending.action {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(id, cx),
             ConfirmAction::DeletePreset(idx) => self.delete_preset(idx, cx),

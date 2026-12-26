@@ -494,7 +494,7 @@ impl MuxelApp {
         self.settle_worktree_answers(&steps);
         let going = steps.iter().filter(|(_, s)| *s != AcceptedClose::Stays);
         let going: Vec<_> = going.map(|(iid, _)| *iid).collect();
-        let typing = self.windows_typing_in(&going);
+        let typing = self.windows_typing_in(&going, cx);
         let mut holds = Vec::new();
         for (iid, step) in steps {
             match step {

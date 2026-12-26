@@ -29,10 +29,11 @@ feature is added or changed, update the matching entry here in the same change**
   it was. A pane dragged next to another pane takes half of that pane the same way.
   A pane from a layout saved before this existed gives its space to the pane before
   it (or after it, if it was first). After you close a pane, you go on typing in its next
-  tab, or in another pane of that window. If a pane goes by itself, as when its program
-  ends, or a text field or a button outside the panes goes while you're in it, no pane
-  gets what you type until you click somewhere or pick one. Shortcuts keep working. The
-  same pane keeps the keyboard when its program is started again after a lost connection.
+  tab, or in another pane of that window. If you were in a text field in it, such as a
+  page's address bar, no pane gets what you type until you click somewhere or pick one.
+  Nor does any if a pane goes by itself, as when its program ends, or a text field or a
+  button outside the panes goes while you're in it. Shortcuts keep working. The same pane
+  keeps the keyboard when its program is started again after a lost connection.
 - **Close pane and Clear scrollback spare a pane you don't see** — while another one is
   maximized over it, or a view such as the Dashboard is in its place, their shortcuts do
   nothing.
