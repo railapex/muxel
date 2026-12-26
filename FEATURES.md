@@ -33,6 +33,9 @@ feature is added or changed, update the matching entry here in the same change**
   ends, or a text field or a button outside the panes goes while you're in it, no pane
   gets what you type until you click somewhere or pick one. Shortcuts keep working. The
   same pane keeps the keyboard when its program is started again after a lost connection.
+- **Close pane and Clear scrollback spare a pane you don't see** — while another one is
+  maximized over it, or a view such as the Dashboard is in its place, their shortcuts do
+  nothing.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.
