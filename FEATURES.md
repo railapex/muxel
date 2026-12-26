@@ -671,7 +671,9 @@ feature is added or changed, update the matching entry here in the same change**
   once so one cancelled elsewhere doesn't go off. A due reminder alerts with a
   **popup** in muxel that brings its window forward, or a **desktop notification**
   (Settings → Notifications → Reminders), and optionally a sound that **repeats until
-  you stop it**. Each reminder can be **dismissed** (its line is removed from the file)
+  you stop it**. The popup takes the keyboard, so what you were typing in another
+  program when it came forward goes nowhere. Esc hides it a moment after you stop
+  typing. Each reminder can be **dismissed** (its line is removed from the file)
   or **snoozed** 5 min, 15 min or 1 h; **Silence** stops the sound and keeps the
   reminder. A bell in the title bar (shown while any project has reminders on) opens
   the all-projects Reminders view; while anything is due it turns into an alarm showing
@@ -2862,6 +2864,9 @@ feature is added or changed, update the matching entry here in the same change**
   events in that window before they reach the pane or trigger a shortcut. This
   applies in the main window, project windows, pop-outs, and floating Settings.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
+  The shortcut list keeps the main window's keys the same way, and Esc or its own
+  shortcut closes it. If you opened it in that window, the keyboard is back where
+  it was.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take

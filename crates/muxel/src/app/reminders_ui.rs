@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const REMINDER_CHECK: Duration = Duration::from_secs(15);
 /// Silence between repeats of the reminder sound.
 const SOUND_GAP: Duration = Duration::from_secs(3);
+/// How long nobody may have typed before the popup takes a key: as long as an
+/// approval card waits before its buttons work.
+const POPUP_WAIT: Duration = Duration::from_millis(muxel_core::control::APPROVAL_ARM_DELAY_MS);
 /// The snooze choices, in minutes.
 pub(super) const SNOOZE_MINUTES: [i64; 3] = [5, 15, 60];
 
@@ -45,6 +48,13 @@ pub(super) struct Ringing {
     pub due: i64,
     pub message: String,
     pub agent: Option<String>,
+}
+
+/// A key that came while the popup waited.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitedKey {
+    Escape,
+    Typing,
 }
 
 /// Everything the app keeps about reminders. Runtime-only.
@@ -80,6 +90,10 @@ pub(super) struct ReminderState {
     pub popup: bool,
     /// Bring the window forward on the next tick (it needs the `Window`).
     pub raise_pending: bool,
+    /// Runs while the popup takes no key, see [`MuxelApp::reminder_popup_waits`].
+    waiting: Option<Task<()>>,
+    /// The last key that came meanwhile.
+    waited_key: Option<WaitedKey>,
 }
 
 impl ReminderState {
@@ -104,6 +118,8 @@ impl ReminderState {
             playback: None,
             popup: false,
             raise_pending: false,
+            waiting: None,
+            waited_key: None,
         }
     }
 
@@ -266,13 +282,16 @@ impl MuxelApp {
     /// local files every [`REMINDER_CHECK`], and send due reminders through a
     /// confirming re-read before they ring.
     pub(super) fn poll_reminders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Taken either way: a popup closed before this tick has nothing to show.
-        if std::mem::take(&mut self.reminders.raise_pending) && self.reminders.popup {
+        // A popup closed before this tick has nothing to show. One that isn't drawn,
+        // under the terms or the workspace selector, comes forward once it is.
+        self.reminders.raise_pending &= self.reminders.popup;
+        if self.draws_reminder_popup() && std::mem::take(&mut self.reminders.raise_pending) {
             // Only the main window draws the popup.
             in_window(self.main_window, window, cx, |window, _| {
                 window.activate_window();
                 window.request_attention();
             });
+            self.start_reminder_popup_wait(cx);
         }
         if self.reminder_projects().next().is_none() {
             return;
@@ -404,7 +423,14 @@ impl MuxelApp {
                     .iter()
                     .any(|e| e.id() == r.id && e.due == Some(r.due))
         });
-        if self.reminders.ringing.len() != before {
+        if self.reminders.ringing.len() == before {
+            return;
+        }
+        if self.reminders.ringing.is_empty() && self.reminders.waiting.is_some() {
+            // Somebody may be typing into the popup, and the rest would go to the
+            // pane behind it. So it closes once they stop.
+            self.reminders.silence();
+        } else {
             self.after_ringing_changed();
         }
     }
@@ -454,6 +480,7 @@ impl MuxelApp {
         if !notifies {
             self.reminders.popup = true;
             self.reminders.raise_pending = true;
+            self.start_reminder_popup_wait(cx);
         }
         if with_sound && !self.reminders.sounding() {
             self.start_reminder_sound();
@@ -487,6 +514,41 @@ impl MuxelApp {
     pub(super) fn silence_reminders(&mut self, cx: &mut Context<Self>) {
         self.reminders.silence();
         cx.notify();
+    }
+
+    /// Let the popup take no key until [`POPUP_WAIT`] from now.
+    fn start_reminder_popup_wait(&mut self, cx: &mut Context<Self>) {
+        self.reminders.waiting = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(POPUP_WAIT).await;
+            let _ = this.update(cx, |this, cx| {
+                this.reminders.waiting = None;
+                this.reminders.waited_key = None;
+                // What rang may be gone by now.
+                this.after_ringing_changed();
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether the popup takes no key yet, as `escape` or another one comes. It
+    /// can come up in the middle of a sentence, brought forward over another
+    /// program, so it waits until nobody has typed for [`POPUP_WAIT`]. Escape
+    /// after another key is part of the typing. Pressed again and again it isn't,
+    /// or it would never work for somebody who wants the popup gone.
+    pub(super) fn reminder_popup_waits(&mut self, escape: bool, cx: &mut Context<Self>) -> bool {
+        let waits = self.reminders.waiting.is_some();
+        if !escape || self.reminders.waited_key == Some(WaitedKey::Typing) {
+            self.start_reminder_popup_wait(cx);
+        }
+        if self.reminders.waiting.is_some() {
+            self.reminders.waited_key = Some(if escape {
+                WaitedKey::Escape
+            } else {
+                WaitedKey::Typing
+            });
+            cx.notify();
+        }
+        waits
     }
 
     /// Hide the popup (and stop the sound). Ringing reminders stay in the title
@@ -853,6 +915,9 @@ impl MuxelApp {
             .gap_3()
             .max_h(px(420.0))
             .overflow_y_scroll();
+        if self.reminders.ringing.is_empty() {
+            list = list.child(div().text_sm().text_color(muted).child(t("No longer due")));
+        }
         for (i, r) in self.reminders.ringing.iter().enumerate() {
             let mut meta = vec![self.project_name(r.pid), fmt_due(r.due, now)];
             if let Some(agent) = &r.agent {
@@ -890,18 +955,23 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.close_reminder_popup(cx);
-                        }
-                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(Icon::new(IconName::Bell).text_color(cx.theme().warning))
-                            .child(div().text_lg().font_semibold().child(t("Reminder"))),
+                            .child(div().text_lg().font_semibold().child(t("Reminder")))
+                            .children(self.reminders.waited_key.map(|_| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(t("Esc works once you stop typing"))
+                            })),
                     )
                     .child(list)
                     .child(

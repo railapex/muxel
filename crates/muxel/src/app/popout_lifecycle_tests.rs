@@ -1051,6 +1051,87 @@ fn a_dialog_keeps_keys_from_the_terminal_under_it() {
     });
 }
 
+/// The shortcut list takes the keys while it shows. Escape or its own shortcut
+/// closes it, and the keyboard is where it was: in the terminal, or in a field
+/// the list was opened over.
+#[test]
+fn the_shortcut_list_keeps_keys_from_what_it_covers() {
+    with_app_in_root(|cx, window| {
+        app_keymap(cx);
+        let app = window.app.clone();
+        let main = window.handle();
+        let project = showing_a_project(cx, window.clone());
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+
+        // Ctrl+Shift+/ on a US keyboard.
+        cx.simulate_keystrokes(main, "ctrl-?");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.show_keys));
+        let before = session.input_rev();
+        assert_eq!(
+            types_into(cx, main, &view),
+            Vec::<&str>::new(),
+            "keys reached the terminal under the list"
+        );
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, _| app.show_keys));
+        assert_eq!(session.input_rev(), before, "Escape reached the terminal");
+        assert_eq!(
+            types_into(cx, main, &view),
+            DIALOG_KEYS,
+            "the terminal takes keys again"
+        );
+        cx.simulate_keystrokes(main, "ctrl-? ctrl-?");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, _| app.show_keys));
+
+        window.update_app(cx, |app, window, cx| app.toggle_broadcast(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "a ctrl-? x escape b");
+        cx.run_until_parked();
+        window.read_app(cx, |app, cx| {
+            assert_eq!(app.broadcast_input.read(cx).value().as_str(), "ab");
+        });
+    });
+}
+
+/// The Quit question isn't left behind the shortcut list, where pressing the
+/// quit shortcut again would answer it unseen.
+#[test]
+fn the_quit_question_puts_the_shortcut_list_away() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        cx.update(super::register_actions);
+        showing_a_project(cx, window);
+        for asked_before in [false, true] {
+            window
+                .update(cx, |app, window, cx| {
+                    window.activate_window();
+                    app.show_quit_confirm = asked_before;
+                    app.show_keys = true;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_keystrokes(window.into(), "ctrl-q");
+            cx.run_until_parked();
+            window
+                .read_with(cx, |app, _| {
+                    assert!(app.show_quit_confirm && !app.confirm_quit);
+                    assert!(!app.show_keys, "the list covers the question");
+                })
+                .unwrap();
+        }
+    });
+}
+
 /// The confirm about a pane in a project's own window shows there, and keeps
 /// that window's keys from the pane.
 #[test]
@@ -1134,6 +1215,286 @@ fn a_popouts_close_confirm_keeps_keys_from_its_terminal() {
                 .read_with(cx, |app, _| app.confirm.is_none())
                 .unwrap()
         );
+    });
+}
+
+/// A reminder in `project` comes due: its popup shows and the window comes forward.
+fn a_reminder_rings(
+    app: &mut MuxelApp,
+    project: Uuid,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<MuxelApp>,
+) {
+    app.reminders.ringing = vec![super::reminders_ui::Ringing {
+        pid: project,
+        id: "water".into(),
+        due: 0,
+        message: "Water the seedlings".into(),
+        agent: None,
+    }];
+    app.reminders.popup = true;
+    app.reminders.raise_pending = true;
+    app.poll_reminders(window, cx);
+}
+
+/// A reminder can bring muxel forward over another program. What is typed on
+/// there goes nowhere, an Escape in the middle of it included. With nothing
+/// typed for a moment, Escape hides the popup and the terminal has the keyboard.
+#[test]
+fn a_reminder_takes_what_was_meant_for_another_program() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        let app = window.entity(&*cx).unwrap();
+        let project = showing_a_project(cx, window);
+        let main: gpui::AnyWindowHandle = window.into();
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        let before = session.input_rev();
+        let comes_forward = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |app, window, cx| {
+                    a_reminder_rings(app, project, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        // Press `keys`, one every `gap` milliseconds, and say whether the
+        // popup is still there.
+        let stays_after = |cx: &mut TestAppContext, keys: &str, gap: u64| {
+            for key in keys.split(' ') {
+                cx.executor().advance_clock(Duration::from_millis(gap));
+                cx.simulate_keystrokes(main, key);
+                cx.run_until_parked();
+            }
+            app.read_with(cx, |app, _| app.reminders.popup)
+        };
+
+        // Typing on in vim: a word, Escape twice, and `:wq`.
+        comes_forward(cx);
+        assert!(stays_after(cx, "h i escape escape : w q enter tab", 400));
+        assert_eq!(session.input_rev(), before, "typing reached the terminal");
+        assert!(!stays_after(cx, "escape", 800));
+
+        // Somebody who wants it gone presses Escape until it works.
+        comes_forward(cx);
+        assert!(stays_after(cx, "escape escape", 300));
+        assert!(!stays_after(cx, "escape", 300));
+        assert_eq!(session.input_rev(), before, "Escape reached the terminal");
+        assert_eq!(
+            types_into(cx, main, &view),
+            DIALOG_KEYS,
+            "the terminal takes keys again"
+        );
+    });
+}
+
+/// A reminder can be cancelled elsewhere while somebody types into its popup. That
+/// stays until they stop, so the rest of the sentence doesn't reach the terminal.
+#[test]
+fn a_reminder_cancelled_elsewhere_stays_until_typing_stops() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        let app = window.entity(&*cx).unwrap();
+        let project = showing_a_project(cx, window);
+        let main: gpui::AnyWindowHandle = window.into();
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        let before = session.input_rev();
+        window
+            .update(cx, |app, window, cx| {
+                a_reminder_rings(app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "h");
+        // The project's file doesn't have it any more.
+        app.update(cx, |app, cx| app.reload_reminders(vec![project], cx));
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.reminders.ringing.is_empty()));
+        cx.simulate_keystrokes(main, "i enter");
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), before, "typing reached the terminal");
+        cx.executor().advance_clock(Duration::from_millis(800));
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, _| app.reminders.popup));
+        assert_eq!(types_into(cx, main, &view), DIALOG_KEYS);
+    });
+}
+
+/// A pane that starts under a reminder, one that came due while muxel was closed,
+/// or under the shortcut list has the keyboard once that is gone.
+#[test]
+fn a_pane_that_starts_under_a_dialog_keeps_the_keyboard() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        let app = window.entity(&*cx).unwrap();
+        let project = showing_a_project(cx, window);
+        let main: gpui::AnyWindowHandle = window.into();
+        for reminder in [true, false] {
+            window
+                .update(cx, |app, window, cx| {
+                    window.focus(&app.focus_handle, cx);
+                    app.reminders.popup = reminder;
+                    app.show_keys = !reminder;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let (_, view) = cx
+                .update_window(main, |_, window, cx| {
+                    focused_pane(&app, project, window, cx)
+                })
+                .unwrap();
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |app, _, cx| {
+                    app.reminders.popup = false;
+                    app.show_keys = false;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(
+                types_into(cx, main, &view),
+                DIALOG_KEYS,
+                "reminder: {reminder}"
+            );
+        }
+    });
+}
+
+/// The keys follow the order on screen. A close question or a reminder that comes
+/// up over the open shortcut list is in front of it and gets Escape first. The
+/// question about a worktree's changes is in front of it too.
+#[test]
+fn what_comes_up_over_the_shortcut_list_gets_escape_first() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        let app = window.entity(&*cx).unwrap();
+        let project = showing_a_project(cx, window);
+        let main: gpui::AnyWindowHandle = window.into();
+        let (_, view) = cx
+            .update_window(main, |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session().clone());
+        let before = session.input_rev();
+        // Whether the question, the reminder and the list are open.
+        let open = |cx: &TestAppContext| {
+            app.read_with(cx, |app, _| {
+                (app.confirm.is_some(), app.reminders.popup, app.show_keys)
+            })
+        };
+        let ask = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |app, _, cx| {
+                    app.show_keys = true;
+                    let action = super::ConfirmAction::DeleteProject(project);
+                    app.request_confirm("Remove project?", "", "Remove", action, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        ask(cx);
+        // Beside both cards: the press is for what is drawn in front.
+        let mut visual = gpui::VisualTestContext::from_window(main, &*cx);
+        let beside = gpui::point(gpui::px(8.0), gpui::px(200.0));
+        visual.simulate_click(beside, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(open(cx), (false, false, true), "the list hid the question");
+        ask(cx);
+        cx.simulate_keystrokes(main, "x escape");
+        cx.run_until_parked();
+        assert_eq!(open(cx), (false, false, true));
+
+        ask_about_a_worktree(cx, &app, project);
+        let mut visual = gpui::VisualTestContext::from_window(main, &*cx);
+        visual.simulate_click(beside, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.pending_worktree_dispose.is_empty()));
+        assert_eq!(open(cx), (false, false, true));
+
+        window
+            .update(cx, |app, window, cx| {
+                a_reminder_rings(app, project, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "x");
+        cx.executor().advance_clock(Duration::from_millis(800));
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert_eq!(open(cx), (false, false, true));
+        cx.simulate_keystrokes(main, "escape");
+        cx.run_until_parked();
+        assert_eq!(open(cx), (false, false, false));
+        assert_eq!(session.input_rev(), before, "keys reached the terminal");
+    });
+}
+
+fn ask_about_a_worktree(cx: &mut TestAppContext, app: &Entity<MuxelApp>, project: Uuid) {
+    app.update(cx, |app, cx| {
+        app.pending_worktree_dispose
+            .push_back(super::WorktreeDispose {
+                project_id: project,
+                close_after: Vec::new(),
+                close_rest: Vec::new(),
+                wid: Uuid::new_v4(),
+                name: "worktree".into(),
+                color: 0,
+                path: "worktree".into(),
+                root: "project".into(),
+                branch: "muxel/worktree".into(),
+                changed: 1,
+                unmerged: 0,
+                base_label: "main".into(),
+            });
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// The quit shortcut waits with the other keys. Then it asks, and the question
+/// isn't left behind the popup, where pressing it again would answer it unseen.
+#[test]
+fn the_quit_shortcut_under_a_reminder_waits_and_then_asks() {
+    with_app_drawing(true, |cx, window| {
+        app_keymap(cx);
+        cx.update(super::register_actions);
+        let project = showing_a_project(cx, window);
+        let app = window.entity(&*cx).unwrap();
+        for asked_before in [false, true] {
+            window
+                .update(cx, |app, window, cx| {
+                    a_reminder_rings(app, project, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            for (wait, waits) in [(400, true), (800, false)] {
+                cx.executor().advance_clock(Duration::from_millis(wait));
+                cx.simulate_keystrokes(window.into(), "ctrl-q");
+                cx.run_until_parked();
+                app.read_with(cx, |app, _| {
+                    assert_eq!(app.reminders.popup, waits);
+                    assert_eq!(app.show_quit_confirm, asked_before || !waits);
+                    assert!(!app.confirm_quit, "the question was answered unseen");
+                });
+            }
+        }
     });
 }
 
