@@ -2815,7 +2815,9 @@ feature is added or changed, update the matching entry here in the same change**
   read on that host succeeded. A read that fails, git's or ssh's, keeps the
   branch last shown, with no expiry, until a read succeeds. The switch-branch
   menu lists branches only, with no line for a detached HEAD, a rebase or a
-  bisect.
+  bisect. What the host's shell prints at startup isn't taken for git's answer in the
+  Changes panel, a diff or a merge, and the Changes panel says so when nothing comes
+  back from git.
 - **Remote files** — the file browser lists a remote project's files over SSH
   (gitignore-aware via `git ls-files`, else `find`); opening a file reads it over
   SSH into the editor (up to 8 MB, as for a local file) and Ctrl+S writes it back.
@@ -2823,7 +2825,9 @@ feature is added or changed, update the matching entry here in the same change**
   nothing is written and the pane offers **Reload / Keep mine**. The host receives
   the whole text before it touches the file, so a dropped connection never leaves
   half of one, and what you type during an upload stays unsaved. Open-in-terminal
-  opens a remote shell in that directory.
+  opens a remote shell in that directory. muxel's own files on a host, such as the
+  project's notes and its shared layout, are read without what the host's shell
+  prints at startup.
 
 ## iOS companion
 
