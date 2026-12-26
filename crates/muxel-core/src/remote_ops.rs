@@ -262,9 +262,10 @@ pub fn read_file(os: RemoteOs, abs_path: &str, max_bytes: u64) -> String {
 /// Starts the line [`read_text`] prints ahead of a file's bytes.
 const TEXT_REPLY: &str = "MUXEL_FILE ";
 
-/// Read a regular file for the editor. Unlike [`read_file`] it says when there is
-/// no file or it is over `max_bytes`, since saving over an empty reply would wipe
-/// a file that has something in it. [`parse_text_reply`] reads the output.
+/// Read a regular file, for the editor and for muxel's own files. Unlike [`read_file`]
+/// it says when there is no file or it is over `max_bytes`, since saving over an empty
+/// reply would wipe a file that has something in it. [`parse_text_reply`] reads the
+/// output.
 pub fn read_text(os: RemoteOs, abs_path: &str, max_bytes: u64) -> String {
     match os {
         // Under `sh -c`, since the login shell may not be POSIX (fish).
