@@ -1110,6 +1110,7 @@ fn the_quit_question_puts_the_shortcut_list_away() {
         app_keymap(cx);
         cx.update(super::register_actions);
         showing_a_project(cx, window);
+        let app = window.entity(&*cx).unwrap();
         for asked_before in [false, true] {
             window
                 .update(cx, |app, window, cx| {
@@ -1122,6 +1123,7 @@ fn the_quit_question_puts_the_shortcut_list_away() {
             cx.run_until_parked();
             cx.simulate_keystrokes(window.into(), "ctrl-q");
             cx.run_until_parked();
+            let_go(&app, cx, "q");
             window
                 .read_with(cx, |app, _| {
                     assert!(app.show_quit_confirm && !app.confirm_quit);
@@ -1474,6 +1476,7 @@ fn what_comes_up_over_the_shortcut_list_gets_escape_first() {
         cx.simulate_keystrokes(main, "escape");
         cx.run_until_parked();
         assert_eq!(open(cx), (false, false, true));
+        let_go(&app, cx, "escape");
         cx.simulate_keystrokes(main, "escape");
         cx.run_until_parked();
         assert_eq!(open(cx), (false, false, false));
@@ -1690,8 +1693,11 @@ fn the_quit_question_is_in_front_of_run_task() {
             assert!(!app.show_quit_confirm && app.show_run_dialog);
         });
 
-        cx.simulate_keystrokes(main, "ctrl-q ctrl-q");
-        cx.run_until_parked();
+        for _ in 0..2 {
+            let_go(&app, cx, "q");
+            cx.simulate_keystrokes(main, "ctrl-q");
+            cx.run_until_parked();
+        }
         assert!(app.read_with(cx, |app, _| app.confirm_quit));
     });
 }
@@ -1732,6 +1738,7 @@ fn the_list_of_closing_terminals_gets_escape_before_the_worktree_question() {
         cx.simulate_keystrokes(main, "escape");
         cx.run_until_parked();
         assert_eq!(open(cx), (false, true));
+        let_go(&app, cx, "escape");
         cx.simulate_keystrokes(main, "escape");
         cx.run_until_parked();
         assert_eq!(open(cx), (false, false));
@@ -1769,6 +1776,7 @@ fn the_quit_shortcut_under_a_reminder_waits_and_then_asks() {
                 cx.executor().advance_clock(Duration::from_millis(wait));
                 cx.simulate_keystrokes(window.into(), "ctrl-q");
                 cx.run_until_parked();
+                let_go(&app, cx, "q");
                 app.read_with(cx, |app, _| {
                     assert_eq!(app.reminders.popup, waits);
                     assert_eq!(app.show_quit_confirm, asked_before || !waits);
@@ -2408,6 +2416,7 @@ fn keys_go_to_what_the_window_draws_on_top() {
             cx.simulate_keystrokes(main, "escape");
             cx.run_until_parked();
             assert!(!app.read_with(cx, |app, _| app.show_quit_confirm));
+            let_go(&app, cx, "escape");
         }
         window.update_app(cx, |app, _, cx| {
             app.current_workspace = Some(Uuid::new_v4());
@@ -2514,6 +2523,11 @@ fn keys_go_to_what_the_window_draws_on_top() {
         cx.run_until_parked();
         assert!(shows_dialog(cx), "the confirm has no keys after the prompt");
     });
+}
+
+/// Let go of `key`, which `simulate_keystrokes` leaves down.
+fn let_go(app: &Entity<MuxelApp>, cx: &mut TestAppContext, key: &str) {
+    app.update(cx, |app, _| app.dialog_key_up(key));
 }
 
 /// Click what `selector` marks in `window`.
@@ -2738,6 +2752,7 @@ fn escape_cancels_quit_after_the_run_details_field_disappears() {
         window.read_app(cx, |app, cx| {
             assert_eq!(app.runner_input.read(cx).value().as_str(), "x");
         });
+        let_go(&window.app, cx, "x");
 
         window.update_app(cx, |app, _, cx| app.delete_runner(0, cx));
         cx.run_until_parked();
@@ -2900,6 +2915,7 @@ fn the_shortcut_recorder_leaves_the_quit_shortcut_to_what_is_in_front() {
             let before = quit_fired.get();
             cx.simulate_keystrokes(window.handle(), "ctrl-q");
             cx.run_until_parked();
+            let_go(&app, cx, "q");
             assert_eq!(quit_fired.get(), before + 1, "under the {under}");
         };
         show(cx, |app| app.reminders.popup = true);

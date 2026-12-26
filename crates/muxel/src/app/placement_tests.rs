@@ -3457,6 +3457,9 @@ fn a_dictation_keeps_its_agent_when_it_brings_the_main_window_to_the_front() {
             .unwrap();
             cx.run_until_parked();
             cx.simulate_keystrokes(main, "escape");
+            let keystroke = gpui::Keystroke::parse("escape").unwrap();
+            gpui::VisualTestContext::from_window(main, cx)
+                .simulate_event(gpui::KeyUpEvent { keystroke });
             let open = app.read_with(cx, |app, _| app.show_search_palette || app.show_find_panel);
             assert!(!open);
             assert_eq!(target(cx), Some(windows[1].iid));

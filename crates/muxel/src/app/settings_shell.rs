@@ -585,13 +585,14 @@ impl MuxelApp {
         self.settings_rem = window.rem_size();
         let form = self.form(cx);
         let pal = form.pal;
-        div()
+        watch_dialog_key(div())
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .bg(pal.background)
             .text_color(pal.text)
+            .child(div().absolute().track_focus(&self.given_up_focus))
             .child(
                 div()
                     .flex_none()
@@ -640,6 +641,13 @@ impl MuxelApp {
     /// floating and is the window the user is in.
     pub(super) fn confirm_in_settings(&self) -> bool {
         self.confirm.is_some() && self.settings_window.is_some() && self.settings_window_active
+    }
+
+    /// Whether `window` is Settings' own.
+    pub(super) fn is_settings_window(&self, window: &Window) -> bool {
+        let id = window.window_handle().window_id();
+        self.settings_window
+            .is_some_and(|own| own.window_id() == id)
     }
 
     /// Remake Settings' text fields in `window`. A field only receives focus
@@ -1444,6 +1452,17 @@ impl SettingsWindow {
             // Settings change underneath it (a theme, a status tick's counts).
             cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         }
+        // As in the main window, for a key that closed a box here.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let nothing = this.app.upgrade().and_then(|app| {
+                let app = app.read(cx);
+                app.dialog_key.is_some().then(|| app.given_up_focus.clone())
+            });
+            if let Some(nothing) = nothing {
+                window.focus(&nothing, cx);
+            }
+        })
+        .detach();
         // Tell the app which window the user is in, so a confirmation asked
         // for from Settings appears in that window.
         cx.observe_window_activation(window, |this, window, cx| {
@@ -1451,6 +1470,7 @@ impl SettingsWindow {
             if let Some(app) = this.app.upgrade() {
                 app.update(cx, |app, cx| {
                     app.settings_window_active = active;
+                    app.forget_key_of_window(window);
                     cx.notify();
                 });
             }
