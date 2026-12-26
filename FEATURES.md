@@ -454,8 +454,11 @@ feature is added or changed, update the matching entry here in the same change**
   whose conversation is in a background session opens it with `claude attach`,
   with the flags the session already has. If that fails, the pane says so and
   Restart resumes the conversation in the pane instead. Closing the pane leaves
-  the session running; `claude agents` lists it. A `/clear` or `/resume` inside a
-  background session isn't followed reliably.
+  the session running; `claude agents` lists it. A `/fork` copy runs in a background
+  session too, and leaves the pane in the original conversation. A `/clear`,
+  `/resume` or `/branch` inside a background session isn't followed. Restart opens
+  the session itself. If that fails, or once Claude no longer lists it, Restart opens
+  the conversation from before.
   A Codex pane stays tied to its own directory. Remote Claude panes keep their
   starter binding. Claude bindings save the exact transcript path. Launch checks that
   path once and reads its current working directory on a worker; a pending hook's
