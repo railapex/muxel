@@ -34,8 +34,8 @@ feature is added or changed, update the matching entry here in the same change**
   keeps the keyboard when its program is started again after a lost connection. When a
   text field or a button outside the panes goes, whoever closed it, no pane gets the
   keyboard until you pick one, but shortcuts work. Escape in the text field of the
-  palette, Find in project, Run task or the terminal search gives it back to the pane you
-  were in.
+  palette, Find in project or Run task, or anywhere in the terminal search bar, gives it
+  back to the pane you were in.
 - **Resizable splits** — drag the divider between panes; sizes persist per project.
   When the pane you're shrinking reaches its minimum, the drag keeps going and
   shrinks the next pane along, until every pane on that side is at its minimum.
@@ -2074,7 +2074,9 @@ feature is added or changed, update the matching entry here in the same change**
   content (tmux mouse mode is turned on automatically for tmux-backed panes).
 - **Scrollback search** — `Ctrl+Shift+F` (while a terminal is focused) opens a
   search bar that highlights matches and jumps through them (Enter / ↑ / ↓),
-  scanning the full history.
+  scanning the full history. A project's own window opens the bar there. It goes on
+  searching the terminal it was opened on when you click another pane, until that
+  terminal closes or restarts. A popped-out pane has no search bar.
 - **Clickable links** — `Ctrl`/`Cmd`+click opens what's under the cursor: an
   `http(s)` URL, an OSC 8 hyperlink (e.g. `ls --hyperlink` or agent markdown
   links), a literal Markdown inline link, a `file://` URI, or a **file path**
