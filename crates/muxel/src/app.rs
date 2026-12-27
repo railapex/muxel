@@ -19151,13 +19151,12 @@ impl MuxelApp {
                 // such thing, whatever its box looks like.
                 let drafted = || {
                     !view.exited()
-                        && session.last_user_input().is_some()
                         && view
                             .input_box()
                             .is_some_and(|input_box| input_box != muxel_terminal::InputBox::Empty)
                 };
                 match cleanup {
-                    LoopCleanup::Finish if run.post_run == PostRunAction::Exit && drafted() => {
+                    LoopCleanup::Finish if drafted() => {
                         if elapsed < MAX_LOOP_RUNTIME {
                             LoopCleanup::Continue
                         } else {
