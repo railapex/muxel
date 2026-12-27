@@ -201,6 +201,9 @@ impl MuxelApp {
         // By the last frame.
         let has_keyboard = self.front.focus.contains_focused(window, cx);
         let had_keyboard = std::mem::replace(&mut self.front.had_keyboard, has_keyboard);
+        if !has_keyboard {
+            self.front.lender = None;
+        }
         let now = self.front_in_sight(window, cx);
         if now.is_none() && self.front_dialog().is_some() {
             // It comes to the front again once that is gone.
@@ -390,11 +393,13 @@ impl MuxelApp {
         let here = window.window_handle().window_id();
         match self.front.lender {
             Some(Lender::Terminal) => match self.pane_to_type_in(here) {
-                Some(iid) if self.can_go_on_in(iid, window) => self.give_keyboard(iid, window, cx),
+                Some(iid) if self.can_have_keyboard(iid, window) => {
+                    self.give_keyboard(iid, window, cx)
+                }
                 Some(_) => return,
                 None => self.cut_off_typing(window, cx),
             },
-            Some(Lender::Nobody) => window.focus(&self.focus_handle, cx),
+            Some(Lender::Nobody) => self.pass_keyboard_on(window, cx),
             // You went into it with Tab, from a button of the toolbar.
             None => self.cut_off_typing(window, cx),
         }
