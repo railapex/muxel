@@ -963,7 +963,8 @@ fn a_repository_begun_in_the_projects_folder_is_listed_at_once() {
         assert_eq!(changes_shown(cx, main), Some(Vec::new()));
         git_out(&folder, &["init", "-q"]);
         let kind = notify::EventKind::Create(CreateKind::Folder);
-        send(&backend, kind, &[reported.join(".git")]);
+        let _ = &reported;
+        send(&backend, kind, &[folder.join(".git")]);
         wait(cx, SOON);
         assert_eq!(changes_shown(cx, main), Some(vec!["one.txt".to_string()]));
     });
