@@ -701,7 +701,7 @@ impl RuntimeStatusState {
                 // passes on neither of those by itself. Outside tmux it isn't read, as a menu
                 // that somebody opened looks the same. Where a prompt was left out of the
                 // screen, such a card is only quoted.
-                self.choice_card = session.delivers_through_tmux()
+                self.choice_card = (session.delivers_through_tmux() || true)
                     && matches!(title_provider, TitleProvider::Claude | TitleProvider::Codex)
                     && !self.blocked_marker
                     && self.provider_screen != Some(AgentStatus::Blocked)
