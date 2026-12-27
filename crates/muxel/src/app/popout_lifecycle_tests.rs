@@ -1367,6 +1367,18 @@ fn more_preset() -> muxel_core::AgentPreset {
     }
 }
 
+/// ConPTY clears the screen as it starts, and writes one title of its own with that. Later,
+/// they could take what a test writes.
+pub(super) fn let_its_first_title_by(cx: &mut TestAppContext, session: &TerminalSession) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while session.title().is_none() {
+        assert!(Instant::now() < deadline, "the terminal wrote no title");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Give `view` a screen of scrollback, once its shell has printed its `ready`
 /// marker and the terminal view has drained it onto the grid.
 fn with_scrollback(cx: &mut TestAppContext, view: &Entity<TerminalView>) {

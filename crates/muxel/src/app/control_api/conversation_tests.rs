@@ -1,7 +1,7 @@
 //! Which conversation `status` names for an agent, and what a send pinned to one
 //! does when the agent leaves it.
 
-use super::super::popout_lifecycle_tests::with_app_drawing;
+use super::super::popout_lifecycle_tests::{let_its_first_title_by, with_app_drawing};
 use super::super::{MuxelApp, claude_test_home};
 use super::pending_input_tests::{add_terminal, agent_that_writes, poll_app};
 use super::request_tests::{ask, ask_during};
@@ -54,18 +54,6 @@ struct Agent {
 fn echo(program: &str) -> CommandSpec {
     let more = ["/D", "/Q", "/C", "more"].map(String::from).to_vec();
     CommandSpec::program("cmd.exe", more).with_status_program(Some(program.into()))
-}
-
-/// ConPTY writes one title of its own as it starts. Later, it could replace one a
-/// test writes.
-fn let_its_first_title_by(cx: &mut TestAppContext, session: &TerminalSession) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while session.title().is_none() {
-        assert!(Instant::now() < deadline, "the terminal wrote no title");
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 impl Agent {

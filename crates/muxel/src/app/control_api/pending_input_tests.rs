@@ -80,6 +80,22 @@ fn settle_size(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, session:
     }
 }
 
+/// Have the program of [`agent_that_writes`] write, and wait for `text` in that. The pane
+/// has its final size first. What a test puts on a new pane's screen itself can go again:
+/// Windows' console clears the screen as it starts, and draws its rows again for a new size.
+#[track_caller]
+fn let_it_write(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    (pane, session): (Uuid, &TerminalSession),
+    folder: &std::path::Path,
+    text: &str,
+) {
+    settle_size(cx, window, session);
+    std::fs::write(folder.join("ask"), "").unwrap();
+    poll_drawn(cx, window, pane, text);
+}
+
 /// A Claude at its empty input box, which reads nothing. It draws the box only once, so
 /// the pane has its final size first: Windows' console draws the rows again for a new
 /// one, and an older version then leaves the cursor somewhere else.
@@ -1142,6 +1158,15 @@ fn add_codex_in_tmux(
 
 /// `titles_of` is the session muxel has tmux pass titles on for, and `blocked` are the
 /// preset's markers for a question.
+fn in_tmux(spec: CommandSpec, titles_of: Option<&str>, blocked: &[&str]) -> CommandSpec {
+    let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
+        Err(std::io::Error::other("nothing is typed here"))
+    });
+    spec.with_markers(Vec::new(), blocked.iter().map(|m| m.to_string()).collect())
+        .with_titles_of(titles_of.map(String::from))
+        .with_tmux_input(route)
+}
+
 fn add_agent_in_tmux(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
@@ -1149,18 +1174,12 @@ fn add_agent_in_tmux(
     titles_of: Option<&str>,
     blocked: &[&str],
 ) -> (Uuid, Arc<TerminalSession>) {
-    let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
-        Err(std::io::Error::other("nothing is typed here"))
-    });
     let spec = CommandSpec::program(
         "cmd.exe",
         ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
     )
-    .with_status_program(Some(program.into()))
-    .with_markers(Vec::new(), blocked.iter().map(|m| m.to_string()).collect())
-    .with_titles_of(titles_of.map(String::from))
-    .with_tmux_input(route);
-    add_terminal(cx, window, spec)
+    .with_status_program(Some(program.into()));
+    add_terminal(cx, window, in_tmux(spec, titles_of, blocked))
 }
 
 /// The titles of its own session start with `$1:own:`.
@@ -1397,8 +1416,10 @@ fn a_question_that_only_a_tmux_title_tells_of_is_not_answered() {
     for marked in [false, true] {
         with_app_drawing(true, |cx, window| {
             let markers: &[&str] = if marked { &["1. No"] } else { &[] };
-            let (pane, session) = add_agent_in_tmux(cx, window, "codex", Some("own"), markers);
-            session.process_probe_output(b"\x1b[2J\x1b[HContinue?\r\n  1. No\r\n  2. Yes\r\n");
+            let question = "Continue?\r\n  1. No\r\n  2. Yes\r\n";
+            let (spec, folder) = agent_that_writes("codex", "", question);
+            let (pane, session) = add_terminal(cx, window, in_tmux(spec, Some("own"), markers));
+            let_it_write(cx, window, (pane, &session), &folder, "2. Yes");
             // Muxel searches the screen for a marker every 50 ms at most.
             std::thread::sleep(Duration::from_millis(60));
             show_title(
@@ -1521,18 +1542,13 @@ fn quit_refuses_an_answer_still_queued_behind_a_tmux_write() {
                 stderr: Vec::new(),
             })
         });
-        let spec = CommandSpec::program(
-            "cmd.exe",
-            ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
-        )
-        .with_status_program(Some("claude".into()))
-        .with_tmux_input(route);
-        let (pane, session) = add_terminal(cx, window, spec);
-        cx.run_until_parked();
-        // A reporting provider supplies both its status and the visible choices.
-        session.process_probe_output(
-            b"\x1b[2J\x1b[HContinue?\r\n  1. Yes\r\n  2. No\r\n\x1b]7501;state=blocked:kind=question\x07",
-        );
+        let (spec, folder) =
+            agent_that_writes("claude", "", "Continue?\r\n  1. Yes\r\n  2. No\r\n");
+        let (pane, session) = add_terminal(cx, window, spec.with_tmux_input(route));
+        let_it_write(cx, window, (pane, &session), &folder, "2. No");
+        // A reporting provider supplies both its status and the visible choices. The console
+        // can keep the status to itself.
+        session.process_probe_output(b"\x1b]7501;state=blocked:kind=question\x07");
         session.clear_bell();
         cx.run_until_parked();
         window

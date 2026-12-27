@@ -1,4 +1,4 @@
-use super::popout_lifecycle_tests::{with_app_drawing, with_visual_app};
+use super::popout_lifecycle_tests::{let_its_first_title_by, with_app_drawing, with_visual_app};
 use super::{
     ConfirmAction, MuxelApp, Quit, WorkspaceMeta, pending_input::PendingKind, register_actions,
 };
@@ -264,6 +264,7 @@ fn armed_auto_pane(
     let (pane, view, session) = window
         .update(cx, |app, window, cx| {
             app._status_timer = gpui::Task::ready(());
+            app._update_timer = gpui::Task::ready(());
             let pane = Uuid::new_v4();
             let spec = CommandSpec::program(
                 "cmd.exe",
@@ -277,6 +278,7 @@ fn armed_auto_pane(
             (pane, view, session)
         })
         .unwrap();
+    let_its_first_title_by(cx, &session);
     session
         .process_probe_output(b"\x1b]7501;state=idle\x07\x1b[2J\x1b[H3 pending, 1 completed\r\n");
     // Reconcile the injected report with the view before running Auto.
