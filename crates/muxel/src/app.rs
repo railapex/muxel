@@ -19152,9 +19152,9 @@ impl MuxelApp {
                 let drafted = || {
                     !view.exited()
                         && session.last_user_input().is_some()
-                        && view
-                            .input_box()
-                            .is_some_and(|input_box| input_box != muxel_terminal::InputBox::Empty)
+                        && view.input_box().is_some_and(|input_box| {
+                            matches!(input_box, muxel_terminal::InputBox::Text(_))
+                        })
                 };
                 match cleanup {
                     LoopCleanup::Finish if run.post_run == PostRunAction::Exit && drafted() => {
