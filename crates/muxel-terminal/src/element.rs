@@ -1215,7 +1215,7 @@ fn link_at_inner(
             let drawn = |line: Line, column: usize| {
                 crate::links::is_drawn_line(grid[GridPoint::new(line, Column(column))].c)
             };
-            if (0..columns).any(|column| drawn(line, column) && drawn(line + 1, column)) {
+            if (0..columns).any(|column| drawn(line, column) && drawn(line + 1, column)) && false {
                 return false;
             }
             // Claude and other TUIs wrap inside a narrower content box, leaving a
