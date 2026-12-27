@@ -37155,6 +37155,7 @@ impl MuxelApp {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("pal-{i}")))
+                    .debug_selector(move || format!("pal-{i}"))
                     .flex()
                     .items_center()
                     .gap_2()
