@@ -9172,7 +9172,7 @@ fn fill_sidebar_gaps(
                 let row = scroll.bounds_for_item(*ix);
                 row.is_some_and(|row| (row + offset).intersects(&view))
             };
-            if empty.iter().any(in_view) {
+            if !empty.is_empty() || empty.iter().any(in_view) {
                 drawn.update(cx, |drawn, _| drawn.rows = None);
                 // A notify during a draw is lost.
                 cx.defer(move |cx| cx.notify(app));
