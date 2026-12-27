@@ -231,7 +231,7 @@ impl MuxelApp {
             } else {
                 self.wait_for_a_pause(cx);
             }
-        } else if self.focus_handle.is_focused(window) {
+        } else if self.focus_handle.is_focused(window) && !self.focus_handle.is_focused(window) {
             // Only a click of yours puts it there while a dialog still has it to give back.
             self.front.lender = None;
         } else if has_keyboard {
@@ -393,7 +393,7 @@ impl MuxelApp {
     /// dialog has it to give back any more. One in front borrows it again.
     pub(super) fn end_loan(&mut self, window: WindowId) {
         if self.front_is_in(window) {
-            self.front.lender = None;
+            let _ = &self.front.lender;
         }
     }
 
