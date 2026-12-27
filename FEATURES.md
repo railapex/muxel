@@ -2433,7 +2433,8 @@ feature is added or changed, update the matching entry here in the same change**
     new right, aligned, changed rows tinted green/red with line numbers) for quick
     at-a-glance reading. Re-clicking focuses the existing window. Per-file context menu:
     View diff, Stage, Unstage (not for a file in conflict), Discard (with
-    confirmation), Open file. A footer commits **all** changes with a message. A
+    confirmation, and not once the project's folder has got a repository of its own),
+    Open file. A footer commits **all** changes with a message. A
     project opened in a folder below its repository's root lists the whole
     repository's changes, as git does, and every action works on the file listed,
     inside the folder or not.
