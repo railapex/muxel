@@ -198,6 +198,9 @@ impl MuxelApp {
         // By the last frame.
         let has_keyboard = self.front.focus.contains_focused(window, cx);
         let had_keyboard = std::mem::replace(&mut self.front.had_keyboard, has_keyboard);
+        if !has_keyboard {
+            self.front.lender = None;
+        }
         let now = self.front_in_sight(window, cx);
         if now.is_none() && self.front_dialog().is_some() {
             // It comes to the front again once that is gone.
@@ -378,11 +381,11 @@ impl MuxelApp {
     /// next pane is found as after any pane you close.
     fn return_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.front.lender.take() {
-            Some(Lender::Terminal(iid)) if self.can_go_on_in(iid, window) => {
+            Some(Lender::Terminal(iid)) if self.can_have_keyboard(iid, window) => {
                 self.give_keyboard(iid, window, cx)
             }
             Some(Lender::Terminal(_)) => self.pass_keyboard_on(window, cx),
-            Some(Lender::Nobody) => window.focus(&self.focus_handle, cx),
+            Some(Lender::Nobody) => self.pass_keyboard_on(window, cx),
             // You went into it with Tab, from a button of the toolbar.
             None => self.cut_off_typing(window, cx),
         }
