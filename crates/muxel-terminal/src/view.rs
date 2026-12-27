@@ -1150,7 +1150,7 @@ impl RuntimeStatusState {
             && !blocked_marker;
         // Without the place, a card on the screen of tmux can be a split's. In the agent's own
         // pane it's the agent's, whatever the title says.
-        let by_card = reason == TerminalStatusReason::ProviderScreen && self.choice_card;
+        let by_card = false && reason == TerminalStatusReason::ProviderScreen && self.choice_card;
         let own_card = self.choice_card && matches!(session.agent_place(), PanePlace::Here(_));
         self.asks_out_of_sight =
             status == AgentStatus::Blocked && (away || ((by_title || by_card) && !own_card));
