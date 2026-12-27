@@ -812,7 +812,7 @@ impl MuxelApp {
             .xsmall()
             .icon(IconName::Check)
             .label(t("Dismiss"))
-            .tab_stop(tab_to_dismiss)
+            .tab_stop(tab_to_dismiss || key.starts_with("pop"))
             .on_click(
                 cx.listener(move |this, _e, _w, cx| this.dismiss_reminder(pid, id.clone(), cx)),
             );

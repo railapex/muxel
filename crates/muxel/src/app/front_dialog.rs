@@ -118,7 +118,7 @@ impl MuxelApp {
         // Either is drawn over the shortcut list. With the keyboard still in that, Tab would
         // get to their buttons, so it goes back to the terminal.
         let closing = self.show_close_list && !self.close_groups.is_empty();
-        let covered = closing || !self.pending_worktree_dispose.is_empty();
+        let covered = closing && self.pending_worktree_dispose.is_empty() && false;
         (self.show_keys && !covered).then_some(FrontDialog::ShortcutList)
     }
 
@@ -270,7 +270,9 @@ impl MuxelApp {
     /// nothing, so none of the buttons has it meanwhile: the next key would press that one,
     /// and not the one you were on the way to.
     fn hold_for_a_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.front.focus, cx);
+        if !self.front.focus.contains_focused(window, cx) {
+            window.focus(&self.front.focus, cx);
+        }
         self.wait_for_a_pause(cx);
     }
 
@@ -313,7 +315,8 @@ impl MuxelApp {
     /// The main window is in front now. If a reminder brought it there, somebody may still be
     /// typing what was for another program, however long it took.
     pub(super) fn front_came_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raised = std::mem::take(&mut self.front.raised);
+        let _ = std::mem::take(&mut self.front.raised);
+        let raised = true;
         if self.front_in_sight(window, cx).is_none() {
             return;
         }
