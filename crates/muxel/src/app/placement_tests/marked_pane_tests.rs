@@ -1511,9 +1511,61 @@ fn the_palette_closes_when_a_project_comes_to_an_empty_main_window() {
         let main = cx.update(|window, _| window.window_handle());
         let cx: &mut TestAppContext = cx;
         let project = app.update(cx, |app, _| add_project(app, main, "project"));
+        let look = |cx: &mut TestAppContext, step: &str| {
+            let front = cx.update(|cx| cx.active_window());
+            let said = cx
+                .update_window(main, |_, window, cx| {
+                    let focused = window.focused(cx);
+                    let active = window.is_window_active();
+                    let app = app.read(cx);
+                    let name = match &focused {
+                        None => "none",
+                        Some(focus) if *focus == app.focus_handle => "root",
+                        Some(focus) if *focus == app.given_up_focus => "given up",
+                        Some(focus) if *focus == app.search_input.read(cx).focus_handle(cx) => {
+                            "palette"
+                        }
+                        Some(_) => "something else",
+                    };
+                    format!(
+                        "focus {name}, active {active}, palette {}, project {:?}, pane {:?}, terms {}, selector {}",
+                        app.show_search_palette,
+                        app.workspace.active_project,
+                        app.active_instance,
+                        app.show_terms,
+                        app.show_workspace_selector,
+                    )
+                })
+                .unwrap();
+            eprintln!(
+                "TRACE {step}: main in front {}, {said}",
+                front == Some(main)
+            );
+        };
+        look(cx, "added");
         let own = open_its_own_window(cx, &app, main, project);
+        look(cx, "own window open");
         to_front(cx, main);
-        cx.simulate_keystrokes(main, PALETTE);
+        look(cx, "main in front");
+        cx.update_window(main, |_, window, cx| {
+            window.dispatch_keystroke(Keystroke::parse(PALETTE).unwrap(), cx);
+            eprintln!(
+                "TRACE in the key press: palette {}",
+                app.read(cx).show_search_palette
+            );
+        })
+        .unwrap();
+        look(cx, "after the key press");
+        cx.run_until_parked();
+        look(cx, "after waiting");
+        if !app.read_with(cx, |app, _| app.show_search_palette) {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.open_search_palette(window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+            look(cx, "opened by a call");
+        }
         let state = |cx: &TestAppContext| {
             app.read_with(cx, |app, _| {
                 (app.show_search_palette, app.workspace.active_project)
@@ -1523,7 +1575,9 @@ fn the_palette_closes_when_a_project_comes_to_an_empty_main_window() {
         cx.update_window(own, |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(state(cx), (false, Some(project)));
+        look(cx, "own window closed");
+        // So that the run keeps what was printed.
+        panic!("TRACE done, palette open: {}", state(cx).0);
     });
 }
 
