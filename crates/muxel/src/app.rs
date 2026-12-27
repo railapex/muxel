@@ -185,6 +185,9 @@ mod unreadable_workspace_tests;
 use claude_launch::TerminalPreparation;
 use markdown_links::markdown;
 mod tmux_install_modal;
+#[cfg(test)]
+mod unsaved_editor_tests;
+mod unsaved_editors;
 mod upkeep;
 mod watching;
 mod work_facts;
@@ -17457,11 +17460,13 @@ impl MuxelApp {
         // A held pane is still in the shared document: the peer's layout
         // places it, or drops it if the peer closed it.
         self.show_held_panes(pid);
+        self.keep_unsaved_editors(pid, &remote, cx);
         let Some(project) = self.workspace.project(pid) else {
             return;
         };
         let name = project.name.clone();
         let before = project.instances();
+        let old_layout = project.layout.clone();
         let local: Vec<Instance> = before
             .iter()
             .filter_map(|id| self.workspace.instance(*id).cloned())
@@ -17495,7 +17500,7 @@ impl MuxelApp {
         let closed: Vec<Uuid> = before
             .iter()
             .copied()
-            .filter(|id| !keep.contains(id))
+            .filter(|id| !keep.contains(id) && !self.is_only_here(*id))
             .collect();
         let added = instances.iter().filter(|i| !before.contains(&i.id)).count();
         // A pane the peer closed: drop only this side's view. Closing it on the peer
@@ -17543,6 +17548,9 @@ impl MuxelApp {
             if let Some(enabled) = reminders_enabled {
                 p.reminders_enabled = enabled;
             }
+        }
+        if let Some(before) = &old_layout {
+            self.workspace.put_back_only_here(pid, before);
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
@@ -21141,6 +21149,7 @@ impl MuxelApp {
             return;
         };
         let known = ed.read(cx).known_text();
+        let loading = ed.downgrade();
         cx.spawn_in(window, async move |this, cx| {
             let abs = path.clone();
             let content = cx
@@ -21155,7 +21164,7 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.apply_remote_editor_content(iid, &path, content, window, cx);
+                let iid = this.remote_text_came(iid, &loading, &path, content, window, cx);
                 if opened {
                     this.warn_if_too_large(iid, cx);
                 }
@@ -22436,6 +22445,7 @@ impl MuxelApp {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let saved = text.clone();
+                    let ed = ed.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
                             .background_executor()
@@ -22450,6 +22460,7 @@ impl MuxelApp {
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
+                            let iid = this.pane_now(iid, &ed);
                             match res {
                                 Ok(Some(change)) => this.refuse_stale_save(iid, change, cx),
                                 Ok(None) => {
@@ -22553,6 +22564,9 @@ impl MuxelApp {
         };
         cx.spawn(async move |view: WeakEntity<Self>, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let Ok(iid) = view.read_with(cx, |this, _| this.pane_now(iid, &ed)) else {
                 return;
             };
             let own = view.read_with(cx, |this, cx| this.is_own_file(iid, &path, cx));
@@ -25100,10 +25114,14 @@ impl MuxelApp {
         self.backup_local_layout(pid, &local, remote.updated_at);
         // Held panes are replaced with the rest, then hidden again.
         self.show_held_panes(pid);
+        self.keep_unsaved_editors(pid, &remote, cx);
         let remote_key = remote.content_key();
+
+        let old_layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
 
         // Light teardown: drop the local views (kill the ssh client / local PTY),
         // but don't mutate the layout or dispose worktrees — we replace wholesale.
+        // An editor with unsaved text keeps its view, and so does one that is only open here.
         for iid in self
             .workspace
             .project(pid)
@@ -25114,10 +25132,12 @@ impl MuxelApp {
             if let Some(view) = self.terminals.remove(&iid) {
                 view.read(cx).session().kill();
             }
-            self.editors.remove(&iid);
+            if !self.is_only_here(iid) && !self.has_unsaved_text(iid, cx) {
+                self.editors.remove(&iid);
+                self.workspace.remove_instance_meta(iid);
+            }
             self.browsers.remove(&iid);
             self.last_status.remove(&iid);
-            self.workspace.remove_instance_meta(iid);
         }
 
         let RemoteLayout {
@@ -25164,11 +25184,15 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
+            self.workspace.remove_instance_meta(inst.id);
             self.workspace.add_instance(inst);
         }
         if let Some(p) = self.workspace.project_mut(pid) {
             p.layout = layout;
             p.layout_updated_at = Some(updated_at);
+        }
+        if let Some(before) = &old_layout {
+            self.workspace.put_back_only_here(pid, before);
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
