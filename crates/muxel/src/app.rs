@@ -17284,7 +17284,10 @@ impl MuxelApp {
                         .filter(|(_, path, _)| !wrote_in(path))
                         .map(|(id, ..)| *id)
                         .collect();
-                    polls.worktrees.retain(|id| kept.contains(id));
+                    let listed: HashSet<Uuid> = worktrees.iter().map(|(id, ..)| *id).collect();
+                    polls
+                        .worktrees
+                        .retain(|id| kept.contains(id) || !listed.contains(id));
                     let changes: Vec<(Uuid, usize)> = worktrees
                         .into_iter()
                         .filter_map(|(id, path, printed)| {
@@ -30587,9 +30590,8 @@ impl MuxelApp {
             let Some(view) = self.terminal_view(instance.id) else {
                 continue;
             };
-            let Some(last) = now.checked_sub(view.read(cx).session().idle_for()) else {
-                continue;
-            };
+            let last = now;
+            let _ = view.read(cx).session().idle_for();
             // Its own worktree, or the one it was started in a folder of.
             let started_in = instance
                 .working_directory()
