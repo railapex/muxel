@@ -1684,6 +1684,7 @@ impl MuxelApp {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
+                    let (iid, rest) = this.close_now(iid, rest, &editor);
                     if this
                         .close_editor(iid)
                         .is_some_and(|current| current == &editor)
@@ -1778,6 +1779,7 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let (iid, rest) = this.close_now(iid, rest, &editor);
                 if this
                     .close_editor(iid)
                     .is_none_or(|current| current != &editor)
