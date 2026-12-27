@@ -189,9 +189,13 @@ impl MuxelApp {
         self.closing.values().any(|held| held.project == pid)
     }
 
-    fn close_tmux_site(&self, iid: Uuid) -> Option<(integrations::RepoLoc, SessionTarget)> {
+    fn close_tmux_site(
+        &self,
+        iid: Uuid,
+        cx: &App,
+    ) -> Option<(integrations::RepoLoc, SessionTarget)> {
         let inst = self.workspace.instance(iid)?;
-        if inst.literal_argv {
+        if inst.literal_argv || !self.close_ends_session(iid, cx) {
             return None;
         }
         let name = inst.tmux_session.as_ref()?;
@@ -206,7 +210,10 @@ impl MuxelApp {
     /// Whether closing this pane kills a tmux session, here or on its host,
     /// which may still be running the agent whatever the local client shows.
     /// The same panes `teardown_closed_instance` kills or ledgers a session for.
-    pub(super) fn close_session_may_outlive(&self, inst: &Instance) -> bool {
+    pub(super) fn close_session_may_outlive(&self, inst: &Instance, cx: &App) -> bool {
+        if !self.close_ends_session(inst.id, cx) {
+            return false;
+        }
         let remote_unix = match self.workspace.project(inst.project_id) {
             Some(project) if project.is_remote() => Some(
                 self.remote_host_for_instance(inst.id)
@@ -241,7 +248,7 @@ impl MuxelApp {
                 )
             })
         });
-        let another_tmux_client = self.close_tmux_site(iid).is_some_and(|(_, target)| {
+        let another_tmux_client = self.close_tmux_site(iid, cx).is_some_and(|(_, target)| {
             self.close_client_counts
                 .get(&iid)
                 .filter(|count| count.target == target)
@@ -254,7 +261,7 @@ impl MuxelApp {
             attributable: work.attributable,
             awaiting_reply,
             another_tmux_client,
-            session_may_outlive: inst.is_some_and(|inst| self.close_session_may_outlive(inst)),
+            session_may_outlive: inst.is_some_and(|inst| self.close_session_may_outlive(inst, cx)),
             launch_id: view.map(|view| view.session().id),
             binding_rev: view.map_or(0, |view| view.session().binding_revision()),
             input_rev: view.map_or(0, |view| view.session().input_rev()),
@@ -265,9 +272,9 @@ impl MuxelApp {
     }
 
     /// A close someone just asked for. It replaces any request these panes were
-    /// part of, and a file answer given for that request ends with it.
+    /// part of, and a file answer given for that request no longer counts.
     pub(super) fn request_recoverable_close(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
-        self.drop_unaccepted_worktree_answers(&ids);
+        self.outdate_unaccepted_worktree_answers(&ids);
         self.continue_close_request(ids, cx);
     }
 
@@ -284,7 +291,7 @@ impl MuxelApp {
         let jobs: Vec<_> = ids
             .iter()
             .filter_map(|&id| {
-                self.close_tmux_site(id)
+                self.close_tmux_site(id, cx)
                     .map(|(loc, target)| (id, loc, target))
             })
             .collect();
@@ -515,15 +522,16 @@ impl MuxelApp {
             for (&wid, answer) in answers.iter_mut().filter(|(_, answer)| !answer.accepted) {
                 // A captured pane removed since the answer without a local close
                 // (a peer closed it through the shared layout) left first. The
-                // panes still open can't cover what it wrote.
-                if answer
-                    .choice
-                    .close_after
-                    .iter()
-                    .any(|&iid| self.workspace.instance(iid).is_none())
+                // panes still open can't cover what it wrote, so the last one asks
+                // again. Keep covers that too.
+                if answer.needs_its_close()
+                    && answer
+                        .choice
+                        .close_after
+                        .iter()
+                        .any(|&iid| self.workspace.instance(iid).is_none())
                 {
-                    ended.push((project, wid));
-                    continue;
+                    answer.outdate();
                 }
                 let open: Vec<_> = answer
                     .choice
@@ -548,7 +556,7 @@ impl MuxelApp {
                 });
                 if takes_all {
                     answer.accepted = true;
-                } else {
+                } else if !answer.outdated {
                     ended.push((project, wid));
                 }
             }
@@ -860,6 +868,9 @@ impl MuxelApp {
             }
         }
         self.prune_close_history();
+        self.interrupt_worktree_answers(|answered| {
+            answered.close_after.iter().any(|iid| gone.contains(iid))
+        });
         for iid in gone {
             muxel_store::append_event_log(&format!("close: a peer closed held pane [{iid}]"));
             self.forget_close(iid);
@@ -1106,10 +1117,10 @@ impl MuxelApp {
                 .flat_map(|g| g.members.iter())
                 .filter_map(|&iid| {
                     self.closing.get(&iid).filter(|held| !held.forced)?;
-                    let (loc, target) = self.close_tmux_site(iid)?;
+                    let (loc, target) = self.close_tmux_site(iid, cx)?;
                     let inst = self.workspace.instance(iid)?;
                     if self.control_state(inst, cx) == Some(AgentState::Exited)
-                        && !self.close_session_may_outlive(inst)
+                        && !self.close_session_may_outlive(inst, cx)
                     {
                         return None;
                     }
@@ -1603,7 +1614,8 @@ impl MuxelApp {
             if self
                 .deferred_worktree_dispose
                 .get(&worktree.project_id)
-                .is_some_and(|choices| choices.contains_key(&wid))
+                .and_then(|choices| choices.get(&wid))
+                .is_some_and(|answer| members.iter().all(|iid| answer.covers(*iid)))
             {
                 continue;
             }
@@ -1614,7 +1626,7 @@ impl MuxelApp {
                 // git couldn't say, the worktree is kept once its panes are gone.
                 continue;
             };
-            self.pending_worktree_dispose.push_back(WorktreeDispose {
+            self.ask_about_worktree(WorktreeDispose {
                 close_rest: ids
                     .iter()
                     .copied()
@@ -1634,6 +1646,7 @@ impl MuxelApp {
 
     /// A pane opened after the question was shown was never part of its answer.
     /// Re-plan the captured selection rather than touching that pane's worktree.
+    /// Until that has asked again, the answer keeps the folder.
     pub(super) fn take_worktree_dispose(
         &mut self,
         cx: &mut Context<Self>,
@@ -1646,14 +1659,13 @@ impl MuxelApp {
             .iter()
             .any(|iid| !captured.contains(iid))
         {
-            self.continue_close_request(
-                choice
-                    .close_after
-                    .into_iter()
-                    .chain(choice.close_rest)
-                    .collect(),
-                cx,
-            );
+            let ids = choice.close_after.iter().chain(&choice.close_rest);
+            let ids = ids.copied().collect();
+            let answers = self.deferred_worktree_dispose.entry(choice.project_id);
+            answers
+                .or_default()
+                .insert(choice.wid, WorktreeAnswer::outdated(choice));
+            self.continue_close_request(ids, cx);
             cx.notify();
             return None;
         }
@@ -1679,11 +1691,13 @@ impl MuxelApp {
             let Some(picked) = self.file_dialog(|| cx.prompt_for_new_path(&dir, None)) else {
                 return;
             };
+            let since = self.kept_panes.len();
             cx.spawn(async move |this, cx| {
                 let Ok(Ok(Some(path))) = picked.await else {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
+                    let (iid, rest) = this.close_now(iid, rest, since);
                     if this
                         .close_editor(iid)
                         .is_some_and(|current| current == &editor)
@@ -1751,6 +1765,7 @@ impl MuxelApp {
             cx.notify();
             return;
         }
+        let since = self.kept_panes.len();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1778,6 +1793,7 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let (iid, rest) = this.close_now(iid, rest, since);
                 if this
                     .close_editor(iid)
                     .is_none_or(|current| current != &editor)

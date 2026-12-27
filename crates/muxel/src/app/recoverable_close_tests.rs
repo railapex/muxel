@@ -102,6 +102,20 @@ fn terminal(
     terminal_with_spec(cx, window, pid, CommandSpec::program("cmd.exe", args))
 }
 
+/// One in a tmux session. Nothing can be typed in it here.
+fn tmux_terminal(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pid: Uuid,
+) -> (Uuid, Entity<TerminalView>, OwnedChild) {
+    let args = ["/d", "/q", "/c", "more"].map(str::to_string).to_vec();
+    let route = muxel_terminal::TmuxInputRoute::new("fixture", false, |_, _| {
+        Err(std::io::Error::other("nothing is typed here"))
+    });
+    let spec = CommandSpec::program("cmd.exe", args).with_tmux_input(route);
+    terminal_with_spec(cx, window, pid, spec)
+}
+
 fn terminal_with_spec(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
@@ -1887,12 +1901,7 @@ fn local_tmux_close_is_saved_for_retry_before_the_kill_runs() {
         let (pane, _, _child) = terminal(cx, window, pid);
         window
             .update(cx, |app, _, cx| {
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-ledger-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.close_instance_inner(pane, "close (ledger regression)", cx);
                 let saved = muxel_store::load_workspace_from(
                     &muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap(),
@@ -1921,12 +1930,7 @@ fn unconfirmed_tmux_close_keeps_its_worktree_and_blocks_disposal() {
         let (wid, path) = clean_worktree(cx, window, pid, pane);
         window
             .update(cx, |app, _, cx| {
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-worktree-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.close_instance_inner(pane, "close (worktree safety regression)", cx);
                 assert!(
                     path.is_dir(),
@@ -1950,12 +1954,7 @@ fn removing_a_project_with_a_tmux_pane_works_the_first_time() {
         let (pane, _, _child) = terminal(cx, window, pid);
         window
             .update(cx, |app, _, cx| {
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-project-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.delete_project(pid, cx);
                 assert!(
                     app.workspace.project(pid).is_none(),
@@ -2371,14 +2370,12 @@ fn title_terminal(
     name: &str,
     state: &str,
 ) -> (Uuid, Entity<TerminalView>, OwnedChild) {
-    agent_output_terminal(
-        cx,
-        window,
-        pid,
-        "codex",
-        name,
-        &format!("@echo \x1b]0;{name} ^| {state}\x07\r\n"),
-    )
+    let title = title_output(name, state);
+    agent_output_terminal(cx, window, pid, "codex", name, &title)
+}
+
+fn title_output(name: &str, state: &str) -> String {
+    format!("@echo \x1b]0;{name} ^| {state}\x07\r\n")
 }
 
 fn quiet_departure_terminal(
@@ -2412,6 +2409,19 @@ fn agent_output_terminal(
     name: &str,
     output: &str,
 ) -> (Uuid, Entity<TerminalView>, OwnedChild) {
+    agent_output_terminal_in(cx, window, pid, agent, name, output, None)
+}
+
+/// [`agent_output_terminal`], in tmux with a `route`.
+fn agent_output_terminal_in(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pid: Uuid,
+    agent: &str,
+    name: &str,
+    output: &str,
+    route: Option<muxel_terminal::TmuxInputRoute>,
+) -> (Uuid, Entity<TerminalView>, OwnedChild) {
     window
         .update(cx, |app, window, cx| {
             let root = app.workspace.project(pid).unwrap().root_path.clone();
@@ -2434,16 +2444,14 @@ fn agent_output_terminal(
             let iid = instance.id;
             // Launch cmd directly so the process the test waits for also owns
             // the input loop and the project's working directory.
-            let launch = TerminalLaunch::spawn(
-                CommandSpec::program(
-                    "cmd.exe",
-                    vec!["/d".into(), "/q".into(), "/c".into(), relative_script],
-                )
-                .with_cwd(directory)
-                .with_status_program(Some(agent.into())),
-                (80, 24),
+            let mut spec = CommandSpec::program(
+                "cmd.exe",
+                vec!["/d".into(), "/q".into(), "/c".into(), relative_script],
             )
-            .unwrap();
+            .with_cwd(directory)
+            .with_status_program(Some(agent.into()));
+            spec.tmux_input = route;
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
             let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
             let child = OwnedChild::new(view.read(cx).session().clone());
             app.workspace.add_instance(instance);
@@ -4244,7 +4252,7 @@ fn delayed_transcript_refuses_retired_epoch_and_replaced_session_without_changin
     });
 }
 
-/// A recorded tmux session sends a close through the client-count probe. tmux
+/// The session of a [`tmux_terminal`] sends its close through the client-count probe. tmux
 /// is absent on Windows hosts, so the probe ends quickly with an unknown count.
 fn route_through_client_probe(app: &mut MuxelApp, iid: Uuid) {
     app.workspace.instance_mut(iid).unwrap().tmux_session =
@@ -4270,7 +4278,7 @@ fn wait_for_close_checks(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>
 fn probe_batch_still_decides_after_one_member_closes_another_way() {
     with_app(|cx, window| {
         let pid = project(cx, window);
-        let (probed, _, probed_child) = terminal(cx, window, pid);
+        let (probed, _, probed_child) = tmux_terminal(cx, window, pid);
         let (other, _, other_child) = terminal(cx, window, pid);
         window
             .update(cx, |app, _, cx| {
@@ -4388,7 +4396,7 @@ fn a_new_check_beside_a_countdown_has_its_own_cancel() {
             view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
                 && view.status() == AgentStatus::Idle
         });
-        let (probed, _, probed_child) = terminal(cx, window, pid);
+        let (probed, _, probed_child) = tmux_terminal(cx, window, pid);
         let group = window
             .update(cx, |app, _, cx| {
                 app._status_timer = gpui::Task::ready(());
@@ -5061,13 +5069,21 @@ fn an_answer_never_outlives_a_pane_that_exits_before_acceptance() {
         ("exits", "commit"),
         ("exits", "merge"),
         ("peer closes it", "discard"),
+        ("peer closes it, but it goes on here", "discard"),
     ] {
         with_app(|cx, window| {
             let pid = project(cx, window);
             let (quiet, quiet_view, quiet_child) =
                 title_terminal(cx, window, pid, "quiet member", "Ready");
+            // A busy agent only goes with its pane if it runs in tmux.
+            let route = (departure == "peer closes it").then(|| {
+                muxel_terminal::TmuxInputRoute::new("fixture", false, |_, _| {
+                    Err(std::io::Error::other("nothing is typed here"))
+                })
+            });
+            let title = title_output("busy member", "Working");
             let (busy, busy_view, busy_child) =
-                title_terminal(cx, window, pid, "busy member", "Working");
+                agent_output_terminal_in(cx, window, pid, "codex", "busy member", &title, route);
             wait_for_view(cx, window, &quiet_view, |view| {
                 view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
                     && view.status() == AgentStatus::Idle
@@ -5107,13 +5123,19 @@ fn an_answer_never_outlives_a_pane_that_exits_before_acceptance() {
                             peer.instances.retain(|instance| instance.id != busy);
                             assert!(muxel_core::remove(&mut peer.layout, busy));
                             app.adopt_peer_layout(pid, peer, window, cx);
-                            assert!(app.workspace.instance(busy).is_none());
+                            let gone = app.workspace.instance(busy).is_none();
+                            assert_eq!(gone, departure == "peer closes it");
                         }
                     }
                     app.run_close_alternative(cx);
                     assert!(app.is_closing(quiet));
                     app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                     assert!(app.workspace.instance(quiet).is_none());
+                    if app.workspace.instance(busy).is_some() {
+                        // The worktree is still in use, so there's nothing to decide yet.
+                        assert!(app.pending_worktree_dispose.is_empty());
+                        app.close_instance_inner(busy, "close (much later)", cx);
+                    }
                     assert!(
                         path.is_dir(),
                         "{departure}: {choice} ran over the departed pane's work"
@@ -5150,12 +5172,7 @@ fn cancelling_a_close_check_drops_the_answer_waiting_on_it() {
         window
             .update(cx, |app, _, cx| {
                 app._status_timer = gpui::Task::ready(());
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-check-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.request_close_instance(pane, cx);
             })
             .unwrap();
@@ -5175,13 +5192,115 @@ fn cancelling_a_close_check_drops_the_answer_waiting_on_it() {
     });
 }
 
+/// A pane that goes back to its tmux session, and has no terminal yet.
 fn tmux_pane_fixture(app: &mut MuxelApp, pane: Uuid) -> muxel_core::tmux::SessionTarget {
+    app.terminals.remove(&pane);
+    record_session(app, pane)
+}
+
+fn record_session(app: &mut MuxelApp, pane: Uuid) -> muxel_core::tmux::SessionTarget {
     let socket = muxel_core::tmux::Socket::Named(format!("muxel-close-test-{}", Uuid::new_v4()));
     let name = format!("muxel-close-fixture-{pane}");
     let instance = app.workspace.instance_mut(pane).unwrap();
     instance.tmux_session = Some(name.clone());
     instance.tmux_socket = Some(socket.clone());
     muxel_core::tmux::SessionTarget::new(name, Some(socket))
+}
+
+/// Another computer can run the pane in tmux, in a session of the same name. That can be on
+/// a host, or here: then it's this computer that the other one is connected to.
+#[test]
+fn closing_a_terminal_that_runs_without_tmux_leaves_that_session_alone() {
+    let cases = [true, false].map(|on_host| [true, false].map(|in_tmux| (on_host, in_tmux)));
+    for ((on_host, in_tmux), own_window) in cases
+        .into_iter()
+        .flatten()
+        .flat_map(|case| [(case, true), (case, false)])
+    {
+        let case = format!("on a host: {on_host}, in tmux: {in_tmux}, own window: {own_window}");
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let start = if in_tmux { tmux_terminal } else { terminal };
+            let (pane, _, _child) = start(cx, window, pid);
+            let (_, path) = clean_worktree(cx, window, pid, pane);
+            window
+                .update(cx, |app, window, cx| {
+                    if on_host {
+                        let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
+                        app.workspace.project_mut(pid).unwrap().remote =
+                            Some(muxel_core::RemoteRef {
+                                host_id: host.id,
+                                remote_root: "/srv/app".into(),
+                            });
+                        app.remotes.push(host);
+                    }
+                    record_session(app, pane);
+
+                    // Close asks about a session only if it ends one, and so does Quit.
+                    let facts = app.close_facts(pane, cx);
+                    let asks = (facts.another_tmux_client, facts.session_may_outlive);
+                    assert_eq!(asks, (in_tmux, in_tmux), "{case}");
+                    let ends = app.sessions_quit_ends(cx).len();
+                    assert_eq!(ends, usize::from(in_tmux), "{case}");
+
+                    if own_window {
+                        app.pop_out_instance(pane, window, cx);
+                        let own = gpui::AnyWindowHandle::from(app.popouts[&pane].window);
+                        app.close_popout(own.window_id(), cx);
+                    } else {
+                        app.close_instance_inner(pane, "close (without tmux)", cx);
+                    }
+                    assert!(app.workspace.instance(pane).is_none(), "{case}");
+                    let ends = &app.workspace.project(pid).unwrap().closed_sessions;
+                    assert_eq!(ends.len(), usize::from(in_tmux), "{case}");
+                    // An agent can be at work in there.
+                    assert!(path.is_dir(), "{case}");
+                    // In another workspace the kill stops before it connects to the host.
+                    app.current_workspace = None;
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Another computer runs the pane in tmux here, and this one runs it without. Its agent works
+/// on in the folder after Discard. Then the kill of any other pane in the project finishes.
+#[test]
+fn a_discard_leaves_the_worktree_of_a_session_that_goes_on() {
+    for own_window in [true, false] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (pane, _, _child) = terminal(cx, window, pid);
+            let (other, _, _other_child) = terminal(cx, window, pid);
+            let (wid, path) = clean_worktree(cx, window, pid, pane);
+            let draft = path.join("draft.txt");
+            std::fs::write(&draft, "draft\n").unwrap();
+            window
+                .update(cx, |app, window, cx| {
+                    app._status_timer = gpui::Task::ready(());
+                    app.settings.confirm_close_terminal = false;
+                    record_session(app, pane);
+                    if own_window {
+                        app.pop_out_instance(pane, window, cx);
+                    }
+                    app.request_close_instance(pane, cx);
+                    app.dispose_worktree_discard(cx);
+                    assert!(app.is_closing(pane));
+                    app.close_instance_inner(pane, "close (countdown)", cx);
+                    assert!(app.workspace.instance(pane).is_none());
+                    let later = path.join("later.txt");
+                    std::fs::write(&later, "written after that\n").unwrap();
+
+                    let session = tmux_pane_fixture(app, other);
+                    app.close_instance_inner(other, "close (other pane)", cx);
+                    let nothing = muxel_core::WorktreeCleanup::None;
+                    confirm_local_kill(app, pid, other, &session, nothing, cx);
+                    assert!(draft.is_file() && later.is_file(), "Discard removed them");
+                    assert!(app.workspace.worktree(wid).unwrap().detached);
+                })
+                .unwrap();
+        });
+    }
 }
 
 /// Run every local tmux close job to completion.
@@ -5604,6 +5723,772 @@ fn a_failed_kill_keeps_its_worktree_through_a_later_retry() {
                 .unwrap();
         });
     }
+}
+
+/// tmux doesn't answer when the pane that ran in worktree `wid` is to be ended.
+fn fail_local_kill(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    pane: Uuid,
+    wid: Uuid,
+    cx: &mut gpui::Context<MuxelApp>,
+) {
+    app.local_closes_inflight.remove(&pane);
+    let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+    let error = Err(anyhow::anyhow!("no answer from tmux"));
+    app.finish_local_close(pid, pane, cleanup, error, cx);
+}
+
+/// A phone or another computer closes `pane`, which is still in the shared layout during Undo.
+/// Returns the layout it sent. The worktree is still in there, as on a phone.
+fn close_on_a_peer(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    pane: Uuid,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<MuxelApp>,
+) -> muxel_core::RemoteLayout {
+    let project = app.workspace.project(pid).unwrap();
+    let later = project.layout_updated_at.unwrap_or(0) + 1;
+    let mut peer = app.sync_capture(pid, later).unwrap();
+    peer.instances.retain(|instance| instance.id != pane);
+    assert!(muxel_core::remove(&mut peer.layout, pane));
+    // A program without tmux would go on here.
+    if let Some(view) = app.terminals.remove(&pane) {
+        view.read(cx).session().kill();
+    }
+    app.adopt_peer_layout(pid, peer.clone(), window, cx);
+    assert!(app.workspace.instance(pane).is_none());
+    peer
+}
+
+#[test]
+fn an_old_discard_ends_when_a_peer_closes_the_pane() {
+    an_old_discard_removes_nothing(true);
+}
+
+#[test]
+fn an_old_discard_ends_when_another_pane_still_shows_the_session() {
+    an_old_discard_removes_nothing(false);
+}
+
+/// Discard was chosen as a pane closed, but that close ended another way. The worktree was
+/// kept, and chosen to be. Then the kill of any other pane in the project removed it with the
+/// files in it.
+fn an_old_discard_removes_nothing(on_a_peer: bool) {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (twin, _, _twin_child) = terminal(cx, window, pid);
+        let (other, _, _other_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        let draft = path.join("draft.txt");
+        std::fs::write(&draft, "written before the answer\n").unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_discard(cx);
+                assert!(app.is_closing(pane));
+                app.notifications.clear();
+                if on_a_peer {
+                    close_on_a_peer(app, pid, pane, window, cx);
+                } else {
+                    let session = tmux_pane_fixture(app, pane);
+                    let twin = app.workspace.instance_mut(twin).unwrap();
+                    twin.tmux_session = Some(session.name);
+                    twin.tmux_socket = session.socket;
+                    app.close_instance_inner(pane, "close (countdown)", cx);
+                }
+                let told = app.notifications.len();
+                let listed = app.workspace.worktree(wid).unwrap().detached;
+                // **Resolve…** in the sidebar.
+                app.review_worktree(wid, cx);
+                assert_eq!(app.pending_worktree_dispose.len(), 1);
+                app.dispose_worktree_keep(cx);
+                std::fs::write(&draft, "written after Keep\n").unwrap();
+
+                let session = tmux_pane_fixture(app, other);
+                app.close_instance_inner(other, "close (other pane)", cx);
+                let nothing = muxel_core::WorktreeCleanup::None;
+                confirm_local_kill(app, pid, other, &session, nothing, cx);
+                assert!(draft.is_file(), "the old Discard removed the files");
+                assert!(app.workspace.worktree(wid).is_some());
+                assert_eq!((told, listed), (1, true));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn keep_holds_when_a_peer_closes_one_of_the_panes() {
+    what_git_ignores_stays("keep", "a peer closes it");
+}
+
+#[test]
+fn keep_holds_when_the_session_of_one_pane_stays() {
+    what_git_ignores_stays("keep", "its session stays");
+}
+
+#[test]
+fn keep_holds_when_the_kill_of_one_pane_fails() {
+    what_git_ignores_stays("keep", "its kill fails");
+}
+
+#[test]
+fn an_interrupted_discard_keeps_what_git_ignores() {
+    what_git_ignores_stays("discard", "a peer closes it");
+}
+
+#[test]
+fn an_interrupted_commit_keeps_what_git_ignores() {
+    what_git_ignores_stays("commit", "a peer closes it");
+}
+
+#[test]
+fn an_interrupted_merge_keeps_what_git_ignores() {
+    what_git_ignores_stays("merge", "a peer closes it");
+}
+
+/// Kept once, it's a worktree like any other: a new pane in it brings the question back.
+#[test]
+fn keep_is_not_the_answer_for_a_pane_opened_later() {
+    for kill_fails in [true, false] {
+        a_pane_opened_after_keep_is_asked_about(kill_fails);
+    }
+}
+
+fn a_pane_opened_after_keep_is_asked_about(kill_fails: bool) {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (later, _, _later_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_keep(cx);
+                assert!(app.is_closing(pane));
+                if kill_fails {
+                    tmux_pane_fixture(app, pane);
+                    app.close_instance_inner(pane, "close (countdown)", cx);
+                    fail_local_kill(app, pid, pane, wid, cx);
+                } else {
+                    close_on_a_peer(app, pid, pane, window, cx);
+                }
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+
+                join_worktree(app, later, wid, &path);
+                app.request_close_instance(later, cx);
+                let asked = app.pending_worktree_dispose.front();
+                assert!(asked.is_some_and(|question| question.wid == wid));
+                assert!(!app.is_closing(later), "it closed without asking");
+            })
+            .unwrap();
+    });
+}
+
+/// Work in the worktree at `path` that git shows, and a file that git ignores. Returns that one.
+fn draft_and_ignored_file(app: &MuxelApp, pid: Uuid, path: &Path) -> PathBuf {
+    let root = &app.workspace.project(pid).unwrap().root_path;
+    let exclude = root.join(".git").join("info").join("exclude");
+    std::fs::write(exclude, "local.db\n").unwrap();
+    std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+    let ignored = path.join("local.db");
+    std::fs::write(&ignored, "the only copy\n").unwrap();
+    ignored
+}
+
+/// Of two closing panes, one goes another way, and the changes that git showed are somewhere
+/// else by the time the last one closes. Without an answer the folder went then, as one with
+/// nothing to lose.
+fn what_git_ignores_stays(choice: &str, way: &str) {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (first, _, _first_child) = terminal(cx, window, pid);
+        let (last, _, _last_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, first);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                join_worktree(app, last, wid, &path);
+                let ignored = draft_and_ignored_file(app, pid, &path);
+                app.request_recoverable_close(vec![first, last], cx);
+                if choice == "keep" {
+                    app.dispose_worktree_keep(cx);
+                } else {
+                    answer_worktree_question(app, choice, window, cx);
+                }
+                assert!(app.is_closing(first) && app.is_closing(last));
+
+                if way == "a peer closes it" {
+                    close_on_a_peer(app, pid, first, window, cx);
+                } else {
+                    let session = tmux_pane_fixture(app, first);
+                    app.close_instance_inner(first, "close (countdown)", cx);
+                    if way == "its kill fails" {
+                        fail_local_kill(app, pid, first, wid, cx);
+                    } else {
+                        app.local_closes_inflight.remove(&first);
+                        let stays = super::integrations::LocalTmuxClose::Preserved;
+                        let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                        app.finish_local_close(pid, first, cleanup, Ok(Some((session, stays))), cx);
+                    }
+                }
+                assert!(app.is_closing(last));
+                git_fixture(&path, &["stash", "--include-untracked"]);
+                assert!(ignored.is_file(), "the stash took it");
+                app.close_instance_inner(last, "close (countdown)", cx);
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+    });
+}
+
+/// The phone closes one pane while the other's kill is running, and renames a third one right
+/// after that. It hasn't heard yet that the worktree is kept.
+#[test]
+fn keep_holds_when_the_phone_sends_its_layout_twice() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (first, _, _first_child) = terminal(cx, window, pid);
+        let (last, _, _last_child) = terminal(cx, window, pid);
+        let (beside, _, _beside_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, first);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                join_worktree(app, last, wid, &path);
+                let ignored = draft_and_ignored_file(app, pid, &path);
+                app.request_recoverable_close(vec![first, last], cx);
+                app.dispose_worktree_keep(cx);
+                let session = tmux_pane_fixture(app, last);
+                app.close_instance_inner(last, "close (countdown)", cx);
+
+                let phone = close_on_a_peer(app, pid, first, window, cx);
+                rename_on_a_peer(app, pid, phone, beside, window, cx);
+                git_fixture(&path, &["stash", "--include-untracked"]);
+                let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                confirm_local_kill(app, pid, last, &session, cleanup, cx);
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+    });
+}
+
+/// The phone sent `layout` before, and now renames `pane` in it.
+fn rename_on_a_peer(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    mut layout: muxel_core::RemoteLayout,
+    pane: Uuid,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<MuxelApp>,
+) {
+    layout.updated_at += 1;
+    let mut panes = layout.instances.iter_mut();
+    panes
+        .find(|instance| instance.id == pane)
+        .unwrap()
+        .custom_name = Some("renamed".into());
+    app.adopt_peer_layout(pid, layout, window, cx);
+    let name = &app.workspace.instance(pane).unwrap().custom_name;
+    assert_eq!(name.as_deref(), Some("renamed"));
+}
+
+/// tmux didn't answer, so the pane's end is tried again when you go to the project. Before
+/// that, a layout comes in from a phone that hasn't heard that the worktree is kept.
+#[test]
+fn keep_holds_when_a_failed_kill_is_tried_again() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (beside, _, _beside_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                let ignored = draft_and_ignored_file(app, pid, &path);
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_keep(cx);
+                let mut phone = app.sync_capture(pid, 1).unwrap();
+                phone.instances.retain(|instance| instance.id != pane);
+                assert!(muxel_core::remove(&mut phone.layout, pane));
+                let session = tmux_pane_fixture(app, pane);
+                app.close_instance_inner(pane, "close (countdown)", cx);
+                fail_local_kill(app, pid, pane, wid, cx);
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+
+                rename_on_a_peer(app, pid, phone, beside, window, cx);
+                git_fixture(&path, &["stash", "--include-untracked"]);
+                let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                confirm_local_kill(app, pid, pane, &session, cleanup, cx);
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+    });
+}
+
+/// The last command of a workflow ends while the close of its author's pane is counting down.
+/// The workflow closes that pane itself and keeps the worktree, and you work on in there. Then
+/// the kill of any other pane in the project finishes.
+#[test]
+fn a_workflow_that_closes_the_pane_leaves_no_answer_behind() {
+    use crate::workflow_engine::Host;
+    use muxel_core::workflow::run::RunWorktree;
+
+    for choice in ["discard", "commit", "merge"] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (author, _, _author_child) = terminal(cx, window, pid);
+            let (other, _, _other_child) = terminal(cx, window, pid);
+            let (wid, path) = clean_worktree(cx, window, pid, author);
+            std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+            window
+                .update(cx, |app, window, cx| {
+                    app._status_timer = gpui::Task::ready(());
+                    app.settings.confirm_close_terminal = false;
+                    app.request_close_instance(author, cx);
+                    answer_worktree_question(app, choice, window, cx);
+                    assert!(app.is_closing(author));
+                    let author_session = tmux_pane_fixture(app, author);
+                    let Worktree { path, branch, .. } =
+                        app.workspace.worktree(wid).unwrap().clone();
+                    let later = path.join("later.txt");
+                    let worktree = RunWorktree {
+                        id: wid,
+                        path,
+                        branch,
+                    };
+                    app.with_workflow_engine(window, cx, |_, host, _| {
+                        host.close_pane(author);
+                        host.release_worktree(&worktree);
+                    })
+                    .expect("workflow store is initialized");
+                    std::fs::write(&later, "written after that\n").unwrap();
+
+                    let nothing = muxel_core::WorktreeCleanup::None;
+                    confirm_local_kill(app, pid, author, &author_session, nothing.clone(), cx);
+                    let session = tmux_pane_fixture(app, other);
+                    app.close_instance_inner(other, "close (other pane)", cx);
+                    confirm_local_kill(app, pid, other, &session, nothing, cx);
+                    assert!(later.is_file(), "the old {choice} removed the files");
+                    assert!(app.workspace.worktree(wid).unwrap().detached);
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Nothing comes in between here, however the two panes run. Then Discard has to do its work.
+#[test]
+fn an_ordinary_discard_removes_the_worktree() {
+    for way in [
+        "each pane has its own session",
+        "both panes show one session",
+        "one pane runs without tmux",
+        "a third pane came and went before the answer",
+        "the project is opened again while the kills run",
+    ] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (first, _, _first_child) = terminal(cx, window, pid);
+            let (last, _, _last_child) = terminal(cx, window, pid);
+            let (wid, path) = clean_worktree(cx, window, pid, first);
+            std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+            window
+                .update(cx, |app, _, cx| {
+                    app._status_timer = gpui::Task::ready(());
+                    app.settings.confirm_close_terminal = false;
+                    join_worktree(app, last, wid, &path);
+                    app.request_recoverable_close(vec![first, last], cx);
+                    if way == "a third pane came and went before the answer" {
+                        let mut third = app.workspace.instance(last).unwrap().clone();
+                        third.id = Uuid::new_v4();
+                        let third_id = third.id;
+                        app.workspace.add_instance(third);
+                        app.workspace.remove_instance_meta(third_id);
+                    }
+                    app.dispose_worktree_discard(cx);
+                    assert!(app.is_closing(first) && app.is_closing(last), "{way}");
+
+                    let last_session = tmux_pane_fixture(app, last);
+                    let mut first_session = None;
+                    if way == "both panes show one session" {
+                        app.terminals.remove(&first);
+                        let first = app.workspace.instance_mut(first).unwrap();
+                        first.tmux_session = Some(last_session.name.clone());
+                        first.tmux_socket = last_session.socket.clone();
+                    } else if way != "one pane runs without tmux" {
+                        first_session = Some(tmux_pane_fixture(app, first));
+                    }
+                    app.close_instance_inner(first, "close (countdown)", cx);
+                    app.close_instance_inner(last, "close (countdown)", cx);
+                    if way == "the project is opened again while the kills run" {
+                        app.retry_local_closes(pid, cx);
+                    }
+                    let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                    if let Some(session) = first_session {
+                        confirm_local_kill(app, pid, first, &session, cleanup.clone(), cx);
+                    }
+                    assert!(path.is_dir(), "{way}: the files went before the last kill");
+                    confirm_local_kill(app, pid, last, &last_session, cleanup, cx);
+                    assert!(!path.exists(), "{way}: Discard left the folder");
+                    assert!(app.workspace.worktree(wid).is_none(), "{way}");
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// One of two closing panes is gone, and a phone that hasn't heard of that sends a layout with
+/// it. You work on in there. The answer was for the pane that closed, so the next close asks.
+#[test]
+fn a_discard_is_not_for_a_pane_that_came_back() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (first, _, _first_child) = terminal(cx, window, pid);
+        let (last, _, _last_child) = terminal(cx, window, pid);
+        let (beside, _, _beside_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, first);
+        std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                join_worktree(app, last, wid, &path);
+                app.request_recoverable_close(vec![first, last], cx);
+                app.dispose_worktree_discard(cx);
+                let later = app.workspace.project(pid).unwrap().layout_updated_at;
+                let phone = app.sync_capture(pid, later.unwrap_or(0) + 1).unwrap();
+                app.close_instance_inner(first, "close (countdown)", cx);
+                rename_on_a_peer(app, pid, phone, beside, window, cx);
+                assert!(app.workspace.instance(first).is_some());
+                app.close_instance_inner(last, "close (countdown)", cx);
+                let work = path.join("later.txt");
+                std::fs::write(&work, "written after it came back\n").unwrap();
+
+                app.request_close_instance(first, cx);
+                let asked = app.pending_worktree_dispose.len();
+                app.close_instance_inner(first, "close (countdown)", cx);
+                assert!(work.is_file(), "the old Discard removed it");
+                assert_eq!(asked, 1);
+            })
+            .unwrap();
+    });
+}
+
+/// As above, but the pane that came back is gone again through the phone before the other one has
+/// closed. By then nothing shows that it was there.
+#[test]
+fn a_discard_ends_when_a_pane_was_back_for_a_while() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (first, _, _first_child) = terminal(cx, window, pid);
+        let (last, _, _last_child) = terminal(cx, window, pid);
+        let (beside, _, _beside_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, first);
+        std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                join_worktree(app, last, wid, &path);
+                app.request_recoverable_close(vec![first, last], cx);
+                app.dispose_worktree_discard(cx);
+                let later = app.workspace.project(pid).unwrap().layout_updated_at;
+                let phone = app.sync_capture(pid, later.unwrap_or(0) + 1).unwrap();
+                app.close_instance_inner(first, "close (countdown)", cx);
+                rename_on_a_peer(app, pid, phone, beside, window, cx);
+                assert!(app.workspace.instance(first).is_some());
+                let work = path.join("later.txt");
+                std::fs::write(&work, "written while it was back\n").unwrap();
+                close_on_a_peer(app, pid, first, window, cx);
+
+                assert!(app.is_closing(last));
+                app.close_instance_inner(last, "close (countdown)", cx);
+                assert!(work.is_file(), "the old Discard removed it");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+    });
+}
+
+/// "Close terminals?" still waits after Keep when the pane is closed anew, and git has nothing to
+/// show any more. So nobody is asked again.
+#[test]
+fn keep_holds_when_a_new_close_replaces_the_first() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (busy, view, child) = title_terminal(cx, window, pid, "busy member", "Working");
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
+        let (wid, path) = clean_worktree(cx, window, pid, busy);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                let ignored = draft_and_ignored_file(app, pid, &path);
+                app.request_close_instance(busy, cx);
+                app.dispose_worktree_keep(cx);
+                assert!(app.confirm.is_some());
+                git_fixture(&path, &["stash", "--include-untracked"]);
+
+                app.request_close_instance(busy, cx);
+                assert!(app.pending_worktree_dispose.is_empty());
+                app.run_confirm(window, cx);
+                assert!(app.is_closing(busy));
+                app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+                assert!(app.workspace.instance(busy).is_none());
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+        wait_for_exit(cx, &child);
+    });
+}
+
+/// Another pane was opened in the worktree while the question was showing, so the answer isn't
+/// about that one. It was Keep all the same, and git has nothing to show any more.
+#[test]
+fn keep_holds_when_a_pane_was_opened_during_the_question() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (asked, _, _asked_child) = terminal(cx, window, pid);
+        let (fresh, _, _fresh_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, asked);
+        window
+            .update(cx, |app, _, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                let ignored = draft_and_ignored_file(app, pid, &path);
+                app.request_close_instance(asked, cx);
+                assert_eq!(app.pending_worktree_dispose.len(), 1);
+                join_worktree(app, fresh, wid, &path);
+                git_fixture(&path, &["stash", "--include-untracked"]);
+                app.dispose_worktree_keep(cx);
+
+                assert!(app.is_closing(asked));
+                app.close_instance_inner(asked, "close (countdown)", cx);
+                app.request_close_instance(fresh, cx);
+                assert!(app.pending_worktree_dispose.is_empty());
+                app.close_instance_inner(fresh, "close (countdown)", cx);
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+    });
+}
+
+/// Another pane was in the worktree, so its last one asks again. The question has to be there as
+/// soon as git has shown the work. Somebody can stash that before muxel looks once more.
+#[test]
+fn a_discard_asks_before_its_answer_goes() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (other, _, _other_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        window
+            .update(cx, |app, _, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                let ignored = draft_and_ignored_file(app, pid, &path);
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_discard(cx);
+                assert!(app.is_closing(pane));
+                join_worktree(app, other, wid, &path);
+                app.close_instance_inner(other, "close (other pane)", cx);
+
+                // What the end of the last pane does, in its two steps.
+                app.workspace.remove_instance_meta(pane);
+                app.finish_deferred_worktree_dispose(wid, cx);
+                git_fixture(&path, &["stash", "--include-untracked"]);
+                app.dispose_worktree_if_orphaned(wid, cx);
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert_eq!(app.pending_worktree_dispose.len(), 1);
+            })
+            .unwrap();
+    });
+}
+
+/// Keep is chosen for two closing panes, and one of them comes back with the layout of a phone.
+/// Whichever of them closes last, git has nothing to show by then.
+#[test]
+fn keep_holds_when_a_pane_comes_back() {
+    for came_back_closes_last in [true, false] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let (first, _, _first_child) = terminal(cx, window, pid);
+            let (last, _, _last_child) = terminal(cx, window, pid);
+            let (beside, _, _beside_child) = terminal(cx, window, pid);
+            let (wid, path) = clean_worktree(cx, window, pid, first);
+            window
+                .update(cx, |app, window, cx| {
+                    app._status_timer = gpui::Task::ready(());
+                    app.settings.confirm_close_terminal = false;
+                    join_worktree(app, last, wid, &path);
+                    let ignored = draft_and_ignored_file(app, pid, &path);
+                    app.request_recoverable_close(vec![first, last], cx);
+                    app.dispose_worktree_keep(cx);
+                    let later = app.workspace.project(pid).unwrap().layout_updated_at;
+                    let phone = app.sync_capture(pid, later.unwrap_or(0) + 1).unwrap();
+                    app.close_instance_inner(first, "close (countdown)", cx);
+                    rename_on_a_peer(app, pid, phone, beside, window, cx);
+                    assert!(app.workspace.instance(first).is_some());
+
+                    if came_back_closes_last {
+                        app.close_instance_inner(last, "close (countdown)", cx);
+                    }
+                    git_fixture(&path, &["stash", "--include-untracked"]);
+                    app.request_close_instance(first, cx);
+                    assert!(app.pending_worktree_dispose.is_empty());
+                    app.close_instance_inner(first, "close (countdown)", cx);
+                    if !came_back_closes_last {
+                        app.close_instance_inner(last, "close (countdown)", cx);
+                    }
+                    assert!(ignored.is_file(), "what git ignores went with the folder");
+                    assert!(app.workspace.worktree(wid).unwrap().detached);
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// While the close of a pane is counting down, the phone opens another one in its worktree, and
+/// closes that again. Nobody answered for what was written in there.
+#[test]
+fn a_discard_leaves_the_work_of_a_pane_the_phone_added() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (_, _, _beside_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_discard(cx);
+                assert!(app.is_closing(pane));
+
+                let later = app.workspace.project(pid).unwrap().layout_updated_at;
+                let mut phone = app.sync_capture(pid, later.unwrap_or(0) + 1).unwrap();
+                let mut added = app.workspace.instance(pane).unwrap().clone();
+                added.id = Uuid::new_v4();
+                let added_id = added.id;
+                phone.instances.push(added);
+                assert!(add_tab(&mut phone.layout, pane, added_id));
+                app.adopt_peer_layout(pid, phone, window, cx);
+                let added = app.workspace.instance(added_id).unwrap();
+                assert_eq!(added.worktree_id, Some(wid));
+                let work = path.join("from-the-phone.txt");
+                std::fs::write(&work, "nobody answered for this\n").unwrap();
+                close_on_a_peer(app, pid, added_id, window, cx);
+
+                assert!(app.is_closing(pane));
+                app.close_instance_inner(pane, "close (countdown)", cx);
+                assert!(work.is_file(), "Discard removed it");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn keep_holds_when_a_pane_ends_before_you_confirm() {
+    what_git_ignores_stays_before_you_confirm("keep");
+}
+
+#[test]
+fn a_discard_becomes_keep_when_a_pane_ends_before_you_confirm() {
+    what_git_ignores_stays_before_you_confirm("discard");
+}
+
+#[test]
+fn a_discard_stays_keep_when_you_cancel_after_a_pane_ended() {
+    what_git_ignores_stays_before_you_confirm("discard, then cancel");
+}
+
+#[test]
+fn an_interrupted_answer_becomes_keep_before_you_confirm() {
+    what_git_ignores_stays_before_you_confirm("commit");
+}
+
+/// The question about the files is answered, and "Close terminals?" still waits for the busy
+/// agent. Then that agent exits, or, with Commit, the phone closes the pane that is already on
+/// its way out.
+fn what_git_ignores_stays_before_you_confirm(choice: &str) {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (quiet, quiet_view, quiet_child) =
+            title_terminal(cx, window, pid, "quiet member", "Ready");
+        let (busy, busy_view, busy_child) =
+            title_terminal(cx, window, pid, "busy member", "Working");
+        wait_for_view(cx, window, &quiet_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Idle
+        });
+        wait_for_view(cx, window, &busy_view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
+        let (wid, path) = clean_worktree(cx, window, pid, busy);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                join_worktree(app, quiet, wid, &path);
+                let ignored = draft_and_ignored_file(app, pid, &path);
+                let last = if choice == "commit" {
+                    app.request_close_instance(quiet, cx);
+                    assert!(app.is_closing(quiet));
+                    app.request_close_instance(busy, cx);
+                    app.dispose_worktree_commit(cx);
+                    assert!(app.confirm.is_some());
+                    close_on_a_peer(app, pid, quiet, window, cx);
+                    app.run_confirm(window, cx);
+                    busy
+                } else {
+                    app.request_recoverable_close(vec![quiet, busy], cx);
+                    if choice == "keep" {
+                        app.dispose_worktree_keep(cx);
+                    } else {
+                        app.dispose_worktree_discard(cx);
+                    }
+                    assert!(app.confirm.is_some());
+                    app.close_instance_inner(busy, "close (exited)", cx);
+                    if choice == "discard, then cancel" {
+                        app.cancel_confirm(cx);
+                        git_fixture(&path, &["stash", "--include-untracked"]);
+                        app.request_close_instance(quiet, cx);
+                    } else {
+                        app.run_close_alternative(cx);
+                    }
+                    quiet
+                };
+                assert!(app.is_closing(last));
+                git_fixture(&path, &["stash", "--include-untracked"]);
+                app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+                assert!(app.workspace.instance(last).is_none());
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+        wait_for_exit(cx, &quiet_child);
+        wait_for_exit(cx, &busy_child);
+    });
 }
 
 #[test]
