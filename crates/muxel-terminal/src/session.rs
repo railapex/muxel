@@ -2798,6 +2798,13 @@ impl TerminalSession {
         let output_queue = tx.queue_state();
         let profile_reads =
             tx.carries_timing() && instance_id.is_some() && crate::profile::is_enabled();
+        let reader: Box<dyn Read + Send> = match probe_held(true) {
+            Some(wrote) => Box::new(LateReader {
+                inner: reader,
+                wrote: Some(wrote),
+            }),
+            None => reader,
+        };
         let reader_handle = std::thread::Builder::new()
             .name("muxel-pty-reader".to_string())
             .spawn({
@@ -4831,6 +4838,21 @@ impl TerminalSession {
     #[doc(hidden)]
     pub fn process_probe_output(&self, data: &[u8]) {
         self.process_output(data);
+        if let Some(wrote) = probe_held(false)
+            && !wrote.swap(true, Ordering::SeqCst)
+        {
+            let start = Instant::now();
+            while self.output_queue.stats().queued_chunks == 0
+                && start.elapsed() < Duration::from_secs(1)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            eprintln!(
+                "PROBE the console's first output came after the test's, {} ms later",
+                start.elapsed().as_millis()
+            );
+        }
     }
 
     /// Latest OSC title plus its change generation. Unlike [`Self::title`], this
@@ -6118,6 +6140,56 @@ struct InputShutdown {
     closed: Arc<AtomicBool>,
     stop: std::sync::mpsc::Sender<PtyInput>,
     shell_prompt: Arc<ShellPrompt>,
+}
+
+/// Probe only. In these tests the console's first output comes right after what the test
+/// itself writes on the screen, or 2 seconds late if it writes nothing until then.
+const PROBE_LATE_IN: [&str; 6] = [
+    "a_question_that_only_a_tmux_title_tells_of_is_not_answered",
+    "quit_refuses_an_answer_still_queued_behind_a_tmux_write",
+    "auto_continue_presses_enter_only_after_the_submit_delay",
+    "auto_continue_withholds_enter_when_the_user_types_first",
+    "auto_continue_cannot_type_after_departure_starts",
+    "auto_continue_withholds_enter_once_departure_starts",
+];
+
+static PROBE_WROTE: Mutex<Vec<(String, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// Whether the test on this thread has written, for its newest terminal. Each test has a
+/// thread of its own, with its name.
+fn probe_held(new_terminal: bool) -> Option<Arc<AtomicBool>> {
+    let thread = std::thread::current();
+    let name = thread.name()?;
+    if !PROBE_LATE_IN.iter().any(|test| name.ends_with(test)) {
+        return None;
+    }
+    let mut held = PROBE_WROTE.lock();
+    if new_terminal {
+        held.retain(|(test, _)| test != name);
+        held.push((name.to_string(), Arc::new(AtomicBool::new(false))));
+    }
+    let mut held = held.iter();
+    held.find(|(test, _)| test == name)
+        .map(|(_, wrote)| wrote.clone())
+}
+
+struct LateReader {
+    inner: Box<dyn Read + Send>,
+    wrote: Option<Arc<AtomicBool>>,
+}
+
+impl Read for LateReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if let Some(wrote) = self.wrote.take() {
+            let start = Instant::now();
+            while !wrote.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            wrote.store(true, Ordering::SeqCst);
+        }
+        Ok(read)
+    }
 }
 
 /// Drain PTY output before publishing Exit. Windows gets child status from a
