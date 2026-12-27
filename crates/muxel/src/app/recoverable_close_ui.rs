@@ -545,7 +545,7 @@ impl PopoutView {
             .and_then(|state| state.confirm.as_ref())
             .and_then(|confirm| confirm.stop_asking);
         Some(
-            question_backdrop()
+            modal_backdrop()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.cancel_central_close_confirm(cx)),
