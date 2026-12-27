@@ -1043,9 +1043,18 @@ feature is added or changed, update the matching entry here in the same change**
   wasn't started. Answer it, close that pane, then run the task again. A loop
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
-  closes panes after a run. Any
+  closes panes after a run. Text of yours in the pane that you haven't sent
+  stops the task or rules the same way. If you've sent something there before the
+  task goes in, the task still starts, and the pane stays open after the run, as it
+  does while there's text of yours in it that you haven't sent. Any
   other question Claude has up stops the task the same way, told by the hints
-  under it (`Enter to confirm · Esc to cancel`). The exception is a question
+  under it (`Enter to confirm · Esc to cancel`). In Claude and Codex the input
+  also waits until muxel can read the agent's input box. If there's none for 30
+  seconds, nothing more goes in, and a notification says so. Whatever stopped the
+  input, its notification keeps it, with a Copy button, so you can send it yourself.
+  If a runner's Shift+Tab presses didn't go in, a notification says that its mode wasn't
+  switched and how to do it yourself, also when you reopen one that has no task any more.
+  The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
   For an agent that muxel started in tmux, the task is also given up when a split, another
   window or copy mode has the keyboard, which would get the keys. The notification says
@@ -1545,6 +1554,8 @@ feature is added or changed, update the matching entry here in the same change**
   failures report once per cause, not on every autosave). Agent rows are
   click-to-navigate (jump to the pane + dismiss) and go when you switch workspaces;
   all rows are individually dismissable, with a clear-all. Collected even when desktop notifications are off.
+  Startup input that wasn't sent has a Copy button, is kept in memory only, and stays
+  when you click the row or switch workspaces.
   Each row shows one line of title and one of detail; hovering it shows both in
   full, so a long message (a path in an error) can be read without the developer
   console. Click the NOTIFICATIONS header to collapse the section to one line showing how

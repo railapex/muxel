@@ -17,6 +17,11 @@ const CODEX_ESC_HINT: &str = "esc again to edit previous message";
 /// How both agents begin the label they show in place of pasted text or an image.
 const PASTE_LABELS: [&str; 2] = ["[Pasted ", "[Image #"];
 
+/// Whether `text` in an input box is what was `pasted` there, or the label for it.
+pub(crate) fn is_paste(text: &str, pasted: &str) -> bool {
+    text.trim_start().starts_with(PASTE_LABELS[0]) || is_message(text, pasted)
+}
+
 /// Most rows a menu's highlighted choice can be above its key hints.
 const MENU_ROWS: usize = 24;
 

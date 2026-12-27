@@ -11,7 +11,7 @@ use crate::program_status::{ProgramState, ProgramStatusKind, ProgramStatusSnapsh
 use crate::session::{
     CommandSpec, ProfiledPtyChunk, ProfiledPtyReceiver, PtyOutput, TerminalSession,
 };
-use crate::startup::{AntigravityFooter, StartupQuestion, TaskNotStarted};
+use crate::startup::{AntigravityFooter, StartupGivenUp, StartupQuestion, TaskNotStarted};
 use alacritty_terminal::term::ClipboardType;
 use anyhow::Context as _;
 use gpui::*;
@@ -1494,6 +1494,15 @@ fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -
         }
         TitleProvider::Antigravity => screen.antigravity_trust_card(),
         TitleProvider::Muse | TitleProvider::Other => false,
+    }
+}
+
+/// The agent that `provider` stands for, if it's one whose input box can be read.
+fn readable_agent(provider: TitleProvider) -> Option<crate::send_check::Agent> {
+    match provider {
+        TitleProvider::Claude => Some(crate::send_check::Agent::Claude),
+        TitleProvider::Codex => Some(crate::send_check::Agent::Codex),
+        _ => None,
     }
 }
 
@@ -3293,15 +3302,48 @@ trait QuietStartupTarget {
     fn has_output(&self) -> bool;
     fn idle_for(&self) -> Duration;
     fn write_input(&self, data: &[u8]);
-    fn paste(&self, text: &str) -> std::io::Result<()>;
+    fn paste<'a>(&self, text: &'a str) -> std::io::Result<Pasted<'a>>;
     fn mark_turn_submitted(&self);
     fn output_unparsed(&self) -> bool;
-    /// The question `provider` has up, for a person to answer.
-    fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
-    fn keys_reach_agent(&self) -> bool;
-    fn agent_is_gone(&self) -> bool;
-    /// Have the app say that the task was given up.
-    fn task_not_started(&self, why: TaskNotStarted);
+    /// What keeps the next key from going in. With `pasted` it's the Enter for the task.
+    fn in_the_way(
+        &self,
+        provider: TitleProvider,
+        pasted: Option<&mut Pasted<'_>>,
+    ) -> Option<InTheWay>;
+    /// Have the app say what was given up.
+    fn given_up(&self, given_up: StartupGivenUp);
+}
+
+/// The task, and what had gone into the terminal once it was pasted.
+#[derive(Clone, Copy, Default)]
+struct Pasted<'a> {
+    task: &'a str,
+    input_rev: u64,
+    submissions: u64,
+    /// The submissions and the input revision when the task was first seen in the input box
+    /// after somebody's latest Enter.
+    left: Option<(u64, u64)>,
+}
+
+/// What keeps startup automation from its next key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InTheWay {
+    /// Somebody pressed a key just now, and the agent may not have drawn it yet.
+    Settling,
+    /// Somebody has sent the task already.
+    Sent,
+    /// Somebody has pressed Enter since the paste, and the task is still in the input box, for
+    /// all that muxel can tell. The agent may not have drawn yet what that did, or it was for a
+    /// question that came up.
+    Left,
+    /// The same, and there's no box to read that would tell.
+    Covered,
+    /// There's no box to read, before the task or once it's pasted. A question can be in its
+    /// place, or the agent isn't ready yet.
+    Hidden,
+    /// Something that a person has to deal with.
+    Person(TaskNotStarted),
 }
 
 impl QuietStartupTarget for TerminalSession {
@@ -3315,28 +3357,103 @@ impl QuietStartupTarget for TerminalSession {
         TerminalSession::idle_for(self)
     }
     fn write_input(&self, data: &[u8]) {
-        TerminalSession::write_input(self, data)
+        TerminalSession::write_input(self, data);
+        // These put in no text, so there's nothing to wait for.
+        self.own_keys_sent();
     }
-    fn paste(&self, text: &str) -> std::io::Result<()> {
-        TerminalSession::try_paste(self, text)
+    fn paste<'a>(&self, text: &'a str) -> std::io::Result<Pasted<'a>> {
+        TerminalSession::try_paste(self, text)?;
+        Ok(Pasted {
+            task: text,
+            input_rev: self.prompt_input_rev(),
+            submissions: self.submissions(),
+            left: None,
+        })
     }
     fn mark_turn_submitted(&self) {
-        TerminalSession::mark_prompt_submitted(self)
+        TerminalSession::mark_startup_submitted(self)
     }
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
     }
-    fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
-        startup_question(provider, &self.startup_screen())
+    /// The same check as before an unforced `ctl send`, and whether the key would reach the agent
+    /// in tmux. Of an agent whose input box muxel can't read, it knows only what was typed.
+    fn in_the_way(
+        &self,
+        provider: TitleProvider,
+        mut pasted: Option<&mut Pasted<'_>>,
+    ) -> Option<InTheWay> {
+        use crate::SendRefusal::{LeftoverPaste, PromptHidden, RecentInput, TypedText};
+        use StartupQuestion::{Draft, Unsent};
+        use TaskNotStarted::{Asked, NoKeyboard};
+        let agent = readable_agent(provider);
+        let (screen, since) = (self.send_screen(), self.since_enter());
+        let input_box = agent.and_then(|agent| screen.input_box(agent, since));
+        let (submissions, input_rev) = (self.submissions(), self.prompt_input_rev());
+        if let Some(pasted) = pasted.as_deref_mut()
+            && pasted.submissions != submissions
+        {
+            // An older Codex has no box to read with text in it.
+            let codex = agent == Some(crate::send_check::Agent::Codex);
+            let left = match &input_box {
+                Some(crate::InputBox::Text(text)) => crate::send_check::is_paste(text, pasted.task),
+                Some(_) => false,
+                None => codex && crate::send_check::codex_holds(&screen.screen, pasted.task),
+            };
+            if left {
+                if pasted.left.is_none_or(|(after, _)| after != submissions) {
+                    pasted.left = Some((submissions, input_rev));
+                }
+                return Some(InTheWay::Left);
+            }
+            // That Enter left the task there. So it's a key since then that changed it.
+            let changed = pasted
+                .left
+                .is_some_and(|(after, rev)| after == submissions && rev != input_rev);
+            return Some(match &input_box {
+                Some(_) if changed => InTheWay::Person(Asked(Unsent)),
+                None if changed => InTheWay::Left,
+                None if agent.is_some() => InTheWay::Covered,
+                // Whatever they do once it's sent has nothing to do with the task.
+                _ => InTheWay::Sent,
+            });
+        }
+        // Without the agent's pane the screen is blank, so this comes before all that's read there.
+        if !self.keys_reach_agent() {
+            return Some(InTheWay::Person(NoKeyboard {
+                typed: pasted.is_some(),
+                gone: self.agent_place() == PanePlace::Gone,
+            }));
+        }
+        if let Some(question) = startup_question(provider, &screen.screen) {
+            return Some(InTheWay::Person(Asked(question)));
+        }
+        let through_tmux = self.delivers_through_tmux();
+        if let Some(pasted) = pasted {
+            if input_rev != pasted.input_rev {
+                return Some(InTheWay::Person(Asked(Unsent)));
+            }
+            let agent = agent?;
+            return (!screen.takes_enter(agent, through_tmux, pasted.task))
+                .then_some(InTheWay::Hidden);
+        }
+        let Some(agent) = agent else {
+            return self.unsent_text().then_some(InTheWay::Person(Asked(Draft)));
+        };
+        match screen.refusal(agent, through_tmux, since) {
+            Some(PromptHidden) => Some(InTheWay::Hidden),
+            Some(TypedText | LeftoverPaste) => Some(InTheWay::Person(Asked(Draft))),
+            Some(RecentInput) => Some(InTheWay::Settling),
+            // In tmux a send goes on without a box. But after a person's turn, whatever Claude
+            // shows in its place is a question, also one that muxel doesn't know.
+            None => (provider == TitleProvider::Claude
+                && self.has_submitted_turn()
+                && input_box.is_none())
+            .then_some(InTheWay::Hidden),
+        }
     }
-    fn keys_reach_agent(&self) -> bool {
-        TerminalSession::keys_reach_agent(self)
-    }
-    fn agent_is_gone(&self) -> bool {
-        self.agent_place() == PanePlace::Gone
-    }
-    fn task_not_started(&self, why: TaskNotStarted) {
-        *self.task_not_started.lock() = Some(why);
+    fn given_up(&self, given_up: StartupGivenUp) {
+        *self.startup_given_up.lock() = Some(given_up);
     }
 }
 
@@ -3349,56 +3466,70 @@ struct QuietStartup {
     pending: Option<crate::startup::PendingInput>,
 }
 
-/// What startup automation has typed that no Enter has taken yet.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Typed {
-    Nothing,
-    /// Shift+Tab, which can open Claude's question about auto mode. The Enter that follows is
-    /// there to answer that one, so only the folder-trust question counts.
-    ModeKey,
-    Task,
-}
-
-/// Whether startup automation may send its next key. If not, the task is given up: while the
-/// agent has a question up, whose answer is for a person, and while its pane in tmux doesn't
-/// have the keyboard and another one would get the key.
+/// Whether startup automation may send its next key. Not while the agent has a question up,
+/// somebody's text in its input box or no box to read, and in tmux not while another pane has
+/// the keyboard and would get the key. Those are for a person, and the task is given up.
+///
+/// `presses_left` is for the keys that switch the agent's mode: how many Shift+Tab are still to
+/// go in. After the first one no question counts but the one about folder trust. That key can
+/// open Claude's question about auto mode, which the Enter that follows is there to answer.
 async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output = ()>>(
     target: &T,
     plan: &QuietStartup,
-    typed: Typed,
+    presses_left: Option<u8>,
+    mut pasted: Option<Pasted<'_>>,
     timer: &mut impl FnMut(u64) -> F,
     can_write: &impl Fn() -> bool,
 ) -> bool {
-    let known = !matches!(plan.provider, TitleProvider::Muse | TitleProvider::Other);
+    let switching_mode = presses_left.is_some_and(|left| left < plan.auto_mode_presses);
     // Give output that has arrived a moment to reach the screen.
     let mut waited = 0;
-    while known && target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
+    while target.output_unparsed() && waited < STARTUP_SUBMIT_DELAY_MS {
         timer(STARTUP_POLL_MS).await;
         waited += STARTUP_POLL_MS;
     }
-    if !can_write() {
-        return false;
-    }
-    let why = if !target.keys_reach_agent() {
-        Some(TaskNotStarted::NoKeyboard {
-            typed: typed == Typed::Task,
-            gone: target.agent_is_gone(),
-        })
-    } else if known {
-        target
-            .question(plan.provider)
-            .filter(|asked| typed != Typed::ModeKey || *asked == StartupQuestion::FolderTrust)
-            .map(TaskNotStarted::Asked)
-    } else {
-        None // No question muxel knows.
+    waited = 0;
+    let in_the_way = loop {
+        if !can_write() {
+            return false;
+        }
+        let in_the_way = target.in_the_way(plan.provider, pasted.as_mut());
+        let passes = match in_the_way {
+            Some(InTheWay::Settling | InTheWay::Left | InTheWay::Covered) => true,
+            Some(InTheWay::Hidden) => !switching_mode,
+            _ => false,
+        };
+        if !passes || waited >= STARTUP_MAX_WAIT_MS {
+            break in_the_way;
+        }
+        timer(STARTUP_POLL_MS).await;
+        waited += STARTUP_POLL_MS;
     };
-    // A reopened runner only switches modes. It has no task to run again.
-    if let Some(why) = why
-        && plan.input.is_some()
-    {
-        target.task_not_started(why);
+    let why = match in_the_way {
+        None => return true,
+        // With another question up all the while, the Enter was most likely the task's.
+        Some(InTheWay::Sent | InTheWay::Covered) => return false,
+        Some(
+            InTheWay::Hidden | InTheWay::Person(TaskNotStarted::Asked(StartupQuestion::Other)),
+        ) if switching_mode => return true,
+        Some(InTheWay::Person(why)) => why,
+        Some(InTheWay::Hidden) => TaskNotStarted::Asked(StartupQuestion::Hidden {
+            typed: pasted.is_some(),
+        }),
+        // Somebody is still at it.
+        Some(InTheWay::Settling) => TaskNotStarted::Asked(StartupQuestion::Draft),
+        Some(InTheWay::Left) => TaskNotStarted::Asked(StartupQuestion::Unsent),
+    };
+    // The Enter after the last press only answers a question. Without it nothing is missing.
+    let presses_left = presses_left.unwrap_or(0);
+    if plan.input.is_some() || presses_left > 0 {
+        target.given_up(StartupGivenUp {
+            why,
+            input: plan.input.clone(),
+            presses_left,
+        });
     }
-    why.is_none()
+    false
 }
 
 /// Whether a pane's program started with this launch. Not if its tmux session ran
@@ -3496,12 +3627,8 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     event("automation-settled", 0);
     for press in 0..plan.auto_mode_presses {
-        let typed = if press > 0 {
-            Typed::ModeKey
-        } else {
-            Typed::Nothing
-        };
-        if !may_type(target, &plan, typed, &mut timer, &can_write).await {
+        let left = Some(plan.auto_mode_presses - press);
+        if !may_type(target, &plan, left, None, &mut timer, &can_write).await {
             return;
         }
         target.write_input(SHIFT_TAB);
@@ -3509,7 +3636,7 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     // Confirm the mode switch with a single Enter.
     if plan.auto_mode_presses > 0 {
-        if !may_type(target, &plan, Typed::ModeKey, &mut timer, &can_write).await {
+        if !may_type(target, &plan, Some(0), None, &mut timer, &can_write).await {
             return;
         }
         target.write_input(b"\r");
@@ -3522,19 +3649,22 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
     }
     if let Some(input) = &plan.input {
         timer(STARTUP_PRE_TYPE_MS).await;
-        if !may_type(target, &plan, Typed::Nothing, &mut timer, &can_write).await {
+        if !may_type(target, &plan, None, None, &mut timer, &can_write).await {
             return;
         }
-        if let Err(error) = target.paste(input) {
-            log::warn!("startup paste refused: {error}");
-            event("automation-paste-refused", 0);
-            return;
-        }
+        let pasted = match target.paste(input) {
+            Ok(pasted) => pasted,
+            Err(error) => {
+                log::warn!("startup paste refused: {error}");
+                event("automation-paste-refused", 0);
+                return;
+            }
+        };
         event("automation-pasted", input.len());
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !may_type(target, &plan, Typed::Task, &mut timer, &can_write).await {
+            if !may_type(target, &plan, None, Some(pasted), &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -4899,11 +5029,7 @@ impl TerminalView {
 
     /// The agent here, if it's one whose input box can be read.
     fn send_agent(&self) -> Option<crate::send_check::Agent> {
-        match self.title_provider {
-            TitleProvider::Claude => Some(crate::send_check::Agent::Claude),
-            TitleProvider::Codex => Some(crate::send_check::Agent::Codex),
-            _ => None,
-        }
+        readable_agent(self.title_provider)
     }
 
     /// Whether [`Self::send_refusal`] looks at the screen here, which has to be up
@@ -7145,15 +7271,16 @@ mod working_report_receipt_tests {
 #[cfg(test)]
 mod startup_readiness_tests {
     use super::{
-        PromptOriginProof, PromptSubmissionState, QuietStartup, QuietStartupTarget, SHIFT_TAB,
-        STARTUP_KEY_GAP_MS, STARTUP_MAX_WAIT_MS, STARTUP_PRE_TYPE_MS, STARTUP_SUBMIT_DELAY_MS,
-        StartupAttempt, TitleProvider, claude_startup_ready, codex_ctl_ready,
-        controlled_startup_deadline, ctl_acceptance_observable, ctl_title_can_confirm,
-        ctl_transcript_prompt, prompt_submission_state, quiet_startup, startup_has_fresh_user_row,
+        InTheWay, Pasted, PromptOriginProof, PromptSubmissionState, QuietStartup,
+        QuietStartupTarget, SHIFT_TAB, STARTUP_KEY_GAP_MS, STARTUP_MAX_WAIT_MS, STARTUP_POLL_MS,
+        STARTUP_PRE_TYPE_MS, STARTUP_SUBMIT_DELAY_MS, StartupAttempt, TitleProvider,
+        claude_startup_ready, codex_ctl_ready, controlled_startup_deadline,
+        ctl_acceptance_observable, ctl_title_can_confirm, ctl_transcript_prompt,
+        prompt_submission_state, quiet_startup, startup_has_fresh_user_row,
         startup_pending_draft_matches, startup_provider_accepted, startup_ready,
         startup_retry_allowed,
     };
-    use crate::startup::{Screen, StartupQuestion, TaskNotStarted};
+    use crate::startup::{Screen, StartupGivenUp, StartupQuestion, TaskNotStarted};
 
     fn codex_screen(draft: &str) -> Screen {
         Screen {
@@ -7183,13 +7310,21 @@ mod startup_readiness_tests {
         asked: Option<(StartupQuestion, u64)>,
         /// Whether the first Enter answers it. Else it stays up.
         enter_answers: bool,
+        /// When the agent's input box draws.
+        box_at: u64,
         /// From when another tmux pane has the keyboard.
         away_from: Option<u64>,
         /// Whether the agent has ended by then.
         gone: bool,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
-        given_up: std::cell::RefCell<Vec<TaskNotStarted>>,
+        given_up: std::cell::RefCell<Vec<StartupGivenUp>>,
+    }
+
+    impl FakeUi {
+        fn why(&self) -> Vec<TaskNotStarted> {
+            self.given_up.borrow().iter().map(|what| what.why).collect()
+        }
     }
 
     impl QuietStartupTarget for FakeUi {
@@ -7214,9 +7349,9 @@ mod startup_readiness_tests {
                 .borrow_mut()
                 .push((self.clock.get(), data.to_vec()));
         }
-        fn paste(&self, text: &str) -> std::io::Result<()> {
+        fn paste<'a>(&self, text: &'a str) -> std::io::Result<Pasted<'a>> {
             self.write_input(text.as_bytes());
-            Ok(())
+            Ok(Pasted::default())
         }
         fn mark_turn_submitted(&self) {
             self.submitted.set(true);
@@ -7224,19 +7359,30 @@ mod startup_readiness_tests {
         fn output_unparsed(&self) -> bool {
             false
         }
-        fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
+        fn in_the_way(
+            &self,
+            _: TitleProvider,
+            pasted: Option<&mut Pasted<'_>>,
+        ) -> Option<InTheWay> {
+            let now = self.clock.get();
+            if self.away_from.is_some_and(|at| now >= at) {
+                return Some(InTheWay::Person(TaskNotStarted::NoKeyboard {
+                    typed: pasted.is_some(),
+                    gone: self.gone,
+                }));
+            }
+            if now < self.box_at {
+                return Some(InTheWay::Hidden);
+            }
             let (question, at) = self.asked?;
             let entered = || self.writes.borrow().iter().any(|(_, keys)| keys == b"\r");
-            (self.clock.get() >= at && !(self.enter_answers && entered())).then_some(question)
+            (now >= at && !(self.enter_answers && entered())).then_some(match question {
+                StartupQuestion::Hidden { .. } => InTheWay::Hidden,
+                question => InTheWay::Person(TaskNotStarted::Asked(question)),
+            })
         }
-        fn keys_reach_agent(&self) -> bool {
-            self.away_from.is_none_or(|at| self.clock.get() < at)
-        }
-        fn agent_is_gone(&self) -> bool {
-            self.gone && !self.keys_reach_agent()
-        }
-        fn task_not_started(&self, why: TaskNotStarted) {
-            self.given_up.borrow_mut().push(why);
+        fn given_up(&self, given_up: StartupGivenUp) {
+            self.given_up.borrow_mut().push(given_up);
         }
     }
 
@@ -7493,7 +7639,7 @@ mod startup_readiness_tests {
             fn write_input(&self, _: &[u8]) {
                 panic!("a refused paste must not press Enter");
             }
-            fn paste(&self, _: &str) -> std::io::Result<()> {
+            fn paste<'a>(&self, _: &'a str) -> std::io::Result<Pasted<'a>> {
                 Err(std::io::Error::other("refused"))
             }
             fn mark_turn_submitted(&self) {
@@ -7502,17 +7648,11 @@ mod startup_readiness_tests {
             fn output_unparsed(&self) -> bool {
                 false
             }
-            fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
+            fn in_the_way(&self, _: TitleProvider, _: Option<&mut Pasted<'_>>) -> Option<InTheWay> {
                 None
             }
-            fn keys_reach_agent(&self) -> bool {
-                true
-            }
-            fn agent_is_gone(&self) -> bool {
-                false
-            }
-            fn task_not_started(&self, why: TaskNotStarted) {
-                panic!("nothing in the way: {why:?}");
+            fn given_up(&self, given_up: StartupGivenUp) {
+                panic!("nothing in the way: {given_up:?}");
             }
         }
         let mut phases = Vec::new();
@@ -7569,7 +7709,7 @@ mod startup_readiness_tests {
 
     #[test]
     fn a_startup_task_is_given_up_at_a_question() {
-        use StartupQuestion::{FolderTrust, Other};
+        use StartupQuestion::{FolderTrust, Hidden, Other};
         // When the question draws, and what went in before it.
         for (question, asked_at, expected) in [
             (FolderTrust, 0, vec![]),
@@ -7581,6 +7721,10 @@ mod startup_readiness_tests {
             (Other, 2_050, vec!["\x1b[Z", "\r"]),
             (Other, 2_200, vec!["\x1b[Z", "\r"]),
             (Other, 2_650, vec!["\x1b[Z", "\r", TASK]),
+            // The same for one that muxel can tell only by the input box that isn't there.
+            (Hidden { typed: false }, 0, vec![]),
+            (Hidden { typed: false }, 2_050, vec!["\x1b[Z", "\r"]),
+            (Hidden { typed: true }, 2_650, vec!["\x1b[Z", "\r", TASK]),
         ] {
             let ui = FakeUi {
                 output_at: Some(0),
@@ -7590,20 +7734,37 @@ mod startup_readiness_tests {
             let case = format!("{question:?} at {asked_at}");
             assert_eq!(startup_asked(&ui, Some(TASK)), expected, "{case}");
             assert!(!ui.submitted.get(), "{case}");
-            assert_eq!(
-                *ui.given_up.borrow(),
-                [TaskNotStarted::Asked(question)],
-                "{case}"
-            );
+            assert_eq!(ui.why(), [TaskNotStarted::Asked(question)], "{case}");
         }
-        // A reopened runner switches modes and has no task to give up.
-        let reopened = FakeUi {
-            output_at: Some(0),
-            asked: Some((Other, 0)),
-            ..Default::default()
-        };
-        assert!(startup_asked(&reopened, None).is_empty());
-        assert!(reopened.given_up.borrow().is_empty());
+    }
+
+    /// It has no task, so all that can be left undone is its mode.
+    #[test]
+    fn a_reopened_runner_tells_that_its_mode_was_not_switched() {
+        use StartupQuestion::{FolderTrust, Hidden};
+        let hidden = Hidden { typed: false };
+        // When the question draws, what went in before it, and whether a press is left.
+        for (question, asked_at, expected, left) in [
+            (FolderTrust, 0, vec![], true),
+            (hidden, 0, vec![], true),
+            // Only the Enter after it, which would answer a question.
+            (FolderTrust, 2_050, vec!["\x1b[Z"], false),
+            (hidden, 2_050, vec!["\x1b[Z", "\r"], false),
+        ] {
+            let ui = FakeUi {
+                output_at: Some(0),
+                asked: Some((question, asked_at)),
+                ..Default::default()
+            };
+            assert_eq!(startup_asked(&ui, None), expected, "{question:?}");
+            let told = StartupGivenUp {
+                why: TaskNotStarted::Asked(question),
+                input: None,
+                presses_left: 1,
+            };
+            let told = if left { vec![told] } else { vec![] };
+            assert_eq!(*ui.given_up.borrow(), told, "{question:?} at {asked_at}");
+        }
     }
 
     /// In tmux the keys go to the pane with the focus, and that can be a split.
@@ -7627,8 +7788,301 @@ mod startup_readiness_tests {
                 assert!(!ui.submitted.get(), "{from}");
                 let typed = before == 3;
                 let why = TaskNotStarted::NoKeyboard { typed, gone };
-                assert_eq!(*ui.given_up.borrow(), [why], "{provider:?} at {from}");
+                assert_eq!(ui.why(), [why], "{provider:?} at {from}");
             }
+        }
+    }
+
+    /// What somebody does in the pane before muxel's paste and before its Enter, each as
+    /// what they type and what the agent draws then. `later` is the same after muxel has looked
+    /// at that.
+    struct Before {
+        paste: (&'static str, String),
+        enter: (&'static str, String),
+        later: (&'static str, String),
+    }
+
+    /// Type a task into a real terminal. Whether it was submitted, whether muxel did it
+    /// first, and why it gave up.
+    fn startup_in_terminal(
+        provider: TitleProvider,
+        before: &Before,
+    ) -> (bool, Option<bool>, Option<TaskNotStarted>) {
+        #[cfg(windows)]
+        let spec = crate::session::CommandSpec::program(
+            "cmd.exe",
+            ["/d", "/q", "/c", "more"].map(String::from).to_vec(),
+        );
+        #[cfg(unix)]
+        let spec = crate::session::CommandSpec::program("/bin/cat", vec![]);
+        // Nothing reads what the program writes, so only the test draws.
+        let (session, _receiver) = crate::session::TerminalSession::spawn(spec, 80, 24).unwrap();
+        let acts = |(keys, screen): &(&str, String)| {
+            for key in keys.split_inclusive('\r') {
+                if key.ends_with('\r') {
+                    session.mark_turn_submitted();
+                }
+                session.write_input(key.as_bytes());
+            }
+            session.process_output(screen.as_bytes());
+        };
+        // The polls since then. muxel gives output that waits this many before it looks.
+        let entered = std::cell::Cell::new(None);
+        let looks_by = STARTUP_SUBMIT_DELAY_MS / STARTUP_POLL_MS;
+        run_now(quiet_startup(
+            &*session,
+            session.input_epoch(),
+            |ms| {
+                match (ms, entered.get()) {
+                    (STARTUP_PRE_TYPE_MS, _) => acts(&before.paste),
+                    (STARTUP_SUBMIT_DELAY_MS, _) => {
+                        acts(&before.enter);
+                        entered.set(Some(0));
+                    }
+                    (_, Some(polls)) => {
+                        if polls == looks_by {
+                            acts(&before.later);
+                        }
+                        entered.set(Some(polls + 1));
+                    }
+                    _ => {}
+                }
+                std::future::ready(())
+            },
+            QuietStartup {
+                provider,
+                input: Some(TASK.into()),
+                auto_mode_presses: 0,
+                startup_delay_ms: 1,
+                submit: true,
+                pending: None,
+            },
+            |_, _| {},
+        ));
+        let submitted = session.has_submitted_turn();
+        let result = (
+            submitted,
+            session.startup_submission(),
+            session.take_startup_given_up().map(|what| what.why),
+        );
+        session.kill();
+        result
+    }
+
+    /// Claude's request before it creates a file. It doesn't name Enter.
+    fn claude_request() -> String {
+        let rule = "─".repeat(40);
+        format!(
+            "\x1b[2J\x1b[H{rule}\r\n Create file\r\n note.txt\r\n\r\n Do you want to create note.txt?\r\n ❯ 1. Yes\r\n   2. Yes, and switch to accept edits\r\n   3. No\r\n\r\n Esc to cancel · Tab to amend\x1b[?25l"
+        )
+    }
+
+    /// Claude's input box with `text` in it, the cursor behind that.
+    fn claude_box(text: &str) -> String {
+        let rule = "─".repeat(40);
+        let column = text.chars().count() + 3;
+        format!("\x1b[?2004h\x1b[2J\x1b[H{rule}\r\n❯ {text}\r\n{rule}\x1b[2;{column}H\x1b[?25h")
+    }
+
+    #[test]
+    fn a_startup_task_stays_out_of_what_a_person_does_in_the_pane() {
+        use StartupQuestion::{Draft, Hidden, Unsent};
+        use TaskNotStarted::Asked;
+        use TitleProvider::{Claude, Grok, Other as AnyAgent};
+        let nothing = || ("", String::new());
+        let rule = "─".repeat(40);
+        let create = claude_request();
+        // It doesn't name Enter either.
+        let plan = format!(
+            "\x1b[2J\x1b[H{rule}\r\n Would you like to proceed?\r\n\r\n ❯ 1. Yes, and auto-accept edits\r\n   2. No, keep planning\x1b[?25l"
+        );
+        let undisturbed = (true, Some(true), None);
+        let mut wrong = Vec::new();
+        for (what, provider, paste, enter, expected) in [
+            (
+                "nothing",
+                Claude,
+                ("", claude_box("")),
+                ("", claude_box(TASK)),
+                undisturbed,
+            ),
+            (
+                "writes",
+                Claude,
+                ("", claude_box("half a prompt")),
+                nothing(),
+                (false, None, Some(Asked(Draft))),
+            ),
+            (
+                "is asked about a file",
+                Claude,
+                ("make a note\r", create.clone()),
+                nothing(),
+                (true, None, Some(Asked(Hidden { typed: false }))),
+            ),
+            (
+                "is asked about a plan",
+                Claude,
+                ("make a plan\r", plan.clone()),
+                nothing(),
+                (true, None, Some(Asked(Hidden { typed: false }))),
+            ),
+            (
+                "is asked after the paste",
+                Claude,
+                ("", claude_box("")),
+                ("", create.clone()),
+                (false, None, Some(Asked(Hidden { typed: true }))),
+            ),
+            (
+                "is asked about a plan after the paste",
+                Claude,
+                ("", claude_box("")),
+                ("", plan),
+                (false, None, Some(Asked(Hidden { typed: true }))),
+            ),
+            (
+                "switches Claude to its shell mode",
+                Claude,
+                ("!", claude_box("").replace('❯', "!")),
+                nothing(),
+                (false, None, Some(Asked(Draft))),
+            ),
+            (
+                "sends the task and is asked something",
+                Claude,
+                ("", claude_box("")),
+                ("\r", create),
+                (true, None, None),
+            ),
+            (
+                "sends the task and writes on",
+                Claude,
+                ("", claude_box("")),
+                ("\rand then", claude_box("and then")),
+                (true, None, None),
+            ),
+            (
+                "changes the task",
+                Claude,
+                ("", claude_box("")),
+                ("\x7f", claude_box("review the dif")),
+                (false, None, Some(Asked(Unsent))),
+            ),
+            (
+                "sends the task",
+                Claude,
+                ("", claude_box("")),
+                ("\r", claude_box("")),
+                (true, None, None),
+            ),
+            (
+                "writes to an agent that muxel can't read",
+                Grok,
+                ("half a prompt", String::new()),
+                nothing(),
+                (false, None, Some(Asked(Draft))),
+            ),
+            (
+                "switches that agent's mode",
+                AnyAgent,
+                ("\t\x1b[Z", String::new()),
+                nothing(),
+                undisturbed,
+            ),
+            (
+                "sends that agent something",
+                AnyAgent,
+                ("a question\r", String::new()),
+                nothing(),
+                (true, Some(false), None),
+            ),
+        ] {
+            let before = Before {
+                paste,
+                enter,
+                later: nothing(),
+            };
+            let did = startup_in_terminal(provider, &before);
+            if did != expected {
+                wrong.push(format!("{what}: {did:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// They had sent something before the task came, and the agent asks about that. While
+    /// muxel can't tell what their Enter did, it neither sends the task nor lets it go.
+    #[test]
+    fn an_enter_at_a_question_over_the_task_leaves_it_unsent() {
+        let label = "[Pasted text #1 +5 lines]";
+        let request = claude_request;
+        // A Codex before 0.179, with a status line that muxel doesn't know.
+        let codex_box = |text: &str| {
+            let column = text.chars().count() + 3;
+            format!(
+                "\x1b[?2004h\x1b[2J\x1b[H› {text}\r\n\r\n  my own footer\x1b[1;{column}H\x1b[?25h"
+            )
+        };
+        let unsent = Some(TaskNotStarted::Asked(StartupQuestion::Unsent));
+        let late = |screen: String| ("", screen);
+        let changed = "review the dif";
+        for (what, at_once, later, why) in [
+            ("answers", claude_box(TASK), late(String::new()), unsent),
+            (
+                "answers, drawn late",
+                request(),
+                late(claude_box(TASK)),
+                unsent,
+            ),
+            (
+                "answers over a label",
+                request(),
+                late(claude_box(label)),
+                unsent,
+            ),
+            (
+                "answers and changes it",
+                claude_box(TASK),
+                ("\x7f", claude_box(changed)),
+                unsent,
+            ),
+            (
+                "answers and deletes it",
+                claude_box(TASK),
+                ("\x15", claude_box("")),
+                unsent,
+            ),
+            (
+                "sends it, drawn late",
+                claude_box(TASK),
+                late(claude_box("")),
+                None,
+            ),
+            (
+                "sends it and is asked",
+                claude_box(TASK),
+                late(request()),
+                None,
+            ),
+        ] {
+            let before = Before {
+                paste: ("make a note\r", claude_box("")),
+                enter: ("\r", at_once),
+                later,
+            };
+            let did = startup_in_terminal(TitleProvider::Claude, &before);
+            assert_eq!(did, (true, None, why), "{what}");
+        }
+        for later in [("", codex_box(TASK)), ("\x7f", codex_box(changed))] {
+            let what = format!("answers in an older Codex, then types {:?}", later.0);
+            let before = Before {
+                paste: ("make a note\r", codex_box("")),
+                enter: ("\r", codex_box(TASK)),
+                later,
+            };
+            let did = startup_in_terminal(TitleProvider::Codex, &before);
+            assert_eq!(did, (true, None, unsent), "{what}");
         }
     }
 
@@ -7636,13 +8090,54 @@ mod startup_readiness_tests {
     /// Enter after it is there to answer that.
     #[test]
     fn a_question_the_mode_switch_opened_is_answered() {
+        let hidden = StartupQuestion::Hidden { typed: false };
+        for question in [StartupQuestion::Other, hidden] {
+            let ui = FakeUi {
+                output_at: Some(0),
+                asked: Some((question, 2_050)),
+                enter_answers: true,
+                ..Default::default()
+            };
+            let all = ["\x1b[Z", "\r", TASK, "\r"];
+            assert_eq!(startup_asked(&ui, Some(TASK)), all, "{question:?}");
+            assert!(ui.given_up.borrow().is_empty(), "{question:?}");
+        }
+    }
+
+    /// muxel can't read the input box of any other agent, so there's nothing to wait for.
+    #[test]
+    fn only_claude_and_codex_have_to_show_their_input_box() {
+        let hidden = StartupQuestion::Hidden { typed: false };
+        let hidden = Some(TaskNotStarted::Asked(hidden));
+        for (programs, expected) in [
+            (&["claude", "codex"][..], (false, None, hidden)),
+            (
+                &["grok", "muse", "agy", "opencode", "amp", "pi", "bash"][..],
+                (true, Some(true), None),
+            ),
+        ] {
+            for program in programs {
+                let before = Before {
+                    paste: ("", "\x1b[2J\x1b[HReady".into()),
+                    enter: ("", String::new()),
+                    later: ("", String::new()),
+                };
+                let did = startup_in_terminal(TitleProvider::from_program(program), &before);
+                assert_eq!(did, expected, "{program}");
+            }
+        }
+    }
+
+    /// An agent can go quiet before its input box is there.
+    #[test]
+    fn a_startup_task_waits_for_the_agents_input_box() {
         let ui = FakeUi {
             output_at: Some(0),
-            asked: Some((StartupQuestion::Other, 2_050)),
-            enter_answers: true,
+            box_at: 10_000,
             ..Default::default()
         };
         assert_eq!(startup_asked(&ui, Some(TASK)), ["\x1b[Z", "\r", TASK, "\r"]);
+        assert!(ui.writes.borrow().iter().all(|(at, _)| *at >= ui.box_at));
         assert!(ui.given_up.borrow().is_empty());
     }
 

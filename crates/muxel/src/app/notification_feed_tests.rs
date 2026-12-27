@@ -16,8 +16,8 @@ const TITLE: &str = "Push failed";
 const SUBTITLE: &str = "The remote rejected the update because its branch has moved on since \
      the last fetch. Fetch, rebase onto it, and push again.";
 
-#[test]
-fn hovering_a_notification_shows_its_full_text() {
+/// Draw the feed with what `add` puts there, and hand its newest row to `test`.
+fn with_row(add: impl FnOnce(&mut MuxelApp), test: impl FnOnce(&mut VisualTestContext, Uuid)) {
     let root = std::env::temp_dir().join(format!("muxel-notification-feed-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let storage = muxel_store::test_support::set_root(root.clone());
@@ -46,41 +46,95 @@ fn hovering_a_notification_shows_its_full_text() {
             app.show_terms = false;
             app.show_workspace_selector = false;
             app.current_workspace = Some(Uuid::new_v4());
-            app.add_event(NotifKind::Error, TITLE, SUBTITLE);
+            add(app);
             cx.notify();
             app.notifications.last().unwrap().id
         })
     });
-    let draw = |visual: &mut VisualTestContext| {
-        visual.run_until_parked();
-        visual.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-    };
     draw(&mut visual);
-    let tooltip: &'static str = format!("notification tooltip: {TITLE}\n{SUBTITLE}").leak();
-    assert!(
-        visual.debug_bounds(tooltip).is_none(),
-        "the full text shows before the row is hovered"
-    );
-    let row = visual
-        .debug_bounds(format!("notification {}", nid.simple()).leak())
-        .expect("the notification's row is drawn");
-
-    visual.simulate_mouse_move(row.center(), None::<MouseButton>, Modifiers::default());
-    draw(&mut visual);
-    visual.executor().advance_clock(Duration::from_secs(1));
-    draw(&mut visual);
-    assert!(
-        visual.debug_bounds(tooltip).is_some(),
-        "hovering the row didn't show its full title and subtitle"
-    );
+    test(&mut visual, nid);
 
     drop(visual);
     drop(app);
     drop(cx);
     drop(storage);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn draw(visual: &mut VisualTestContext) {
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+}
+
+#[test]
+fn hovering_a_notification_shows_its_full_text() {
+    let add = |app: &mut MuxelApp| app.add_event(NotifKind::Error, TITLE, SUBTITLE);
+    with_row(add, |visual, nid| {
+        let tooltip: &'static str = format!("notification tooltip: {TITLE}\n{SUBTITLE}").leak();
+        assert!(
+            visual.debug_bounds(tooltip).is_none(),
+            "the full text shows before the row is hovered"
+        );
+        let row = visual
+            .debug_bounds(format!("notification {}", nid.simple()).leak())
+            .expect("the notification's row is drawn");
+
+        visual.simulate_mouse_move(row.center(), None::<MouseButton>, Modifiers::default());
+        draw(visual);
+        visual.executor().advance_clock(Duration::from_secs(1));
+        draw(visual);
+        assert!(
+            visual.debug_bounds(tooltip).is_some(),
+            "hovering the row didn't show its full title and subtitle"
+        );
+
+        let copy: &'static str = format!("notification copy {}", nid.simple()).leak();
+        assert!(
+            visual.debug_bounds(copy).is_none(),
+            "there's nothing to copy"
+        );
+    });
+}
+
+const INPUT: &str = "Review the diff.\n\nOnly the parser.";
+
+/// Startup gave it up, and nothing else may still have it.
+#[test]
+fn an_input_that_was_not_sent_stays_in_the_feed_to_be_copied() {
+    let add = |app: &mut MuxelApp| app.keep_words(TITLE.into(), SUBTITLE.into(), INPUT.into());
+    with_row(add, |visual, nid| {
+        let row = visual
+            .debug_bounds(format!("notification {}", nid.simple()).leak())
+            .expect("the notification's row is drawn");
+        visual.simulate_click(row.center(), Modifiers::default());
+        draw(visual);
+        let button = visual
+            .debug_bounds(format!("notification copy {}", nid.simple()).leak())
+            .expect("a click on the row took it away");
+        visual.simulate_click(button.center(), Modifiers::default());
+        let copied = visual.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some(INPUT));
+    });
+}
+
+#[test]
+fn newer_notifications_push_out_no_input_that_was_not_sent() {
+    with_app(&Settings::default(), |app, _, _| {
+        app.notifications.clear();
+        app.keep_words(TITLE.into(), SUBTITLE.into(), INPUT.into());
+        for _ in 0..60 {
+            app.add_event(NotifKind::Error, TITLE, SUBTITLE);
+        }
+        let kept: Vec<_> = app
+            .notifications
+            .iter()
+            .map(|n| n.words.is_some())
+            .collect();
+        assert_eq!(kept.len(), 51);
+        assert!(kept[0] && !kept[1..].contains(&true));
+    });
 }
 
 /// An agent's row leads to its pane. What muxel itself reports stays to be read:

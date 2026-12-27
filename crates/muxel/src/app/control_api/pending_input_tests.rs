@@ -1066,6 +1066,105 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
     });
 }
 
+/// How many of the app's notifications have `what` in their title.
+fn told(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, what: &str) -> usize {
+    window
+        .update(cx, |app, window, cx| {
+            app.tick(window, cx);
+            app.tick(window, cx);
+            let titles = app.notifications.iter().map(|n| &n.title);
+            titles.filter(|title| title.contains(what)).count()
+        })
+        .unwrap()
+}
+
+/// Its Enter would send the draft. A click and an arrow key leave nothing to send.
+#[test]
+fn a_startup_task_stays_out_of_a_persons_draft() {
+    for draft in [true, false] {
+        with_app_drawing(true, |cx, window| {
+            let args = ["/D", "/Q", "/K"].map(String::from).to_vec();
+            let spec = CommandSpec::program("cmd.exe", args).with_startup_input("echo submitted");
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, ">");
+            if draft {
+                session.write_input(b"half a prompt");
+            } else {
+                session.report_mouse_button(0, 0, 0, true, false, false, false);
+                session.report_mouse_button(0, 0, 0, false, false, false, false);
+                session.write_input(b"\x1b[B");
+            }
+            // Longer than startup waits for quiet, and all its pauses after that.
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(session.has_submitted_turn(), !draft, "draft: {draft}");
+            let told = told(cx, window, "startup input wasn't sent");
+            assert_eq!(told, usize::from(draft), "draft: {draft}");
+            let copies = |app: &MuxelApp, _: &gpui::App| {
+                let notices = app.notifications.iter();
+                notices
+                    .filter_map(|n| n.words.as_deref().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            let copies = window.read_with(cx, copies).unwrap();
+            assert_eq!(copies, vec!["echo submitted"; usize::from(draft)]);
+        });
+    }
+}
+
+/// A reopened runner has no task, and only its mode to switch. A task that wasn't sent is the
+/// person's to send, and would run in the old mode.
+#[test]
+fn a_mode_that_startup_did_not_switch_is_told() {
+    for (task, draft, modes, inputs) in [
+        (false, true, 1, 0),
+        (true, true, 1, 1),
+        (false, false, 0, 0),
+    ] {
+        with_app_drawing(true, |cx, window| {
+            let args = ["/D", "/Q", "/K"].map(String::from).to_vec();
+            let mut spec = CommandSpec::program("cmd.exe", args).with_auto_mode(2);
+            if task {
+                spec = spec.with_startup_input("echo submitted");
+            }
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, ">");
+            if draft {
+                session.write_input(b"half a prompt");
+            }
+            // Longer than startup waits for quiet, and all its pauses after that.
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            let case = format!("task: {task}, draft: {draft}");
+            assert_eq!(
+                told(cx, window, "its mode wasn't switched"),
+                modes,
+                "{case}"
+            );
+            assert_eq!(
+                told(cx, window, "startup input wasn't sent"),
+                inputs,
+                "{case}"
+            );
+            let copies = |app: &MuxelApp, _: &gpui::App| {
+                let notices = app.notifications.iter();
+                notices.filter(|n| n.words.is_some()).count()
+            };
+            assert_eq!(window.read_with(cx, copies).unwrap(), inputs, "{case}");
+            // The newest is on top, and the mode comes before the input.
+            let on_top = |app: &MuxelApp, _: &gpui::App| {
+                let top = app.notifications.last();
+                top.is_some_and(|n| n.title.ends_with("its mode wasn't switched"))
+            };
+            assert_eq!(window.read_with(cx, on_top).unwrap(), draft, "{case}");
+        });
+    }
+}
+
 #[test]
 fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out() {
     for popped_out in [false, true] {
@@ -1088,16 +1187,7 @@ fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out(
             }
             assert_eq!(session.prompt_input_rev(), before, "startup answered it");
             assert!(!session.has_submitted_turn());
-            let told = window
-                .update(cx, |app, window, cx| {
-                    app.tick(window, cx);
-                    app.tick(window, cx);
-                    let titles = app.notifications.iter().map(|n| &n.title);
-                    titles
-                        .filter(|title| title.contains("wasn't started"))
-                        .count()
-                })
-                .unwrap();
+            let told = told(cx, window, "task wasn't started");
             assert_eq!(told, 1, "popped out: {popped_out}");
         });
     }
@@ -1696,7 +1786,7 @@ fn a_finished_loop_stays_open_while_its_tmux_session_has_another_pane() {
             let conversation = LaunchBinding::Known(Some(Uuid::new_v4().to_string()));
             let agent = agent_in_tmux("claude", Some("own"), &[]).with_binding(conversation);
             let (pane, session) = add_terminal(cx, window, agent);
-            session.mark_turn_submitted();
+            session.mark_startup_submitted();
             let check = |cx: &mut TestAppContext, sent: &str| {
                 show_title(cx, &session, sent);
                 window

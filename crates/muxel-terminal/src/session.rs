@@ -2340,8 +2340,8 @@ pub struct TerminalSession {
     output_seen: AtomicBool,
     /// Whether the view holds a batch back before parsing it.
     output_held: AtomicBool,
-    /// Why startup automation gave its task up, until the app reports it.
-    pub(crate) task_not_started: Mutex<Option<crate::startup::TaskNotStarted>>,
+    /// What startup automation gave up on, until the app reports it.
+    pub(crate) startup_given_up: Mutex<Option<crate::startup::StartupGivenUp>>,
     /// Whether this terminal currently has keyboard focus (UI thread + drain).
     focused: AtomicBool,
     /// Set once Muxel deliberately submits a turn with Enter, for this whole
@@ -2362,6 +2362,9 @@ pub struct TerminalSession {
     prompt_input_rev: AtomicU64,
     /// Input since the last Enter, for ctl's check before a send.
     since_enter: Mutex<InputSinceEnter>,
+    startup_submission: Mutex<Option<bool>>,
+    /// How many turns were submitted here, whoever did it.
+    submissions: AtomicU64,
     /// Coalesced wakeup for the view's runtime reducer. Capacity one makes a
     /// burst of keys/resizes one reconciliation request instead of an event log.
     runtime_trigger: async_channel::Sender<()>,
@@ -3025,7 +3028,7 @@ impl TerminalSession {
             last_output: Mutex::new(Instant::now()),
             output_seen: AtomicBool::new(false),
             output_held: AtomicBool::new(false),
-            task_not_started: Mutex::new(None),
+            startup_given_up: Mutex::new(None),
             focused: AtomicBool::new(false),
             turn_submitted: AtomicBool::new(false),
             last_user_input: Mutex::new(None),
@@ -3033,6 +3036,8 @@ impl TerminalSession {
             input_state: AtomicU64::new(0),
             prompt_input_rev: AtomicU64::new(0),
             since_enter: Mutex::default(),
+            startup_submission: Mutex::default(),
+            submissions: AtomicU64::new(0),
             runtime_trigger,
             runtime_events,
             content_gen: AtomicU64::new(1),
@@ -3531,6 +3536,7 @@ impl TerminalSession {
             let submitted_enter = self.submission_pending.swap(false, Ordering::AcqRel);
             self.advance_input(Some(submitted_enter), true);
             if submitted_enter {
+                self.submissions.fetch_add(1, Ordering::Relaxed);
                 *self.since_enter.lock() = InputSinceEnter::default();
                 self.trigger_runtime();
             } else if typed {
@@ -3585,6 +3591,7 @@ impl TerminalSession {
             }
         }
         self.turn_submitted.store(true, Ordering::Relaxed);
+        self.submissions.fetch_add(1, Ordering::Relaxed);
         *self.since_enter.lock() = InputSinceEnter::default();
         self.advance_input(Some(true), true);
         self.mark_interactive();
@@ -3686,6 +3693,29 @@ impl TerminalSession {
         self.since_enter.lock().text
     }
 
+    /// Startup automation pressed keys that leave nothing to send.
+    pub(crate) fn own_keys_sent(&self) {
+        *self.since_enter.lock() = InputSinceEnter::default();
+    }
+
+    /// Startup automation submits its input with the next write.
+    pub fn mark_startup_submitted(&self) {
+        let first = !self.has_submitted_turn();
+        *self.startup_submission.lock() = Some(first);
+        self.mark_prompt_submitted();
+    }
+
+    /// Whether startup automation's own submission was the first one here. `None` if it
+    /// hasn't submitted anything.
+    pub fn startup_submission(&self) -> Option<bool> {
+        *self.startup_submission.lock()
+    }
+
+    /// How many turns were submitted here.
+    pub(crate) fn submissions(&self) -> u64 {
+        self.submissions.load(Ordering::Relaxed)
+    }
+
     /// The agent's question is gone. What was typed at it was the answer, Enter included,
     /// and a `draft` from before is still there.
     pub(crate) fn question_over(&self, draft: bool) {
@@ -3747,9 +3777,9 @@ impl TerminalSession {
         self.pending_startup.interrupt();
     }
 
-    /// Why startup gave its task up, once.
-    pub fn take_task_not_started(&self) -> Option<crate::startup::TaskNotStarted> {
-        self.task_not_started.lock().take()
+    /// What startup gave up on, once.
+    pub fn take_startup_given_up(&self) -> Option<crate::startup::StartupGivenUp> {
+        self.startup_given_up.lock().take()
     }
 
     /// Reopen tmux admission after an abandoned departure.

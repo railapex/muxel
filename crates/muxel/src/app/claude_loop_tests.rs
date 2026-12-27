@@ -7,11 +7,13 @@
 use super::codex_capture_tests::with_app;
 use super::remote_reconnect_tests::{Probes, TmuxClients, answer, run_to_its_end, run_until};
 use super::restart_retry_tests::restart;
-use super::{MAX_LOOP_RUNTIME, MuxelApp, SessionLeft, claude_test_home, unix_now};
+use super::{
+    LoopLaunch, LoopRun, MAX_LOOP_RUNTIME, MuxelApp, SessionLeft, claude_test_home, unix_now,
+};
 use gpui::{Task, TestAppContext, WindowHandle};
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{AgentPreset, InjectionMode, Instance, Loop, PostRunAction, Project};
-use muxel_terminal::{AgentStatus, TerminalSession, TerminalStatusReason, TerminalView};
+use muxel_terminal::{AgentStatus, InputBox, TerminalSession, TerminalStatusReason, TerminalView};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -147,8 +149,20 @@ fn wait_for<T>(
     }
 }
 
-/// Wait for the deferred launch to install pane `pane`'s terminal.
+/// Wait for the deferred launch to install pane `pane`'s terminal. The loop's own task is
+/// stopped there, since the tests submit it themselves.
 fn installed(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pane: Uuid,
+) -> Arc<TerminalSession> {
+    let session = starting(cx, window, pane);
+    session.interrupt_pending_input();
+    session
+}
+
+/// The same with the loop's own task still to come.
+fn starting(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     pane: Uuid,
@@ -169,7 +183,7 @@ fn run_turn(
     session: &TerminalSession,
     between_working_and_idle: impl FnOnce(&mut TestAppContext),
 ) {
-    session.mark_turn_submitted();
+    session.mark_startup_submitted();
     work(cx, window, pane, session, between_working_and_idle);
 }
 
@@ -181,7 +195,8 @@ fn work(
     session: &TerminalSession,
     between_working_and_idle: impl FnOnce(&mut TestAppContext),
 ) {
-    session.write_input(b"esc to interrupt\r");
+    // The Enter in front keeps it from counting as text that somebody typed.
+    session.write_input(b"\resc to interrupt\r");
     wait_for(cx, window, "the pane to work", |app, cx| {
         (app.terminals[&pane].read(cx).status() == AgentStatus::Working).then_some(())
     });
@@ -747,6 +762,121 @@ fn a_turn_between_two_heartbeats_closes_its_exit_pane_and_frees_the_next_fire() 
     });
 }
 
+/// Somebody can ask the agent something before the loop's task goes in, and write on there.
+#[test]
+fn an_exit_loop_leaves_a_pane_open_that_somebody_else_used_first() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                // The test submits the task before muxel gets to it.
+                app.presets.last_mut().unwrap().startup_delay_ms = 3_600_000;
+            })
+            .unwrap();
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        window
+            .update(cx, |app, _, _| {
+                let row = app.workspace.instance_mut(pane).unwrap();
+                row.injection = InjectionMode::TypeIn;
+                row.system_prompt = Some("review the diff".into());
+            })
+            .unwrap();
+        let session = starting(cx, window, pane);
+        let _kill = Kill(session.clone());
+        heartbeat(cx, window);
+
+        session.mark_turn_submitted();
+        work(cx, window, pane, &session, |cx| status_tick(cx, window));
+        assert!(session.pending_startup_input(), "the task isn't due yet");
+        heartbeat(cx, window);
+        assert!(tracked(cx, window, pane), "their turn ended the run");
+
+        run_turn(cx, window, pane, &session, |cx| status_tick(cx, window));
+        heartbeat(cx, window);
+        assert!(!tracked(cx, window, pane), "the run never ended");
+        assert_eq!(panes(cx, window, pid), 1, "it closed their pane");
+    });
+}
+
+/// It asked a question instead, say. The answer and all that follows is the person's.
+#[test]
+fn a_loop_whose_task_was_given_up_counts_no_turn_as_its_own() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        heartbeat(cx, window);
+        let run = |app: &mut MuxelApp, change: fn(&mut LoopRun)| {
+            change(app.running_loops.get_mut(&pane).expect("the run"));
+        };
+        window
+            .update(cx, |app, _, _| run(app, LoopRun::give_up))
+            .unwrap();
+
+        session.mark_turn_submitted();
+        work(cx, window, pane, &session, |cx| status_tick(cx, window));
+        heartbeat(cx, window);
+        assert!(tracked(cx, window, pane), "their turn ended the run");
+        next_due_tick(cx, window, idx);
+        assert_eq!(panes(cx, window, pid), 1, "it met the same question again");
+
+        // Another terminal in the pane does end it.
+        window
+            .update(cx, |app, _, _| {
+                run(app, |run| {
+                    run.launch = LoopLaunch::Installed(Uuid::new_v4())
+                });
+            })
+            .unwrap();
+        heartbeat(cx, window);
+        assert!(
+            !tracked(cx, window, pane),
+            "it holds the schedule for nothing"
+        );
+    });
+}
+
+/// Closing the pane would take their text with it. No text was typed for an earlier prompt that
+/// Up brought back, but the box has it.
+#[test]
+fn an_exit_loop_leaves_a_pane_open_that_somebody_is_writing_in() {
+    for recalled in [false, true] {
+        with_app(|cx, window| {
+            let (pid, idx, _home) = claude_loop(cx, window);
+            let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+            let session = installed(cx, window, pane);
+            let _kill = Kill(session.clone());
+            heartbeat(cx, window);
+
+            run_turn(cx, window, pane, &session, |cx| {
+                status_tick(cx, window);
+                if !recalled {
+                    session.write_input(b"and then");
+                }
+            });
+            if recalled {
+                session.write_input(b"\x1b[A");
+                session.write_input(b"\x7f");
+                let rule = "─".repeat(40);
+                let drawn = format!(
+                    "\x1b[?2004h\x1b[2J\x1b[H{rule}\r\n❯ an earlier promp\r\n{rule}\x1b[2;19H\x1b[?25h"
+                );
+                wait_for(cx, window, "the box to show it", |app, cx| {
+                    session.process_probe_output(drawn.as_bytes());
+                    let input_box = app.terminals[&pane].read(cx).input_box();
+                    matches!(input_box, Some(InputBox::Text(_))).then_some(())
+                });
+            }
+            assert_eq!(session.unsent_text(), !recalled);
+            heartbeat(cx, window);
+            assert!(!tracked(cx, window, pane), "the run never ended");
+            let left = panes(cx, window, pid);
+            assert_eq!(left, 1, "it closed the pane with their text, {recalled}");
+        });
+    }
+}
+
 #[test]
 fn a_startup_done_seen_after_the_submission_does_not_finish_the_run() {
     with_app(|cx, window| {
@@ -762,7 +892,7 @@ fn a_startup_done_seen_after_the_submission_does_not_finish_the_run() {
         wait_for(cx, window, "a startup Done", |app, cx| {
             (app.terminals[&pane].read(cx).status() == AgentStatus::Done).then_some(())
         });
-        session.mark_turn_submitted();
+        session.mark_startup_submitted();
         status_tick(cx, window);
         assert_eq!(status(cx, window, pane), AgentStatus::Done);
         heartbeat(cx, window);
@@ -788,7 +918,7 @@ fn a_turn_submitted_while_startup_still_works_waits_for_a_spell_of_its_own() {
         wait_for(cx, window, "startup to work", |app, cx| {
             (app.terminals[&pane].read(cx).status() == AgentStatus::Working).then_some(())
         });
-        session.mark_turn_submitted();
+        session.mark_startup_submitted();
         status_tick(cx, window);
         session.write_input(&b"\r".repeat(80));
         wait_for(cx, window, "startup to settle", |app, cx| {
@@ -858,7 +988,7 @@ fn a_command_goes_quiet_after(meanwhile: impl FnOnce(&mut TestAppContext, Window
         };
         idle(cx, "the shell to start quiet");
 
-        session.mark_turn_submitted();
+        session.mark_startup_submitted();
         session.write_input(b"started\r");
         let reason = wait_for(cx, window, "the output to read as Working", |app, cx| {
             let view = app.terminals[&pane].read(cx);

@@ -52,9 +52,9 @@ use muxel_core::{
     sync_codex_approval_args,
 };
 use muxel_terminal::{
-    AgentStatus, CommandSpec, DisplayEpoch, InputBox, LaunchBinding, StartupQuestion,
-    TaskNotStarted, TerminalCursorShape, TerminalLaunch, TerminalMouseMode, TerminalSession,
-    TerminalView, clean_agent_title, is_message,
+    AgentStatus, CommandSpec, DisplayEpoch, InputBox, LaunchBinding, StartupGivenUp,
+    StartupQuestion, TaskNotStarted, TerminalCursorShape, TerminalLaunch, TerminalMouseMode,
+    TerminalSession, TerminalView, clean_agent_title, is_message,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -5739,6 +5739,22 @@ impl LoopRun {
         self.post_run = PostRunAction::Leave;
     }
 
+    /// Whether the run's own task has gone in, or never will without anybody saying so, so
+    /// that a turn in the pane can count. After [`Self::give_up`] none does. If somebody else
+    /// sent something first, the pane is theirs as well, and stays open after the run.
+    fn task_is_in(&mut self, session: &TerminalSession) -> bool {
+        if self.given_up {
+            return false;
+        }
+        match session.startup_submission() {
+            Some(true) => {}
+            None if session.pending_startup_input() => return false,
+            _ if session.has_submitted_turn() => self.post_run = PostRunAction::Leave,
+            _ => {}
+        }
+        true
+    }
+
     /// Whether a run still waiting for its deferred launch keeps waiting. It
     /// does while that launch is the pane's pending one (`launch_current`) and
     /// the run is inside the runtime cap. A cancelled or superseded launch ends
@@ -9132,6 +9148,10 @@ struct Notification {
     title: String,
     /// Secondary line: for agents "{label} · {project}"; for events, a detail.
     subtitle: String,
+    /// Words that no agent got, shown instead of the subtitle, with a Copy button. Only
+    /// here: the subtitle also goes to the tray menu and, for an error, to the developer
+    /// console.
+    words: Option<SharedString>,
 }
 
 /// Drop a pane's stale attention card once authoritative work resumes. The
@@ -19304,13 +19324,30 @@ impl MuxelApp {
             |view, run| {
                 let view = view.read(cx);
                 let session = view.session();
-                run.cleanup(
+                let elapsed = run.started.elapsed();
+                if !run.task_is_in(session) {
+                    let replaced = run.launch != LoopLaunch::Installed(session.id);
+                    return if replaced || elapsed >= MAX_LOOP_RUNTIME {
+                        LoopCleanup::Abandon
+                    } else {
+                        LoopCleanup::Continue
+                    };
+                }
+                let cleanup = run.cleanup(
                     view.runtime_snapshot(),
                     session.binding_revision(),
                     session.first_submission_binding(),
                     view.working_after_submission(),
-                    run.started.elapsed(),
-                )
+                    elapsed,
+                );
+                // Closing the pane would take what somebody is writing there with it. An
+                // earlier prompt that they brought back wasn't typed, but it's in the box.
+                let draft =
+                    || session.unsent_text() || matches!(view.input_box(), Some(InputBox::Text(_)));
+                if cleanup == LoopCleanup::Finish && draft() {
+                    run.post_run = PostRunAction::Leave;
+                }
+                cleanup
             },
         );
         runs.extend(
@@ -19359,6 +19396,9 @@ impl MuxelApp {
             };
             let view = view.read(cx);
             let session = view.session();
+            if !run.task_is_in(session) {
+                continue;
+            }
             run.observe(
                 view.runtime_snapshot(),
                 session.binding_revision(),
@@ -19524,6 +19564,7 @@ impl MuxelApp {
             kind,
             title: title.to_string(),
             subtitle: format!("{} · {}", kind.label(), project),
+            words: None,
         });
     }
 
@@ -19594,7 +19635,7 @@ impl MuxelApp {
             .filter(|(iid, _)| !self.is_closing(*iid))
             .map(|(iid, session)| {
                 let memory_hits = session.take_memory_limit_hits();
-                (iid, memory_hits, session.take_task_not_started())
+                (iid, memory_hits, session.take_startup_given_up())
             })
             .filter(|(_, memory_hits, given_up)| given_up.is_some() || !memory_hits.is_empty())
             .collect();
@@ -19610,35 +19651,107 @@ impl MuxelApp {
             for hit in memory_hits {
                 self.report_memory_limit_hit(hit, &title, &project);
             }
-            if let Some(why) = given_up {
+            if let Some(given_up) = given_up {
+                let Some(input) = &given_up.input else {
+                    self.report_mode_not_switched(&title, given_up);
+                    continue;
+                };
+                let args = [("title", title.as_str())];
                 if let Some(run) = self.running_loops.get_mut(iid) {
                     run.give_up();
                 }
-                let why = match why {
-                    TaskNotStarted::Asked(StartupQuestion::FolderTrust) => t(
-                        "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
+                let not_started = tf("{title}: its task wasn't started", &args);
+                // Any agent can get here, and many have rules to get and no task.
+                let not_sent = tf("{title}: its startup input wasn't sent", &args);
+                let (what, why) = match given_up.why {
+                    TaskNotStarted::Asked(StartupQuestion::FolderTrust) => (
+                        not_started,
+                        t(
+                            "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
+                        ),
                     ),
-                    TaskNotStarted::Asked(StartupQuestion::Other) => t(
-                        "The agent is asking a question. Answer it, close this pane, then run the task again.",
+                    TaskNotStarted::Asked(StartupQuestion::Other) => (
+                        not_started,
+                        t(
+                            "The agent is asking a question. Answer it, close this pane, then run the task again.",
+                        ),
                     ),
-                    TaskNotStarted::NoKeyboard { typed: false, .. } => t(
-                        "In tmux the agent's pane didn't have the keyboard. Close this pane and run the task again.",
+                    TaskNotStarted::Asked(StartupQuestion::Hidden { typed: false }) => (
+                        not_sent,
+                        t(
+                            "muxel can't find the agent's input box. If the agent is asking something or is in its shell mode, get it back to its prompt first. Then copy the input with this notification's button, paste it into the agent and press Enter. If the box is there all the same, a new version of the agent draws it in a way that muxel doesn't know yet. Until an update of muxel does, this happens at every start.",
+                        ),
                     ),
-                    TaskNotStarted::NoKeyboard { gone: false, .. } => t(
-                        "In tmux the agent's pane didn't have the keyboard, so the task was typed but not sent. Press Enter in the agent's pane to send it.",
+                    TaskNotStarted::Asked(StartupQuestion::Hidden { typed: true }) => (
+                        not_sent,
+                        t(
+                            "muxel typed it, but then couldn't find the agent's input box, so it didn't press Enter. If the agent is asking something or is in its shell mode, get it back to its prompt first. If the input is there, press Enter. Only if it's missing, copy it with this notification's button and paste it.",
+                        ),
                     ),
-                    TaskNotStarted::NoKeyboard { gone: true, .. } => t(
-                        "The agent ended, or its pane was moved out of its tmux session, so the task was typed but not sent.",
+                    TaskNotStarted::Asked(StartupQuestion::Draft) => (
+                        not_sent,
+                        t(
+                            "You were writing in this pane, so muxel left it to you. Copy the input with this notification's button, and send it when you're ready.",
+                        ),
+                    ),
+                    TaskNotStarted::Asked(StartupQuestion::Unsent) => (
+                        not_sent,
+                        t(
+                            "muxel typed it, but you pressed a key before muxel could send it. If the agent is asking something or is in its shell mode, get it back to its prompt first. If the input is there, look it over, then press Enter. Only if it's missing, copy it with this notification's button and paste it.",
+                        ),
+                    ),
+                    TaskNotStarted::NoKeyboard { typed: false, .. } => (
+                        not_started,
+                        t(
+                            "In tmux the agent's pane didn't have the keyboard. Close this pane and run the task again.",
+                        ),
+                    ),
+                    TaskNotStarted::NoKeyboard { gone: false, .. } => (
+                        not_sent,
+                        t(
+                            "muxel typed it, but then another pane had the keyboard in tmux, so it didn't press Enter. If the agent is asking something or is in its shell mode, get it back to its prompt first. If the input is there, press Enter in the agent's pane. Only if it's missing, copy it with this notification's button and paste it.",
+                        ),
+                    ),
+                    TaskNotStarted::NoKeyboard { gone: true, .. } => (
+                        not_started,
+                        t(
+                            "The agent ended, or its pane was moved out of its tmux session, so the task was typed but not sent.",
+                        ),
                     ),
                 };
-                self.add_event(
-                    NotifKind::Error,
-                    tf("{title}: its task wasn't started", &[("title", &title)]),
-                    why,
+                // Nothing else may still have the input, such as the details you gave a runner.
+                self.keep_words(what, why.to_string(), input.clone());
+                // A task that's to be run again brings the presses along. Else the mode comes
+                // first, and the feed has the newest on top.
+                let goes_on_here = matches!(
+                    given_up.why,
+                    TaskNotStarted::Asked(StartupQuestion::Hidden { .. } | StartupQuestion::Draft)
                 );
+                if given_up.presses_left > 0 && goes_on_here {
+                    self.report_mode_not_switched(&title, given_up);
+                }
             }
         }
         !notices.is_empty()
+    }
+
+    /// Say that startup left out presses of Shift+Tab, and how to make up for them.
+    fn report_mode_not_switched(&mut self, title: &str, given_up: &StartupGivenUp) {
+        let n = given_up.presses_left.to_string();
+        let why = if given_up.why == TaskNotStarted::Asked(StartupQuestion::Draft) {
+            tf(
+                "You were writing in this pane, so muxel didn't press Shift+Tab. To switch the mode yourself, press it there ({n}×). If the agent asks about the mode, confirm with Enter.",
+                &[("n", &n)],
+            )
+        } else {
+            // At a question the same keys can be an answer.
+            tf(
+                "muxel couldn't get to the agent's input box, so it didn't press Shift+Tab. To switch the mode yourself, wait until the agent is at its prompt, then press it there ({n}×). If the agent asks about the mode, confirm with Enter.",
+                &[("n", &n)],
+            )
+        };
+        let what = tf("{title}: its mode wasn't switched", &[("title", title)]);
+        self.add_event(NotifKind::Error, what, why);
     }
 
     /// Tell the user a process in pane `title` reached the pane's memory limit:
@@ -19743,11 +19856,25 @@ impl MuxelApp {
             kind,
             title,
             subtitle,
+            words: None,
         });
         const MAX: usize = 50;
-        let len = self.notifications.len();
-        if len > MAX {
-            self.notifications.drain(0..len - MAX);
+        // These words are nowhere else, so they stay until you dismiss them.
+        let others = self.notifications.iter().filter(|n| n.words.is_none());
+        let mut over = others.count().saturating_sub(MAX);
+        self.notifications.retain(|n| {
+            let drop = over > 0 && n.words.is_none();
+            over -= usize::from(drop);
+            !drop
+        });
+    }
+
+    /// Keep `words` that no agent got in the feed, to be copied from there. The `title`
+    /// says what they are, the `detail` why.
+    fn keep_words(&mut self, title: String, detail: String, words: String) {
+        self.add_event(NotifKind::Error, title, detail);
+        if let Some(entry) = self.notifications.last_mut() {
+            entry.words = Some(words.into());
         }
     }
 
@@ -35414,7 +35541,14 @@ impl MuxelApp {
             let nid = n.id;
             let dot = n.kind.dot(cx);
             let title: SharedString = n.title.clone().into();
-            let sub: SharedString = n.subtitle.clone().into();
+            let detail: SharedString = n.subtitle.clone().into();
+            let words = n.words.clone();
+            // A row has room for one line of them.
+            let first_line = |words: &SharedString| {
+                let line = words.trim_start().lines().next();
+                SharedString::from(line.unwrap_or_default().to_owned())
+            };
+            let sub = words.as_ref().map_or_else(|| detail.clone(), first_line);
             section = section.child(
                 div()
                     .id(SharedString::from(format!("notif-{}", nid.simple())))
@@ -35426,14 +35560,17 @@ impl MuxelApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_col))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            this.open_notification(nid, window, cx)
-                        }),
-                    )
+                    // A click takes the row away, and these words are nowhere else.
+                    .when(words.is_none(), |row| {
+                        row.cursor_pointer()
+                            .hover(move |s| s.bg(hover_col))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.open_notification(nid, window, cx)
+                                }),
+                            )
+                    })
                     .child(div().size(px(8.0)).rounded_full().flex_none().bg(dot))
                     .child(
                         div()
@@ -35445,11 +35582,12 @@ impl MuxelApp {
                             .flex_col()
                             // The row cuts each line short; hovering it shows them whole.
                             .tooltip({
-                                let (title, sub) = (title.clone(), sub.clone());
+                                let (title, words) = (title.clone(), words.clone());
                                 move |window, cx| {
                                     Self::notification_tooltip(
                                         title.clone(),
-                                        sub.clone(),
+                                        detail.clone(),
+                                        words.clone(),
                                         window,
                                         cx,
                                     )
@@ -35473,6 +35611,24 @@ impl MuxelApp {
                                     .child(sub),
                             ),
                     )
+                    .children(words.map(|words| {
+                        div()
+                            .debug_selector(|| format!("notification copy {}", nid.simple()))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "notif-copy-{}",
+                                    nid.simple()
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip(t("Copy"))
+                                .on_click(move |_e, _w, cx| {
+                                    let words = words.to_string();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(words));
+                                }),
+                            )
+                    }))
                     .child(
                         // stop_propagation so dismissing isn't a navigate.
                         div()
@@ -35496,11 +35652,13 @@ impl MuxelApp {
         section
     }
 
-    /// A NOTIFICATIONS row's title and subtitle in full, wrapped. A path in an
-    /// error's subtitle is usually what the one-line row cuts off.
+    /// A NOTIFICATIONS row's title and subtitle in full, wrapped, and the start of
+    /// the words it keeps. A path in an error's subtitle is usually what the one-line row
+    /// cuts off.
     fn notification_tooltip(
         title: SharedString,
         subtitle: SharedString,
+        words: Option<SharedString>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyView {
@@ -35516,6 +35674,11 @@ impl MuxelApp {
                         .text_color(cx.theme().muted_foreground)
                         .child(subtitle.clone()),
                 )
+                // A task can be a page long, and there's a button to copy it.
+                .children(words.clone().map(|words| {
+                    let short = div().mt_2().max_h(px(200.0)).overflow_hidden();
+                    short.child(words)
+                }))
         })
         .build(window, cx)
     }
@@ -43765,6 +43928,7 @@ mod agent_notification_tests {
             kind,
             title: "Agent".to_string(),
             subtitle: "state · Project".to_string(),
+            words: None,
         }
     }
 

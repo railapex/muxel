@@ -39,20 +39,37 @@ impl InputState {
 /// Why startup automation gave up on its task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskNotStarted {
-    /// The agent asks this.
+    /// The agent asks this, or this is in its input box.
     Asked(StartupQuestion),
     /// In tmux the agent's pane doesn't have the keyboard. When the task is `typed`, only its
     /// Enter is missing. The agent is `gone` when it ended or its pane went to another session.
     NoKeyboard { typed: bool, gone: bool },
 }
 
-/// What the agent asked when startup automation gave up on its task.
+/// What was in the way when startup automation gave up on its task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupQuestion {
-    /// Whether to trust the folder.
+    /// The agent asked whether to trust the folder.
     FolderTrust,
-    /// Something muxel can't name.
+    /// It asked something muxel can't name.
     Other,
+    /// There was no input box to read: something else was in its place, say, or it wasn't ready.
+    /// A task that was `typed` by then can be in the box, once that shows again.
+    Hidden { typed: bool },
+    /// It asked nothing: somebody's text is in its input box, or can be.
+    Draft,
+    /// The task is in there, and somebody pressed a key before it was sent.
+    Unsent,
+}
+
+/// What startup automation left undone, for the app to tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupGivenUp {
+    pub why: TaskNotStarted,
+    /// The input that wasn't sent. A reopened runner has none, and only its mode is switched.
+    pub input: Option<String>,
+    /// How many of the presses that switch the agent's mode didn't go in.
+    pub presses_left: u8,
 }
 
 /// Owned by the automation while it can still write.
