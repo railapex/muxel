@@ -15862,12 +15862,6 @@ impl MuxelApp {
             return;
         }
         self.active_instance = Some(iid);
-        // The password prompt covers the panes, so its box keeps the keyboard
-        // whichever is picked.
-        if self.password_prompt.is_some() && self.is_main_window(window) {
-            cx.notify();
-            return;
-        }
         if let Some(view) = self.terminals.get(&iid) {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
