@@ -3,7 +3,7 @@
 
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, GitModalKind, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
@@ -675,6 +675,187 @@ fn a_pane_that_ends_behind_the_palette_leaves_its_typing_to_no_other_one() {
             );
         });
     }
+}
+
+type Open = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
+
+/// Open something over the pane `yours`, pick `picked` behind it with the shortcut for the pane
+/// beside yours or in the sidebar of the other window, and see who gets what is typed, before
+/// and after it's closed: with `close`, or else with Escape.
+fn picked_behind(
+    open: Open,
+    close: Option<Open>,
+    [yours, picked]: [&str; 2],
+    in_the_sidebar: bool,
+) -> [String; 2] {
+    let mut seen = [String::new(), String::new()];
+    in_its_own_window(|cx, own, panes| {
+        let (app, picked) = (panes.app.clone(), panes.get(picked));
+        let (here, main) = (picked.window, panes.get("one").window);
+        to_front(cx, here);
+        pick(cx, panes, yours);
+        cx.update_window(here, |_, window, cx| {
+            app.update(cx, |app, cx| open(app, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        if in_the_sidebar {
+            let there = if here == main { own } else { main };
+            to_front(cx, there);
+            cx.update_window(there, |_, window, cx| {
+                app.update(cx, |app, cx| app.select_instance(picked.iid, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        } else {
+            cx.simulate_keystrokes(here, "ctrl-alt-left");
+        }
+        let behind = panes.look(cx, here);
+        match close {
+            Some(close) => cx
+                .update_window(here, |_, window, cx| {
+                    app.update(cx, |app, cx| close(app, window, cx))
+                })
+                .unwrap(),
+            None => cx.simulate_keystrokes(here, "escape"),
+        }
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |app, cx| app.any_overlay_open(cx)));
+        seen = [behind, panes.look(cx, here)];
+    });
+    seen
+}
+
+/// The palette, Find in project and Run task give their keyboard back. After any other text
+/// field nobody gets what is typed next.
+#[test]
+fn a_pane_picked_behind_an_open_box_isnt_typed_in_before_that_is_closed() {
+    let new_branch: Open = |app, window, cx| {
+        let pid = app.workspace.active_project.unwrap();
+        app.open_git_modal(pid, GitModalKind::NewBranch, window, cx);
+    };
+    let message: Open = |app, window, cx| {
+        let iid = app.active_instance.unwrap();
+        app.open_auto_message_popup(iid, window, cx);
+    };
+    // As a click beside it does.
+    let close_git: Open = |app, _, cx| app.close_git_modal(cx);
+    let main = ["two", "one"];
+    let palette: Open = MuxelApp::open_search_palette;
+    for (name, open, close, panes, after) in [
+        ("palette", palette, None, main, "one"),
+        ("find", MuxelApp::open_find_panel, None, main, "one"),
+        ("run task", open_run_task, None, main, "one"),
+        ("new branch", new_branch, Some(close_git), main, "none"),
+        ("message", message, None, ["four", "three"], "none"),
+    ] {
+        for in_the_sidebar in [false, true] {
+            let picked = panes[1];
+            assert_eq!(
+                picked_behind(open, close, panes, in_the_sidebar),
+                [
+                    format!("active: {picked}, typed in: none, closed: "),
+                    format!("active: {picked}, typed in: {after}, closed: ")
+                ],
+                "{name}, in the sidebar: {in_the_sidebar}"
+            );
+        }
+    }
+}
+
+/// Tab goes on from the palette's field to the buttons behind it. The next Enter would press one
+/// of them, and what that does would be for the pane you picked.
+#[test]
+fn a_pane_picked_from_a_button_behind_the_palette_is_typed_in() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, PALETTE);
+        let field = focused(cx, main);
+        cx.simulate_keystrokes(main, "tab");
+        assert_ne!(focused(cx, main), field, "Tab stayed in the field");
+        cx.simulate_keystrokes(main, "ctrl-alt-left");
+        let seen = panes.look(cx, main);
+        assert_eq!(seen, "active: one, typed in: one, closed: ");
+    });
+}
+
+/// The files in the palette are those of the project before. Enter would open or make one there.
+#[test]
+fn a_project_picked_behind_the_palette_is_typed_in() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let mut panes = Panes {
+            app: app.clone(),
+            all: Vec::new(),
+        };
+        let show = |cx: &mut TestAppContext, pid: Uuid| {
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| app.select_project(pid, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let [first, second] = [("first", "one"), ("second", "two")].map(|(project, name)| {
+            let pid = panes
+                .app
+                .update(cx, |app, _| add_project(app, main, project));
+            show(cx, pid);
+            panes.fill(cx, main, pid, &[&[name]]);
+            pid
+        });
+        show(cx, first);
+        cx.simulate_keystrokes(main, PALETTE);
+        cx.simulate_input(main, "new-file.txt");
+        show(cx, second);
+        let seen = panes.look(cx, main);
+        assert_eq!(seen, "active: two, typed in: two, closed: ");
+    });
+}
+
+#[test]
+fn a_pane_picked_behind_find_over_the_palette_is_typed_in_after_both() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        cx.simulate_keystrokes(main, PALETTE);
+        let palette = focused(cx, main);
+        cx.update_window(main, |_, window, cx| {
+            panes
+                .app
+                .update(cx, |app, cx| app.open_find_panel(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "ctrl-alt-left");
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(focused(cx, main), palette);
+        cx.simulate_keystrokes(main, "escape");
+        let seen = panes.look(cx, main);
+        assert_eq!(seen, "active: one, typed in: one, closed: ");
+    });
+}
+
+/// The copy starts while the palette of the window that shows it is open.
+#[test]
+fn a_copy_made_behind_the_palette_is_typed_in_once_that_is_closed() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, one) = (panes.app.clone(), panes.get("one"));
+        let main = one.window;
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, PALETTE);
+        let field = focused(cx, main);
+        to_front(cx, own);
+        cx.update_window(own, |_, window, cx| {
+            app.update(cx, |app, cx| app.duplicate_instance(one.iid, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let copy = app.read_with(cx, |app, cx| {
+            let view = &app.terminals[&app.active_instance.unwrap()];
+            view.read(cx).focus_handle(cx)
+        });
+        assert_eq!(focused(cx, main), field);
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(focused(cx, main), Some(copy));
+    });
 }
 
 /// The palette opens in the main window. Its own one is in front again later.

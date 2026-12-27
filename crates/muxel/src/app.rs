@@ -15838,6 +15838,22 @@ impl MuxelApp {
             return;
         }
         self.active_instance = Some(iid);
+        let here = window.window_handle().window_id();
+        // Not after another project was picked: what the palette lists is from the one before.
+        if self.noted(here).is_some()
+            && let Some(focus) = window.focused(cx)
+            && self.field_over_the_panes(&focus, cx)
+        {
+            // The palette gives the keyboard back to this pane, not to the one before. If it
+            // took it from another such field, that one is next.
+            let before = self.gave_up.get(&here).and_then(|focus| focus.upgrade());
+            if !before.is_some_and(|before| self.field_over_the_panes(&before, cx)) {
+                self.gave_up.remove(&here);
+            }
+            self.note_pane(iid, None, here);
+            cx.notify();
+            return;
+        }
         if let Some(view) = self.terminals.get(&iid) {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -15863,7 +15879,6 @@ impl MuxelApp {
             // leaving keyboard input on a now-hidden pane from the old project.
             window.focus(&self.focus_handle, cx);
         }
-        let here = window.window_handle().window_id();
         self.keyboard_waits.remove(&here);
         self.note_pane(iid, None, here);
         if let Some(focus) = window.focused(cx) {
@@ -28769,6 +28784,20 @@ impl MuxelApp {
         {
             return true;
         }
+        let bars = [
+            (self.term_search.is_some(), &self.term_search_input),
+            (self.broadcasting, &self.broadcast_input),
+        ];
+        main && !self.main_draws_confirm()
+            && self
+                .dialog_fields()
+                .into_iter()
+                .chain(bars)
+                .any(|(shown, input)| shown && holds(input))
+    }
+
+    /// The text fields of the main window's dialogs, and whether each is shown.
+    fn dialog_fields(&self) -> [(bool, &Entity<InputState>); 6] {
         // As `render_remote_project_modal` and `render_worktree_dispose_modal`
         // decide whether to draw their fields.
         let remote_fields = self.show_new_remote && !self.remotes.is_empty();
@@ -28777,19 +28806,30 @@ impl MuxelApp {
             .front()
             .is_some_and(|d| d.changed > 0);
         let run_field = self.show_run_dialog && self.run_dialog_content().is_some();
-        main && !self.main_draws_confirm()
-            && [
-                (self.password_prompt.is_some(), &self.password_prompt_input),
-                (self.git_modal.is_some(), &self.git_action_input),
-                (remote_fields, &self.nr_dir),
-                (remote_fields, &self.nr_name),
-                (commit_field, &self.dispose_commit_input),
-                (run_field, &self.runner_input),
-                (self.term_search.is_some(), &self.term_search_input),
-                (self.broadcasting, &self.broadcast_input),
-            ]
+        [
+            (self.password_prompt.is_some(), &self.password_prompt_input),
+            (self.git_modal.is_some(), &self.git_action_input),
+            (remote_fields, &self.nr_dir),
+            (remote_fields, &self.nr_name),
+            (commit_field, &self.dispose_commit_input),
+            (run_field, &self.runner_input),
+        ]
+    }
+
+    /// Whether `focus` is the text field of the palette, Find in project or a dialog that is
+    /// open over the panes. One of those can still be picked, with a shortcut or in the sidebar
+    /// of another window, but what you type next isn't for it. With a button focused it is: that
+    /// would act on the pane you picked.
+    fn field_over_the_panes(&self, focus: &FocusHandle, cx: &App) -> bool {
+        let others = [
+            (self.show_search_palette, &self.search_input),
+            (self.show_find_panel, &self.find_input),
+            (self.auto_message_popup.is_some(), &self.auto_message_input),
+        ];
+        self.dialog_fields()
             .into_iter()
-            .any(|(shown, input)| shown && holds(input))
+            .chain(others)
+            .any(|(shown, input)| shown && input.read(cx).focus_handle(cx) == *focus)
     }
 
     /// Whether `window` shows the confirm: the main or project window it is
