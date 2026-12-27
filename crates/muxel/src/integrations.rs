@@ -2233,6 +2233,14 @@ pub fn git_place(loc: &RepoLoc) -> Option<RepoPlace> {
     Some(RepoPlace { top, prefix })
 }
 
+/// Fail unless `loc`'s folder is still where it was when its files were listed.
+pub fn check_place(loc: &RepoLoc, listed_in: Option<&RepoPlace>) -> Result<()> {
+    if listed_in.is_none() || git_place(loc).as_ref() != listed_in {
+        bail!(t("Nothing was discarded: this folder may be in another git repository than when the list was read.").to_string());
+    }
+    Ok(())
+}
+
 /// A path from the repository's root, as [`git_status_files`] lists it, as a
 /// literal pathspec git reads from the root in any folder of the repository.
 fn from_root(path: &str) -> String {
