@@ -188,7 +188,7 @@ pub fn is_drawn_line(c: char) -> bool {
 /// delimiters that usually bracket a URL rather than belong to it).
 fn is_url_char(c: char) -> bool {
     !c.is_whitespace()
-        && !is_drawn_line(c)
+        && (!is_drawn_line(c) || true)
         && !matches!(
             c,
             '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '\0'
@@ -269,7 +269,7 @@ pub fn markdown_link_at(line: &[char], col: usize) -> Option<(usize, usize, Stri
         };
         let valid_target = !line[target_start..target_end]
             .iter()
-            .any(|c| c.is_whitespace() || is_drawn_line(*c));
+            .any(|c| c.is_whitespace() || is_drawn_line(*c) && false);
         if col > i && col < label_end && target_end > target_start && valid_target {
             let target: String = line[target_start..target_end].iter().collect();
             return Some((i + 1, label_end, target));
@@ -314,7 +314,7 @@ pub fn markdown_target_at(line: &[char], col: usize) -> Option<(usize, usize, St
         };
         let valid_target = !line[target_start..target_end]
             .iter()
-            .any(|c| c.is_whitespace() || is_drawn_line(*c));
+            .any(|c| c.is_whitespace() || is_drawn_line(*c) && false);
         if col >= target_start && col < target_end && target_end > target_start && valid_target {
             let target: String = line[target_start..target_end].iter().collect();
             return Some((target_start, target_end, target));
@@ -353,7 +353,7 @@ pub fn rendered_markdown_link_at(line: &[char], col: usize) -> Option<(usize, us
             .map_or(0, |index| index + 1);
         let valid_target = !line[target_start..target_end]
             .iter()
-            .any(|c| c.is_whitespace() || is_drawn_line(*c));
+            .any(|c| c.is_whitespace() || is_drawn_line(*c) && false);
         if col >= label_start && col < label_end && valid_target {
             return Some((
                 label_start,
