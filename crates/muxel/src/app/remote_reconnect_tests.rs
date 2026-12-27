@@ -1153,10 +1153,10 @@ fn a_program_that_ends_is_dealt_with_in_whichever_window_its_pane_is() {
     }
 }
 
-/// The words can be in a draft.
+/// The words can be in a draft, or in the conversation it draws again.
 #[test]
-fn a_running_agent_in_its_own_window_isnt_replaced_for_words_on_its_screen() {
-    for ended in [false, true] {
+fn a_running_agent_isnt_replaced_for_words_on_its_screen() {
+    for (popped_out, ended) in [(false, false), (true, false), (false, true), (true, true)] {
         with_app(|cx, window, _| {
             let iid = exited_local_pane(cx, window, 0);
             window
@@ -1172,7 +1172,9 @@ fn a_running_agent_in_its_own_window_isnt_replaced_for_words_on_its_screen() {
                     app.terminals[&iid].read(cx).exited()
                 });
             }
-            pop_out(cx, window, iid);
+            if popped_out {
+                pop_out(cx, window, iid);
+            }
             window
                 .update(cx, |app, _, _| {
                     let instance = app.workspace.instance_mut(iid).unwrap();
@@ -1186,7 +1188,7 @@ fn a_running_agent_in_its_own_window_isnt_replaced_for_words_on_its_screen() {
                 .read_with(cx, |app, _| {
                     let id = app.workspace.instance(iid).unwrap().session_id.as_deref();
                     let kept = id == Some("saved");
-                    assert_eq!(kept, !ended, "ended: {ended}");
+                    assert_eq!(kept, !ended, "popped out: {popped_out}, ended: {ended}");
                 })
                 .unwrap();
         });

@@ -18592,11 +18592,11 @@ impl MuxelApp {
             .map(|(iid, view)| {
                 let v = view.read(cx);
                 let inst = self.workspace.instance(*iid);
-                // Some providers hang after reporting a missing conversation.
-                // The Codex message names the exact saved ID; a generic failure
-                // or unrelated screen text cannot erase its binding. In its own window
-                // the program has to have ended too: a draft can have the same words.
-                let resume_error = (v.exited() || self.terminals.contains_key(iid))
+                // Only once the program has ended: a resumed one draws its conversation
+                // again, and the words can be in that or in a draft. The Codex message
+                // names the exact saved ID; a generic failure or unrelated screen text
+                // cannot erase its binding.
+                let resume_error = v.exited()
                     && self
                         .terminal_launches
                         .get(iid)
