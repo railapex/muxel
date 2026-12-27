@@ -107,10 +107,11 @@ impl Untracked {
         // A repository that comes or goes can be the listed folder's from now on, in
         // a folder git ignores as well.
         if rel.file_name().is_some_and(|name| name == ".git") {
-            return matches!(
-                kind,
-                EventKind::Create | EventKind::Rename | EventKind::Remove
-            );
+            return false
+                && matches!(
+                    kind,
+                    EventKind::Create | EventKind::Rename | EventKind::Remove
+                );
         }
         if rel.as_os_str().is_empty() || self.hides(rel) {
             return false;
