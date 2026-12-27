@@ -112,6 +112,8 @@ mod markdown_links_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod merge_into_tests;
 #[cfg(test)]
+mod moved_editor_tests;
+#[cfg(test)]
 mod new_item_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
@@ -7703,7 +7705,8 @@ pub struct MuxelApp {
     main_window: Option<AnyWindowHandle>,
     /// Editors to rebuild bound to the main window after their project moved
     /// back from a secondary window. Unlike `pending_editor_redock` the instance
-    /// is still in its layout — only the view is re-created.
+    /// is still in its layout — only the view is re-created. See
+    /// [`Self::rebuild_moved_editors`].
     pending_editor_rebuild: Vec<(Uuid, EditorSnapshot)>,
     /// Editors awaiting re-dock into the main window (rebuilt in `render`, which
     /// has the main window — gpui-component input focus is window-bound).
@@ -27268,7 +27271,23 @@ impl MuxelApp {
                 });
             });
         }
+        self.rebuild_moved_editors(cx);
         cx.notify();
+    }
+
+    /// Rebuild the editors that moved to the main window as soon as it can be used. It isn't
+    /// drawn while it's minimized or hidden, and until then Close, Save As and whatever starts
+    /// a project's missing panes would go by the file, not by what was typed.
+    fn rebuild_moved_editors(&self, cx: &mut Context<Self>) {
+        let Some(main) = self.main_window else {
+            return;
+        };
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                app.update(cx, |this, cx| this.drain_editor_redocks(window, cx))
+            });
+        });
     }
 
     /// Repoint a secondary window at a different project (its sidebar click).
@@ -27329,6 +27348,7 @@ impl MuxelApp {
             self.focus_instance(iid, window, cx);
         }
         self.ensure_project_terminals_deferred(pid, window, cx);
+        self.rebuild_moved_editors(cx);
         self.persist();
         cx.notify();
     }
@@ -27866,7 +27886,8 @@ impl MuxelApp {
     }
 
     /// Rebuild any editors awaiting re-dock into the main window. Called from
-    /// `render`, which holds the main window. Returns whether it built any.
+    /// `render`, which holds the main window, and by [`Self::rebuild_moved_editors`].
+    /// Returns whether it built any.
     fn drain_editor_redocks(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.pending_editor_rebuild.is_empty() && self.pending_editor_redock.is_empty() {
             return false;
