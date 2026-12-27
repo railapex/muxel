@@ -16,7 +16,8 @@ use gpui::{
 };
 use gpui_component::input::InputState;
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
+    Instance, PaneNode, Project, RemoteLayout, Runner, SplitDirection, StartupAgent,
+    TerminalLaunchReason, Workspace, Worktree, add_tab, split,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1855,6 +1856,83 @@ fn a_project_added_behind_a_projects_own_window_leaves_its_typing_to_no_pane() {
         cx.simulate_keystrokes(own, CLOSE_PANE);
         assert_eq!(panes.closed(cx), "closed: four");
     });
+}
+
+/// Its last pane was closed before the project was removed, so the layout saved in the folder
+/// has none. Another computer can open one there meanwhile.
+#[test]
+fn a_folder_added_again_keeps_its_panes_when_you_come_back_to_it() {
+    for opened_elsewhere in [false, true] {
+        in_the_main_window(&[&["one"]], |cx, main, panes| {
+            let (app, first) = (&panes.app, panes.get("one").pid);
+            let folder = app.read_with(cx, |app, _| {
+                app.workspace
+                    .project(first)
+                    .unwrap()
+                    .root_path
+                    .join("again")
+            });
+            std::fs::create_dir_all(folder.join(".muxel")).unwrap();
+            let save = |pane: Option<Instance>, revision| {
+                let mut project = Project::new("again", &folder);
+                let mut workspace = Workspace::default();
+                if let Some(pane) = pane {
+                    project.layout = Some(PaneNode::leaf(pane.id));
+                    workspace.add_instance(pane);
+                }
+                let layout = RemoteLayout::capture(&project, &workspace, revision);
+                std::fs::write(folder.join(".muxel/workspace.json"), layout.to_json()).unwrap();
+            };
+            save(None, 50);
+
+            let again = cx
+                .update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        // Layouts are saved with tmux on. The agent runs without it here.
+                        (app.use_tmux, app.tmux_available) = (true, false);
+                        app.create_project_at(folder.clone(), "again".into(), window, cx)
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let agent = app.read_with(cx, |app, _| app.active_instance.unwrap());
+            wait_until(cx, panes, |app, _| app.terminals.contains_key(&agent));
+            let session = app.read_with(cx, |app, cx| {
+                app.terminals[&agent].read(cx).session().clone()
+            });
+            let file = cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (near, focus) = (ResourceOrigin::Pane(agent), OpenFocus::Focus);
+                    let path = Some(text_file(app, again, "notes.txt"));
+                    app.open_editor_at(again, path, near, focus, window, cx)
+                })
+            });
+            let file = file.unwrap().unwrap();
+            cx.run_until_parked();
+            cx.simulate_input(main, "typed ");
+
+            if opened_elsewhere {
+                save(Some(Instance::shell(again)), 60);
+            }
+            for shown in [first, again] {
+                cx.update_window(main, |_, window, cx| {
+                    app.update(cx, |app, cx| app.select_project(shown, window, cx))
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            app.read_with(cx, |app, cx| {
+                let runs = app.terminals.get(&agent).is_some_and(|view| {
+                    let view = view.read(cx);
+                    Arc::ptr_eq(view.session(), &session) && !view.exited()
+                });
+                let text = app.editors.get(&file).map(|file| file.read(cx).text(cx));
+                let expected = (true, Some("typed notes\n"));
+                let left = (runs, text.as_deref());
+                assert_eq!(left, expected, "opened elsewhere: {opened_elsewhere}");
+            });
+        });
+    }
 }
 
 /// It showed an empty project since muxel started.
