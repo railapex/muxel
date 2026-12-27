@@ -15151,6 +15151,12 @@ impl MuxelApp {
         // An empty workspace starts with no projects — the user adds one with the
         // sidebar's New Project button (no auto-creation in the current folder).
         self.show_workspace_selector = false;
+        // A click on a workspace gives nothing the keyboard, and without a pane to have it, no
+        // shortcut of the window would work. Behind a dialog, such as the offer to install tmux,
+        // it stays like that: from the root, Tab would go to the buttons that it covers.
+        if window.focused(cx).is_none() && !self.open_over_panes(window) {
+            self.pass_keyboard_on(window, cx);
+        }
         cx.notify();
     }
 
@@ -27393,14 +27399,19 @@ impl MuxelApp {
             .unwrap_or_default()
     }
 
-    /// Whether `window` shows pane `iid`, and nothing else has to be done there first.
-    fn can_have_keyboard(&self, iid: Uuid, window: &Window) -> bool {
+    /// Whether something is open over the panes of `window` that the next key is for.
+    fn open_over_panes(&self, window: &Window) -> bool {
         let message_here = self.auto_message_popup.is_some()
             && self.auto_message_window_pid() == self.secondary_pid_for(window);
-        let covered = self.confirm_in(window)
+        self.confirm_in(window)
             || message_here
-            || (self.is_main_window(window)
-                && (self.main_panes_covered() || self.overlay_holds_keyboard()));
+            || (self.is_main_window(window) && self.overlay_holds_keyboard())
+    }
+
+    /// Whether `window` shows pane `iid`, and nothing else has to be done there first.
+    fn can_have_keyboard(&self, iid: Uuid, window: &Window) -> bool {
+        let covered = self.open_over_panes(window)
+            || (self.is_main_window(window) && self.main_panes_covered());
         // Open in any window, these still have to act on the active pane.
         let in_use = self.stt_state == SttState::Recording
             || self.show_search_palette
