@@ -15151,6 +15151,11 @@ impl MuxelApp {
         // An empty workspace starts with no projects — the user adds one with the
         // sidebar's New Project button (no auto-creation in the current folder).
         self.show_workspace_selector = false;
+        // A click on a workspace gives nothing the keyboard. Without a pane to have it,
+        // no shortcut would work then.
+        if window.focused(cx).is_none() {
+            self.pass_keyboard_on(window, cx);
+        }
         cx.notify();
     }
 
