@@ -14790,3 +14790,193 @@ mod display_tests {
         assert!(stamps.displayed(), "shown again");
     }
 }
+
+#[cfg(all(test, windows))]
+mod foot_probe {
+    use super::{RuntimeStatusState, TerminalStatusCoverage, TitleProvider};
+    use crate::session::{CommandSpec, PtyChunk, TerminalSession};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn framed(first: u32, last: &str, pastes: bool) -> CommandSpec {
+        let mode = if pastes { "[?2004h" } else { "[?2004l" };
+        let script = format!(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $e=[string][char]27; $n=[char]13+[char]10; \
+             $r=([string][char]0x2500)*40; \
+             [Console]::Write($e+']0;'+[char]0x2733+' Test'+[char]7+$e+'{mode}'+$e+'[2J'+$e+'[H'+$r+$n+[char]0x276F+' {first}. Add a name'+$n+'  {}. Add a button'+$n+'  {last}'+$n+$r+$e+'[4;6H'+$e+'[?25h'); \
+             Start-Sleep 30",
+            first + 1
+        );
+        let program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        CommandSpec::program(
+            program.to_string_lossy(),
+            ["-NoProfile", "-Command", &script]
+                .map(String::from)
+                .to_vec(),
+        )
+    }
+
+    fn status(session: &TerminalSession, blocked: &[&str]) -> String {
+        let markers = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let mut runtime = RuntimeStatusState::new(TerminalStatusCoverage::ProviderVisible);
+        runtime.reconcile(
+            session,
+            TitleProvider::Claude,
+            &markers(&["esc to interrupt"]),
+            &markers(blocked),
+            false,
+            Instant::now(),
+        );
+        format!("{:?}", runtime.snapshot(session).status)
+    }
+
+    /// The console is chosen once for a whole process, so each gets one of its own.
+    fn paste_mode_through(console: &str, system: bool) {
+        let log = std::env::temp_dir().join(format!("foot-probe-{}.txt", uuid::Uuid::new_v4()));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("view::foot_probe::a_framed_draft_through_a_real_console")
+            .env("FOOT_CONSOLE", console)
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(180);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > end {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let ver = Command::new("cmd").args(["/d", "/c", "ver"]).output();
+        let ver = ver.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        // Past the test harness, which keeps what a green test prints.
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "\nFOOT {ver:?} console={console}");
+        let lines = said.lines().filter_map(|line| line.split_once("FOOT "));
+        let lines: Vec<&str> = lines.map(|(_, line)| line).collect();
+        for line in &lines {
+            let _ = writeln!(out, "FOOT {line}");
+        }
+        let cases = |pastes: bool| {
+            let mark = format!(" pastes={pastes} ");
+            let cases = lines.iter().filter(move |line| line.contains(&mark));
+            cases.copied().collect::<Vec<_>>()
+        };
+        let (with, without) = (cases(true), cases(false));
+        assert_eq!(
+            (with.len(), without.len()),
+            (4, 1),
+            "SAYS NOTHING: cases missing"
+        );
+        for line in with.iter().chain(&without) {
+            assert!(
+                line.contains(" drawn=true "),
+                "SAYS NOTHING: never drawn: {line}"
+            );
+            let used = format!("system_console={system} ");
+            assert!(
+                line.starts_with(&used),
+                "SAYS NOTHING: other console: {line}"
+            );
+        }
+        for line in without {
+            assert!(
+                line.contains(" paste_mode=false "),
+                "SAYS NOTHING: always on: {line}"
+            );
+        }
+        for line in with {
+            assert!(
+                line.contains(" paste_mode=true "),
+                "THE CONSOLE HIDES IT: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_mode_comes_through_the_system_console() {
+        paste_mode_through("system", true);
+    }
+
+    /// Needs the pair in a folder called `conpty` above this checkout, or in the one that
+    /// PROBE_CONSOLE_DIR names.
+    #[test]
+    fn paste_mode_comes_through_the_bundled_console() {
+        let above = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors();
+        let named = std::env::var_os("PROBE_CONSOLE_DIR").map(std::path::PathBuf::from);
+        let folder = named
+            .into_iter()
+            .chain(above.map(|folder| folder.join("conpty")))
+            .find(|folder| {
+                folder.join("OpenConsole.exe").is_file() && folder.join("conpty.dll").is_file()
+            });
+        let folder = folder.expect("SAYS NOTHING: no bundled console found, none tried");
+        paste_mode_through(folder.to_str().unwrap(), false);
+    }
+
+    /// Does nothing by itself, the two above start it.
+    #[test]
+    fn a_framed_draft_through_a_real_console() {
+        let Ok(console) = std::env::var("FOOT_CONSOLE") else {
+            return;
+        };
+        if console == "system" {
+            crate::set_force_system_console(true);
+        } else {
+            crate::set_console_directory(console.clone().into());
+        }
+        for (first, last, pastes) in [
+            (1, "Add a test", true),
+            (2, "Add a test", true),
+            (1, "Esc to cancel", true),
+            (2, "Esc to cancel", true),
+            (1, "Add a test", false),
+        ] {
+            let spec = framed(first, last, pastes);
+
+            let (session, rx) = TerminalSession::spawn(spec, 80, 24).unwrap();
+            let end = Instant::now() + Duration::from_secs(25);
+            let (mut seen, mut raw) = (None, Vec::new());
+            while Instant::now() < end
+                && seen.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(1500))
+            {
+                match rx.try_recv() {
+                    Ok(PtyChunk::Output(bytes)) => {
+                        session.process_output(&bytes);
+                        raw.extend(bytes);
+                    }
+                    Ok(_) => break,
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+                if seen.is_none() && session.startup_screen().text.contains(last) {
+                    seen = Some(Instant::now());
+                }
+            }
+            let screen = session.startup_screen();
+            println!(
+                "FOOT system_console={} first={first} last={last:?} pastes={pastes} drawn={} raw_has_2004h={} paste_mode={} box_cut_out={} status_default={} status_own_markers={}",
+                portable_pty::win::uses_system_console(),
+                seen.is_some(),
+                raw.windows(8).any(|w| w == b"\x1b[?2004h"),
+                session.is_bracketed_paste(),
+                screen.claude_status_context().is_some(),
+                status(&session, &["❯ 1.", "Do you want to proceed"]),
+                status(&session, &["my own words"]),
+            );
+            if first == 1 && last == "Add a test" && pastes {
+                for row in screen.text.lines().take(7) {
+                    println!("FOOT   {:?}", row.trim_end());
+                }
+            }
+            session.kill();
+        }
+    }
+}
