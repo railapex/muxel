@@ -2494,6 +2494,8 @@ feature is added or changed, update the matching entry here in the same change**
   project (SSH)** shortcut into the wizard, and the keyboard-shortcuts chord) in
   the work area until the first project is added.
 - **Project list** — projects with live per-agent status rows; collapse a project.
+  Removing one closes its panes, so the question names each editor in it with unsaved
+  text.
 - **Project text color** — customize each project's label text color via a color
   picker (palette swatches, HSLA sliders, and hex input, with one-click reset to
   the theme default) from the sidebar context menu (**Text color…**) or

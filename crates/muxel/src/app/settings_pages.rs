@@ -1555,13 +1555,7 @@ impl MuxelApp {
             }));
         let delete = delete_button("del-project", t("Delete project…")).on_click(cx.listener(
             move |this, _e, _w, cx| {
-                this.request_confirm(
-                    t("Delete project?"),
-                    t("The project and its panes will be removed."),
-                    t("Delete"),
-                    ConfirmAction::DeleteProject(pid),
-                    cx,
-                )
+                this.ask_remove_project(pid, t("Delete project?"), t("Delete"), cx)
             },
         ));
         v_flex()

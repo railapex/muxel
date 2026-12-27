@@ -131,6 +131,8 @@ mod popout_lifecycle;
 mod popout_lifecycle_tests;
 #[cfg(test)]
 mod project_color_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod project_remove_tests;
 mod recoverable_close;
 #[cfg(all(test, windows))]
 mod recoverable_close_tests;
@@ -28882,7 +28884,15 @@ impl MuxelApp {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(id, cx),
             ConfirmAction::SwitchWorkspace(next) => self.go_to_workspace(next, window, cx),
             ConfirmAction::DeletePreset(idx) => self.delete_preset(idx, cx),
-            ConfirmAction::DeleteProject(pid) => self.delete_project(pid, cx),
+            ConfirmAction::DeleteProject(pid) => {
+                // The question covers one window, and somebody can type on in another.
+                let unsaved = self.unsaved_editors(Some(pid), cx);
+                if unsaved.is_empty() || unsaved == pending.details {
+                    self.delete_project(pid, cx)
+                } else {
+                    self.ask_remove_project(pid, pending.title, pending.confirm_label, cx)
+                }
+            }
             ConfirmAction::DeleteRunner(id) => {
                 if let Some(idx) = self.runners.iter().position(|r| r.id == id) {
                     self.delete_runner(idx, cx)
@@ -32063,7 +32073,7 @@ impl MuxelApp {
                 } else if self.show_quit_confirm {
                     self.raise_main_window(window, cx);
                 } else if self.quit_pending_input_rows(cx).is_empty()
-                    && self.unsaved_editors(cx).is_empty()
+                    && self.unsaved_editors(None, cx).is_empty()
                 {
                     self.confirm_quit = true;
                     self.quit_after_closes(cx);
@@ -35908,6 +35918,7 @@ impl MuxelApp {
             };
             let base = div()
                 .id(SharedString::from(format!("proj-row-{ix}")))
+                .debug_selector(move || format!("proj-row-{ix}"))
                 .mx_1()
                 .px_1()
                 .py_1()
@@ -36505,11 +36516,10 @@ impl MuxelApp {
                                     .on_click(window.listener_for(
                                         &entity,
                                         move |this, _, _window, cx| {
-                                            this.request_confirm(
+                                            this.ask_remove_project(
+                                                pid,
                                                 t("Remove project?"),
-                                                t("The project and its panes will be removed."),
                                                 t("Remove"),
-                                                ConfirmAction::DeleteProject(pid),
                                                 cx,
                                             )
                                         },
@@ -40957,7 +40967,7 @@ impl MuxelApp {
         let groups = if let Some(rows) = &self.restart_question {
             vec![("quit-pending-input", None, rows.clone())]
         } else {
-            let unsaved = self.unsaved_editors(cx).into_iter();
+            let unsaved = self.unsaved_editors(None, cx).into_iter();
             vec![
                 (
                     "quit-pending-input",

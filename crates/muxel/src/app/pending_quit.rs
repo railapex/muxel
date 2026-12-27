@@ -2,7 +2,7 @@ use super::control_api::ControlTurn;
 use super::pending_input::PendingKind;
 use super::{ConfirmAction, MuxelApp, PopOut, popout_terminal_views};
 use crate::i18n::{t, tf};
-use gpui::{App, Context, Window};
+use gpui::{App, Context, SharedString, Window};
 use muxel_terminal::TerminalSession;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -29,9 +29,13 @@ impl MuxelApp {
             .map(|(iid, view)| (*iid, view.read(cx).session().clone()))
     }
 
-    /// The editors with unsaved text, each as its project's name and its own. A pane that
-    /// is closing was already asked about.
-    pub(super) fn unsaved_editors(&self, cx: &App) -> Vec<(String, String)> {
+    /// The editors with unsaved text, or only those of project `of`, each as its project's
+    /// name and its own. A pane that is closing was already asked about.
+    pub(super) fn unsaved_editors(
+        &self,
+        of: Option<Uuid>,
+        cx: &App,
+    ) -> Vec<(SharedString, SharedString)> {
         // On its way between two windows, an editor is only its text.
         let rebuilt = self
             .pending_editor_rebuild
@@ -55,11 +59,13 @@ impl MuxelApp {
         self.workspace
             .instances
             .iter()
+            .filter(|pane| of.is_none_or(|project| pane.project_id == project))
             .filter(|pane| !self.is_closing(pane.id) && unsaved(pane.id))
             .map(|pane| {
                 let project = self.workspace.project(pane.project_id);
-                let project = project.map(|project| project.name.clone());
-                (project.unwrap_or_default(), pane.display_name().to_string())
+                let project = project.map(|project| SharedString::from(&project.name));
+                let name = SharedString::from(pane.display_name());
+                (project.unwrap_or_default(), name)
             })
             .collect()
     }
@@ -73,22 +79,37 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let stays = matches!(next, NextWorkspace::Listed(id) if self.current_workspace == Some(id));
-        let unsaved = self.unsaved_editors(cx);
+        let unsaved = self.unsaved_editors(None, cx);
         if stays || unsaved.is_empty() {
             self.go_to_workspace(next, window, cx);
             return;
         }
-        let unsaved = unsaved.into_iter();
         self.request_confirm_with_details(
             t("Switch workspace"),
             t("Unsaved changes will be lost."),
             t("Switch"),
-            unsaved
-                .map(|(project, file)| (project.into(), file.into()))
-                .collect(),
+            unsaved,
             ConfirmAction::SwitchWorkspace(next),
             cx,
         );
+    }
+
+    /// Ask before project `pid` is removed. Its editors go with it, so name those with
+    /// unsaved text.
+    pub(super) fn ask_remove_project(
+        &mut self,
+        pid: Uuid,
+        title: SharedString,
+        remove: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let unsaved = self.unsaved_editors(Some(pid), cx);
+        let mut message = t("The project and its panes will be removed.");
+        if !unsaved.is_empty() {
+            message = format!("{message} {}", t("Unsaved changes will be lost.")).into();
+        }
+        let action = ConfirmAction::DeleteProject(pid);
+        self.request_confirm_with_details(title, message, remove, unsaved, action, cx);
     }
 
     pub(super) fn go_to_workspace(
