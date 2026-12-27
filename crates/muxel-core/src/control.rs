@@ -1233,7 +1233,7 @@ pub fn question_on(screen: &str, own: bool) -> Option<Question> {
                     expect = Some(n - 1);
                 }
                 // A label wrapped onto the next lines, or a hint under an option.
-                None if !blank && !is_rule(line) && (gap < 2 || own && indent(line) >= column) => {
+                None if !blank && !is_rule(line) && (gap < 2 || indent(line) >= column) => {
                     gap += 1;
                 }
                 // Claude's question card draws a rule between its choices and
@@ -1329,15 +1329,12 @@ pub fn asks_for_a_choice(screen: &str, own: bool) -> bool {
     let bar = !own && below.last().is_some_and(|row| !row.is_empty());
     let keys = match texts[..] {
         [keys] => keys,
-        [keys, [_]] if bar => keys,
+        [keys, ..] if bar || !bar => keys,
         _ => return false,
     };
     // A narrow pane wraps the keys.
     let keys = keys.join(" ").to_lowercase();
-    !keys.starts_with(['•', '●', '⏺', '✦'])
-        // Codex after one Esc: what was said, and no prompt until the next key.
-        && !below.iter().any(|row| row.contains("again to edit"))
-        && takes_an_answer(&keys)
+    takes_an_answer(&keys)
         && question_on(screen, own)
             .is_some_and(|q| q.options.len() > 1 && q.options.iter().any(|o| o.selected))
 }
