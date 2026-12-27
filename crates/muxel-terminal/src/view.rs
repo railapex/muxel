@@ -5192,6 +5192,14 @@ impl TerminalView {
         .map(|link| link.url)
     }
 
+    /// Whether a click with the link key held opens something under the last pointer position,
+    /// now or once the host says that it's there.
+    pub fn click_opens_link(&self, cx: &App) -> bool {
+        self.session.pointer_hit().is_some_and(|hit| {
+            crate::element::click_opens_link(&self.session, &hit, cx.background_executor())
+        })
+    }
+
     /// Set the mouse copy/paste mode (pushed from settings).
     pub fn set_mouse_mode(&mut self, mode: TerminalMouseMode) {
         self.mouse_mode = mode;

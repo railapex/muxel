@@ -1125,6 +1125,26 @@ pub(crate) fn link_at(
     }
 }
 
+/// Whether a click with the link key held opens something at `hit`, now or once the host says
+/// that it's there.
+pub(crate) fn click_opens_link(
+    session: &TerminalSession,
+    hit: &crate::session::PointerHit,
+    executor: &gpui::BackgroundExecutor,
+) -> bool {
+    let link = link_at_inner(
+        session,
+        point(px(hit.local_x), px(hit.local_y)),
+        px(hit.cell_width),
+        px(hit.line_height),
+        hit.cols,
+        hit.rows,
+        LinkScope::WithIssues,
+        executor,
+    );
+    !matches!(link, LinkHit::None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn link_at_inner(
     session: &TerminalSession,
@@ -2435,7 +2455,8 @@ impl TerminalElement {
             let hitbox = hitbox.clone();
             let instance_id = self.instance_id;
             window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                // Also under a bar that keeps clicks off the terminal.
+                if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                     return;
                 }
                 profile::pointer_routed(
