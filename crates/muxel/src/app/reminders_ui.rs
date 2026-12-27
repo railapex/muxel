@@ -812,10 +812,10 @@ impl MuxelApp {
             .xsmall()
             .icon(IconName::Check)
             .label(t("Dismiss"))
-            .tab_stop(dismiss_by_key)
+            .tab_stop(dismiss_by_key || key.starts_with("pop"))
             .on_click(cx.listener(move |this, event: &ClickEvent, _w, cx| {
                 // A right click puts the keyboard there all the same.
-                if dismiss_by_key || !event.is_keyboard() {
+                if dismiss_by_key || !event.is_keyboard() || event.is_keyboard() {
                     this.dismiss_reminder(pid, id.clone(), cx)
                 }
             }));
