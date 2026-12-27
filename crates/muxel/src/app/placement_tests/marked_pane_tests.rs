@@ -2,8 +2,10 @@
 //! closes it, also after a pane beside it closed.
 
 use super::super::popout_lifecycle_tests::with_visual_app;
+use super::super::reminders_ui::Ringing;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, GitModalKind, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    WorktreeDispose, libraries_ui::LibraryDialog,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
@@ -15,8 +17,10 @@ use gpui::{
     VisualTestContext, Window, point, px, size,
 };
 use gpui_component::input::InputState;
+use muxel_core::library::{LibItemKey, LibKind, LoopContent};
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
+    LoopSchedule, PaneNode, PostRunAction, Runner, SplitDirection, StartupAgent,
+    TerminalLaunchReason, Worktree, add_tab, split,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -525,14 +529,31 @@ fn a_text_field_that_was_hidden_isnt_typed_in_behind_a_question() {
 
 /// Enter on the button that has the keyboard. That's pressed once the key goes up.
 fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    press_key(cx, window, "enter");
+}
+
+fn press_key(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
     let mut visual = VisualTestContext::from_window(window, cx);
-    let keystroke = Keystroke::parse("enter").unwrap();
+    let keystroke = Keystroke::parse(key).unwrap();
     visual.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
         prefer_character_input: false,
     });
     visual.simulate_event(KeyUpEvent { keystroke });
+}
+
+/// Everything `key`, Tab or Shift+Tab, goes to until it comes round again.
+fn stops(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) -> Vec<FocusHandle> {
+    let mut stops = Vec::new();
+    loop {
+        cx.simulate_keystrokes(window, key);
+        let stop = focused(cx, window).unwrap();
+        if stops.contains(&stop) {
+            return stops;
+        }
+        stops.push(stop);
+    }
 }
 
 /// The toolbar's button that is off while `file` is the active one: Restart agent. Tab goes
@@ -554,15 +575,7 @@ fn restart_button(
         click_beside_the_panes(cx, main, panes);
     };
     pick(cx, agent);
-    let mut stops = Vec::new();
-    loop {
-        cx.simulate_keystrokes(main, "tab");
-        let stop = focused(cx, main).unwrap();
-        if stops.contains(&stop) {
-            break;
-        }
-        stops.push(stop);
-    }
+    let stops = stops(cx, main, "tab");
     pick(cx, file);
     let root = app.read_with(cx, |app, _| app.focus_handle.clone());
     let off = cx.update_window(main, |_, window, _| {
@@ -638,6 +651,185 @@ fn open_run_task(app: &mut MuxelApp, window: &mut Window, cx: &mut Context<Muxel
     }];
     app.open_run_dialog(0, window, cx);
     assert!(app.show_run_dialog);
+}
+
+/// The buttons of the window are still drawn behind it. The next Enter would press one that
+/// you don't see.
+#[test]
+fn tab_in_an_open_dialog_reaches_none_of_the_buttons_behind_it() {
+    type Open = fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>);
+    let new_branch: Open = |app, window, cx| {
+        let pid = app.workspace.active_project.unwrap();
+        app.open_git_modal(pid, GitModalKind::NewBranch, window, cx);
+    };
+    let auto_message: Open = |app, window, cx| {
+        let iid = app.active_instance.unwrap();
+        app.open_auto_message_popup(iid, window, cx);
+    };
+    let reached = |cx: &mut TestAppContext, panes: &Panes, on: &str, open: Open| {
+        let window = panes.get(on).window;
+        click_beside_the_panes(cx, window, panes);
+        let behind = stops(cx, window, "tab");
+        pick(cx, panes, on);
+        cx.update_window(window, |_, window, cx| {
+            panes.app.update(cx, |app, cx| open(app, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let field = focused(cx, window).unwrap();
+        ["tab", "shift-tab"].map(|key| {
+            let inside = stops(cx, window, key);
+            let covered = inside.iter().filter(|stop| behind.contains(stop)).count();
+            (covered, inside.contains(&field), inside.len() > 1)
+        })
+    };
+    for (name, open, has_buttons) in [
+        ("palette", MuxelApp::open_search_palette as Open, false),
+        ("find", MuxelApp::open_find_panel, false),
+        ("run task", open_run_task, true),
+        ("new branch", new_branch, true),
+        ("auto message", auto_message, true),
+    ] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, _, panes| {
+            let expected = [(0, true, has_buttons); 2];
+            assert_eq!(reached(cx, panes, "two", open), expected, "{name}");
+        });
+    }
+    in_its_own_window(|cx, _, panes| {
+        let expected = [(0, true, true); 2];
+        assert_eq!(reached(cx, panes, "four", auto_message), expected);
+    });
+}
+
+/// Go to a text field that is drawn in `window`.
+fn go_to(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<MuxelApp>,
+    field: fn(&MuxelApp) -> &Entity<InputState>,
+) {
+    let field = app.read_with(cx, |app, cx| field(app).read(cx).focus_handle(cx));
+    cx.update_window(window, |_, window, cx| window.focus(&field, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(focused(cx, window), Some(field));
+}
+
+/// The reminder leaves the keyboard on Commit & close. Discard is underneath as well, and
+/// deletes the work.
+#[test]
+fn tab_and_enter_snooze_a_reminder_that_opened_over_a_worktrees_question() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (app, pid) = (panes.app.clone(), panes.get("two").pid);
+        app.update(cx, |app, cx| {
+            let root = app.workspace.project(pid).unwrap().root_path.clone();
+            app.pending_worktree_dispose.push_back(WorktreeDispose {
+                project_id: pid,
+                close_after: Vec::new(),
+                close_rest: Vec::new(),
+                wid: Uuid::new_v4(),
+                name: "kept".into(),
+                color: 0,
+                path: root.join("kept"),
+                root,
+                branch: "muxel/kept-keyboard-test".into(),
+                changed: 1,
+                unmerged: 0,
+                base_label: "main".into(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        go_to(cx, main, &app, |app| &app.dispose_commit_input);
+        // Past Keep and Discard.
+        cx.simulate_keystrokes(main, "tab tab tab");
+        app.update(cx, |app, cx| {
+            app.reminders.ringing.push(Ringing {
+                pid,
+                id: "stand-up".into(),
+                due: 0,
+                message: "Stand up".into(),
+                agent: None,
+            });
+            app.open_reminder_popup(cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(main, "tab tab tab");
+        press_enter(cx, main);
+        cx.run_until_parked();
+        let (questions, ringing) = app.read_with(cx, |app, _| {
+            let ringing = app.reminders.ringing.len();
+            (app.pending_worktree_dispose.len(), ringing)
+        });
+        assert_eq!((questions, ringing), (1, 0));
+    });
+}
+
+/// Pressed with Enter, Switch on… keeps the keyboard, and the question covers it.
+#[test]
+fn tab_goes_into_a_question_that_opened_over_the_settings() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.settings.settings_floating = false;
+                app.toggle_settings(window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        go_to(cx, main, &app, |app| &app.settings_ui.search);
+        let covered = stops(cx, main, "tab");
+        app.update(cx, |app, cx| {
+            app.library_dialog = Some(LibraryDialog::LoopSwitchOn {
+                key: LibItemKey {
+                    library: Uuid::new_v4(),
+                    kind: LibKind::Loop,
+                    name: "Review".into(),
+                },
+                shown: LoopContent {
+                    prompt: "Review".into(),
+                    preset: None,
+                    auto_mode_presses: 0,
+                    schedule: LoopSchedule::default(),
+                    post_run: PostRunAction::Leave,
+                },
+                project: None,
+                agent: None,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for key in ["tab", "shift-tab"] {
+            let inside = stops(cx, main, key);
+            assert!(!inside.iter().any(|stop| covered.contains(stop)), "{key}");
+        }
+    });
+}
+
+#[test]
+fn tab_and_space_in_the_palette_dont_restart_the_agent_behind_it() {
+    in_the_main_window(&[&["one", "two"]], |cx, main, panes| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        open_a_file(cx, &app, two);
+        let file = app.read_with(cx, |app, _| app.active_instance).unwrap();
+        let restart = restart_button(cx, main, panes, file, two.iid);
+        let all = stops(cx, main, "tab").len();
+        pick(cx, panes, "two");
+        cx.simulate_keystrokes(main, PALETTE);
+        for _ in 0..=all {
+            if focused(cx, main).as_ref() == Some(&restart) {
+                break;
+            }
+            cx.simulate_keystrokes(main, "tab");
+        }
+        press_key(cx, main, "space");
+        let still_runs = app.read_with(cx, |app, cx| {
+            let view = app.terminals.get(&two.iid);
+            view.is_some_and(|view| Arc::ptr_eq(view.read(cx).session(), &two.session))
+        });
+        assert!(still_runs, "the agent was restarted");
+    });
 }
 
 /// Closing the palette, Find in project, Run task or the terminal search gives the

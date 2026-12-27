@@ -4025,8 +4025,56 @@ fn ago_label(secs: i64) -> String {
     }
 }
 
+/// The key context of whatever is drawn on [`modal_backdrop`] or [`palette_backdrop`].
+const DIALOG_CONTEXT: &str = "MuxelDialog";
+
+/// [`DIALOG_CONTEXT`], with the place in the code that draws the dialog. That tells two
+/// open at once apart.
+fn dialog_context(drawn_at: &std::panic::Location) -> KeyContext {
+    let mut context = KeyContext::default();
+    context.add(DIALOG_CONTEXT);
+    context.set("drawn_at", drawn_at.to_string());
+    context
+}
+
+/// Tab in a dialog goes round inside the one in front. The buttons that covers are still
+/// drawn, and gpui would go on to them.
+fn tab_in_dialog(forward: bool, window: &mut Window, cx: &mut App) {
+    let before = window.focused(cx);
+    // Every stop with the dialog it's in, from the first one until that comes round again.
+    let mut stops: Vec<(Option<FocusHandle>, Option<KeyContext>)> = Vec::new();
+    window.blur();
+    loop {
+        window.focus_next(cx);
+        let stop = window.focused(cx);
+        if stop.is_none() || stops.first().is_some_and(|(first, _)| *first == stop) {
+            break;
+        }
+        let contexts = window.context_stack();
+        let dialog = contexts
+            .into_iter()
+            .rfind(|context| context.contains(DIALOG_CONTEXT));
+        stops.push((stop, dialog));
+    }
+    // They come in the order they're drawn, so the last dialog is the one in front.
+    let front = stops.iter().rev().find_map(|(_, dialog)| dialog.clone());
+    stops.retain(|(_, dialog)| *dialog == front);
+    let next = match stops.iter().position(|(stop, _)| *stop == before) {
+        Some(at) if forward => (at + 1) % stops.len(),
+        Some(at) => (at + stops.len() - 1) % stops.len(),
+        None if forward => 0,
+        None => stops.len().saturating_sub(1),
+    };
+    let next = stops.into_iter().nth(next).and_then(|(stop, _)| stop);
+    if let Some(focus) = next.or(before) {
+        window.focus(&focus, cx);
+    }
+}
+
+#[track_caller]
 fn modal_backdrop() -> Div {
     div()
+        .key_context(dialog_context(std::panic::Location::caller()))
         .absolute()
         .inset_0()
         .occlude()
@@ -4039,8 +4087,10 @@ fn modal_backdrop() -> Div {
 /// Backdrop for top-anchored palettes (project search, terminal find): a
 /// lighter scrim than [`modal_backdrop`] — the palette floats near the top of
 /// the window and the workspace behind it should stay readable.
+#[track_caller]
 fn palette_backdrop() -> Div {
     div()
+        .key_context(dialog_context(std::panic::Location::caller()))
         .absolute()
         .inset_0()
         .occlude()
@@ -4607,6 +4657,9 @@ actions!(
         // of letting gpui-component's Root move keyboard focus.
         SendTab,
         SendBackTab,
+        // Tab / Shift+Tab in a dialog: go round inside the one in front.
+        DialogNext,
+        DialogPrev,
         // Copy selected rendered text or delegate to the focused input.
         CopySelection,
     ]
@@ -4739,6 +4792,13 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         bindings.push(KeyBinding::new("tab", SendTab, Some(context)));
         bindings.push(KeyBinding::new("shift-tab", SendBackTab, Some(context)));
     }
+    // In a dialog Root's would go on to the buttons it covers.
+    bindings.push(KeyBinding::new("tab", DialogNext, Some(DIALOG_CONTEXT)));
+    bindings.push(KeyBinding::new(
+        "shift-tab",
+        DialogPrev,
+        Some(DIALOG_CONTEXT),
+    ));
     // Ctrl+P opens the command palette too, but ONLY when no terminal is focused —
     // so a focused agent (e.g. opencode, which uses Ctrl+P) receives it, while
     // deselecting a pane (or focusing the sidebar/editor) routes Ctrl+P to muxel.
@@ -27918,6 +27978,8 @@ impl MuxelApp {
             .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
                 this.send_to_focused_terminal(b"\x1b[Z", window, cx)
             }))
+            .on_action(|_: &DialogNext, window, cx| tab_in_dialog(true, window, cx))
+            .on_action(|_: &DialogPrev, window, cx| tab_in_dialog(false, window, cx))
             .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
                 this.open_search_palette(window, cx)
             }))
