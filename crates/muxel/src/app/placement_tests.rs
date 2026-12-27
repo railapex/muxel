@@ -1911,6 +1911,168 @@ fn a_remote_file_or_diff_is_reused_only_on_its_own_host() {
     });
 }
 
+/// Where you are while a host's project connects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum YouAre {
+    /// In a file of another project, in the main window.
+    Elsewhere,
+    /// In another project that has no pane yet, in the main window.
+    InAnEmptyProject,
+    /// In a file of another project in its own window. The main one shows the host's.
+    InAnotherWindow,
+    /// In the host's project.
+    There,
+    /// In it as well, and it has no pane yet.
+    ThereWithoutAPane,
+    /// In the palette, which you opened on a pane of the host's project.
+    InThePalette,
+}
+
+/// What a connect finds on the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Found {
+    Nothing,
+    /// A layout that another machine saved.
+    Layout,
+    /// An agent that runs on without a pane.
+    Session,
+}
+
+/// Connect a host's project. Returns the project of the active pane after it, the ones
+/// Close pane then closes a pane in, and whether the keyboard is still where it was.
+fn after_a_connect(you: YouAre, found: Found) -> (Option<&'static str>, Vec<&'static str>, bool) {
+    let mut result = (None, Vec::new(), false);
+    with_app(|cx, main| {
+        let here = project(cx, main, "here");
+        let host = project(cx, main, "host");
+        let project_of = |app: &MuxelApp, iid: Uuid| match app.workspace.instance(iid) {
+            Some(pane) if pane.project_id == here => "here",
+            _ => "host",
+        };
+        let before = main
+            .update(cx, |app, window, cx| {
+                app.workspace.project_mut(host).unwrap().remote = Some(muxel_core::RemoteRef {
+                    // No such host, so nothing here can reach one.
+                    host_id: Uuid::new_v4(),
+                    remote_root: "/srv/app".into(),
+                });
+                // The keyboard is on no pane.
+                window.focus(&app.focus_handle, cx);
+                let before = (you != YouAre::ThereWithoutAPane).then(|| pane(app, host, None));
+                if !matches!(you, YouAre::Elsewhere | YouAre::InAnEmptyProject) {
+                    app.workspace.active_project = Some(host);
+                }
+                if matches!(you, YouAre::There | YouAre::InThePalette) {
+                    app.focus_instance(before.unwrap(), window, cx);
+                }
+                if you == YouAre::InThePalette {
+                    app.open_search_palette(window, cx);
+                }
+                before
+            })
+            .unwrap();
+        let window: AnyWindowHandle = match you {
+            YouAre::InAnotherWindow => secondary_window(cx, main, here).into(),
+            _ => main.into(),
+        };
+        if matches!(you, YouAre::Elsewhere | YouAre::InAnotherWindow) {
+            let notes = main
+                .read_with(cx, |app, _| text_file(app, here, "notes.txt"))
+                .unwrap();
+            let chrome = ResourceOrigin::Chrome { near: None };
+            open_file(cx, main, window, here, &notes, chrome);
+        }
+
+        to_front(cx, window);
+        let keyboard = focused(cx, window);
+        let active = main
+            .update(cx, |app, window, cx| {
+                match found {
+                    Found::Nothing => {}
+                    Found::Layout => {
+                        let project = app.workspace.project(host).unwrap();
+                        let mut saved =
+                            muxel_core::RemoteLayout::capture(project, &app.workspace, 1);
+                        let theirs = Instance::shell(host);
+                        saved.updated_at = u64::MAX / 2;
+                        saved.layout = Some(PaneNode::leaf(theirs.id));
+                        saved.instances = vec![theirs];
+                        let saved = Some(saved.to_json());
+                        app.apply_remote_layout_sync(host, saved, false, window, cx);
+                        assert!(
+                            app.workspace.instance(before.unwrap()).is_none(),
+                            "not taken"
+                        );
+                    }
+                    Found::Session => {
+                        let session = muxel_core::tmux::RemoteSession {
+                            name: muxel_core::tmux::session_name("host", Uuid::new_v4()),
+                            socket: muxel_core::tmux::Socket::Private,
+                            path: "/srv/app".into(),
+                            command: "claude".into(),
+                            title: String::new(),
+                        };
+                        app.adopt_remote_sessions(host, &[session], window, cx);
+                        let panes = app.workspace.project(host).unwrap().instances();
+                        assert_eq!(panes.len(), usize::from(before.is_some()) + 1, "not taken");
+                        // Without a host, its program isn't started.
+                        app.terminal_launching.clear();
+                    }
+                }
+                app.land_after_connect(host, window, cx);
+                app.active_instance.map(|iid| project_of(app, iid))
+            })
+            .unwrap();
+        let stays = focused(cx, window) == keyboard;
+        let closed: Vec<_> = main
+            .update(cx, |app, window, cx| {
+                let panes = app.workspace.instances.iter();
+                let panes: Vec<_> = panes
+                    .map(|pane| (pane.id, project_of(app, pane.id)))
+                    .collect();
+                app.close_active(window, cx);
+                panes
+                    .into_iter()
+                    .filter(|(iid, _)| {
+                        app.is_closing(*iid) || app.workspace.instance(*iid).is_none()
+                    })
+                    .map(|(_, project)| project)
+                    .collect()
+            })
+            .unwrap();
+        result = (active, closed, stays);
+    });
+    result
+}
+
+/// A host's project can connect in the background, a while after muxel started. The pane
+/// you're in stays the active one, which shortcuts act on, and keeps the keyboard.
+#[test]
+fn a_project_that_connects_takes_the_active_pane_only_where_you_are() {
+    use Found::{Layout, Nothing, Session};
+    use YouAre::{Elsewhere, InAnEmptyProject, InAnotherWindow};
+    use YouAre::{InThePalette, There, ThereWithoutAPane};
+    let expected = [
+        (Elsewhere, Layout, Some("here")),
+        (Elsewhere, Session, Some("here")),
+        (InAnEmptyProject, Layout, None),
+        (InAnEmptyProject, Session, None),
+        (InAnotherWindow, Nothing, Some("here")),
+        (InAnotherWindow, Layout, Some("here")),
+        (InAnotherWindow, Session, Some("here")),
+        (There, Layout, Some("host")),
+        (There, Session, Some("host")),
+        (ThereWithoutAPane, Session, Some("host")),
+        (InThePalette, Session, Some("host")),
+    ];
+    let got = expected.map(|(you, found, _)| (you, found, after_a_connect(you, found)));
+    let expected = expected.map(|(you, found, project)| {
+        let closed: Vec<_> = project.into_iter().collect();
+        (you, found, (project, closed, true))
+    });
+    assert_eq!(got, expected);
+}
+
 #[test]
 fn reopening_a_file_behind_the_dashboard_shows_it() {
     with_app(|cx, main| {
