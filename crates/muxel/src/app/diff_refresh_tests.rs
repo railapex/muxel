@@ -13,7 +13,7 @@ use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
 use crate::file_watch::test_backend::TestBackend;
 use crate::integrations::git_launches;
-use crate::test_support::TestRepo;
+use crate::test_support::{TestRepo, git_out};
 use crate::theme;
 use crate::workflow_engine::{Delivery, Ticket};
 use gpui::{
@@ -1032,6 +1032,18 @@ fn commit_all(cx: &mut TestAppContext, main: &Main, message: &'static str) -> [S
 /// Right-clicks `row` in the Changes panel and chooses the third item that can be chosen,
 /// which is Unstage after View diff and Stage. One that is greyed out is passed over.
 fn choose_third_in_menu(cx: &mut TestAppContext, main: &Main, row: &'static str) {
+    choose_in_menu(cx, main, row, "down down down enter", |_| ());
+}
+
+/// Right-clicks `row` in the Changes panel and presses `keys`, with `meanwhile` happening
+/// while the menu is open.
+fn choose_in_menu(
+    cx: &mut TestAppContext,
+    main: &Main,
+    row: &'static str,
+    keys: &str,
+    meanwhile: impl FnOnce(&mut TestAppContext),
+) {
     let mut visual = VisualTestContext::from_window(main.window.into(), cx);
     let draw = |visual: &mut VisualTestContext| {
         visual.run_until_parked();
@@ -1041,7 +1053,8 @@ fn choose_third_in_menu(cx: &mut TestAppContext, main: &Main, row: &'static str)
     let at = visual.debug_bounds(row).expect("the row is drawn").center();
     visual.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
     draw(&mut visual);
-    visual.simulate_keystrokes("down down down enter");
+    meanwhile(cx);
+    visual.simulate_keystrokes(keys);
     seconds_pass(cx, main, 2);
 }
 
@@ -1076,6 +1089,63 @@ fn unstage_is_not_offered_for_a_file_in_conflict() {
         // fail this test when the app is dropped.
         std::mem::forget(cx.clone());
     });
+}
+
+/// An agent can run `git init` in the project's folder while a menu, or the question that
+/// Discard asks, is open. The same path is another file then, one that nobody chose.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn discard_takes_no_file_of_another_repository_than_the_lists() {
+    for (menu, question) in [(Some(2), None), (None, Some(2)), (None, Some(0))] {
+        with_app(|cx, main, fx| {
+            fx.a.commit(
+                &[("README.md", "one\n"), ("app/README.md", "one\n")],
+                "layout",
+            );
+            let folder = fx.a.path().join("app");
+            let files = [fx.a.path(), &folder].map(|dir| dir.join("README.md"));
+            main.update(cx, |app, _, _| {
+                app.workspace.project_mut(fx.pid).unwrap().root_path = folder.clone();
+            });
+            dock_changes(cx, main);
+            for file in &files {
+                std::fs::write(file, "edited\n").unwrap();
+            }
+            seconds_pass(cx, main, 2);
+
+            let init = |cx: &mut TestAppContext, seconds: Option<usize>| {
+                if let Some(seconds) = seconds {
+                    git_out(&folder, &["init", "-q"]);
+                    seconds_pass(cx, main, seconds);
+                }
+            };
+            let discard = |cx: &mut TestAppContext, menu, question| {
+                let fourth = "down down down down enter";
+                choose_in_menu(cx, main, "changed file README.md", fourth, |cx| {
+                    init(cx, menu)
+                });
+                init(cx, question);
+                main.update(cx, |app, window, cx| {
+                    assert!(app.confirm.is_some(), "Discard asks first");
+                    app.run_confirm(window, cx);
+                });
+                seconds_pass(cx, main, 2);
+                files
+                    .each_ref()
+                    .map(|file| std::fs::read_to_string(file).ok())
+            };
+            let edited = Some("edited\n".to_string());
+            let left = discard(cx, menu, question);
+            assert_eq!(left, [edited.clone(), edited.clone()]);
+            // By now the list is the new repository's, which has no commit yet.
+            assert_eq!(discard(cx, None, None), [edited, None]);
+            // As in `unstage_is_not_offered_for_a_file_in_conflict`.
+            std::mem::forget(cx.clone());
+        });
+    }
 }
 
 /// The next click there would commit that project's files under it.
