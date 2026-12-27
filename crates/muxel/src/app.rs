@@ -4025,8 +4025,48 @@ fn ago_label(secs: i64) -> String {
     }
 }
 
+/// The key context of whatever is drawn on [`modal_backdrop`] or [`palette_backdrop`].
+const DIALOG_CONTEXT: &str = "MuxelDialog";
+
+/// [`DIALOG_CONTEXT`], with the place in the code that draws the dialog. That tells two
+/// open at once apart.
+fn dialog_context(drawn_at: &std::panic::Location) -> KeyContext {
+    let mut context = KeyContext::default();
+    context.add(DIALOG_CONTEXT);
+    context.set("drawn_at", drawn_at.to_string());
+    context
+}
+
+/// Tab in a dialog. The buttons it covers are still drawn, so they have their turn as
+/// well: go on past them until the keyboard is in the same dialog again.
+fn step_in_dialog(step: fn(&mut Window, &mut App), window: &mut Window, cx: &mut App) {
+    let dialog = |window: &Window| {
+        let contexts = window.context_stack();
+        contexts.into_iter().rfind(|c| c.contains(DIALOG_CONTEXT))
+    };
+    let (before, inside) = (window.focused(cx), dialog(window));
+    let mut covered = Vec::new();
+    loop {
+        step(window, cx);
+        let now = window.focused(cx);
+        if dialog(window) == inside {
+            return;
+        }
+        if covered.contains(&now) {
+            break;
+        }
+        covered.push(now);
+    }
+    // All the way round, and nothing in it takes the keyboard.
+    if let Some(before) = before {
+        window.focus(&before, cx);
+    }
+}
+
+#[track_caller]
 fn modal_backdrop() -> Div {
     div()
+        .key_context(dialog_context(std::panic::Location::caller()))
         .absolute()
         .inset_0()
         .occlude()
@@ -4039,8 +4079,10 @@ fn modal_backdrop() -> Div {
 /// Backdrop for top-anchored palettes (project search, terminal find): a
 /// lighter scrim than [`modal_backdrop`] — the palette floats near the top of
 /// the window and the workspace behind it should stay readable.
+#[track_caller]
 fn palette_backdrop() -> Div {
     div()
+        .key_context(dialog_context(std::panic::Location::caller()))
         .absolute()
         .inset_0()
         .occlude()
@@ -4607,6 +4649,9 @@ actions!(
         // of letting gpui-component's Root move keyboard focus.
         SendTab,
         SendBackTab,
+        // Tab / Shift+Tab in a dialog: go round inside it.
+        DialogNext,
+        DialogPrev,
         // Copy selected rendered text or delegate to the focused input.
         CopySelection,
     ]
@@ -4739,6 +4784,13 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         bindings.push(KeyBinding::new("tab", SendTab, Some(context)));
         bindings.push(KeyBinding::new("shift-tab", SendBackTab, Some(context)));
     }
+    // In a dialog Root's would go on to the buttons it covers.
+    bindings.push(KeyBinding::new("tab", DialogNext, Some(DIALOG_CONTEXT)));
+    bindings.push(KeyBinding::new(
+        "shift-tab",
+        DialogPrev,
+        Some(DIALOG_CONTEXT),
+    ));
     // Ctrl+P opens the command palette too, but ONLY when no terminal is focused —
     // so a focused agent (e.g. opencode, which uses Ctrl+P) receives it, while
     // deselecting a pane (or focusing the sidebar/editor) routes Ctrl+P to muxel.
@@ -27918,6 +27970,8 @@ impl MuxelApp {
             .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
                 this.send_to_focused_terminal(b"\x1b[Z", window, cx)
             }))
+            .on_action(|_: &DialogNext, window, cx| step_in_dialog(Window::focus_next, window, cx))
+            .on_action(|_: &DialogPrev, window, cx| step_in_dialog(Window::focus_prev, window, cx))
             .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
                 this.open_search_palette(window, cx)
             }))
