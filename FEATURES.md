@@ -183,8 +183,10 @@ feature is added or changed, update the matching entry here in the same change**
   it. You can pop a pane out or dock it while it reconnects: it comes back
   wherever it is by then. One that can't be started at all docks, because the
   error and Restart are in the app's window. It goes behind the tab in front there
-  and leaves you the keyboard, unless you were in its own window. To start an
-  ended program again yourself, dock its pane, select it, then use Restart.
+  and leaves you the keyboard. If you were in its own window, it's in front there
+  instead, and what you type goes nowhere until you restart it or pick another pane.
+  To start an ended program again yourself, dock its pane, select it, then use
+  Restart, or Run again for a command you gave muxel as it is.
 - **Re-dock in place** — a popped-out pane remembers where it came from; the Dock
   button returns it to its original location, and what you type goes on there if
   it's in view. Re-docking a working agent clears that pane's stale finished or
@@ -2758,9 +2760,9 @@ feature is added or changed, update the matching entry here in the same change**
   shared layout still lists the pane before creating a new one, and a pane no longer
   listed goes away at the next layout sync. A session lost to a host reboot is still
   listed, so its agent starts again and resumes its conversation. A pane that was
-  popped out while connected had left that layout, so its agent starts again, too. For
-  one popped out during an outage the layout still decides: without a session and no
-  longer listed, it stays closed while muxel runs, and its window says so.
+  already in its own window starts again too, also after somebody closed it on another
+  computer. One popped out during an outage can stay stopped after a later reboot of the
+  host, and its window says so. Restarting muxel can open it again.
   An owner lookup or terminal launch already recovering a pane keeps
   its place across retry ticks; an attempt still pending after 60 seconds yields
   to a new attempt so a hung worker cannot stall recovery forever.
