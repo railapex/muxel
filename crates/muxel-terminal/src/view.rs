@@ -3376,81 +3376,19 @@ impl QuietStartupTarget for TerminalSession {
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
     }
-    /// The same check as before an unforced `ctl send`, and whether the key would reach the agent
-    /// in tmux. Of an agent whose input box muxel can't read, it knows only what was typed.
     fn in_the_way(
         &self,
         provider: TitleProvider,
-        mut pasted: Option<&mut Pasted<'_>>,
+        pasted: Option<&mut Pasted<'_>>,
     ) -> Option<InTheWay> {
-        use crate::SendRefusal::{LeftoverPaste, PromptHidden, RecentInput, TypedText};
-        use StartupQuestion::{Draft, Unsent};
-        use TaskNotStarted::{Asked, NoKeyboard};
-        let agent = readable_agent(provider);
-        let (screen, since) = (self.send_screen(), self.since_enter());
-        let input_box = agent.and_then(|agent| screen.input_box(agent, since));
-        let (submissions, input_rev) = (self.submissions(), self.prompt_input_rev());
-        if let Some(pasted) = pasted.as_deref_mut()
-            && pasted.submissions != submissions
-        {
-            // An older Codex has no box to read with text in it.
-            let codex = agent == Some(crate::send_check::Agent::Codex);
-            let left = match &input_box {
-                Some(crate::InputBox::Text(text)) => crate::send_check::is_paste(text, pasted.task),
-                Some(_) => false,
-                None => codex && crate::send_check::codex_holds(&screen.screen, pasted.task),
-            };
-            if left {
-                if pasted.left.is_none_or(|(after, _)| after != submissions) {
-                    pasted.left = Some((submissions, input_rev));
-                }
-                return Some(InTheWay::Left);
-            }
-            // That Enter left the task there. So it's a key since then that changed it.
-            let changed = pasted
-                .left
-                .is_some_and(|(after, rev)| after == submissions && rev != input_rev);
-            return Some(match &input_box {
-                Some(_) if changed => InTheWay::Person(Asked(Unsent)),
-                None if changed => InTheWay::Left,
-                None if agent.is_some() => InTheWay::Covered,
-                // Whatever they do once it's sent has nothing to do with the task.
-                _ => InTheWay::Sent,
-            });
-        }
-        // Without the agent's pane the screen is blank, so this comes before all that's read there.
         if !self.keys_reach_agent() {
-            return Some(InTheWay::Person(NoKeyboard {
+            return Some(InTheWay::Person(TaskNotStarted::NoKeyboard {
                 typed: pasted.is_some(),
                 gone: self.agent_place() == PanePlace::Gone,
             }));
         }
-        if let Some(question) = startup_question(provider, &screen.screen) {
-            return Some(InTheWay::Person(Asked(question)));
-        }
-        let through_tmux = self.delivers_through_tmux();
-        if let Some(pasted) = pasted {
-            if input_rev != pasted.input_rev {
-                return Some(InTheWay::Person(Asked(Unsent)));
-            }
-            let agent = agent?;
-            return (!screen.takes_enter(agent, through_tmux, pasted.task))
-                .then_some(InTheWay::Hidden);
-        }
-        let Some(agent) = agent else {
-            return self.unsent_text().then_some(InTheWay::Person(Asked(Draft)));
-        };
-        match screen.refusal(agent, through_tmux, since) {
-            Some(PromptHidden) => Some(InTheWay::Hidden),
-            Some(TypedText | LeftoverPaste) => Some(InTheWay::Person(Asked(Draft))),
-            Some(RecentInput) => Some(InTheWay::Settling),
-            // In tmux a send goes on without a box. But after a person's turn, whatever Claude
-            // shows in its place is a question, also one that muxel doesn't know.
-            None => (provider == TitleProvider::Claude
-                && self.has_submitted_turn()
-                && input_box.is_none())
-            .then_some(InTheWay::Hidden),
-        }
+        startup_question(provider, &self.startup_screen())
+            .map(|question| InTheWay::Person(TaskNotStarted::Asked(question)))
     }
     fn given_up(&self, given_up: StartupGivenUp) {
         *self.startup_given_up.lock() = Some(given_up);

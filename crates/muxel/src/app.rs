@@ -5742,16 +5742,7 @@ impl LoopRun {
     /// Whether the run's own task has gone in, or never will without anybody saying so, so
     /// that a turn in the pane can count. After [`Self::give_up`] none does. If somebody else
     /// sent something first, the pane is theirs as well, and stays open after the run.
-    fn task_is_in(&mut self, session: &TerminalSession) -> bool {
-        if self.given_up {
-            return false;
-        }
-        match session.startup_submission() {
-            Some(true) => {}
-            None if session.pending_startup_input() => return false,
-            _ if session.has_submitted_turn() => self.post_run = PostRunAction::Leave,
-            _ => {}
-        }
+    fn task_is_in(&mut self, _session: &TerminalSession) -> bool {
         true
     }
 
@@ -19340,13 +19331,6 @@ impl MuxelApp {
                     view.working_after_submission(),
                     elapsed,
                 );
-                // Closing the pane would take what somebody is writing there with it. An
-                // earlier prompt that they brought back wasn't typed, but it's in the box.
-                let draft =
-                    || session.unsent_text() || matches!(view.input_box(), Some(InputBox::Text(_)));
-                if cleanup == LoopCleanup::Finish && draft() {
-                    run.post_run = PostRunAction::Leave;
-                }
                 cleanup
             },
         );
