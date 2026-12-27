@@ -5183,6 +5183,55 @@ fn tmux_pane_fixture(app: &mut MuxelApp, pane: Uuid) -> muxel_core::tmux::Sessio
     muxel_core::tmux::SessionTarget::new(name, Some(socket))
 }
 
+/// Another computer can run the pane in tmux on the host, in a session of the same name.
+#[test]
+fn closing_a_terminal_that_runs_without_tmux_leaves_a_session_on_its_host_alone() {
+    for (in_tmux, own_window) in [(false, false), (false, true), (true, false), (true, true)] {
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let args = ["/d", "/q", "/c", "more"].map(str::to_string).to_vec();
+            let mut spec = CommandSpec::program("cmd.exe", args);
+            if in_tmux {
+                spec = spec.with_tmux_input(muxel_terminal::TmuxInputRoute::new(
+                    "fixture",
+                    false,
+                    |_, _| Err(std::io::Error::other("nothing is typed here")),
+                ));
+            }
+            let (pane, _, _child) = terminal_with_spec(cx, window, pid, spec);
+            window
+                .update(cx, |app, window, cx| {
+                    let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
+                    app.workspace.project_mut(pid).unwrap().remote = Some(muxel_core::RemoteRef {
+                        host_id: host.id,
+                        remote_root: "/srv/app".into(),
+                    });
+                    app.remotes.push(host);
+                    tmux_pane_fixture(app, pane);
+
+                    // Close asks about a session only if it ends one.
+                    let facts = app.close_facts(pane, cx);
+                    let asks = (facts.another_tmux_client, facts.session_may_outlive);
+                    assert_eq!(asks, (in_tmux, in_tmux));
+
+                    if own_window {
+                        app.pop_out_instance(pane, window, cx);
+                        let own = gpui::AnyWindowHandle::from(app.popouts[&pane].window);
+                        app.close_popout(own.window_id(), cx);
+                    } else {
+                        app.close_instance_inner(pane, "close (without tmux)", cx);
+                    }
+                    assert!(app.workspace.instance(pane).is_none());
+                    let ends = &app.workspace.project(pid).unwrap().closed_sessions;
+                    assert_eq!(ends.len(), usize::from(in_tmux), "{own_window}");
+                    // In another workspace the kill stops before it connects to the host.
+                    app.current_workspace = None;
+                })
+                .unwrap();
+        });
+    }
+}
+
 /// Run every local tmux close job to completion.
 fn wait_for_kill_jobs(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
     let deadline = Instant::now() + Duration::from_secs(10);

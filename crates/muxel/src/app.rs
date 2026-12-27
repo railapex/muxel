@@ -11293,6 +11293,17 @@ impl MuxelApp {
             .is_some_and(|view| view.read(cx).session().delivers_through_tmux())
     }
 
+    /// Whether closing `iid` ends its tmux session. A terminal on a host that was started
+    /// without tmux has none: what runs there under its name is another computer's. Without
+    /// a terminal here muxel can't tell how it was started.
+    fn close_ends_session(&self, iid: Uuid, cx: &App) -> bool {
+        let pane = self.workspace.instance(iid);
+        let project = pane.and_then(|pane| self.workspace.project(pane.project_id));
+        !project.is_some_and(Project::is_remote)
+            || self.terminal_view(iid).is_none()
+            || self.runs_in_tmux(iid, cx)
+    }
+
     /// Program/args (+ extra env) to run an instance's command on a remote host
     /// over SSH: `ssh [opts] host -- '…'`, or `sshpass -e ssh …` for password
     /// auth (the password — keychain or this session — is passed via `$SSHPASS`).
@@ -24098,6 +24109,7 @@ impl MuxelApp {
         ends_session: bool,
         cx: &mut Context<Self>,
     ) {
+        let ends_session = ends_session && self.close_ends_session(iid, cx);
         self.forget_close(iid);
         self.terminal_restarts.cancel(iid);
         ui_profile::unregister_focus_pane(iid);
@@ -28544,6 +28556,7 @@ impl MuxelApp {
         if self.is_closing(iid) {
             return;
         }
+        let ends_session = self.close_ends_session(iid, cx);
         let Some(popout) = self.popouts.remove(&iid) else {
             return;
         };
@@ -28558,7 +28571,7 @@ impl MuxelApp {
         // Tear down tmux (local or remote) + worktree, then drop the orphan meta.
         let info = self.workspace.instance(iid).map(|i| {
             (
-                InstanceTmux::capture(i),
+                InstanceTmux::capture(i).filter(|_| ends_session),
                 i.worktree_cleanup(),
                 self.workspace.closed_worktree_of(i),
                 i.project_id,
@@ -28566,7 +28579,7 @@ impl MuxelApp {
         });
         self.workspace.remove_instance_meta(iid);
         if let Some((tmux, worktree_cleanup, closed_worktree, project_id)) = info {
-            // Popout window closed deliberately → kill the remote session too.
+            // Popout window closed deliberately → kill its remote session too.
             self.teardown_closed_instance(
                 iid,
                 project_id,
