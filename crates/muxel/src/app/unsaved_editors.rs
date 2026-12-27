@@ -1,9 +1,12 @@
-//! Editors with unsaved text stay open here, whatever layout another computer has saved.
+//! Editors with unsaved text, and terminals whose session would end with them, stay open here,
+//! whatever layout another computer has saved.
 
 use super::{ConfirmAction, MuxelApp, NotifKind, RedockAnchor, RenameTarget, Unreadable};
 use crate::i18n::{t, tf};
 use gpui::{App, Context, Window};
+use muxel_core::recoverable_close::{CloseClass, CloseEvidence, close_class};
 use muxel_core::{PaneNode, Project, RemoteLayout};
+use muxel_terminal::{InputBox, ShellCloseCheck};
 use uuid::Uuid;
 
 impl MuxelApp {
@@ -27,12 +30,8 @@ impl MuxelApp {
     /// this computer has: closed there, they stay closed there. If their pane comes back
     /// from there, that's another one.
     pub(super) fn keep_unsaved_editors(&mut self, pid: Uuid, remote: &RemoteLayout, cx: &App) {
-        let panes = self.workspace.project(pid).map(Project::instances);
-        let layout = remote.layout.as_ref().map(PaneNode::collect_instances);
-        let layout = layout.unwrap_or_default();
-        let there = |iid| layout.contains(&iid) && remote.instances.iter().any(|i| i.id == iid);
-        for iid in panes.unwrap_or_default() {
-            if there(iid) || self.is_only_here(iid) || !self.has_unsaved_text(iid, cx) {
+        for iid in self.panes_gone_from(pid, remote) {
+            if !self.has_unsaved_text(iid, cx) {
                 continue;
             }
             let pane = self.keep_only_here(iid);
@@ -47,6 +46,63 @@ impl MuxelApp {
             );
             self.add_event(NotifKind::Error, t("Editor kept open"), detail);
         }
+    }
+
+    /// As [`Self::keep_unsaved_editors`], for terminals whose session would end here. They keep
+    /// their id: if their pane comes back from there, it's this one again.
+    pub(super) fn keep_own_terminals(&mut self, pid: Uuid, remote: &RemoteLayout, cx: &App) {
+        for iid in self.with_own_session(self.panes_gone_from(pid, remote), cx) {
+            self.workspace.mark_only_here(iid);
+            let Some(pane) = self.workspace.instance(iid) else {
+                continue;
+            };
+            let detail = tf(
+                "“{name}” isn't in the layout from another computer. It runs without tmux, so it would have ended here. It stays open, on this computer only.",
+                &[("name", pane.display_name())],
+            );
+            self.add_event(NotifKind::Error, t("Terminal kept open"), detail);
+        }
+    }
+
+    /// Those of `panes` with a terminal whose session ends with it, and something in it that
+    /// could be lost. tmux keeps a session. What Close would take without asking has nothing to
+    /// lose, unless somebody typed in an agent and didn't send it: Close leaves time for Undo.
+    pub(super) fn with_own_session(&self, mut panes: Vec<Uuid>, cx: &App) -> Vec<Uuid> {
+        let check = ShellCloseCheck::default();
+        panes.retain(|&iid| {
+            let view = self.terminals.get(&iid);
+            let running = view.is_some_and(|view| !view.read(cx).exited());
+            if !running || self.runs_in_tmux(iid, cx) {
+                return false;
+            }
+            let facts = self.close_facts_in(iid, cx, &check);
+            // At a shell's empty prompt, nothing is typed.
+            let shell = facts.evidence == CloseEvidence::ShellPrompt;
+            close_class(facts) != CloseClass::Quiet || !shell && self.holds_draft(iid, cx)
+        });
+        panes
+    }
+
+    /// Whether something was typed in terminal `iid` and not sent.
+    pub(super) fn holds_draft(&self, iid: Uuid, cx: &App) -> bool {
+        let view = self.terminal_view(iid).map(|view| view.read(cx));
+        view.filter(|view| !view.exited())
+            .is_some_and(|view| match view.input_box() {
+                Some(input_box) => input_box != InputBox::Empty,
+                None => view.runtime_snapshot().draft_latched,
+            })
+    }
+
+    /// The panes of project `pid` that `remote`, its layout from another computer, doesn't
+    /// have, without those that only this computer has.
+    fn panes_gone_from(&self, pid: Uuid, remote: &RemoteLayout) -> Vec<Uuid> {
+        let panes = self.workspace.project(pid).map(Project::instances);
+        let layout = remote.layout.as_ref().map(PaneNode::collect_instances);
+        let layout = layout.unwrap_or_default();
+        let there = |iid| layout.contains(&iid) && remote.instances.iter().any(|i| i.id == iid);
+        let mut panes = panes.unwrap_or_default();
+        panes.retain(|&iid| !there(iid) && !self.is_only_here(iid));
+        panes
     }
 
     /// Make the pane of editor `iid` one that only this computer has. It gets a new id
