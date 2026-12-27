@@ -123,6 +123,8 @@ mod pending_quit;
 #[cfg(all(test, windows))]
 mod pending_quit_tests;
 #[cfg(all(test, windows))]
+mod pending_quit_unsaved_tests;
+#[cfg(all(test, windows))]
 mod placement_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
