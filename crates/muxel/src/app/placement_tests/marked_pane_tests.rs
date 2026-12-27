@@ -7,8 +7,8 @@ use super::super::{
     ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
-    MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
-    to_front,
+    MuxelApp, OnTerminal, PaletteCommand, SearchItem, add_project, dictate, focused, live_terminal,
+    not_run, pane, pop_out, text_file, to_front,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
@@ -1290,14 +1290,108 @@ fn clear_and_close_hit_the_pane_you_see() {
     }
 }
 
-/// You see it in its own window, and dictate to it. Clear scrollback never reached one there.
+/// You see it in its own window, and dictate to it.
 #[test]
 fn close_still_hits_a_popped_out_pane() {
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
         dictate(cx, &panes.app);
         pop_out(cx, &panes.app, main, panes.get("two").iid);
         to_front(cx, main);
-        assert_eq!(clear_and_close(cx, main, panes), "cleared: , closed: two");
+        assert_eq!(
+            clear_and_close(cx, main, panes),
+            "cleared: two, closed: two"
+        );
+    });
+}
+
+/// The palette was opened on "four", in a project's own window. If that closes while you're
+/// in the palette, "three" becomes the active pane, but the shortcuts aren't for it.
+#[test]
+fn a_shortcut_in_the_palette_isnt_for_the_pane_that_is_active_once_its_own_closed() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (&panes.app, panes.get("one").window);
+        cx.simulate_keystrokes(own, PALETTE);
+        let four = panes.get("four").iid;
+        app.update(cx, |app, cx| app.close_instance(four, cx));
+        cx.run_until_parked();
+        let active = app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(panes.get("three").iid));
+        let hit = clear_and_close(cx, main, panes);
+        assert_eq!(hit, "cleared: , closed: four");
+    });
+}
+
+/// The palette was opened on "four", in a project's own window. You go there and pick "three",
+/// whose tab hides it. Back in the palette, that tab stays in front, and nothing you do there
+/// hits either.
+#[test]
+fn going_back_to_the_palette_doesnt_bring_the_tab_it_was_opened_on_to_the_front() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let mut panes = Panes {
+            app: app.clone(),
+            all: Vec::new(),
+        };
+        let [shown, other] = ["main window", "second window"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        panes.fill(cx, main, shown, &[&["one"]]);
+        let own = open_its_own_window(cx, &app, main, other);
+        panes.fill(cx, own, other, &[&["three", "four"]]);
+        cx.simulate_keystrokes(own, PALETTE);
+        to_front(cx, own);
+        pick(cx, &panes, "three");
+        to_front(cx, main);
+        let in_sight = |cx: &TestAppContext| {
+            let ids = ["three", "four"].map(|name| panes.get(name).iid);
+            app.read_with(cx, |app, _| ids.map(|iid| app.on_screen(iid)))
+        };
+        assert_eq!(in_sight(cx), [true, false]);
+        assert_eq!(clear_and_close(cx, main, &panes), "cleared: , closed: ");
+
+        let restart = SearchItem::RunCommand(PaletteCommand::RestartAgent);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.activate_search_item(restart, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(in_sight(cx), [true, false]);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(not_run(app).len(), 1);
+            for (name, on) in &panes.all {
+                let now = app.terminals[&on.iid].read(cx).session();
+                assert!(Arc::ptr_eq(now, &on.session), "{name} was started again");
+            }
+        });
+    });
+}
+
+/// You were in the file meanwhile, and its edits are for you to save.
+#[test]
+fn save_in_the_palette_doesnt_write_a_file_of_the_window_you_were_in() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, main) = (&panes.app, panes.get("one").window);
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, PALETTE);
+        to_front(cx, own);
+        open_a_file(cx, app, panes.get("four"));
+        cx.simulate_input(own, "typed ");
+        let pid = panes.get("four").pid;
+        let file = app.read_with(cx, |app, _| {
+            app.workspace
+                .project(pid)
+                .unwrap()
+                .root_path
+                .join("notes.txt")
+        });
+        let mut saved_in = |window| {
+            to_front(cx, window);
+            cx.simulate_keystrokes(window, "ctrl-s");
+            cx.run_until_parked();
+            std::fs::read_to_string(&file).unwrap()
+        };
+        assert_eq!(saved_in(main), "notes\n");
+        assert_eq!(saved_in(own), "typed notes\n");
     });
 }
 
