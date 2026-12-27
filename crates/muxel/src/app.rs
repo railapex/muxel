@@ -23434,6 +23434,9 @@ impl MuxelApp {
     /// one kept here has to be, or nothing could reach it again.
     fn keep_closed_worktree(&mut self, iid: Uuid, cleanup: &muxel_core::WorktreeCleanup) {
         self.log_kept_close_worktree(iid, cleanup);
+        self.end_worktree_answers(|answered| {
+            *cleanup == muxel_core::WorktreeCleanup::Registered(answered.wid)
+        });
         if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup
             && self.workspace.detach_unused_worktrees(|w| w.id == *wid)
         {
@@ -24365,6 +24368,10 @@ impl MuxelApp {
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
+        // With no pane left in it and no kill to wait for, what counts is what is chosen now.
+        if self.workspace.instances_using(wid).is_empty() {
+            self.take_deferred_worktree_dispose(w.project_id, wid);
+        }
         if self.workspace.project(w.project_id).is_some() {
             self.settle_worktree(&w, cx);
         }
@@ -24463,6 +24470,36 @@ impl MuxelApp {
         }
         self.deferred_worktree_dispose
             .retain(|_, answers| !answers.is_empty());
+    }
+
+    /// The close that these answers waited for is over without them. Left there, the next one
+    /// to finish in the project would carry them out, over whatever was decided or written
+    /// since. Returns their worktrees.
+    fn end_worktree_answers(&mut self, ends: impl Fn(&WorktreeDispose) -> bool) -> HashSet<Uuid> {
+        let mut ended = HashSet::new();
+        let mut undone = Vec::new();
+        for answers in self.deferred_worktree_dispose.values_mut() {
+            answers.retain(|wid, answer| {
+                if !ends(&answer.choice) {
+                    return true;
+                }
+                ended.insert(*wid);
+                if !matches!(answer.action, WorktreeDisposeAction::Keep) {
+                    undone.push(answer.choice.name.clone());
+                }
+                false
+            });
+        }
+        self.deferred_worktree_dispose
+            .retain(|_, answers| !answers.is_empty());
+        for name in undone {
+            let why = tf(
+                "The terminal in {name} was closed on another device, or another pane still shows it, so nothing was done with its files.",
+                &[("name", &name)],
+            );
+            self.add_event(NotifKind::Error, t("Worktree kept"), why);
+        }
+        ended
     }
 
     fn cancel_deferred_worktree_closes(&mut self, ids: &[Uuid]) {

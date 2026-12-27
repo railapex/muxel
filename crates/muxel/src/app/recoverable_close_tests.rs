@@ -5606,6 +5606,72 @@ fn a_failed_kill_keeps_its_worktree_through_a_later_retry() {
 }
 
 #[test]
+fn an_old_discard_ends_when_a_peer_closes_the_pane() {
+    an_old_discard_removes_nothing(true);
+}
+
+#[test]
+fn an_old_discard_ends_when_another_pane_still_shows_the_session() {
+    an_old_discard_removes_nothing(false);
+}
+
+/// Discard was chosen as a pane closed, but that close ended another way. The worktree was
+/// kept, and chosen to be. Then the kill of any other pane in the project removed it with the
+/// files in it.
+fn an_old_discard_removes_nothing(on_a_peer: bool) {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (twin, _, _twin_child) = terminal(cx, window, pid);
+        let (other, _, _other_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        let draft = path.join("draft.txt");
+        std::fs::write(&draft, "written before the answer\n").unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_discard(cx);
+                assert!(app.is_closing(pane));
+                app.notifications.clear();
+                if on_a_peer {
+                    let project = app.workspace.project(pid).unwrap();
+                    let later = project.layout_updated_at.unwrap_or(0) + 1;
+                    // It still has the pane, as the shared layout does during Undo.
+                    let mut peer = app.sync_capture(pid, later).unwrap();
+                    peer.instances.retain(|instance| instance.id != pane);
+                    assert!(muxel_core::remove(&mut peer.layout, pane));
+                    app.adopt_peer_layout(pid, peer, window, cx);
+                    assert!(app.workspace.instance(pane).is_none());
+                } else {
+                    let session = tmux_pane_fixture(app, pane);
+                    let twin = app.workspace.instance_mut(twin).unwrap();
+                    twin.tmux_session = Some(session.name);
+                    twin.tmux_socket = session.socket;
+                    app.close_instance_inner(pane, "close (countdown)", cx);
+                }
+                let told = app.notifications.len();
+                let listed = app.workspace.worktree(wid).unwrap().detached;
+                // **Resolve…** in the sidebar.
+                app.review_worktree(wid, cx);
+                assert_eq!(app.pending_worktree_dispose.len(), 1);
+                app.dispose_worktree_keep(cx);
+                std::fs::write(&draft, "written after Keep\n").unwrap();
+
+                let session = tmux_pane_fixture(app, other);
+                app.close_instance_inner(other, "close (other pane)", cx);
+                let nothing = muxel_core::WorktreeCleanup::None;
+                confirm_local_kill(app, pid, other, &session, nothing, cx);
+                assert!(draft.is_file(), "the old Discard removed the files");
+                assert!(app.workspace.worktree(wid).is_some());
+                assert_eq!((told, listed), (1, true));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn a_preserved_session_cancels_only_its_own_worktrees_answer() {
     with_app(|cx, window| {
         let pid = project(cx, window);

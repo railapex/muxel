@@ -860,6 +860,11 @@ impl MuxelApp {
             }
         }
         self.prune_close_history();
+        let ended = self.end_worktree_answers(|answered| {
+            answered.close_after.iter().any(|iid| gone.contains(iid))
+        });
+        self.workspace
+            .detach_unused_worktrees(|worktree| ended.contains(&worktree.id));
         for iid in gone {
             muxel_store::append_event_log(&format!("close: a peer closed held pane [{iid}]"));
             self.forget_close(iid);

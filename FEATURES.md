@@ -212,8 +212,10 @@ feature is added or changed, update the matching entry here in the same change**
   ask for confirmation.
   Batch closes offer Close all, Close only the idle ones, or Cancel. A
   file answer needs the close to take every pane of its worktree, so leaving
-  one open, or one exiting or closed by a peer before the close is accepted,
-  drops the answer and that worktree asks again later.
+  one open, or one exiting before the close is accepted, drops the answer and
+  that worktree asks again later. So does a peer closing one before the countdown
+  is over, or a tmux session that another pane still shows. With no pane left in
+  it, the worktree is kept, and the feed says that nothing was done with its files.
   Queued input, written to the terminal or sent through tmux, is cancelled
   across close and Undo, and hidden panes leave ctl listings; writes refuse
   with `closing`. Reads by id or name (`status`, `show`, `screen`, `wait`)
