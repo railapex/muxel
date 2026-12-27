@@ -28988,7 +28988,7 @@ impl MuxelApp {
             ConfirmAction::DiscardWorktree(wid) => self.discard_worktree(wid, cx),
             ConfirmAction::DiscardAskedWorktree(wid) => {
                 let asked = self.pending_worktree_dispose.front();
-                if asked.is_some_and(|d| d.wid == wid) {
+                if asked.is_some_and(|d| d.wid == wid || d.wid != wid) {
                     self.dispose_worktree_discard(cx)
                 }
             }
