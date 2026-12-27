@@ -327,11 +327,27 @@ impl MuxelApp {
                     .selected(self.show_close_list)
                     .tooltip(t("Review closing terminals"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_close_list = !this.show_close_list;
+                        if this.show_close_list {
+                            this.dismiss_close_list();
+                        } else {
+                            this.open_close_list();
+                        }
                         cx.notify();
                     }))
             }))
             .into_any_element()
+    }
+
+    /// Open the list of closing terminals for you. Only that does.
+    pub(super) fn open_close_list(&mut self) {
+        self.show_close_list = true;
+        self.front.by_you = Some(ByYou::Opened(FrontDialog::ClosingTerminals));
+    }
+
+    /// You closed it. Once they're all gone it closes by itself.
+    pub(super) fn dismiss_close_list(&mut self) {
+        self.show_close_list = false;
+        self.front.by_you = Some(ByYou::Closed);
     }
 
     pub(super) fn render_close_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -400,7 +416,7 @@ impl MuxelApp {
                                     move |this, _, _, cx| {
                                         this.finalize_close_group(gid, cx);
                                         if this.close_groups.is_empty() {
-                                            this.show_close_list = false;
+                                            this.dismiss_close_list();
                                         }
                                     },
                                 ))
@@ -425,17 +441,10 @@ impl MuxelApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.show_close_list = false;
+                    this.dismiss_close_list();
                     cx.notify();
                 }),
             )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.show_close_list = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .child(
                 div()
                     .w(px(480.0))
@@ -471,7 +480,7 @@ impl MuxelApp {
                                 .ghost()
                                 .label(t("Done"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_close_list = false;
+                                    this.dismiss_close_list();
                                     cx.notify();
                                 })),
                         ),

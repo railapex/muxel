@@ -475,6 +475,13 @@ impl MuxelApp {
         sound::ring_repeating(AlertSound::Reminder, file, gain, SOUND_GAP, stop);
     }
 
+    /// You answered some of them. Once nothing is ringing, the sound stops and the popup
+    /// closes. It closes by itself when they go some other way.
+    fn ringing_answered(&mut self) {
+        self.front.by_you = Some(ByYou::Closed);
+        self.after_ringing_changed();
+    }
+
     /// Once nothing is ringing, the sound stops and the popup closes.
     fn after_ringing_changed(&mut self) {
         if self.reminders.ringing.is_empty() {
@@ -494,6 +501,7 @@ impl MuxelApp {
     pub(super) fn close_reminder_popup(&mut self, cx: &mut Context<Self>) {
         self.reminders.popup = false;
         self.reminders.silence();
+        self.front.by_you = Some(ByYou::Closed);
         cx.notify();
     }
 
@@ -501,6 +509,7 @@ impl MuxelApp {
     pub(super) fn open_reminder_popup(&mut self, cx: &mut Context<Self>) {
         if !self.reminders.ringing.is_empty() {
             self.reminders.popup = true;
+            self.front.by_you = Some(ByYou::Opened(FrontDialog::Reminder));
             cx.notify();
         }
     }
@@ -510,7 +519,7 @@ impl MuxelApp {
         self.reminders
             .ringing
             .retain(|r| !(r.pid == pid && r.id == id));
-        self.after_ringing_changed();
+        self.ringing_answered();
         self.edit_reminders(
             pid,
             move |list| {
@@ -522,7 +531,7 @@ impl MuxelApp {
 
     pub(super) fn dismiss_all_reminders(&mut self, cx: &mut Context<Self>) {
         let all = std::mem::take(&mut self.reminders.ringing);
-        self.after_ringing_changed();
+        self.ringing_answered();
         let mut by_project: HashMap<Uuid, Vec<String>> = HashMap::new();
         for r in all {
             by_project.entry(r.pid).or_default().push(r.id);
@@ -551,7 +560,7 @@ impl MuxelApp {
         self.reminders
             .ringing
             .retain(|r| !(r.pid == pid && r.id == id));
-        self.after_ringing_changed();
+        self.ringing_answered();
         let due = utc_now() + minutes * 60;
         self.edit_reminders(
             pid,
@@ -890,18 +899,23 @@ impl MuxelApp {
                     .rounded(cx.theme().radius_lg)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.close_reminder_popup(cx);
-                        }
-                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(Icon::new(IconName::Bell).text_color(cx.theme().warning))
-                            .child(div().text_lg().font_semibold().child(t("Reminder"))),
+                            .child(div().text_lg().font_semibold().child(t("Reminder")))
+                            .children(self.front.pressed_early().then(|| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(t("Esc works once you stop typing"))
+                            })),
                     )
                     .child(list)
                     .child(

@@ -268,7 +268,7 @@ impl MuxelApp {
     /// part of, and a file answer given for that request ends with it.
     pub(super) fn request_recoverable_close(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
         self.drop_unaccepted_worktree_answers(&ids);
-        self.continue_close_request(ids, cx);
+        self.asking(|this| this.continue_close_request(ids, cx));
     }
 
     /// The next step of a request already under way, such as after a file answer.
@@ -949,7 +949,7 @@ impl MuxelApp {
             return;
         }
         let (focus, restored) = self.release_close_group(index, cx);
-        self.show_close_list = false;
+        self.dismiss_close_list();
         if let Some(iid) = focus {
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id)
                 && !self.in_own_window(pid)
@@ -1639,6 +1639,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<WorktreeDispose> {
         let choice = self.pending_worktree_dispose.pop_front()?;
+        self.front.by_you = Some(ByYou::Closed);
         let captured: HashSet<_> = choice.close_after.iter().copied().collect();
         if self
             .workspace

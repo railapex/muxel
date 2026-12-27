@@ -13,6 +13,7 @@ use super::{
 };
 use crate::integrations::edit_reminders;
 use crate::settings_view::SettingsSection;
+use crate::test_support::{TestRepo, git_out};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
@@ -328,6 +329,139 @@ fn discarding_a_worktree_leaves_the_keyboard_to_the_pane_beside_it() {
             panes.look(cx, main),
             "active: one, typed in: one, closed: two"
         );
+    });
+}
+
+/// Put pane `name` in a worktree of `repo` that has a file to commit, and return its folder.
+fn into_a_worktree(
+    cx: &mut TestAppContext,
+    panes: &Panes,
+    name: &str,
+    repo: &TestRepo,
+) -> std::path::PathBuf {
+    repo.commit(&[("notes.txt", "first\n")], "first");
+    let path = repo.path().join("worktree");
+    let shown = path.to_string_lossy().into_owned();
+    repo.git(&["worktree", "add", "-q", "-b", "muxel/wt", &shown]);
+    std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+    let on = panes.get(name);
+    panes.app.update(cx, |app, _| {
+        app.workspace.project_mut(on.pid).unwrap().root_path = repo.path().to_path_buf();
+        let worktree = Worktree {
+            id: Uuid::new_v4(),
+            project_id: on.pid,
+            name: "wt".into(),
+            path: path.clone(),
+            branch: "muxel/wt".into(),
+            color: 0,
+            detached: false,
+            base: Some("main".into()),
+        };
+        app.workspace.instance_mut(on.iid).unwrap().worktree_id = Some(worktree.id);
+        app.workspace.add_worktree(worktree);
+    });
+    path
+}
+
+fn questions(cx: &TestAppContext, panes: &Panes) -> usize {
+    let app = &panes.app;
+    app.read_with(cx, |app, _| app.pending_worktree_dispose.len())
+}
+
+/// Its program ends while you complete a word in the pane beside it. In the question about its
+/// commit, Tab, Tab and Enter would be Keep, Discard and yes.
+#[test]
+fn the_question_after_a_program_ended_gets_nothing_you_type_in_the_pane_beside_it() {
+    let repo = TestRepo::init();
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let (one, two) = (panes.get("one"), panes.get("two"));
+        let folder = into_a_worktree(cx, panes, "one", &repo);
+        git_out(&folder, &["add", "."]);
+        git_out(&folder, &["commit", "-q", "-m", "work"]);
+        panes.app.update(cx, |app, cx| {
+            app.close_ended_pane(one.iid, "auto-close (exit)", cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(questions(cx, panes), 1);
+        for key in ["tab", "tab", "enter"] {
+            let before = two.session.input_rev();
+            press_key(cx, main, key);
+            cx.run_until_parked();
+            assert_ne!(two.session.input_rev(), before, "{key} is lost");
+        }
+        assert_eq!(questions(cx, panes), 1, "it was answered");
+        assert!(folder.exists(), "the work is gone");
+        // The pause, and what is left of it after the last key.
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_millis(800));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            panes.look(cx, main),
+            "active: two, typed in: none, closed: one"
+        );
+    });
+}
+
+/// The last pane of a worktree with a file to commit. The question about that has the
+/// keyboard for a moment.
+#[test]
+fn closing_a_pane_that_asks_about_its_worktree_leaves_the_keyboard_to_the_one_beside_it() {
+    let repo = TestRepo::init();
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        into_a_worktree(cx, panes, "two", &repo);
+        cx.simulate_keystrokes(main, CLOSE_PANE);
+        assert_eq!(questions(cx, panes), 1);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: two, typed in: none, closed: "
+        );
+        // Keep.
+        cx.simulate_keystrokes(main, "escape");
+        assert_eq!(questions(cx, panes), 0);
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: one, closed: two"
+        );
+    });
+}
+
+/// Look up a shortcut in the middle of an address, and type on.
+#[test]
+fn the_shortcut_list_leaves_half_an_address_alone() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let app = panes.app.clone();
+        let page = cx
+            .update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (near, focus) = (ResourceOrigin::Pane(two.iid), OpenFocus::Focus);
+                    let url = "https://example.test/first".to_string();
+                    let page = app
+                        .open_browser_in_project(two.pid, url, near, None, focus, window, cx)
+                        .unwrap();
+                    app.browsers[&page].clone()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(main, |_, window, cx| {
+            page.update(cx, |page, cx| page.focus_address_for_test(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let field = page.read_with(cx, |page, _| page.address_input_for_test());
+        let address =
+            |cx: &TestAppContext| field.read_with(cx, |field, _| field.value().to_string());
+        cx.simulate_input(main, "exam");
+        assert!(address(cx).ends_with("exam"), "{}", address(cx));
+        let whole = format!("{}ple", address(cx));
+        for open in [true, false] {
+            cx.simulate_keystrokes(main, "ctrl-?");
+            assert_eq!(app.read_with(cx, |app, _| app.show_keys), open);
+        }
+        cx.simulate_input(main, "ple");
+        assert_eq!(address(cx), whole);
     });
 }
 
@@ -763,6 +897,7 @@ fn tab_and_enter_snooze_a_reminder_that_opened_over_a_worktrees_question() {
             })
             .unwrap();
             app.pending_worktree_dispose.push_back(WorktreeDispose {
+                id: Uuid::new_v4(),
                 project_id: pid,
                 close_after: Vec::new(),
                 close_rest: Vec::new(),
@@ -1150,6 +1285,29 @@ fn closing_twice_in_a_projects_own_window_closes_its_two_panes() {
                 "active: three, typed in: three, closed: four",
                 "closed: three four"
             ]
+        );
+    });
+}
+
+/// It's open in the main window, and has the keyboard of a terminal there.
+#[test]
+fn the_shortcut_list_leaves_a_projects_own_window_alone() {
+    in_its_own_window(|cx, own, panes| {
+        let main = panes.get("one").window;
+        to_front(cx, main);
+        cx.simulate_keystrokes(main, "ctrl-?");
+        assert!(panes.app.read_with(cx, |app, _| app.show_keys));
+        to_front(cx, own);
+        cx.simulate_keystrokes(own, CLOSE_PANE);
+        assert_eq!(
+            panes.look(cx, own),
+            "active: three, typed in: three, closed: four"
+        );
+        cx.simulate_keystrokes(own, "ctrl-alt-z");
+        cx.run_until_parked();
+        assert_eq!(
+            panes.look(cx, own),
+            "active: four, typed in: four, closed: "
         );
     });
 }

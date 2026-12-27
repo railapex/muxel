@@ -4,7 +4,9 @@ use super::diff_refresh_tests::{Fixture, Main, WorktreeOfA, with_app, worktree_o
 use super::merge_into_tests::set_up_submodule;
 use super::{ConfirmAction, WorktreeDispose, WorktreeDisposeAction};
 use crate::test_support::git_out;
-use gpui::TestAppContext;
+use gpui::{
+    Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext,
+};
 use muxel_core::{Instance, PaneNode};
 
 /// Whether the worktree's folder, its branch and its sidebar entry are there.
@@ -875,5 +877,39 @@ fn a_worktree_on_a_host_stays_listed_when_the_host_does_not_answer() {
         let notice = last_notice(cx, main);
         let told = notice.starts_with("Worktree removal not confirmed: ");
         assert!(told, "{notice}");
+    });
+}
+
+/// You write the message, go on to the button with Tab and press Enter there.
+#[test]
+fn a_message_tab_and_enter_commit_the_worktrees_changes() {
+    with_app(|cx, main, fx| {
+        cx.update(|cx| super::install_keybindings(&muxel_core::Settings::default(), cx));
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        std::fs::write(wt.path.join("draft.txt"), "draft\n").unwrap();
+        // You asked for this question, so it answers at once.
+        review(cx, main, &wt);
+        assert_eq!(asked(cx, main), Some((1, 1)));
+        main.update(cx, |app, window, cx| {
+            let field = app.dispose_commit_input.read(cx).focus_handle(cx);
+            window.focus(&field, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input(main.window.into(), "saved by keyboard");
+        let mut cx = VisualTestContext::from_window(main.window.into(), cx);
+        // Past Keep and Discard.
+        for key in ["tab", "tab", "tab", "enter"] {
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke });
+            cx.run_until_parked();
+        }
+        assert_eq!(there(&mut cx, main, fx, &wt), [false, true, false]);
+        let subject = fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]);
+        assert_eq!(subject.trim(), "saved by keyboard");
     });
 }
