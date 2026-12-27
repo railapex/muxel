@@ -131,6 +131,10 @@ mod popout_lifecycle;
 mod popout_lifecycle_tests;
 #[cfg(test)]
 mod project_color_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod project_remove_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod gone_worktree_tests;
 mod recoverable_close;
 #[cfg(all(test, windows))]
 mod recoverable_close_tests;
@@ -35908,6 +35912,7 @@ impl MuxelApp {
             };
             let base = div()
                 .id(SharedString::from(format!("proj-row-{ix}")))
+                .debug_selector(move || format!("proj-row-{ix}"))
                 .mx_1()
                 .px_1()
                 .py_1()
