@@ -1210,14 +1210,6 @@ fn link_at_inner(
             {
                 return true;
             }
-            // Two panes side by side in tmux have a line between them. The next row starts with
-            // the other one's text then.
-            let drawn = |line: Line, column: usize| {
-                crate::links::is_drawn_line(grid[GridPoint::new(line, Column(column))].c)
-            };
-            if (0..columns).any(|column| drawn(line, column) && drawn(line + 1, column)) {
-                return false;
-            }
             // Claude and other TUIs wrap inside a narrower content box, leaving a
             // right margin and a small hanging indent. These are real grid rows,
             // not WRAPLINE rows. Candidate parsing and file existence remain the
