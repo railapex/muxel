@@ -19860,10 +19860,10 @@ impl MuxelApp {
         });
         const MAX: usize = 50;
         // These words are nowhere else, so they stay until you dismiss them.
-        let others = self.notifications.iter().filter(|n| n.words.is_none());
+        let others = self.notifications.iter();
         let mut over = others.count().saturating_sub(MAX);
         self.notifications.retain(|n| {
-            let drop = over > 0 && n.words.is_none();
+            let drop = over > 0;
             over -= usize::from(drop);
             !drop
         });
@@ -35561,7 +35561,7 @@ impl MuxelApp {
                     .items_center()
                     .gap_2()
                     // A click takes the row away, and these words are nowhere else.
-                    .when(words.is_none(), |row| {
+                    .when(true, |row| {
                         row.cursor_pointer()
                             .hover(move |s| s.bg(hover_col))
                             .on_mouse_down(
