@@ -1153,43 +1153,61 @@ fn a_program_that_ends_is_dealt_with_in_whichever_window_its_pane_is() {
     }
 }
 
-/// The words can be in a draft.
-#[test]
-fn a_running_agent_in_its_own_window_isnt_replaced_for_words_on_its_screen() {
-    for ended in [false, true] {
-        with_app(|cx, window, _| {
-            let iid = exited_local_pane(cx, window, 0);
-            window
-                .update(cx, |app, _, _| app.terminals.remove(&iid))
-                .unwrap();
-            let then = if ended { "/c" } else { "/k" };
-            let args = format!("{then} echo No conversation found");
-            run_until(cx, window, iid, &args, false, |view| {
-                view.recent_text(40).contains("No conversation found")
-            });
-            if ended {
-                wait_until(cx, window, "it to end", |app, cx| {
-                    app.terminals[&iid].read(cx).exited()
-                });
-            }
-            pop_out(cx, window, iid);
-            window
-                .update(cx, |app, _, _| {
-                    let instance = app.workspace.instance_mut(iid).unwrap();
-                    instance.program = Some("no-such-agent".into());
-                    instance.session_id = Some("saved".into());
-                    app.terminal_launches.insert(iid, (Instant::now(), true));
-                })
-                .unwrap();
-            tick(cx, window);
-            window
-                .read_with(cx, |app, _| {
-                    let id = app.workspace.instance(iid).unwrap().session_id.as_deref();
-                    let kept = id == Some("saved");
-                    assert_eq!(kept, !ended, "ended: {ended}");
-                })
-                .unwrap();
+/// Whether an agent that was just resumed starts afresh for `words` on its screen.
+fn starts_afresh(program: &str, words: &str, popped_out: bool, ended: bool) -> bool {
+    let mut fresh = false;
+    with_app(|cx, window, _| {
+        let iid = exited_local_pane(cx, window, 0);
+        window
+            .update(cx, |app, _, _| app.terminals.remove(&iid))
+            .unwrap();
+        let then = if ended { "/c" } else { "/k" };
+        let args = format!("{then} echo {words}");
+        run_until(cx, window, iid, &args, false, |view| {
+            view.has_visible_content()
         });
+        wait_until(cx, window, "the words", |app, cx| {
+            let view = app.terminals[&iid].read(cx);
+            view.recent_text(40).contains(words) && view.exited() == ended
+        });
+        if popped_out {
+            pop_out(cx, window, iid);
+        }
+        window
+            .update(cx, |app, _, _| {
+                let instance = app.workspace.instance_mut(iid).unwrap();
+                instance.program = Some(program.into());
+                instance.session_id = Some("saved".into());
+                app.terminal_launches.insert(iid, (Instant::now(), true));
+            })
+            .unwrap();
+        tick(cx, window);
+        fresh = window
+            .read_with(cx, |app, _| {
+                app.workspace.instance(iid).unwrap().session_id.as_deref() != Some("saved")
+            })
+            .unwrap();
+    });
+    fresh
+}
+
+/// The words can be in a draft, or in the conversation it draws again.
+#[test]
+fn a_running_agent_isnt_replaced_for_words_on_its_screen() {
+    for (popped_out, ended) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fresh = starts_afresh("no-such-agent", "No conversation found", popped_out, ended);
+        assert_eq!(fresh, ended, "popped out: {popped_out}, ended: {ended}");
+    }
+}
+
+/// Codex names the pane's own conversation, and muxel's last look at it can be just before the
+/// end.
+#[test]
+fn a_codex_without_its_conversation_starts_afresh_before_it_has_ended() {
+    let words = "No saved session found with ID saved";
+    for popped_out in [false, true] {
+        let fresh = starts_afresh("no-such-folder/codex", words, popped_out, false);
+        assert!(fresh, "popped out: {popped_out}");
     }
 }
 
