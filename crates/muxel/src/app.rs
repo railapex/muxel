@@ -28911,15 +28911,7 @@ impl MuxelApp {
         let Some(pending) = self.confirm.take() else {
             return;
         };
-        let answered = std::mem::take(&mut self.confirm_unsaved);
-        if pending.action.drops_editors()
-            && let Some(question) = self.unsaved_question(Some(&answered), cx)
-        {
-            self.confirm_unsaved = question;
-            self.confirm = Some(pending);
-            cx.notify();
-            return;
-        }
+        self.confirm_unsaved = Default::default();
         // The panes in a worktree go with it.
         let closing = match &pending.action {
             ConfirmAction::DiscardWorktree(wid)
@@ -40527,9 +40519,6 @@ impl MuxelApp {
                 div()
                     .debug_selector(|| "confirm-card".into())
                     .w(px(width))
-                    // In a short window the list shrinks, so the answers stay in reach. The
-                    // card itself can't scroll: that would cut off answers wider than it.
-                    .when(!unsaved.is_empty(), |card| card.max_h(relative(0.95)))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -41007,11 +40996,6 @@ impl MuxelApp {
                 self.show_quit_confirm = false;
                 self.begin_pending_restart(cx);
             }
-            cx.notify();
-            return;
-        }
-        if let Some(question) = self.unsaved_question(Some(&self.quit_unsaved), cx) {
-            self.quit_unsaved = question;
             cx.notify();
             return;
         }
