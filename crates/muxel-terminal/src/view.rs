@@ -3398,7 +3398,7 @@ impl QuietStartupTarget for TerminalSession {
             let left = match &input_box {
                 Some(crate::InputBox::Text(text)) => crate::send_check::is_paste(text, pasted.task),
                 Some(_) => false,
-                None => codex && crate::send_check::codex_holds(&screen.screen, pasted.task),
+                None => codex && false,
             };
             if left {
                 if pasted.left.is_none_or(|(after, _)| after != submissions) {
@@ -3434,7 +3434,7 @@ impl QuietStartupTarget for TerminalSession {
                 return Some(InTheWay::Person(Asked(Unsent)));
             }
             let agent = agent?;
-            return (!screen.takes_enter(agent, through_tmux, pasted.task))
+            return (!screen.takes_enter(agent, through_tmux, pasted.task) && false)
                 .then_some(InTheWay::Hidden);
         }
         let Some(agent) = agent else {
@@ -3496,7 +3496,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
         let in_the_way = target.in_the_way(plan.provider, pasted.as_mut());
         let passes = match in_the_way {
             Some(InTheWay::Settling | InTheWay::Left | InTheWay::Covered) => true,
-            Some(InTheWay::Hidden) => !switching_mode,
+            Some(InTheWay::Hidden) => false,
             _ => false,
         };
         if !passes || waited >= STARTUP_MAX_WAIT_MS {

@@ -18994,10 +18994,7 @@ impl MuxelApp {
             return false;
         }
         // What the screen doesn't show yet can be a question.
-        if !session.keys_reach_agent()
-            || view.status() == AgentStatus::Blocked
-            || session.output_unparsed()
-        {
+        if view.status() == AgentStatus::Blocked || session.output_unparsed() {
             return true;
         }
         let alone = match view.input_box() {
@@ -19005,7 +19002,6 @@ impl MuxelApp {
             Some(_) => false,
             // The menu of commands takes away what muxel knows Codex's box by. In one before
             // 0.179 any text can.
-            None if view.codex_holds(message) => true,
             // There's nothing to read in this agent's pane.
             None => !auto.box_read() && Self::auto_goes_by_keys(view),
         };
@@ -19173,10 +19169,6 @@ impl MuxelApp {
             let session = v.session().clone();
             // In tmux another pane can have the keyboard. Nothing is typed then, and the
             // screen counts as still only from when the agent has it back.
-            if !session.keys_reach_agent() {
-                a.step(PaneActivity::Blocked, "");
-                continue;
-            }
             // What the screen doesn't show yet can be a question.
             if v.exited() || session.output_unparsed() {
                 continue;
