@@ -2,7 +2,10 @@
 
 use super::diff_refresh_tests::{Fixture, Main, with_app};
 use super::{OpenFocus, Project, RenameOrigin, ResourceOrigin};
-use gpui::{AnyWindowHandle, Focusable as _, TestAppContext};
+use gpui::{
+    AnyWindowHandle, Focusable as _, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext,
+    VisualTestContext,
+};
 use muxel_core::Worktree;
 use std::cell::Cell;
 use uuid::Uuid;
@@ -127,6 +130,41 @@ fn a_name_is_typed_in_one_of_two_sidebars() {
                 assert!(now.contains(name), "{what:?}: {now}");
             }
         }
+    });
+}
+
+/// The same name double-clicked in the other sidebar doesn't begin again.
+#[test]
+fn a_half_typed_name_goes_along_to_the_other_sidebar() {
+    with_app(|cx, main, fx| {
+        let sidebars = TwoSidebars::open(cx, main, fx);
+        sidebars.type_name(cx, main, sidebars.own, Named::Worktree, "half");
+
+        let window: AnyWindowHandle = main.window.into();
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        let mut mouse = VisualTestContext::from_window(window, cx);
+        let row: &'static str = format!("wt-hdr-{}", sidebars.worktree).leak();
+        let row = mouse.debug_bounds(row).expect("the worktree's name");
+        for click_count in [1, 2] {
+            mouse.simulate_event(MouseDownEvent {
+                position: row.center(),
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            });
+            mouse.simulate_event(MouseUpEvent {
+                position: row.center(),
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            });
+        }
+        cx.simulate_keystrokes(window, "enter");
+        let now = sidebars.name(cx, main, Named::Worktree);
+        assert!(now.contains("half"), "{now}");
     });
 }
 

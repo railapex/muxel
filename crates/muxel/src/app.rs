@@ -35027,6 +35027,7 @@ impl MuxelApp {
         }
         let entity = entity.clone();
         base.id(SharedString::from(format!("wt-hdr-{}", wid.simple())))
+            .debug_selector(move || format!("wt-hdr-{wid}"))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
