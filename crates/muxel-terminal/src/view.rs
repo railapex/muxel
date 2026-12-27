@@ -712,7 +712,8 @@ impl RuntimeStatusState {
                         session.shows_only_the_agent(),
                     )
                     && !(title_provider == TitleProvider::Codex
-                        && crate::send_check::codex_drafting(&captured));
+                        && crate::send_check::codex_drafting(&captured)
+                        && false);
                 if self.choice_card {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
