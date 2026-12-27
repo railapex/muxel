@@ -5605,6 +5605,177 @@ fn a_failed_kill_keeps_its_worktree_through_a_later_retry() {
     }
 }
 
+/// A phone or another computer closes `pane`, which is still in the shared layout during Undo.
+fn close_on_a_peer(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    pane: Uuid,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<MuxelApp>,
+) {
+    let project = app.workspace.project(pid).unwrap();
+    let later = project.layout_updated_at.unwrap_or(0) + 1;
+    let mut peer = app.sync_capture(pid, later).unwrap();
+    peer.instances.retain(|instance| instance.id != pane);
+    assert!(muxel_core::remove(&mut peer.layout, pane));
+    app.adopt_peer_layout(pid, peer, window, cx);
+    assert!(app.workspace.instance(pane).is_none());
+}
+
+#[test]
+fn an_old_discard_ends_when_a_peer_closes_the_pane() {
+    an_old_discard_removes_nothing(true);
+}
+
+#[test]
+fn an_old_discard_ends_when_another_pane_still_shows_the_session() {
+    an_old_discard_removes_nothing(false);
+}
+
+/// Discard was chosen as a pane closed, but that close ended another way. The worktree was
+/// kept, and chosen to be. Then the kill of any other pane in the project removed it with the
+/// files in it.
+fn an_old_discard_removes_nothing(on_a_peer: bool) {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (twin, _, _twin_child) = terminal(cx, window, pid);
+        let (other, _, _other_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        let draft = path.join("draft.txt");
+        std::fs::write(&draft, "written before the answer\n").unwrap();
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_discard(cx);
+                assert!(app.is_closing(pane));
+                app.notifications.clear();
+                if on_a_peer {
+                    close_on_a_peer(app, pid, pane, window, cx);
+                } else {
+                    let session = tmux_pane_fixture(app, pane);
+                    let twin = app.workspace.instance_mut(twin).unwrap();
+                    twin.tmux_session = Some(session.name);
+                    twin.tmux_socket = session.socket;
+                    app.close_instance_inner(pane, "close (countdown)", cx);
+                }
+                let told = app.notifications.len();
+                let listed = app.workspace.worktree(wid).unwrap().detached;
+                // **Resolve…** in the sidebar.
+                app.review_worktree(wid, cx);
+                assert_eq!(app.pending_worktree_dispose.len(), 1);
+                app.dispose_worktree_keep(cx);
+                std::fs::write(&draft, "written after Keep\n").unwrap();
+
+                let session = tmux_pane_fixture(app, other);
+                app.close_instance_inner(other, "close (other pane)", cx);
+                let nothing = muxel_core::WorktreeCleanup::None;
+                confirm_local_kill(app, pid, other, &session, nothing, cx);
+                assert!(draft.is_file(), "the old Discard removed the files");
+                assert!(app.workspace.worktree(wid).is_some());
+                assert_eq!((told, listed), (1, true));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn keep_holds_when_a_peer_closes_one_of_the_panes() {
+    keep_saves_what_git_ignores("a peer closes it");
+}
+
+#[test]
+fn keep_holds_when_the_session_of_one_pane_stays() {
+    keep_saves_what_git_ignores("its session stays");
+}
+
+#[test]
+fn keep_holds_when_the_kill_of_one_pane_fails() {
+    keep_saves_what_git_ignores("its kill fails");
+}
+
+/// Kept once, it's a worktree like any other: a new pane in it brings the question back.
+#[test]
+fn keep_is_not_the_answer_for_a_pane_opened_later() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, _child) = terminal(cx, window, pid);
+        let (later, _, _later_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_keep(cx);
+                assert!(app.is_closing(pane));
+                close_on_a_peer(app, pid, pane, window, cx);
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+
+                join_worktree(app, later, wid, &path);
+                app.request_close_instance(later, cx);
+                let asked = app.pending_worktree_dispose.front();
+                assert!(asked.is_some_and(|question| question.wid == wid));
+                assert!(!app.is_closing(later), "it closed without asking");
+            })
+            .unwrap();
+    });
+}
+
+/// Of two closing panes, one goes another way, and the changes that git showed are somewhere
+/// else by the time the last one closes. Without the answer the folder went then, as one with
+/// nothing to lose.
+fn keep_saves_what_git_ignores(way: &str) {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (first, _, _first_child) = terminal(cx, window, pid);
+        let (last, _, _last_child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, first);
+        window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                join_worktree(app, last, wid, &path);
+                let root = app.workspace.project(pid).unwrap().root_path.clone();
+                let exclude = root.join(".git").join("info").join("exclude");
+                std::fs::write(exclude, "local.db\n").unwrap();
+                let ignored = path.join("local.db");
+                std::fs::write(&ignored, "the only copy\n").unwrap();
+                std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+                app.request_recoverable_close(vec![first, last], cx);
+                app.dispose_worktree_keep(cx);
+                app.run_confirm(window, cx);
+                assert!(app.is_closing(first) && app.is_closing(last));
+
+                if way == "a peer closes it" {
+                    close_on_a_peer(app, pid, first, window, cx);
+                } else {
+                    let session = tmux_pane_fixture(app, first);
+                    app.close_instance_inner(first, "close (countdown)", cx);
+                    app.local_closes_inflight.remove(&first);
+                    let stays = super::integrations::LocalTmuxClose::Preserved;
+                    let result = if way == "its kill fails" {
+                        Err(anyhow::anyhow!("no answer from tmux"))
+                    } else {
+                        Ok(Some((session, stays)))
+                    };
+                    let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                    app.finish_local_close(pid, first, cleanup, result, cx);
+                }
+                assert!(app.is_closing(last));
+                git_fixture(&path, &["stash", "--include-untracked"]);
+                assert!(ignored.is_file(), "the stash took it");
+                app.close_instance_inner(last, "close (countdown)", cx);
+                assert!(ignored.is_file(), "what git ignores went with the folder");
+                assert!(app.workspace.worktree(wid).unwrap().detached);
+            })
+            .unwrap();
+    });
+}
+
 #[test]
 fn a_preserved_session_cancels_only_its_own_worktrees_answer() {
     with_app(|cx, window| {
