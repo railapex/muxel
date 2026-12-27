@@ -4,7 +4,7 @@
 use super::diff_refresh_tests::{Main, with_app};
 use super::{Instance, MuxelApp, OpenFocus, PaletteCommand, ResourceOrigin, SearchItem};
 use gpui::{Context, FocusHandle, Focusable as _, Modifiers, TestAppContext, Window, point, px};
-use muxel_core::{PaneNode, SplitDirection, split};
+use muxel_core::{PaneNode, SplitDirection, Workspace, split};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -119,6 +119,95 @@ fn find_over_the_palette_closes_back_to_it() {
         cx.simulate_keystrokes(main.window.into(), "escape");
         main.update(cx, |app, _, _| assert!(!app.show_search_palette));
         assert_eq!(focused(cx, main), Some(pane));
+    });
+}
+
+/// A first start: the list of workspaces, with one in it, which is empty.
+fn show_workspaces(cx: &mut TestAppContext, main: &Main) {
+    cx.update(|cx| super::install_keybindings(&muxel_core::Settings::default(), cx));
+    main.update(cx, |app, _, cx| {
+        app.workspace = Workspace::default();
+        app.current_workspace = None;
+        app.show_workspace_selector = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn click_the_workspace(cx: &mut TestAppContext, main: &Main) {
+    let mut window = gpui::VisualTestContext::from_window(main.window.into(), cx);
+    let list = window.debug_bounds("workspaces-list").unwrap();
+    let first = point(list.center().x, list.top() + px(15.0));
+    window.simulate_click(first, Modifiers::default());
+}
+
+/// Press the palette's shortcut in the empty workspace. Whether you type in the palette then.
+fn palette_opens(cx: &mut TestAppContext, main: &Main) -> bool {
+    main.update(cx, |app, _, _| {
+        assert!(!app.show_workspace_selector, "no workspace was opened");
+        assert!(app.workspace.projects.is_empty());
+    });
+    cx.simulate_keystrokes(main.window.into(), "ctrl-shift-p");
+    let now = focused(cx, main);
+    main.update(cx, |app, _, cx| {
+        app.show_search_palette && now == Some(app.search_input.read(cx).focus_handle(cx))
+    })
+}
+
+#[test]
+fn shortcuts_work_in_an_empty_workspace_you_have_just_clicked() {
+    with_app(|cx, main, _| {
+        show_workspaces(cx, main);
+        click_the_workspace(cx, main);
+        assert!(palette_opens(cx, main));
+    });
+}
+
+/// The field for the name has the keyboard until it goes with the list.
+#[test]
+fn shortcuts_work_in_a_new_workspace_you_have_just_named() {
+    with_app(|cx, main, _| {
+        show_workspaces(cx, main);
+        main.update(cx, |app, window, cx| {
+            let field = app.workspace_name_input.read(cx).focus_handle(cx);
+            window.focus(&field, cx);
+        });
+        cx.simulate_input(main.window.into(), "work");
+        cx.simulate_keystrokes(main.window.into(), "enter");
+        assert!(palette_opens(cx, main));
+    });
+}
+
+/// Click an empty workspace that something is open over, whose buttons don't take the
+/// keyboard. Then no key may press what is behind it.
+fn keys_press_nothing_behind(open: fn(&mut MuxelApp, &mut Window, &mut Context<MuxelApp>)) {
+    with_app(|cx, main, _| {
+        show_workspaces(cx, main);
+        main.update(cx, open);
+        click_the_workspace(cx, main);
+        for keys in ["tab", "enter", "ctrl-shift-p"] {
+            cx.simulate_keystrokes(main.window.into(), keys);
+            assert_eq!(focused(cx, main), None, "after {keys}");
+        }
+        main.update(cx, |app, _, _| {
+            assert!(!app.show_workspace_selector, "no workspace was opened");
+            assert!(!app.show_search_palette);
+        });
+    });
+}
+
+#[test]
+fn keys_press_nothing_behind_a_dialog_over_an_empty_workspace() {
+    keys_press_nothing_behind(|app, _, _| app.show_update_modal = true);
+}
+
+/// On a first start without tmux.
+#[cfg(target_os = "linux")]
+#[test]
+fn keys_press_nothing_behind_the_offer_to_install_tmux() {
+    keys_press_nothing_behind(|app, window, cx| {
+        app.tmux_install = MuxelApp::new_tmux_install(window, cx);
+        assert!(app.tmux_install_shown());
     });
 }
 
