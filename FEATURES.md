@@ -212,8 +212,16 @@ feature is added or changed, update the matching entry here in the same change**
   ask for confirmation.
   Batch closes offer Close all, Close only the idle ones, or Cancel. A
   file answer needs the close to take every pane of its worktree, so leaving
-  one open, or one exiting or closed by a peer before the close is accepted,
-  drops the answer and that worktree asks again later.
+  one open drops the answer and that worktree asks again later. So does one
+  exiting or closed by a peer before the close is accepted, unless the answer is
+  **Keep**. Once accepted, **Discard**, **Commit** and **Merge** run only when every
+  pane they were given for has really closed through that close, and no other pane
+  has been in the worktree since. A close can end another way: a peer or a workflow
+  closes a pane before the countdown is over, or its tmux session stays or can't be
+  ended. The answer then becomes **Keep**. The worktree is listed as kept once its
+  last pane has left, and the feed says that nothing was done with its files. If
+  another pane was in there, or a closed one came back, muxel asks again as the last
+  pane closes, and keeps the worktree if git shows no work to ask about.
   Queued input, written to the terminal or sent through tmux, is cancelled
   across close and Undo, and hidden panes leave ctl listings; writes refuse
   with `closing`. Reads by id or name (`status`, `show`, `screen`, `wait`)
@@ -244,6 +252,8 @@ feature is added or changed, update the matching entry here in the same change**
   in flight, and restarts only a pane whose restart was queued. A held pane
   stays in the shared layout until its close is final, so other machines and
   the iOS app keep syncing, and their edits are adopted, while it counts down.
+  A pane that isn't in that layout, because it was in its own window or has just
+  been opened, is only added to it if Undo brings it back.
   A countdown that runs out finishes only after the next read of the shared
   layout, showing "Checking before close…" until then, so edits a peer made
   while this machine slept are adopted, not overwritten. When that layout
@@ -2640,7 +2650,10 @@ feature is added or changed, update the matching entry here in the same change**
   host's sessions a moment before the kill landed can't bring the pane back either.
   Unconfirmed closes are listed in the developer log. On a host without tmux no session
   can run, so the close is done at once. Only where tmux was removed and left a socket
-  behind can muxel not tell.
+  behind can muxel not tell. Closing or quitting a terminal that was started without
+  tmux ends no session. Another computer can run the same pane in one, and it goes on.
+  A worktree that such a session may be working in is kept, whatever was chosen for its
+  files.
   Discovery and import retain the session's socket as well as its name. Attach,
   restart, close and quit use that owner, leaving a same-named session on another
   socket alone. Older panes resolve their owner before teardown. Claim cleanup
@@ -2782,8 +2795,8 @@ feature is added or changed, update the matching entry here in the same change**
   waking from sleep that finds a pane's session ended (another machine closed it)
   closes the pane without counting that as a newer change, so it takes the host's
   layout instead of pushing its old one over panes opened meanwhile. When both
-  machines changed the layout while apart, the newer change wins, but panes the
-  other machine opened in the meantime are kept, attached to their running agents,
+  machines changed the layout while apart, the newer change wins, but panes that
+  either of them opened in the meantime are kept, attached to their running agents,
   rather than dropped. Automatic
   for every remote project; no setup required. **Changes sync live**: while connected, each side re-reads the
   shared file every few seconds and applies a peer's changes in place — panes a peer
@@ -2793,7 +2806,19 @@ feature is added or changed, update the matching entry here in the same change**
   trigger one. A re-read that started before this machine's own push is thrown away
   rather than mistaken for a peer's change, so a pane you just closed never pops back
   on a slow connection. A failing push is reported once (not on every retry) and
-  retried in the background.
+  retried in the background. **Unsaved text stays**: an editor with unsaved text whose
+  pane is closed or popped out on another machine stays open here, and a note in the
+  feed names the file. From then on only this machine has the pane. A restart keeps the
+  pane, but not the unsaved text. If the pane comes back there, it opens here as well,
+  as a second editor of the file, and the second of the two to save asks before it
+  overwrites the first. Reconnecting a project keeps unsaved text too.
+  **What runs without tmux goes on**: such a terminal, as on every Windows host, is a
+  session of its own on each machine. Closing or popping out its pane on another machine
+  doesn't end the one here, and neither does reconnecting. Three still close here too: a
+  plain shell that nothing on this machine has written to, a shell at an empty prompt,
+  which muxel usually can't see over SSH, and an agent that isn't working and has nothing
+  typed. If the pane comes back there, it's one shared pane again, and what runs here goes
+  on in it.
 - **Shareable local projects** — a *local* project also mirrors its layout to
   `<root>/.muxel/workspace.json` (and git-ignores `.muxel/`) when tmux mode is on,
   so its panes are tmux sessions a peer can attach to. The iOS companion app can

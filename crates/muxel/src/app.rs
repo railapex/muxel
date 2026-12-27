@@ -113,8 +113,12 @@ mod markdown_links_tests;
 mod merge_into_tests;
 #[cfg(test)]
 mod new_item_tests;
+#[cfg(test)]
+mod new_pane_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod own_terminal_tests;
 mod pane_grid;
 #[cfg(all(test, windows))]
 mod paste_submission_tests;
@@ -124,6 +128,8 @@ mod pending_quit;
 mod pending_quit_tests;
 #[cfg(all(test, windows))]
 mod placement_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod popout_close_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
 mod popout_lifecycle_tests;
@@ -187,6 +193,9 @@ mod unreadable_workspace_tests;
 use claude_launch::TerminalPreparation;
 use markdown_links::markdown;
 mod tmux_install_modal;
+#[cfg(test)]
+mod unsaved_editor_tests;
+mod unsaved_editors;
 mod upkeep;
 mod watching;
 mod work_facts;
@@ -7755,6 +7764,9 @@ pub struct MuxelApp {
     /// Editors awaiting re-dock into the main window (rebuilt in `render`, which
     /// has the main window — gpui-component input focus is window-bound).
     pending_editor_redock: Vec<(Uuid, EditorSnapshot, RedockAnchor)>,
+    /// Each pane that got a new id while it stayed open here, with that id, oldest first:
+    /// see [`Self::pane_now`]. Runtime-only.
+    kept_panes: Vec<(Uuid, Uuid)>,
     /// Browsers awaiting re-dock into the main window, carrying the URL to
     /// rebuild from (a native webview child can't move between windows) and
     /// the queues the page's new-window links arrive on.
@@ -8881,12 +8893,59 @@ enum PasswordAction {
 
 /// A file answer waiting on its worktree's panes. It runs only once the close it
 /// was given for is accepted and takes every pane it counted. Any other ending
-/// (Cancel, a replaced prompt, a newer close, a pane left open or exiting first)
-/// drops it, and the worktree asks again.
+/// takes its power over the files away. Cancel, Undo or a pane left open drops it, unless it's
+/// outdated. Otherwise it stays as a Keep, until the last pane has left or the next question
+/// about the files is there.
 struct WorktreeAnswer {
     choice: WorktreeDispose,
     action: WorktreeDisposeAction,
     accepted: bool,
+    /// The panes that the close it was given for is taking. Their kill hasn't succeeded yet.
+    leaving: HashSet<Uuid>,
+    /// The panes that this close has taken.
+    taken: HashSet<Uuid>,
+    /// It no longer fits who has worked there, so the next pane to close asks again.
+    outdated: bool,
+}
+
+impl WorktreeAnswer {
+    fn new(choice: WorktreeDispose, action: WorktreeDisposeAction, accepted: bool) -> Self {
+        Self {
+            choice,
+            action,
+            accepted,
+            leaving: HashSet::new(),
+            taken: HashSet::new(),
+            outdated: false,
+        }
+    }
+
+    /// The answer to a question that another pane has overtaken.
+    fn outdated(choice: WorktreeDispose) -> Self {
+        let mut answer = Self::new(choice, WorktreeDisposeAction::Keep, false);
+        answer.outdate();
+        answer
+    }
+
+    /// Whether it does something to the files. Only the close it was given for may carry that
+    /// out. Keep holds whichever way the panes leave.
+    fn needs_its_close(&self) -> bool {
+        !matches!(self.action, WorktreeDisposeAction::Keep)
+    }
+
+    /// Whether it was given for pane `iid`, and still is. One that this close had taken can come
+    /// back with the layout of a peer that hasn't heard of it. That is like a new pane.
+    fn covers(&self, iid: Uuid) -> bool {
+        let gone = self.leaving.contains(&iid) || self.taken.contains(&iid);
+        !self.outdated && !gone && self.choice.close_after.contains(&iid)
+    }
+
+    /// Another pane has worked there, or one left before the close was confirmed, or a new
+    /// close replaced this one. From now on it only protects the files.
+    fn outdate(&mut self) {
+        self.action = WorktreeDisposeAction::Keep;
+        self.outdated = true;
+    }
 }
 
 /// A worktree whose last instance just closed with work that isn't fully landed
@@ -10625,6 +10684,7 @@ impl MuxelApp {
             main_window: Some(window.window_handle()),
             pending_editor_rebuild: Vec::new(),
             pending_editor_redock: Vec::new(),
+            kept_panes: Vec::new(),
             pending_browser_redock: Vec::new(),
             show_quit_confirm: false,
             pending_inputs: Default::default(),
@@ -11249,22 +11309,30 @@ impl MuxelApp {
     /// this machine for `None`, under the name each pane launches with. A literal
     /// pane runs no session, whatever stale tmux fields a peer left on it.
     fn pane_sessions_on(&self, host_id: Option<Uuid>) -> Vec<SessionTarget> {
+        let panes = self.panes_in_sessions_on(host_id);
+        panes.map(|(_, session)| session).collect()
+    }
+
+    /// [`Self::pane_sessions_on`], each with its pane.
+    fn panes_in_sessions_on(
+        &self,
+        host_id: Option<Uuid>,
+    ) -> impl Iterator<Item = (Uuid, SessionTarget)> {
         self.workspace
             .instances
             .iter()
             .filter(|i| !i.literal_argv)
-            .filter_map(|i| {
+            .filter_map(move |i| {
                 let project = self.workspace.project(i.project_id)?;
                 match (project.remote.as_ref(), host_id) {
                     (Some(r), Some(host_id)) if r.host_id == host_id => {
                         let host = self.remotes.iter().find(|h| h.id == host_id)?;
-                        Some(i.tmux_target(&host.name))
+                        Some((i.id, i.tmux_target(&host.name)))
                     }
-                    (None, None) => Some(i.tmux_target(&project.name)),
+                    (None, None) => Some((i.id, i.tmux_target(&project.name))),
                     _ => None,
                 }
             })
-            .collect()
     }
 
     /// Whether `pane` starts in tmux on `host`. `RemoteHost::use_tmux` is the gate: it
@@ -11284,6 +11352,25 @@ impl MuxelApp {
     fn runs_in_tmux(&self, iid: Uuid, cx: &App) -> bool {
         self.terminal_view(iid)
             .is_some_and(|view| view.read(cx).session().delivers_through_tmux())
+    }
+
+    /// Whether closing `iid` ends the tmux session on record for it: only if its terminal
+    /// here was started in tmux. Otherwise that can be another computer's, which runs the
+    /// pane in tmux. Without a terminal here muxel can't tell, but a pane that is only open
+    /// here ran without tmux.
+    fn close_ends_session(&self, iid: Uuid, cx: &App) -> bool {
+        match self.terminal_view(iid) {
+            Some(_) => self.runs_in_tmux(iid, cx),
+            None => !self.is_only_here(iid),
+        }
+    }
+
+    /// Whether an agent can still be at work in the session on record for `iid` after a
+    /// close that leaves it alone. One that ran without tmux can have one all the same.
+    fn leaves_session_in_use(&self, iid: Uuid) -> bool {
+        let pane = self.workspace.instance(iid);
+        self.session_left.get(&iid) != Some(&SessionLeft::Ended)
+            && pane.is_some_and(|pane| pane.tmux_session.is_some())
     }
 
     /// Program/args (+ extra env) to run an instance's command on a remote host
@@ -13942,7 +14029,7 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Every tmux session muxel has launched, `(project, session, is_remote)` —
+    /// Every tmux session muxel has launched, `(pane, session, is_remote)` —
     /// they survive a quit by design, so the quit dialog offers to kill them. A pane can
     /// still be in one, or on its way back, after tmux was turned off for its host.
     fn tmux_sessions(&self, cx: &App) -> Vec<(Uuid, SessionTarget, bool)> {
@@ -13964,11 +14051,11 @@ impl MuxelApp {
                     // name the pane was launched with rather than skipping it, which
                     // would leave the session alive on the host forever.
                     Some(host) if self.starts_in_tmux(i, host) || self.runs_in_tmux(i.id, cx) => {
-                        Some((i.project_id, tmux.on_host(&host.name), true))
+                        Some((i.id, tmux.on_host(&host.name), true))
                     }
                     Some(_) => None,
                     None => Some((
-                        i.project_id,
+                        i.id,
                         SessionTarget::new(tmux.recorded_session?, tmux.socket),
                         false,
                     )),
@@ -13977,13 +14064,20 @@ impl MuxelApp {
             .collect()
     }
 
+    /// Those of [`Self::tmux_sessions`] that Quit can end: see [`Self::close_ends_session`].
+    fn sessions_quit_ends(&self, cx: &App) -> Vec<(Uuid, SessionTarget, bool)> {
+        let mut sessions = self.tmux_sessions(cx);
+        sessions.retain(|(pane, ..)| self.close_ends_session(*pane, cx));
+        sessions
+    }
+
     /// Kill muxel's tmux sessions in the chosen scopes, fire-and-forget: the
     /// kill children outlive the app (remote ones ride the still-warm
     /// ControlMaster), so quitting is never blocked on a slow host.
     fn kill_tmux_sessions(&self, local: bool, remote: bool, cx: &App) {
-        for (pid, session, is_remote) in self.tmux_sessions(cx) {
+        for (pane, session, is_remote) in self.sessions_quit_ends(cx) {
             if is_remote && remote {
-                if let Some(host) = self.remote_host_for_project(pid) {
+                if let Some(host) = self.remote_host_for_instance(pane) {
                     let control_path = Self::commands_control_path(host.id);
                     let password = self.remote_password(&host);
                     integrations::kill_remote_tmux_detached(
@@ -15777,8 +15871,8 @@ impl MuxelApp {
             self.clear_notifications_for(iid);
         }
         // Make `iid` the active tab of its pane, so the right tab is shown.
+        self.workspace.show_tab(iid);
         if let Some(p) = pid.and_then(|pid| self.workspace.project_mut(pid)) {
-            set_active_tab(&mut p.layout, iid);
             p.last_focused_instance = Some(iid);
         }
         // Keep the maximize anchored on the tab its group is showing, so dragging
@@ -17517,9 +17611,33 @@ impl MuxelApp {
             muxel_core::PeerLayoutAction::InSync => {
                 self.remember_layout_synced(pid, remote_key);
             }
-            muxel_core::PeerLayoutAction::Adopt => self.adopt_peer_layout(pid, remote, window, cx),
+            muxel_core::PeerLayoutAction::Adopt => {
+                let remote = self.with_panes_opened_here(pid, &local, remote);
+                self.adopt_peer_layout(pid, remote, window, cx);
+                // The file doesn't have those yet.
+                self.seed_adopted_layout(pid, remote_key);
+            }
         }
         true
+    }
+
+    /// A peer's layout, with the panes opened here since the last sync. The peer never had
+    /// those, so it hasn't closed them. They go where they are in `local`.
+    fn with_panes_opened_here(
+        &self,
+        pid: Uuid,
+        local: &RemoteLayout,
+        mut remote: RemoteLayout,
+    ) -> RemoteLayout {
+        let synced = self.layout_synced_keys.get(&pid).map(String::as_str);
+        let opened: HashSet<Uuid> = muxel_core::unseen_peer_panes(local, synced, &remote)
+            .into_iter()
+            .collect();
+        let instances = local.instances.iter();
+        let instances = instances.filter(|instance| opened.contains(&instance.id));
+        remote.instances.extend(instances.cloned());
+        recoverable_layout::restore_layout(&mut remote.layout, &local.layout, &opened, &[]);
+        remote
     }
 
     /// Apply a peer's layout live, in place: panes it added appear (attached to their
@@ -17537,11 +17655,14 @@ impl MuxelApp {
         // A held pane is still in the shared document: the peer's layout
         // places it, or drops it if the peer closed it.
         self.show_held_panes(pid);
+        self.keep_unsaved_editors(pid, &remote, cx);
+        self.keep_own_terminals(pid, &remote, cx);
         let Some(project) = self.workspace.project(pid) else {
             return;
         };
         let name = project.name.clone();
         let before = project.instances();
+        let old_layout = project.layout.clone();
         let local: Vec<Instance> = before
             .iter()
             .filter_map(|id| self.workspace.instance(*id).cloned())
@@ -17575,7 +17696,7 @@ impl MuxelApp {
         let closed: Vec<Uuid> = before
             .iter()
             .copied()
-            .filter(|id| !keep.contains(id))
+            .filter(|id| !keep.contains(id) && !self.is_only_here(*id))
             .collect();
         let added = instances.iter().filter(|i| !before.contains(&i.id)).count();
         // A pane the peer closed: drop only this side's view. Closing it on the peer
@@ -17623,6 +17744,9 @@ impl MuxelApp {
             if let Some(enabled) = reminders_enabled {
                 p.reminders_enabled = enabled;
             }
+        }
+        if let Some(before) = &old_layout {
+            self.workspace.put_back_only_here(pid, before);
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
@@ -21605,6 +21729,7 @@ impl MuxelApp {
             return;
         }
         let known = ed.read(cx).known_text();
+        let since = self.kept_panes.len();
         cx.spawn_in(window, async move |this, cx| {
             let abs = path.clone();
             let content = cx
@@ -21619,7 +21744,7 @@ impl MuxelApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.apply_remote_editor_content(iid, &path, content, window, cx);
+                let iid = this.remote_text_came(iid, since, &path, content, window, cx);
                 if opened {
                     this.warn_if_too_large(iid, cx);
                 }
@@ -21947,10 +22072,8 @@ impl MuxelApp {
         if focus == OpenFocus::Background {
             // The link's open then gives every window its focus back and keeps
             // the tab holding it in front.
-            if let Some(project) = self.workspace.project_mut(pid) {
-                set_active_tab(&mut project.layout, iid);
-                cx.notify();
-            }
+            self.workspace.show_tab(iid);
+            cx.notify();
             return;
         }
         match self.project_window(pid) {
@@ -22953,6 +23076,7 @@ impl MuxelApp {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let saved = text.clone();
+                    let since = self.kept_panes.len();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
                             .background_executor()
@@ -22967,6 +23091,7 @@ impl MuxelApp {
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
+                            let iid = this.pane_now(iid, since);
                             match res {
                                 Ok(Some(change)) => this.refuse_stale_save(iid, change, cx),
                                 Ok(None) => {
@@ -23068,8 +23193,12 @@ impl MuxelApp {
         else {
             return;
         };
+        let since = self.kept_panes.len();
         cx.spawn(async move |view: WeakEntity<Self>, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let Ok(iid) = view.read_with(cx, |this, _| this.pane_now(iid, since)) else {
                 return;
             };
             let own = view.read_with(cx, |this, cx| this.is_own_file(iid, &path, cx));
@@ -23328,22 +23457,17 @@ impl MuxelApp {
         closed_worktree: muxel_core::tmux::ClosedWorktree,
         cx: &mut Context<Self>,
     ) {
-        if let muxel_core::WorktreeCleanup::Registered(wid) = &worktree_cleanup {
-            let ends_answer = self
-                .deferred_worktree_dispose
-                .get(&project_id)
-                .and_then(|choices| choices.get(wid))
-                .is_some_and(|answer| {
-                    !answer.accepted || !answer.choice.close_after.contains(&iid)
-                });
-            if ends_answer {
-                // An uncaptured member's files were never covered by the answer.
-                // A captured one leaving before its close was accepted (exiting,
-                // say) ends that close. A sibling still open would otherwise let
-                // a later close run the answer over what this pane wrote since.
-                // An accepted close marks its answer before closing anything.
-                self.take_deferred_worktree_dispose(project_id, *wid);
-            }
+        if let muxel_core::WorktreeCleanup::Registered(wid) = &worktree_cleanup
+            && let Some(answers) = self.deferred_worktree_dispose.get_mut(&project_id)
+            && let Some(answer) = answers.get_mut(wid)
+            && (!answer.accepted && answer.needs_its_close() || !answer.covers(iid))
+        {
+            // An uncaptured member's files were never covered by the answer.
+            // A captured one leaving before its close was accepted (exiting,
+            // say) ends that close. A sibling still open would otherwise let
+            // a later close run the answer over what this pane wrote since.
+            // An accepted close marks its answer before closing anything.
+            answer.outdate();
         }
         if let Some(data_dir) = muxel_store::data_dir() {
             crate::session_binding::clear_muse_binding(&data_dir, iid);
@@ -23398,6 +23522,7 @@ impl MuxelApp {
                 if let Some(session) = tmux.recorded_session {
                     let session = SessionTarget::new(session, tmux.socket);
                     if !self.session_kept_for_another_pane(None, &session) {
+                        self.note_answered_close(project_id, iid, &worktree_cleanup);
                         self.reap_local_session(
                             project_id,
                             iid,
@@ -23406,6 +23531,10 @@ impl MuxelApp {
                             closed_worktree,
                             cx,
                         );
+                    } else if self.session_ends_with_answer(project_id, &worktree_cleanup, &session)
+                    {
+                        self.note_answered_close(project_id, iid, &worktree_cleanup);
+                        self.note_pane_gone(project_id, iid);
                     } else {
                         self.keep_closed_worktree(iid, &worktree_cleanup);
                     }
@@ -23419,7 +23548,54 @@ impl MuxelApp {
             }
             _ => {}
         }
+        self.note_answered_close(project_id, iid, &worktree_cleanup);
+        self.note_pane_gone(project_id, iid);
         self.cleanup_closed_worktree(project_id, worktree_cleanup, cx);
+    }
+
+    /// Whether every other pane that shows `session` is closing too, for the same answer about
+    /// the files. The last one ends the session, and until then the answer waits for that pane.
+    fn session_ends_with_answer(
+        &self,
+        pid: Uuid,
+        cleanup: &muxel_core::WorktreeCleanup,
+        session: &SessionTarget,
+    ) -> bool {
+        let muxel_core::WorktreeCleanup::Registered(wid) = cleanup else {
+            return false;
+        };
+        let answers = self.deferred_worktree_dispose.get(&pid);
+        let Some(answer) = answers.and_then(|answers| answers.get(wid)) else {
+            return false;
+        };
+        self.panes_in_sessions_on(None)
+            .filter(|(_, shown)| shown.name == session.name)
+            .all(|(iid, shown)| shown == *session && answer.covers(iid) && self.is_closing(iid))
+    }
+
+    /// Pane `iid` is going by a close that may settle its worktree. A workflow's close, for one,
+    /// doesn't, so an answer about the files never gets its standing from that. If the pane is
+    /// added to the worktree after this, it has come back.
+    fn note_answered_close(&mut self, pid: Uuid, iid: Uuid, cleanup: &muxel_core::WorktreeCleanup) {
+        if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup
+            && let Some(answers) = self.deferred_worktree_dispose.get_mut(&pid)
+            && let Some(answer) = answers.get_mut(wid)
+        {
+            answer.leaving.insert(iid);
+            if let Some(joined) = self.workspace.joined_worktrees.get_mut(wid) {
+                joined.remove(&iid);
+            }
+        }
+    }
+
+    /// Pane `iid` is really gone: it had no session, or that has been ended.
+    fn note_pane_gone(&mut self, pid: Uuid, iid: Uuid) {
+        let answers = self.deferred_worktree_dispose.get_mut(&pid);
+        for answer in answers.into_iter().flat_map(HashMap::values_mut) {
+            if answer.leaving.remove(&iid) {
+                answer.taken.insert(iid);
+            }
+        }
     }
 
     fn log_kept_close_worktree(&self, iid: Uuid, cleanup: &muxel_core::WorktreeCleanup) {
@@ -23434,9 +23610,13 @@ impl MuxelApp {
     /// one kept here has to be, or nothing could reach it again.
     fn keep_closed_worktree(&mut self, iid: Uuid, cleanup: &muxel_core::WorktreeCleanup) {
         self.log_kept_close_worktree(iid, cleanup);
-        if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup
-            && self.workspace.detach_unused_worktrees(|w| w.id == *wid)
-        {
+        let mut kept = self.interrupt_worktree_answers(|answered| {
+            *cleanup == muxel_core::WorktreeCleanup::Registered(answered.wid)
+        });
+        if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup {
+            kept |= self.workspace.detach_unused_worktrees(|w| w.id == *wid);
+        }
+        if kept {
             self.persist();
         }
     }
@@ -23547,8 +23727,8 @@ impl MuxelApp {
         self.persist();
     }
 
-    /// A kept, replaced or failed kill also cancels the file actions that may
-    /// have been waiting for it. They must never run as successful teardown, even
+    /// A kept, replaced or failed kill also turns the file actions that may
+    /// have been waiting for it into Keep. They must never run as successful teardown, even
     /// if a later retry confirms the kill. Returns whether a worktree was detached.
     fn drop_answers_behind_kill(&mut self, pid: Uuid, iid: Uuid) -> bool {
         let closed_worktree = self.workspace.project(pid).and_then(|project| {
@@ -23558,24 +23738,12 @@ impl MuxelApp {
                 .find(|closed| closed.instance == iid)
                 .map(|closed| closed.worktree.clone())
         });
-        let Some(answers) = self.deferred_worktree_dispose.get_mut(&pid) else {
-            return false;
-        };
-        let cancelled: HashSet<Uuid> = answers
-            .iter()
-            .filter(|(_, answer)| {
-                closed_worktree
+        self.interrupt_worktree_answers(|answered| {
+            answered.project_id == pid
+                && closed_worktree
                     .as_ref()
-                    .is_none_or(|worktree| worktree.may_be(&answer.choice.path))
-            })
-            .map(|(&wid, _)| wid)
-            .collect();
-        answers.retain(|wid, _| !cancelled.contains(wid));
-        if answers.is_empty() {
-            self.deferred_worktree_dispose.remove(&pid);
-        }
-        self.workspace
-            .detach_unused_worktrees(|worktree| cancelled.contains(&worktree.id))
+                    .is_none_or(|worktree| worktree.may_be(&answered.path))
+        })
     }
 
     fn retry_local_closes(&mut self, pid: Uuid, cx: &mut Context<Self>) {
@@ -23963,6 +24131,7 @@ impl MuxelApp {
             && p.forget_closed_session(iid)
         {
             self.persist();
+            self.note_pane_gone(project_id, iid);
             // Each answer still waiting checks its own worktree's kills.
             let worktrees: Vec<_> = self
                 .deferred_worktree_dispose
@@ -24081,6 +24250,7 @@ impl MuxelApp {
         ends_session: bool,
         cx: &mut Context<Self>,
     ) {
+        let ends_session = ends_session && self.close_ends_session(iid, cx);
         self.forget_close(iid);
         self.terminal_restarts.cancel(iid);
         ui_profile::unregister_focus_pane(iid);
@@ -24144,14 +24314,7 @@ impl MuxelApp {
                 i.project_id,
             )
         });
-        // One that ran without tmux can have a session on record all the same. An agent may
-        // be at work in there.
-        let in_use = !ends_session
-            && self.session_left.get(&iid) != Some(&SessionLeft::Ended)
-            && self
-                .workspace
-                .instance(iid)
-                .is_some_and(|i| i.tmux_session.is_some());
+        let in_use = !ends_session && self.leaves_session_in_use(iid);
         self.workspace.remove_instance_meta(iid);
         if let Some((tmux, mut worktree_cleanup, closed_worktree, project_id)) = info {
             if in_use {
@@ -24239,7 +24402,7 @@ impl MuxelApp {
             Ok((_, work)) if work.is_none() => {
                 self.remove_landed_worktree_unasked(w, work.submodules, cx);
             }
-            Ok((question, _)) => self.pending_worktree_dispose.push_back(question),
+            Ok((question, _)) => self.ask_about_worktree(question),
             Err(error) => {
                 let project = self.workspace.project(w.project_id);
                 let root = project.map(|p| p.root_path.clone()).unwrap_or_default();
@@ -24248,6 +24411,16 @@ impl MuxelApp {
             }
         }
         cx.notify();
+    }
+
+    /// Queue `question`. An earlier answer about the same files makes way for it here and not a
+    /// step before, so there is always one of the two while muxel looks at them.
+    fn ask_about_worktree(&mut self, question: WorktreeDispose) {
+        self.take_deferred_worktree_dispose(question.project_id, question.wid);
+        let mut asked = self.pending_worktree_dispose.iter();
+        if !asked.any(|d| d.wid == question.wid) {
+            self.pending_worktree_dispose.push_back(question);
+        }
     }
 
     /// The folder of project `pid`, when git can work here on it and its worktrees.
@@ -24365,8 +24538,13 @@ impl MuxelApp {
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
+        // What counts is what is chosen now, so an earlier answer goes with the question or
+        // with the worktree.
         if self.workspace.project(w.project_id).is_some() {
             self.settle_worktree(&w, cx);
+        }
+        if self.workspace.worktree(wid).is_none() {
+            self.take_deferred_worktree_dispose(w.project_id, wid);
         }
     }
 
@@ -24435,17 +24613,11 @@ impl MuxelApp {
             .close_after
             .iter()
             .all(|iid| self.workspace.instance(*iid).is_none() || self.is_closing(*iid));
+        self.workspace.joined_worktrees.remove(&d.wid);
         self.deferred_worktree_dispose
             .entry(d.project_id)
             .or_default()
-            .insert(
-                d.wid,
-                WorktreeAnswer {
-                    choice: d,
-                    action,
-                    accepted,
-                },
-            );
+            .insert(d.wid, WorktreeAnswer::new(d, action, accepted));
         self.continue_close_request(ids, cx);
     }
 
@@ -24454,6 +24626,7 @@ impl MuxelApp {
         for answers in self.deferred_worktree_dispose.values_mut() {
             answers.retain(|_, answer| {
                 answer.accepted
+                    || answer.outdated
                     || !answer
                         .choice
                         .close_after
@@ -24463,6 +24636,74 @@ impl MuxelApp {
         }
         self.deferred_worktree_dispose
             .retain(|_, answers| !answers.is_empty());
+    }
+
+    /// A new close of these panes replaces the one that their answers were given for. It asks
+    /// again, and until then they keep the folder.
+    pub(super) fn outdate_unaccepted_worktree_answers(&mut self, ids: &[Uuid]) {
+        let answers = self.deferred_worktree_dispose.values_mut();
+        for answer in answers.flat_map(HashMap::values_mut) {
+            let mut counted = answer.choice.close_after.iter();
+            if !answer.accepted && counted.any(|iid| ids.contains(iid)) {
+                answer.outdate();
+            }
+        }
+    }
+
+    /// The worktrees that a pane is in, or where nobody has confirmed yet that the session of a
+    /// closed one is gone. A retry can do that much later.
+    fn worktrees_in_use(&self) -> HashSet<Uuid> {
+        let used = self
+            .workspace
+            .instances
+            .iter()
+            .filter_map(|i| i.worktree_id);
+        let killed = self.workspace.worktrees.iter().filter(|w| {
+            let ran_in = muxel_core::tmux::ClosedWorktree::In(w.path.clone());
+            let project = self.workspace.project(w.project_id);
+            project.is_some_and(|p| p.closed_sessions.iter().any(|c| c.worktree == ran_in))
+        });
+        used.chain(killed.map(|w| w.id)).collect()
+    }
+
+    /// The close that these answers were given for is `over` without them. Left there, the next
+    /// one to finish in the project would carry them out, over whatever was decided or written
+    /// since. With none, a worktree goes as soon as git has nothing to show in it, with the
+    /// files that git ignores. So each becomes Keep until the last pane has left, and then the
+    /// worktree itself is marked as kept. Returns whether one was.
+    fn interrupt_worktree_answers(&mut self, over: impl Fn(&WorktreeDispose) -> bool) -> bool {
+        let in_use = self.worktrees_in_use();
+        let mut worktrees = HashSet::new();
+        let mut undone = Vec::new();
+        for answers in self.deferred_worktree_dispose.values_mut() {
+            answers.retain(|wid, answer| {
+                if !over(&answer.choice) {
+                    return true;
+                }
+                worktrees.insert(*wid);
+                if answer.needs_its_close() {
+                    answer.action = WorktreeDisposeAction::Keep;
+                    undone.push(answer.choice.name.clone());
+                }
+                in_use.contains(wid)
+            });
+        }
+        self.deferred_worktree_dispose
+            .retain(|_, answers| !answers.is_empty());
+        for name in undone {
+            self.note_close_interrupted(&name);
+        }
+        self.workspace
+            .detach_unused_worktrees(|worktree| worktrees.contains(&worktree.id))
+    }
+
+    /// Say in the feed why the worktree `name` is still there.
+    fn note_close_interrupted(&mut self, name: &str) {
+        let why = tf(
+            "The close of {name} ended another way, so nothing was done with its files.",
+            &[("name", name)],
+        );
+        self.add_event(NotifKind::Error, t("Worktree kept"), why);
     }
 
     fn cancel_deferred_worktree_closes(&mut self, ids: &[Uuid]) {
@@ -24475,7 +24716,7 @@ impl MuxelApp {
             .collect();
         for (pid, wid) in worktrees {
             if let Some(choices) = self.deferred_worktree_dispose.get_mut(&pid) {
-                choices.remove(&wid);
+                choices.retain(|id, answer| *id != wid || answer.outdated);
             }
         }
         self.deferred_worktree_dispose
@@ -24492,37 +24733,66 @@ impl MuxelApp {
     }
 
     /// True while a prior answer owns disposal, including while a tmux close
-    /// is unconfirmed. A new pane invalidates that captured answer.
+    /// is unconfirmed. Only here is such an answer carried out.
     fn finish_deferred_worktree_dispose(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
-        let Some(pid) = self.workspace.worktree(wid).map(|w| w.project_id) else {
+        let Some(w) = self.workspace.worktree(wid).cloned() else {
             return false;
         };
+        let pid = w.project_id;
+        let members = self.workspace.instances_using(wid);
         let Some(answer) = self
             .deferred_worktree_dispose
-            .get(&pid)
-            .and_then(|answers| answers.get(&wid))
+            .get_mut(&pid)
+            .and_then(|answers| answers.get_mut(&wid))
         else {
             return false;
         };
-        let accepted = answer.accepted;
-        let captured: HashSet<_> = answer.choice.close_after.iter().copied().collect();
-        let members = self.workspace.instances_using(wid);
-        if members.iter().any(|iid| !captured.contains(iid)) {
-            self.take_deferred_worktree_dispose(pid, wid);
-            return false;
+        // Its panes all left, but not through the close this answer was given for.
+        let left_before = members.is_empty() && !answer.accepted && answer.needs_its_close();
+        if left_before || members.iter().any(|iid| !answer.covers(*iid)) {
+            answer.outdate();
         }
-        if !members.is_empty() {
+        // Only the close it was given for may do something to the files, and only if no other
+        // pane has worked there since. Whatever else finds the answer here finds a Keep.
+        let captured = &answer.choice.close_after;
+        let joined = self.workspace.joined_worktrees.get(&wid);
+        let own_close = captured.iter().all(|iid| answer.taken.contains(iid))
+            && joined.is_none_or(HashSet::is_empty);
+        let needs_its_close = answer.needs_its_close();
+        let outdated = answer.outdated;
+        // A kill still running reports back here.
+        if !members.is_empty() || self.worktree_kill_in_flight(wid) {
             return true;
         }
-        // Its panes all left, but not through the close this answer was given for.
-        if !accepted {
-            self.take_deferred_worktree_dispose(pid, wid);
-            return false;
+        if needs_its_close && !own_close {
+            self.interrupt_worktree_answers(|answered| answered.wid == wid);
+            self.persist();
+            cx.notify();
+            return true;
         }
         if self.worktree_close_pending(wid) {
+            // A kill that failed is tried again when the project is opened. Until then only the
+            // mark lists the worktree.
+            if !needs_its_close && !w.detached {
+                self.keep_worktree_for_pending_close(wid, cx);
+            }
+            return true;
+        }
+        // Work that nobody has answered for needs a question. With none, git would let the
+        // folder go, and what it ignores with it.
+        if outdated
+            && !w.detached
+            && let Ok((question, work)) = self.worktree_question(&w)
+            && !work.is_none()
+        {
+            self.ask_about_worktree(question);
+            cx.notify();
             return true;
         }
         let answer = self.take_deferred_worktree_dispose(pid, wid).unwrap();
+        if outdated {
+            self.note_close_interrupted(&answer.choice.name);
+        }
         self.execute_worktree_dispose(answer.choice, answer.action, cx);
         true
     }
@@ -25437,6 +25707,9 @@ impl MuxelApp {
         let Some(peer_layout) = file.layout.as_ref().filter(|_| !unseen.is_empty()) else {
             return;
         };
+        self.show_held_panes(pid);
+        // From now on, a pane that is missing there was closed there.
+        self.remember_layout_synced(pid, file.content_key());
         let peer_instances = file
             .instances
             .iter()
@@ -25461,6 +25734,7 @@ impl MuxelApp {
         if let Some(project) = self.workspace.project_mut(pid) {
             muxel_core::place_peer_panes(&mut project.layout, peer_layout, &unseen);
         }
+        self.rehide_held_panes(pid);
         self.persist();
         muxel_store::append_event_log(&format!(
             "layout: kept {} pane(s) a peer opened in \"{name}\"",
@@ -25559,7 +25833,11 @@ impl MuxelApp {
             // A peer wrote it since this machine last synced, and either nothing
             // changed here or the peer's change is newer → adopt it.
             (Some(r), Some(muxel_core::PeerLayoutAction::Adopt)) => {
+                let remote_key = r.content_key();
+                let r = self.with_panes_opened_here(pid, &local, r);
                 self.pull_remote_layout(pid, local, r, window, cx);
+                // The file doesn't have those yet.
+                self.seed_adopted_layout(pid, remote_key);
             }
             // Already in sync → just arm change detection.
             (Some(_), Some(muxel_core::PeerLayoutAction::InSync)) => {
@@ -25617,24 +25895,35 @@ impl MuxelApp {
         self.backup_local_layout(pid, &local, remote.updated_at);
         // Held panes are replaced with the rest, then hidden again.
         self.show_held_panes(pid);
+        self.keep_unsaved_editors(pid, &remote, cx);
+        self.keep_own_terminals(pid, &remote, cx);
         let remote_key = remote.content_key();
+
+        let old_layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
 
         // Light teardown: drop the local views (kill the ssh client / local PTY),
         // but don't mutate the layout or dispose worktrees — we replace wholesale.
-        for iid in self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-        {
-            self.terminal_restarts.cancel(iid);
-            if let Some(view) = self.terminals.remove(&iid) {
-                view.read(cx).session().kill();
+        // An editor with unsaved text keeps its view, and so does one that is only open here.
+        // A terminal goes on if its session would end with it.
+        let panes = self.workspace.project(pid).map(|p| p.instances());
+        let panes = panes.unwrap_or_default();
+        let going_on = self.with_own_session(panes.clone(), cx);
+        for iid in panes {
+            if going_on.contains(&iid) {
+                // It can have another conversation there.
+                self.bump_session_binding_generation(iid);
+            } else {
+                self.terminal_restarts.cancel(iid);
+                if let Some(view) = self.terminals.remove(&iid) {
+                    view.read(cx).session().kill();
+                }
+                self.last_status.remove(&iid);
             }
-            self.editors.remove(&iid);
+            if !self.is_only_here(iid) && !self.has_unsaved_text(iid, cx) {
+                self.editors.remove(&iid);
+                self.workspace.remove_instance_meta(iid);
+            }
             self.browsers.remove(&iid);
-            self.last_status.remove(&iid);
-            self.workspace.remove_instance_meta(iid);
         }
 
         let RemoteLayout {
@@ -25669,9 +25958,13 @@ impl MuxelApp {
         }
         // What this machine observed of each pane (program title, grid, activity) is
         // its own; a structural pull must not replace it with the peer's.
-        let mut instances = muxel_core::merge_peer_instances(&local.instances, instances, pid);
+        // A terminal that was only open here can be in it again.
+        let here = self.workspace.instances.iter();
+        let here = here.filter(|i| i.project_id == pid && i.only_here.is_some());
+        let mine: Vec<Instance> = local.instances.into_iter().chain(here.cloned()).collect();
+        let mut instances = muxel_core::merge_peer_instances(&mine, instances, pid);
         self.bind_peer_sessions(pid, &mut instances);
-        self.retry_rebound_launches(&local.instances, &instances);
+        self.retry_rebound_launches(&mine, &instances);
         for wt in &mut worktrees {
             wt.project_id = pid;
         }
@@ -25681,11 +25974,15 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
+            self.workspace.remove_instance_meta(inst.id);
             self.workspace.add_instance(inst);
         }
         if let Some(p) = self.workspace.project_mut(pid) {
             p.layout = layout;
             p.layout_updated_at = Some(updated_at);
+        }
+        if let Some(before) = &old_layout {
+            self.workspace.put_back_only_here(pid, before);
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
@@ -28517,6 +28814,7 @@ impl MuxelApp {
         if self.is_closing(iid) {
             return;
         }
+        let ends_session = self.close_ends_session(iid, cx);
         let Some(popout) = self.popouts.remove(&iid) else {
             return;
         };
@@ -28531,15 +28829,20 @@ impl MuxelApp {
         // Tear down tmux (local or remote) + worktree, then drop the orphan meta.
         let info = self.workspace.instance(iid).map(|i| {
             (
-                InstanceTmux::capture(i),
+                InstanceTmux::capture(i).filter(|_| ends_session),
                 i.worktree_cleanup(),
                 self.workspace.closed_worktree_of(i),
                 i.project_id,
             )
         });
+        let in_use = !ends_session && self.leaves_session_in_use(iid);
         self.workspace.remove_instance_meta(iid);
-        if let Some((tmux, worktree_cleanup, closed_worktree, project_id)) = info {
-            // Popout window closed deliberately → kill the remote session too.
+        if let Some((tmux, mut worktree_cleanup, closed_worktree, project_id)) = info {
+            if in_use {
+                self.keep_closed_worktree(iid, &worktree_cleanup);
+                worktree_cleanup = muxel_core::WorktreeCleanup::None;
+            }
+            // Popout window closed deliberately → kill its remote session too.
             self.teardown_closed_instance(
                 iid,
                 project_id,
@@ -29709,6 +30012,7 @@ impl MuxelApp {
             inst.use_tmux = false;
         }
         inst.pinned = false; // a duplicate starts unpinned
+        inst.only_here = None; // and is shared, as any new pane
         // A pane owns one resumable conversation. Reusing the source session id
         // lets two live Claudes create branches in one transcript; after restart
         // there is only one resumable id, so one pane appears to vanish. Start the
@@ -40736,7 +41040,7 @@ impl MuxelApp {
                     .children(
                         (!restart)
                             .then(|| {
-                                let sessions = self.tmux_sessions(cx);
+                                let sessions = self.sessions_quit_ends(cx);
                                 let has_local = sessions.iter().any(|(_, _, remote)| !remote);
                                 let has_remote = sessions.iter().any(|(_, _, remote)| *remote);
                                 [
