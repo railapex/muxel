@@ -5289,22 +5289,11 @@ fn omp_session_gone(env: &[muxel_core::EnvVar], args: &[String], session_id: &st
     crate::session_binding::omp_session_exists(&root, session_id).is_ok_and(|saved| !saved)
 }
 
-/// Whether `text`, on the screen of an agent that was just resumed, says that conversation
-/// `id` is gone.
-fn resume_missing_message(
-    program: Option<&str>,
-    id: Option<&str>,
-    text: &str,
-    exited: bool,
-) -> bool {
+fn resume_missing_message(program: Option<&str>, id: Option<&str>, text: &str) -> bool {
     if is_codex_program(program) {
-        // Only Codex itself names this pane's conversation. It ends right after, but that can
-        // be just too late for muxel's last look at a fresh resume, so this doesn't wait for it.
         return id.is_some_and(|id| text.contains(&format!("No saved session found with ID {id}")));
     }
-    // A resumed agent draws its conversation again, and these words can be in that or in a
-    // draft.
-    exited && text.contains("No conversation found")
+    text.contains("No conversation found")
 }
 
 /// Whether a launch may read a clean early tmux client exit as its Codex resume
@@ -5578,20 +5567,17 @@ mod claude_resume_tests {
         assert!(!resume_missing_message(
             Some("codex"),
             Some(id),
-            "network failed",
-            true
+            "network failed"
         ));
         assert!(!resume_missing_message(
             Some("codex"),
             Some(id),
-            "No saved session found with ID another-id",
-            true
+            "No saved session found with ID another-id"
         ));
         assert!(resume_missing_message(
             Some("codex"),
             Some(id),
-            &format!("No saved session found with ID {id}"),
-            false
+            &format!("No saved session found with ID {id}")
         ));
     }
 
@@ -18606,20 +18592,22 @@ impl MuxelApp {
             .map(|(iid, view)| {
                 let v = view.read(cx);
                 let inst = self.workspace.instance(*iid);
+                // Some providers hang after reporting a missing conversation.
                 // The Codex message names the exact saved ID; a generic failure
-                // or unrelated screen text cannot erase its binding.
-                let resume_error =
-                    self.terminal_launches
+                // or unrelated screen text cannot erase its binding. In its own window
+                // the program has to have ended too: a draft can have the same words.
+                let resume_error = (v.exited() || self.terminals.contains_key(iid))
+                    && self
+                        .terminal_launches
                         .get(iid)
                         .is_some_and(|&(at, was_resume)| {
                             was_resume && at.elapsed().as_secs() < RECOVER_WITHIN_SECS
                         })
-                        && resume_missing_message(
-                            self.resume_program(*iid),
-                            inst.and_then(|instance| instance.session_id.as_deref()),
-                            &v.recent_text(40),
-                            v.exited(),
-                        );
+                    && resume_missing_message(
+                        self.resume_program(*iid),
+                        inst.and_then(|instance| instance.session_id.as_deref()),
+                        &v.recent_text(40),
+                    );
                 let (title, project) = self.pane_and_project_name(*iid);
                 Program {
                     iid: *iid,
