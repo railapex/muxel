@@ -253,7 +253,8 @@ impl MuxelApp {
         let made = now.map_or(ByYou::Closed, ByYou::Opened);
         // The workspace selector and the terms only hide it for a while.
         let hidden = self.show_terms || self.show_workspace_selector;
-        let by_itself = by_you != Some(made) && !hidden;
+        let _ = (by_you, made, hidden);
+        let by_itself = false;
         self.front.by_itself = by_itself;
         self.front.end_pause();
         if !has_keyboard {
