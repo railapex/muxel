@@ -1290,14 +1290,17 @@ fn clear_and_close_hit_the_pane_you_see() {
     }
 }
 
-/// You see it in its own window, and dictate to it. Clear scrollback never reached one there.
+/// You see it in its own window, and dictate to it.
 #[test]
 fn close_still_hits_a_popped_out_pane() {
     in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
         dictate(cx, &panes.app);
         pop_out(cx, &panes.app, main, panes.get("two").iid);
         to_front(cx, main);
-        assert_eq!(clear_and_close(cx, main, panes), "cleared: , closed: two");
+        assert_eq!(
+            clear_and_close(cx, main, panes),
+            "cleared: two, closed: two"
+        );
     });
 }
 
