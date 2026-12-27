@@ -133,7 +133,7 @@ fn a_name_is_typed_in_one_of_two_sidebars() {
     });
 }
 
-/// The same name double-clicked in the other sidebar doesn't begin again.
+/// The same name double-clicked in the other sidebar doesn't begin again: you go on typing.
 #[test]
 fn a_half_typed_name_goes_along_to_the_other_sidebar() {
     with_app(|cx, main, fx| {
@@ -162,9 +162,10 @@ fn a_half_typed_name_goes_along_to_the_other_sidebar() {
                 ..Default::default()
             });
         }
+        cx.simulate_input(window, "-name");
         cx.simulate_keystrokes(window, "enter");
         let now = sidebars.name(cx, main, Named::Worktree);
-        assert!(now.contains("half"), "{now}");
+        assert!(now.contains("half-name"), "{now}");
     });
 }
 
