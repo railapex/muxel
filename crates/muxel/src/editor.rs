@@ -1442,6 +1442,11 @@ pub fn language_for_path(path: &Path) -> &'static str {
     }
 }
 
+// On macOS, gpui-component's Root installs native accessibility hooks;
+// GPUI test windows have no native window handle for that constructor.
+#[cfg(all(test, not(target_os = "macos")))]
+mod idle_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{
