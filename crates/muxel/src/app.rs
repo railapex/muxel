@@ -7639,6 +7639,9 @@ pub struct MuxelApp {
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
+    /// The popped-out pane you typed in went by itself just now, until the next window
+    /// comes to the front, or the task is over: see [`Self::note_typing_left`].
+    typing_left: Option<Task<()>>,
     /// Periodically refreshes status indicators + fires notifications.
     _status_timer: Task<()>,
     /// Periodically checks scheduled Loops (fire when due + post-run cleanup).
@@ -8043,6 +8046,15 @@ impl PaneView {
             PaneView::Browser(v) => v.read(cx).focus_handle(cx),
         }
     }
+
+    /// Whether the keyboard is in a page's address bar or a file's find bar.
+    fn box_focused(&self, window: &Window, cx: &App) -> bool {
+        match self {
+            PaneView::Terminal(_) => false,
+            PaneView::Editor(v) => v.read(cx).find_bar_focused(window, cx),
+            PaneView::Browser(v) => v.read(cx).address_focused(window, cx),
+        }
+    }
 }
 
 /// Cloneable editor state, captured so an editor pane can be rebuilt in another
@@ -8235,6 +8247,9 @@ struct PopoutView {
     profile_status: Option<AgentStatus>,
     profile_window_active: bool,
     shown: DisplayEpoch,
+    /// Has this window's keyboard while no pane or button does. Shortcuts work there, and
+    /// letters go nowhere: see [`Self::came_forward`].
+    root_focus: FocusHandle,
 }
 
 /// App-owned inputs to a popout. Its PaneView supplies title, status and
@@ -8315,6 +8330,13 @@ impl PopoutView {
             });
         }
         ui_profile::register_profile_window(ui_profile::ProfileWindowKind::Popout, window);
+        // Deferred: the app may be what opens or raises this window.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                cx.defer_in(window, |this, window, cx| this.came_forward(window, cx));
+            }
+        })
+        .detach();
         cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify())
             .detach();
         let profile_status = if ui_profile::is_enabled() {
@@ -8374,6 +8396,24 @@ impl PopoutView {
             profile_status,
             profile_window_active,
             shown: DisplayEpoch::default(),
+            root_focus: cx.focus_handle(),
+        }
+    }
+
+    /// This window came to the front. If another pane's went by itself while you typed
+    /// in it, the one here gets nothing of that, until you click it or come back to it. A
+    /// text box here does, as in the main window.
+    fn came_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.try_global::<MuxelHandle>();
+        let app = app.and_then(|handle| handle.0.upgrade());
+        let left = app.is_some_and(|app| app.update(cx, |app, _| app.typing_left.take().is_some()));
+        let on_nothing = window
+            .focused(cx)
+            .is_none_or(|focus| focus == self.root_focus);
+        if left && !self.view.box_focused(window, cx) {
+            window.focus(&self.root_focus, cx);
+        } else if on_nothing {
+            window.focus(&self.view.focus_handle(cx), cx);
         }
     }
 
@@ -8418,8 +8458,8 @@ struct KeyboardPane {
     /// What in it had the keyboard: the pane's own, or a box in it, such as a
     /// page's address bar. None if the pane was only picked so far.
     focus: Option<WeakFocusHandle>,
-    /// Something outside the panes had the keyboard after it, and went: see
-    /// [`MuxelApp::cut_off_typing`].
+    /// Something outside the panes had the keyboard after it, and went, or a popped-out
+    /// pane did: see [`MuxelApp::cut_off_typing`].
     cut_off: bool,
 }
 
@@ -9242,6 +9282,9 @@ impl Render for PopoutView {
                     MuxelApp::open_popout_link(&a.url, a.pane, OpenFocus::Background, cx);
                 }),
             )
+            // In here, so the handlers above get its keys. Tracked on this whole element, a
+            // press on the title bar would take the keyboard from the pane.
+            .child(div().track_focus(&self.root_focus))
             .child(
                 // Intercept the title-bar X to confirm before closing (which
                 // terminates the terminal).
@@ -10765,6 +10808,7 @@ impl MuxelApp {
             safe_focus: HashMap::new(),
             hidden_fields: HashMap::new(),
             keyboard_waits: HashSet::new(),
+            typing_left: None,
             settings,
             _status_timer: status_timer,
             _loop_timer: loop_timer,
@@ -19152,6 +19196,7 @@ impl MuxelApp {
         );
         self.running_loops.extend(runs);
         for iid in close {
+            self.note_typing_left(iid, cx);
             if self.session_left.get(&iid) == Some(&SessionLeft::Ended) {
                 self.close_ended_pane(iid, "loop post-run", cx);
             } else {
@@ -24062,6 +24107,26 @@ impl MuxelApp {
         self.close_instance_inner(iid, "close", cx);
     }
 
+    /// Pane `iid` is about to go by itself. You can be typing in the window it's popped
+    /// out in. Then another one comes to the front, and [`Self::stop_typing_left`]
+    /// keeps the rest from the pane there.
+    fn note_typing_left(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        let front = cx.active_window();
+        let popout = self.popouts.get(&iid);
+        if popout.is_some_and(|popout| front == Some(popout.window.into())) {
+            // The system says a moment after the window is gone which one comes
+            // forward. If you go on in another app, none does. Nobody is back from
+            // there this soon, and later you type as usual.
+            let over = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let _ = this.update(cx, |this, _| this.typing_left = None);
+            });
+            self.typing_left = Some(over);
+        }
+    }
+
     /// Close an instance: drop its pane, kill the process, and tear down its tmux
     /// session — local, or remote via [`Self::reap_remote_session`]. `reason` is the
     /// word that lands in the event log.
@@ -27133,6 +27198,7 @@ impl MuxelApp {
             return;
         }
         self.take_back_keyboard(window, cx);
+        self.stop_typing_left(window, cx);
         if !self.active_pane_in_use(window) {
             self.active_instance = self.window_pane(window, cx);
         }
@@ -27144,6 +27210,14 @@ impl MuxelApp {
     fn window_pane(&self, window: &Window, cx: &App) -> Option<Uuid> {
         self.pane_with_keyboard(window, cx)
             .or_else(|| self.project_pane(self.window_pid(window)))
+    }
+
+    /// `window` came forward because the popped-out pane you typed in went by itself.
+    /// None of its panes gets the rest until you pick one, but a text box does.
+    fn stop_typing_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typing_left.take().is_some() && !self.typing_in_a_box(window, cx) {
+            self.cut_off_typing(window, cx);
+        }
     }
 
     /// Whether something open still has to act on the active pane, so `window`

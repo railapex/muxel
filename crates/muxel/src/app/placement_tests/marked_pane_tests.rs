@@ -3,12 +3,13 @@
 
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, LaunchTicket, OpenFocus, PaneView, RemoteRestartCompletion, ResourceOrigin,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
     to_front,
 };
+use crate::workflow_engine::Host;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point, TestAppContext,
@@ -18,6 +19,7 @@ use gpui_component::input::InputState;
 use muxel_core::{
     PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -227,15 +229,26 @@ fn pick(cx: &mut TestAppContext, panes: &Panes, name: &str) {
 
 /// Open a file near the pane `on`, and be in it.
 fn open_a_file(cx: &mut TestAppContext, app: &Entity<MuxelApp>, on: &OnTerminal) {
-    cx.update_window(on.window, |_, window, cx| {
+    open_a_file_named(cx, app, on, "notes.txt");
+}
+
+/// The same, with the file's path and its pane.
+fn open_a_file_named(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    on: &OnTerminal,
+    name: &str,
+) -> (PathBuf, Uuid) {
+    let opened = cx.update_window(on.window, |_, window, cx| {
         app.update(cx, |app, cx| {
             let (near, focus) = (ResourceOrigin::Pane(on.iid), OpenFocus::Focus);
-            let path = Some(text_file(app, on.pid, "notes.txt"));
-            app.open_editor_at(on.pid, path, near, focus, window, cx)
+            let path = text_file(app, on.pid, name);
+            let file = app.open_editor_at(on.pid, Some(path.clone()), near, focus, window, cx);
+            (path, file.unwrap())
         })
-    })
-    .unwrap();
+    });
     cx.run_until_parked();
+    opened.unwrap()
 }
 
 /// Where `id` of the pane or tab `on` is drawn.
@@ -343,6 +356,184 @@ fn a_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
         cx.simulate_keystrokes(main, DASHBOARD);
         assert!(app.read_with(cx, |app, _| app.main_panes_covered()));
     });
+}
+
+/// As a workflow does it when the step in pane `name` is done.
+fn its_work_is_done(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &Panes, name: &str) {
+    let iid = panes.get(name).iid;
+    let closed = cx.update_window(main, |_, window, cx| {
+        panes.app.update(cx, |app, cx| {
+            app.with_workflow_engine(window, cx, |_, host, _| host.close_pane(iid))
+        })
+    });
+    closed.unwrap().expect("no workflows here");
+    cx.run_until_parked();
+}
+
+/// It has a window of its own, and the main one comes to the front as that closes.
+#[test]
+fn a_popped_out_pane_that_goes_by_itself_leaves_its_typing_to_no_other_one() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let popout = pop_out(cx, &panes.app, main, panes.get("two").iid);
+        cx.simulate_input(popout, "half a sen");
+        its_work_is_done(cx, main, panes, "two");
+        to_front(cx, main);
+        let once = panes.look(cx, main);
+        pick(cx, panes, "one");
+        assert_eq!(
+            [once, panes.look(cx, main)],
+            [
+                "active: one, typed in: none, closed: two",
+                "active: one, typed in: one, closed: two"
+            ]
+        );
+    });
+}
+
+/// The next window is another pane's own. Once you come back to that, it's for that
+/// pane.
+#[test]
+fn a_popped_out_pane_that_goes_by_itself_leaves_its_typing_to_no_other_popped_out_one() {
+    in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+        let [other, yours] =
+            ["one", "two"].map(|name| pop_out(cx, &panes.app, main, panes.get(name).iid));
+        cx.simulate_input(yours, "half a sen");
+        its_work_is_done(cx, main, panes, "two");
+        let session = &panes.get("one").session;
+        let typed = |cx: &mut TestAppContext| {
+            let before = session.input_rev();
+            cx.simulate_input(other, "y");
+            session.input_rev() != before
+        };
+        to_front(cx, other);
+        let once = typed(cx);
+        to_front(cx, main);
+        to_front(cx, other);
+        assert_eq!([once, typed(cx)], [false, true]);
+    });
+}
+
+/// Only what you type is kept out. Save works there without a click.
+#[test]
+fn a_popped_out_file_is_saved_after_another_popped_out_pane_went_by_itself() {
+    in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+        let two = panes.get("two");
+        let app = panes.app.clone();
+        let (path, file) = open_a_file_named(cx, &app, two, "notes.txt");
+        let yours = pop_out(cx, &app, main, two.iid);
+        let other = pop_out(cx, &app, main, file);
+        cx.simulate_input(other, "mine");
+        to_front(cx, yours);
+        its_work_is_done(cx, main, panes, "two");
+        to_front(cx, other);
+        cx.simulate_input(other, "rest");
+        cx.simulate_keystrokes(other, "ctrl-s");
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains("mine"), "not saved: {saved:?}");
+        assert!(!saved.contains("rest"), "typed in the file: {saved:?}");
+    });
+}
+
+/// Tab reaches the window's buttons, and nothing of that reaches the agent there.
+#[test]
+fn a_popped_out_pane_is_docked_with_the_keyboard_after_another_one_went_by_itself() {
+    for in_a_file in [false, true] {
+        in_the_main_window(&[&["one"], &["two"], &["three"]], |cx, main, panes| {
+            let [one, two] = ["one", "two"].map(|name| panes.get(name));
+            let app = panes.app.clone();
+            // The rendered file has a Save button before the one that docks it.
+            let (next, tabs) = if in_a_file {
+                let (_, file) = open_a_file_named(cx, &app, two, "notes.md");
+                (file, "tab tab")
+            } else {
+                (one.iid, "tab")
+            };
+            let yours = pop_out(cx, &app, main, two.iid);
+            let other = pop_out(cx, &app, main, next);
+            to_front(cx, yours);
+            its_work_is_done(cx, main, panes, "two");
+            to_front(cx, other);
+            let is_out =
+                |cx: &TestAppContext| app.read_with(cx, |app, _| app.popouts.contains_key(&next));
+            let before = one.session.input_rev();
+            press_enter(cx, other);
+            cx.simulate_keystrokes(other, tabs);
+            assert_eq!(one.session.input_rev(), before, "in the agent");
+            assert!(is_out(cx), "Enter alone docked it");
+            press_enter(cx, other);
+            assert!(!is_out(cx), "not docked, a file: {in_a_file}");
+        });
+    }
+}
+
+/// As in the main window: a page's address bar or a file's find bar gets the rest.
+#[test]
+fn a_popped_out_pane_that_goes_by_itself_leaves_a_text_box_its_keyboard() {
+    for in_a_page in [true, false] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            let two = panes.get("two");
+            let app = panes.app.clone();
+            let beside = cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let (pid, near) = (two.pid, ResourceOrigin::Pane(two.iid));
+                    let focus = OpenFocus::Focus;
+                    if in_a_page {
+                        let url = "https://example.test/first".to_string();
+                        app.open_browser_in_project(pid, url, near, None, focus, window, cx)
+                    } else {
+                        let path = Some(text_file(app, pid, "notes.txt"));
+                        app.open_editor_at(pid, path, near, focus, window, cx)
+                    }
+                })
+            });
+            let beside = beside.unwrap().unwrap();
+            cx.run_until_parked();
+            let yours = pop_out(cx, &app, main, two.iid);
+            let other = pop_out(cx, &app, main, beside);
+            let of_the_pane = focused(cx, other);
+            let view = app.read_with(cx, |app, _| app.popouts[&beside].view.clone());
+            if let PaneView::Browser(page) = view {
+                cx.update_window(other, |_, window, cx| {
+                    page.update(cx, |page, cx| page.focus_address_for_test(window, cx))
+                })
+                .unwrap();
+            } else {
+                cx.simulate_keystrokes(other, "ctrl-f");
+            }
+            cx.run_until_parked();
+            let bar = focused(cx, other);
+            assert_ne!(bar, of_the_pane, "no bar was opened");
+            to_front(cx, yours);
+            its_work_is_done(cx, main, panes, "two");
+            to_front(cx, other);
+            assert_eq!(focused(cx, other), bar, "in a page: {in_a_page}");
+        });
+    }
+}
+
+/// You were in another window, or another app came to the front and you come straight
+/// back.
+#[test]
+fn a_popped_out_pane_you_left_goes_and_you_type_on_as_usual() {
+    for in_another_window in [true, false] {
+        in_the_main_window(&[&["one"], &["two"]], |cx, main, panes| {
+            pop_out(cx, &panes.app, main, panes.get("two").iid);
+            if in_another_window {
+                to_front(cx, main);
+            }
+            its_work_is_done(cx, main, panes, "two");
+            if !in_another_window {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+                to_front(cx, main);
+            }
+            assert_eq!(
+                panes.look(cx, main),
+                "active: one, typed in: one, closed: two",
+                "in another window: {in_another_window}"
+            );
+        });
+    }
 }
 
 #[test]

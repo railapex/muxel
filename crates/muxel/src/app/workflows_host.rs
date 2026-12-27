@@ -1093,6 +1093,7 @@ impl Host for AppHost<'_, '_> {
             return;
         }
         let preserving = std::mem::replace(&mut self.app.preserve_close_worktrees, true);
+        self.app.note_typing_left(pane, self.cx);
         // Saves the workspace and redraws, as for any close.
         self.app
             .close_instance_inner(pane, "workflow step", self.cx);
