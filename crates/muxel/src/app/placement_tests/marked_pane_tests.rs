@@ -3,7 +3,8 @@
 
 use super::super::popout_lifecycle_tests::with_visual_app;
 use super::super::{
-    ConfirmAction, LaunchTicket, OpenFocus, RemoteRestartCompletion, ResourceOrigin,
+    ConfirmAction, LaunchTicket, OpenFocus, PlacementMode, RemoteRestartCompletion, ResourceOrigin,
+    WorktreeChoice,
 };
 use super::{
     MuxelApp, OnTerminal, add_project, dictate, focused, live_terminal, pane, pop_out, text_file,
@@ -16,7 +17,8 @@ use gpui::{
 };
 use gpui_component::input::InputState;
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
+    Instance, PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree,
+    add_tab, split,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1829,6 +1831,177 @@ fn a_review_started_in_another_window_is_typed_in_there() {
         });
         // The agent has no name here.
         assert!(!panes.all.iter().any(|(_, on)| Some(on.iid) == active));
+    });
+}
+
+/// A worktree of project `pid` that is kept, with no pane in it.
+fn keep_a_worktree(app: &mut MuxelApp, pid: Uuid) -> Uuid {
+    let wid = Uuid::new_v4();
+    let path = app.workspace.project(pid).unwrap().root_path.clone();
+    app.workspace.add_worktree(Worktree {
+        id: wid,
+        project_id: pid,
+        name: "kept".into(),
+        path,
+        branch: "muxel/kept-worktree-test".into(),
+        color: 0,
+        detached: true,
+        base: None,
+    });
+    wid
+}
+
+/// Press `keys` in the menu that worktree `wid` has in the sidebar of `window`. Returns
+/// whether the sidebar still lists it, and how many panes it has in its project's layout.
+fn choose_for_a_worktree(
+    cx: &mut TestAppContext,
+    panes: &Panes,
+    window: &OnTerminal,
+    wid: Uuid,
+    keys: &str,
+) -> (bool, usize) {
+    let header = format!("wt-hdr-{}", wid.simple());
+    let at = drawn_in(cx, window.window, header.clone()).center();
+    open_a_menu(cx, window, at, MouseButton::Right);
+    cx.simulate_keystrokes(window.window, keys);
+    let mut visual = VisualTestContext::from_window(window.window, cx);
+    visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let listed = visual.debug_bounds(header.leak()).is_some();
+    let used = panes.app.read_with(cx, |app, _| {
+        let pid = app.workspace.worktree(wid).unwrap().project_id;
+        let shown = app.workspace.project(pid).unwrap().instances();
+        let used = app.workspace.instances_using(wid);
+        used.iter().filter(|iid| shown.contains(iid)).count()
+    });
+    (listed, used)
+}
+
+/// A saved task.
+fn review() -> Runner {
+    Runner {
+        id: Uuid::new_v4(),
+        name: "Review".into(),
+        prompt: "Review".into(),
+        preset_id: None,
+        auto_mode_presses: 0,
+    }
+}
+
+/// You are in "one". Another project has "two", and a kept worktree with no pane in it.
+fn in_another_project_than_a_kept_worktree(test: impl FnOnce(&mut TestAppContext, &Panes, Uuid)) {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let mut panes = Panes {
+            app: app.clone(),
+            all: Vec::new(),
+        };
+        let [yours, other] = ["your project", "the worktree's project"]
+            .map(|name| app.update(cx, |app, _| add_project(app, main, name)));
+        panes.fill(cx, main, other, &[&["two"]]);
+        panes.fill(cx, main, yours, &[&["one"]]);
+        let wid = app.update(cx, |app, cx| {
+            app.runners = vec![review()];
+            cx.notify();
+            keep_a_worktree(app, other)
+        });
+        assert_eq!(
+            app.read_with(cx, |app, _| app.active_instance),
+            Some(panes.get("one").iid)
+        );
+        test(cx, &panes, wid);
+    });
+}
+
+/// **New agent here** is the first item.
+#[test]
+fn a_new_agent_opens_in_a_kept_worktree_of_another_project() {
+    in_another_project_than_a_kept_worktree(|cx, panes, wid| {
+        let seen = choose_for_a_worktree(cx, panes, panes.get("one"), wid, "down enter");
+        assert_eq!(seen, (true, 1));
+    });
+}
+
+/// The first runner is the third item that can be chosen.
+#[test]
+fn a_runner_opens_in_a_kept_worktree_of_another_project() {
+    in_another_project_than_a_kept_worktree(|cx, panes, wid| {
+        let one = panes.get("one");
+        let seen = choose_for_a_worktree(cx, panes, one, wid, "down down down enter");
+        assert_eq!(seen, (true, 1));
+    });
+}
+
+/// "two" was maximized when you left its project.
+#[test]
+fn a_new_agent_in_another_project_is_not_behind_a_maximized_pane() {
+    in_another_project_than_a_kept_worktree(|cx, panes, wid| {
+        let (app, two) = (panes.app.clone(), panes.get("two"));
+        app.update(cx, |app, _| app.maximized = Some(two.iid));
+        choose_for_a_worktree(cx, panes, panes.get("one"), wid, "down enter");
+        let in_sight = app.read_with(cx, |app, _| {
+            assert_eq!(app.workspace.active_project, Some(two.pid));
+            let layout = app.workspace.project(two.pid).unwrap().layout.as_ref();
+            let shown = layout
+                .unwrap()
+                .shown_tabs(app.active_instance, app.maximized);
+            let agents = app.workspace.instances_using(wid);
+            agents.iter().any(|iid| shown.contains(iid))
+        });
+        assert!(in_sight);
+    });
+}
+
+/// Asked to open a pane of one project beside a pane of another, muxel can't know which of
+/// the two was meant.
+#[test]
+fn a_new_pane_beside_one_of_another_project_opens_nowhere() {
+    in_another_project_than_a_kept_worktree(|cx, panes, wid| {
+        let (app, one, two) = (panes.app.clone(), panes.get("one"), panes.get("two"));
+        let seen = cx.update_window(one.window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.notifications.clear();
+                app.place_and_spawn(
+                    two.pid,
+                    Instance::shell(two.pid),
+                    PlacementMode::Split(SplitDirection::Horizontal),
+                    Some(one.iid),
+                    Some(WorktreeChoice::Resume(wid)),
+                    window,
+                    cx,
+                );
+                let said = app.notifications.iter().map(|n| n.title.clone());
+                (
+                    app.workspace.worktree(wid).unwrap().detached,
+                    app.workspace.instances_using(wid).len(),
+                    said.collect::<Vec<_>>(),
+                )
+            })
+        });
+        let said = vec!["Couldn't open a new pane".to_string()];
+        assert_eq!(seen.unwrap(), (true, 0, said));
+    });
+}
+
+/// The palette is always in the main window, which shows another project than the one you
+/// are in.
+#[test]
+fn a_task_picked_in_the_palette_runs_in_the_project_you_opened_it_in() {
+    in_its_own_window(|cx, own, panes| {
+        let (app, one, four) = (panes.app.clone(), panes.get("one"), panes.get("four"));
+        app.update(cx, |app, _| app.runners = vec![review()]);
+        cx.simulate_keystrokes(own, PALETTE);
+        cx.simulate_input(one.window, "run: review");
+        cx.simulate_keystrokes(one.window, "enter");
+        cx.run_until_parked();
+        let opened = app.read_with(cx, |app, _| {
+            [one.pid, four.pid].map(|pid| app.workspace.project(pid).unwrap().instances().len())
+        });
+        assert_eq!(opened, [2, 3]);
+        assert!(cx.update(|cx| cx.active_window()) == Some(own));
     });
 }
 

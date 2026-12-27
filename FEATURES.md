@@ -943,7 +943,8 @@ feature is added or changed, update the matching entry here in the same change**
   is kept, and the feed says why. A workflow run that found no changes checks the
   same way before it removes its worktree.
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
-  resumed (spawn a new agent into them) or resolved later.
+  resumed (spawn a new agent into them) or resolved later. The new agent opens in
+  the worktree's own project. If you are in another one, muxel goes there and shows it.
 - **Review workflow** — each worktree of a local project shows its uncommitted-change count;
   right-click for **View changes** (opens the git-diff pane), **Review** /
   **Security Review** (spawns that runner *inside* the worktree to review its
@@ -972,6 +973,8 @@ feature is added or changed, update the matching entry here in the same change**
   attack scenario, and a fix. Security Review ranks its findings in a table with a
   recommendation for each, suggests which to fix, and asks you — then fixes only
   the ones you pick. An upgrade refreshes only prompts you never edited.
+- **From the command palette** — a runner picked there runs without details, in the
+  project of the pane you opened the palette on, also if that is in another window.
 - **Templated prompts** — `{{input}}` is substituted with run-time details.
 - **Auto mode** — send a configurable number of Shift+Tab presses (then Enter) at
   startup to reach auto-accept mode.
@@ -1441,9 +1444,10 @@ feature is added or changed, update the matching entry here in the same change**
   notification with the new tasks' titles. Settings → Notifications → New tasks
   turns each one on or off and can swap in your own sound. A new device's first
   sync, and a team's backlog when a workspace is first bound to it, stay quiet.
-- **Start with agent** — opens the toolbar's agent beside the active pane, in
-  the task's project, with the task as its prompt. The task is taken, and the
-  pane is linked to it. The link closes with the pane.
+- **Start with agent** — opens the toolbar's agent in the task's project, also
+  while you are in another one, with the task as its prompt. A task that's still to
+  do or has no assignee is taken, and the pane is linked to it. The link closes with
+  the pane.
 - **Automatic progress** — a linked pane's status changes become notes: working
   moves the task to In progress, and waiting for input moves it to Blocked.
   So do its OSC 7501 progress reports. Nothing marks a task done

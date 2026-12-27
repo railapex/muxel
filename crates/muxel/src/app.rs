@@ -7846,6 +7846,9 @@ pub struct MuxelApp {
     snippets_menu_target: Option<SnippetTarget>,
     /// The same for the command palette. Both can be open, in two windows.
     palette_target: Option<SnippetTarget>,
+    /// The project a runner picked in the palette starts in: that of the pane the palette
+    /// was opened on, which another window can show.
+    palette_project: Option<Uuid>,
     /// Scroll state of the toolbar drop-down lists; reset when a popup opens.
     runners_menu_scroll: ScrollHandle,
     loops_menu_scroll: ScrollHandle,
@@ -10636,6 +10639,7 @@ impl MuxelApp {
             snippets_menu: None,
             snippets_menu_target: None,
             palette_target: None,
+            palette_project: None,
             runners_menu_scroll: ScrollHandle::new(),
             loops_menu_scroll: ScrollHandle::new(),
             snippets_menu_scroll: ScrollHandle::new(),
@@ -13277,7 +13281,7 @@ impl MuxelApp {
         // layout with the shared `.muxel/workspace.json` even if it has no local panes
         // yet — an empty local layout is exactly when another machine's session should
         // be pulled in. Remote projects always sync; local projects sync under tmux.
-        let first_sync = self.project_syncs_layout(pid) && !self.remote_synced.contains(&pid);
+        let first_sync = self.awaits_first_sync(pid);
 
         // Nothing to do if every pane already has a live view (and we've already
         // reconciled the remote layout this session).
@@ -13466,15 +13470,7 @@ impl MuxelApp {
             .detach();
             return;
         }
-        // Local layout-synced project: its `.muxel/workspace.json` is on this machine,
-        // so reconcile it synchronously (a fast local read) before spawning panes.
-        if first_sync && !is_remote {
-            let _phase = ui_profile::phase("activation", "local-layout-sync", None);
-            let loc = self.repo_loc(pid);
-            let fetched = loc.as_ref().and_then(integrations::fetch_remote_layout);
-            let has_memory = loc.as_ref().is_some_and(integrations::memory_file_exists);
-            self.apply_remote_layout_sync(pid, fetched, has_memory, window, cx);
-        }
+        self.sync_local_layout_once(pid, window, cx);
         if !is_remote {
             self.retry_local_closes(pid, cx);
         }
@@ -13483,6 +13479,21 @@ impl MuxelApp {
         } else {
             self.spawn_project_terminals_now(pid, window, cx);
         }
+    }
+
+    /// Local layout-synced project, reached for the first time this session: its
+    /// `.muxel/workspace.json` is on this machine, so reconcile it synchronously (a fast
+    /// local read) before spawning panes.
+    fn sync_local_layout_once(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let local = self.workspace.project(pid).is_some_and(|p| !p.is_remote());
+        if !local || !self.awaits_first_sync(pid) {
+            return;
+        }
+        let _phase = ui_profile::phase("activation", "local-layout-sync", None);
+        let loc = self.repo_loc(pid);
+        let fetched = loc.as_ref().and_then(integrations::fetch_remote_layout);
+        let has_memory = loc.as_ref().is_some_and(integrations::memory_file_exists);
+        self.apply_remote_layout_sync(pid, fetched, has_memory, window, cx);
     }
 
     /// A host's connection just came up: connect the projects that were waiting on
@@ -15680,12 +15691,17 @@ impl MuxelApp {
     /// as the sidebar lists those too, that one comes to the front.
     fn go_on_in_new_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
-        if pid.is_some_and(|pid| !self.shows_project(pid, window)) {
+        if let Some(pid) = pid.filter(|pid| !self.shows_project(*pid, window)) {
             // The menu it was started from would give the keyboard back here, and a desktop
             // can keep this window in front.
             self.cut_off_typing(window, cx);
+            if self.window_showing(pid).is_none() {
+                // As after a click in the sidebar, this window changes to its project.
+                self.select_project_with_attendance(pid, false, window, cx);
+            }
         }
-        self.select_instance(iid, window, cx);
+        // A pane maximized in its project, or the Dashboard, would hide it.
+        self.show_agent(iid, window, cx);
     }
 
     /// Pane `iid` was picked, in whichever window: show its tab in its group, and with
@@ -19922,6 +19938,25 @@ impl MuxelApp {
         }
     }
 
+    /// The pane that a new one goes beside in project `pid`, which needn't be the one you are
+    /// in: the active pane if it's in there, else the one used last.
+    fn pane_to_open_beside(
+        &mut self,
+        pid: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        // Now, and not when the project is shown: a newer layout from another computer would
+        // then drop the new pane.
+        let active = self.active_instance;
+        self.sync_local_layout_once(pid, window, cx);
+        // That can make a pane of `pid` the active one, while you are still in yours.
+        if active.is_some_and(|iid| self.workspace.instance(iid).is_some()) {
+            self.active_instance = active;
+        }
+        self.project_pane(Some(pid))
+    }
+
     /// Outside control can place through the same spawn path without changing
     /// selection or native focus. UI callers use `place_and_spawn` above. What can come
     /// after a wait, or by itself, is here too, with `focus`: it brings no window forward.
@@ -19942,9 +19977,22 @@ impl MuxelApp {
         let browser_url = instance.browser_url.clone();
         let iid = instance.id;
 
-        // An empty project ignores the target/placement and just seeds a pane.
-        let empty = self.workspace.project(pid).is_some_and(|p| p.is_empty());
-        let placed_target = if empty { None } else { target };
+        // An empty project ignores the target/placement and just seeds a pane. In any other
+        // one `target` has to be in the layout. If it isn't, which of the two is wrong isn't
+        // known here, and a pane in the wrong project would work on the wrong files.
+        let project = self.workspace.project(pid);
+        let empty = project.is_some_and(|p| p.is_empty());
+        let placed_target =
+            target.filter(|iid| project.is_some_and(|p| p.instances().contains(iid)));
+        if placed_target.is_none() && !empty {
+            self.add_event(
+                NotifKind::Error,
+                t("Couldn't open a new pane"),
+                t("Its project isn't open any more, or the pane to open it beside isn't in it."),
+            );
+            cx.notify();
+            return;
+        }
 
         // A pane for a session that runs already, whose agent isn't new.
         let joins = !instance.literal_argv && instance.tmux_session.is_some();
@@ -20022,6 +20070,9 @@ impl MuxelApp {
             return;
         }
         self.workspace.add_instance(instance);
+        if let Some(WorktreeChoice::Resume(wid)) = explicit_worktree {
+            self.unkeep_worktree(wid);
+        }
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -20077,9 +20128,6 @@ impl MuxelApp {
                     instance.worktree_branch = Some(w.branch.clone());
                     instance.worktree_id = Some(wid);
                 }
-                if let Some(w) = self.workspace.worktree_mut(wid) {
-                    w.detached = false;
-                }
             }
             WorktreeChoice::None => instance.use_worktree = false,
         }
@@ -20119,7 +20167,7 @@ impl MuxelApp {
             .cloned()
             .unwrap_or_else(AgentPreset::shell);
         let instance = self.instance_from_preset(pid, &preset);
-        let target = self.active_instance;
+        let target = self.pane_to_open_beside(pid, window, cx);
         self.place_and_spawn(
             pid,
             instance,
@@ -21718,6 +21766,11 @@ impl MuxelApp {
         }
         self.show_search_palette = true;
         self.palette_target = self.snippet_target(self.active_instance, cx);
+        self.palette_project = self
+            .active_instance
+            .and_then(|iid| self.workspace.instance(iid))
+            .map(|instance| instance.project_id)
+            .or(self.workspace.active_project);
         self.search_selected = 0;
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -21970,7 +22023,12 @@ impl MuxelApp {
                 }
             }
             PaletteCommand::NewWindow => self.open_new_window(None),
-            PaletteCommand::RunRunner(id) => self.run_runner(id, String::new(), window, cx),
+            PaletteCommand::RunRunner(id) => {
+                let runner = self.runners.iter().find(|r| r.id == id).cloned();
+                if let Some((runner, pid)) = runner.zip(self.palette_project) {
+                    self.run_runner_inner(runner, String::new(), pid, None, window, cx);
+                }
+            }
             PaletteCommand::SendSnippet(id) => {
                 let target = self.palette_target.clone();
                 self.send_picked_snippet(target, id, window, cx)
@@ -22673,7 +22731,7 @@ impl MuxelApp {
     }
 
     /// Launch `runner` (private, or a transient one built from a library
-    /// runner's content) in the active project, beside the active pane.
+    /// runner's content) in the active project.
     fn launch_runner(
         &mut self,
         runner: Runner,
@@ -22684,8 +22742,7 @@ impl MuxelApp {
         let Some(pid) = self.workspace.active_project else {
             return;
         };
-        let target = self.active_instance;
-        self.run_runner_inner(runner, details, pid, target, None, window, cx);
+        self.run_runner_inner(runner, details, pid, None, window, cx);
     }
 
     /// Run a runner (e.g. Review) INSIDE worktree `wid`, so the agent's cwd is the
@@ -22703,32 +22760,15 @@ impl MuxelApp {
         let Some(pid) = self.workspace.worktree(wid).map(|w| w.project_id) else {
             return;
         };
-        // Anchor the new pane beside one of the worktree's panes, else the active one.
-        let target = self
-            .workspace
-            .instances_using(wid)
-            .into_iter()
-            .next()
-            .or(self.active_instance);
-        self.run_runner_inner(
-            runner,
-            String::new(),
-            pid,
-            target,
-            Some(WorktreeChoice::Resume(wid)),
-            window,
-            cx,
-        );
+        self.run_runner_inner(runner, String::new(), pid, Some(wid), window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_runner_inner(
         &mut self,
         runner: Runner,
         details: String,
         pid: Uuid,
-        target: Option<Uuid>,
-        worktree: Option<WorktreeChoice>,
+        worktree: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -22752,12 +22792,21 @@ impl MuxelApp {
             }
         };
         let instance = runner.build_instance(pid, &preset, &details);
+        let beside = self.pane_to_open_beside(pid, window, cx);
+        // For a worktree, beside one of its own panes if there is one.
+        let target = worktree
+            .and_then(|wid| {
+                let shown = self.workspace.project(pid)?.instances();
+                let used = self.workspace.instances_using(wid);
+                used.into_iter().find(|iid| shown.contains(iid))
+            })
+            .or(beside);
         self.place_and_spawn(
             pid,
             instance,
             PlacementMode::Split(SplitDirection::Horizontal),
             target,
-            worktree,
+            worktree.map(WorktreeChoice::Resume),
             window,
             cx,
         );
@@ -24145,6 +24194,15 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// A pane was opened in worktree `wid`, so it isn't kept any more. Not before the pane is
+    /// in the layout: without one, only this mark lists the worktree in the sidebar, and
+    /// stops the cleanup after a close from deleting it.
+    fn unkeep_worktree(&mut self, wid: Uuid) {
+        if let Some(w) = self.workspace.worktree_mut(wid) {
+            w.detached = false;
+        }
+    }
+
     /// The kept worktrees of `project` with none of its panes in them. The sidebar shows
     /// the others above their panes.
     fn kept_without_panes(&self, project: &Project) -> Vec<Uuid> {
@@ -24495,6 +24553,12 @@ impl MuxelApp {
         self.workspace
             .project(pid)
             .is_some_and(|p| p.remote.is_some() || self.use_tmux)
+    }
+
+    /// Whether project `pid` syncs its layout and hasn't been reconciled with the shared one
+    /// yet this session. The first visit does that, and can replace the layout.
+    fn awaits_first_sync(&self, pid: Uuid) -> bool {
+        self.project_syncs_layout(pid) && !self.remote_synced.contains(&pid)
     }
 
     /// Toggle the project-memory panel for `pid` (hides if already shown for that
@@ -32080,7 +32144,7 @@ impl MuxelApp {
         };
         let mut instance = self.instance_from_preset(pid, &AgentPreset::shell());
         instance.launch_dir = Some(dir);
-        let target = self.active_instance;
+        let target = self.pane_to_open_beside(pid, window, cx);
         self.place_and_spawn(
             pid,
             instance,
@@ -34494,6 +34558,7 @@ impl MuxelApp {
         }
         let entity = entity.clone();
         base.id(SharedString::from(format!("wt-hdr-{}", wid.simple())))
+            .debug_selector(move || format!("wt-hdr-{}", wid.simple()))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,

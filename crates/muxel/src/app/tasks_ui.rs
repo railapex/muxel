@@ -453,7 +453,7 @@ impl MuxelApp {
         if task.status == TaskStatus::Todo || task.assignee.is_none() {
             self.task_take(id, cx);
         }
-        let target = self.active_instance;
+        let target = self.pane_to_open_beside(pid, window, cx);
         self.place_and_spawn(
             pid,
             instance,

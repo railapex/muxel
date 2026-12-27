@@ -2,8 +2,8 @@
 
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
 use super::{
-    ConfirmAction, EditorSnapshot, Instance, MuxelApp, NotifKind, Project, SaveTarget, Workspace,
-    WorkspaceMeta,
+    AgentPreset, ConfirmAction, EditorSnapshot, Instance, MuxelApp, NotifKind, Project, SaveTarget,
+    Workspace, WorkspaceMeta,
 };
 use gpui::{
     AppContext, Context, Entity, Focusable, TestAppContext, VisualTestContext, Window, WindowHandle,
@@ -5527,6 +5527,175 @@ fn a_retried_legacy_kill_leaves_a_worktree_another_legacy_pane_uses() {
                 );
             })
             .unwrap();
+    });
+}
+
+/// Two panes in a project, the second one alone in a worktree with nothing left to merge, but
+/// with a file that git ignores. You are in a pane of another project. Returns the first
+/// project, that second pane, its worktree, that file and the programs.
+fn worktree_seen_from_another_project(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Uuid, Uuid, PathBuf, [OwnedChild; 3]) {
+    let pid = project(cx, window);
+    let (_, _, beside) = terminal(cx, window, pid);
+    let (pane, child) = quiet_departure_terminal(cx, window, pid);
+    let (wid, path) = clean_worktree(cx, window, pid, pane);
+    let other = project(cx, window);
+    let (_, _, yours) = terminal(cx, window, other);
+    let ignored = path.join(".env");
+    window
+        .update(cx, |app, _, _| {
+            app._status_timer = gpui::Task::ready(());
+            let root = &app.workspace.project(pid).unwrap().root_path;
+            std::fs::write(root.join(".git/info/exclude"), ".env").unwrap();
+            std::fs::write(&ignored, "KEY=1").unwrap();
+            // What New agent here starts.
+            app.presets = vec![AgentPreset {
+                program: Some("cmd.exe".into()),
+                args: ["/d", "/q", "/c", "more"].map(str::to_string).to_vec(),
+                ..AgentPreset::shell()
+            }];
+            app.current_preset = 0;
+        })
+        .unwrap();
+    (pid, pane, wid, ignored, [beside, child, yours])
+}
+
+/// Close `pane`, the last one in worktree `wid`, without tmux saying that it's gone. The
+/// worktree is kept then, and the close is tried again when you go to the project.
+fn close_without_an_answer(
+    app: &mut MuxelApp,
+    pid: Uuid,
+    pane: Uuid,
+    wid: Uuid,
+    cx: &mut Context<MuxelApp>,
+) -> muxel_core::tmux::SessionTarget {
+    let target = tmux_pane_fixture(app, pane);
+    app.close_instance_inner(pane, "close (no answer)", cx);
+    app.local_closes_inflight.remove(&pane);
+    let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+    let unanswered = Err(anyhow::anyhow!("no answer from tmux"));
+    app.finish_local_close(pid, pane, cleanup, unanswered, cx);
+    target
+}
+
+/// A finished workflow run marks its worktree as kept while panes are still open in it.
+/// You close the last one, and choose New agent here before the countdown is over.
+#[test]
+fn a_new_agent_in_a_finished_runs_worktree_keeps_its_files_past_the_countdown() {
+    with_app(|cx, window| {
+        let (_, pane, wid, ignored, _children) = worktree_seen_from_another_project(cx, window);
+        let closed = window
+            .update(cx, |app, window, cx| {
+                app.workspace.worktree_mut(wid).unwrap().detached = true;
+                request_quiet_departure_close(app, pane, cx);
+                app.spawn_into_worktree(wid, window, cx);
+                app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+                app.workspace.instance(pane).is_none()
+            })
+            .unwrap();
+        assert_eq!((closed, ignored.exists()), (true, true));
+    });
+}
+
+/// tmux does say that the pane is gone after you chose New agent here, when the close is tried
+/// again.
+#[test]
+fn a_new_agent_in_a_kept_worktree_keeps_its_files_past_a_late_kill() {
+    with_app(|cx, window| {
+        let (pid, pane, wid, ignored, _children) = worktree_seen_from_another_project(cx, window);
+        let kept = window
+            .update(cx, |app, window, cx| {
+                let target = close_without_an_answer(app, pid, pane, wid, cx);
+                let kept = app.workspace.worktree(wid).unwrap().detached;
+                app.spawn_into_worktree(wid, window, cx);
+                let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                confirm_local_kill(app, pid, pane, &target, cleanup, cx);
+                kept
+            })
+            .unwrap();
+        assert_eq!((kept, ignored.exists()), (true, true));
+    });
+}
+
+/// Another computer has renamed the pane that is left in project `pid`. muxel takes such a
+/// change in the first time you go to the project after a restart. Returns that pane.
+fn rename_elsewhere(app: &mut MuxelApp, pid: Uuid) -> Uuid {
+    // Sharing goes with tmux. No pane that opens here needs one.
+    (app.use_tmux, app.tmux_available) = (true, false);
+    let mut theirs = app.sync_capture(pid, 1).unwrap();
+    theirs.instances[0].title = "renamed elsewhere".into();
+    let shared = app.workspace.project(pid).unwrap().root_path.join(".muxel");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("workspace.json"), theirs.to_json()).unwrap();
+    theirs.instances[0].id
+}
+
+/// The first visit is the one that New agent here makes.
+#[test]
+fn a_new_agent_in_a_kept_worktree_stays_when_another_computers_layout_comes_in() {
+    with_app(|cx, window| {
+        let (pid, pane, wid, ignored, _children) = worktree_seen_from_another_project(cx, window);
+        let (title, open) = window
+            .update(cx, |app, window, cx| {
+                let target = close_without_an_answer(app, pid, pane, wid, cx);
+                let beside = rename_elsewhere(app, pid);
+                app.spawn_into_worktree(wid, window, cx);
+                let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                confirm_local_kill(app, pid, pane, &target, cleanup, cx);
+                let title = app.workspace.instance(beside).unwrap().title.clone();
+                (title, app.workspace.instances_using(wid).len())
+            })
+            .unwrap();
+        assert_eq!(
+            (title.as_str(), open, ignored.exists()),
+            ("renamed elsewhere", 1, true)
+        );
+    });
+}
+
+/// A workflow opens the pane of its step without going to the project. You go there later, and
+/// the layout from the other computer doesn't have that pane.
+#[test]
+fn a_kept_worktree_keeps_its_files_when_another_computers_layout_drops_a_workflow_step() {
+    use crate::workflow_engine::{StepSpawn, Ticket};
+    use muxel_core::workflow::run::{RunWorktree, StepKind};
+
+    with_app(|cx, window| {
+        let (pid, pane, wid, ignored, _children) = worktree_seen_from_another_project(cx, window);
+        let there = window
+            .update(cx, |app, window, cx| {
+                let target = close_without_an_answer(app, pid, pane, wid, cx);
+                rename_elsewhere(app, pid);
+                let Worktree { path, branch, .. } = app.workspace.worktree(wid).unwrap().clone();
+                let spawn = StepSpawn {
+                    ticket: Ticket {
+                        workflow: Uuid::new_v4(),
+                        run: Uuid::new_v4(),
+                    },
+                    kind: StepKind::Author,
+                    project: pid,
+                    preset: app.presets[0].clone(),
+                    pane_name: "step".into(),
+                    prompt: "step".into(),
+                    auto_mode_presses: 0,
+                    dir: path.clone(),
+                    worktree: Some(RunWorktree {
+                        id: wid,
+                        path,
+                        branch,
+                    }),
+                    beside: None,
+                };
+                let step = app.spawn_workflow_step_for_test(spawn, window, cx).unwrap();
+                app.select_project(pid, window, cx);
+                let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
+                confirm_local_kill(app, pid, pane, &target, cleanup, cx);
+                app.workspace.instance(step).is_some()
+            })
+            .unwrap();
+        assert_eq!((there, ignored.exists()), (false, true));
     });
 }
 

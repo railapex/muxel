@@ -1019,6 +1019,13 @@ impl Host for AppHost<'_, '_> {
         // The pending task is in place before the terminal can claim it, in this
         // one UI turn, as `ctl new --prompt` does.
         self.app.workspace.add_instance(instance);
+        // The first visit to the project can still bring in a layout without this pane. Only
+        // the mark keeps the worktree then.
+        if let Some(worktree) = &spawn.worktree
+            && !self.app.awaits_first_sync(pid)
+        {
+            self.app.unkeep_worktree(worktree.id);
+        }
         self.app
             .control_turns
             .insert(iid, ControlTurn::step(spawn.prompt.trim_end().to_string()));
