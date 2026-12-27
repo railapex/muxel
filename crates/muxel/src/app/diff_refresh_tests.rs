@@ -12,8 +12,8 @@ use super::{
 use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
 use crate::file_watch::test_backend::TestBackend;
-use crate::integrations::git_launches;
-use crate::test_support::TestRepo;
+use crate::integrations::{RepoLoc, git_launches, git_place};
+use crate::test_support::{TestRepo, git_out};
 use crate::theme;
 use crate::workflow_engine::{Delivery, Ticket};
 use gpui::{
@@ -863,6 +863,147 @@ fn a_changes_panel_on_screen_polls_and_redraws_only_for_news() {
     });
 }
 
+/// The Changes panel on A, watched through a test backend, past its first
+/// refresh and the check after the watch began, so nothing is due but the
+/// backstop.
+fn watched_changes(cx: &mut TestAppContext, main: &Main) -> TestBackend {
+    let backend = watch_with(cx, main);
+    main.update(cx, |app, _, cx| app.toggle_git_diff(cx));
+    cx.run_until_parked();
+    wait(cx, 2 * MIN_GAP);
+    backend
+}
+
+/// Write `path` in A, a new file, and have the watcher report it.
+fn new_file(fx: &Fixture, backend: &TestBackend, path: &str) {
+    let path = fx.a.path().join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "new\n").unwrap();
+    send(
+        backend,
+        notify::EventKind::Create(CreateKind::File),
+        &[path],
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_watched_changes_panel_asks_git_only_twice_in_a_quiet_minute() {
+    with_app(|cx, main, _| {
+        let _backend = watched_changes(cx, main);
+        let launches = launches_while(|| {
+            for _ in 0..60 {
+                wait(cx, Duration::from_secs(1));
+            }
+        });
+        // Two runs each time, for the list and for the folder's place.
+        assert_eq!(launches, 4);
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_new_file_is_listed_at_once_and_a_build_git_ignores_runs_no_git() {
+    with_app(|cx, main, fx| {
+        fx.a.commit(&[(".gitignore", "target/\n")], "ignore builds");
+        let backend = watched_changes(cx, main);
+        // git hasn't said yet that it ignores this folder, so it's asked.
+        new_file(fx, &backend, "target/debug/first.o");
+        wait(cx, SOON);
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+        let launches = launches_while(|| {
+            for n in 0..20 {
+                new_file(fx, &backend, &format!("target/debug/{n}.o"));
+                wait(cx, Duration::from_millis(500));
+            }
+        });
+        assert_eq!(launches, 0, "git ran for a build");
+        new_file(fx, &backend, "new.txt");
+        wait(cx, SOON);
+        assert_eq!(changes_shown(cx, main), Some(vec!["new.txt".to_string()]));
+    });
+}
+
+/// The project's folder was one of a larger repository until then.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_repository_begun_in_the_projects_folder_is_listed_at_once() {
+    with_app(|cx, main, fx| {
+        fx.a.commit(&[("app/one.txt", "one\n")], "layout");
+        let folder = fx.a.path().join("app");
+        main.update(cx, |app, _, _| {
+            app.workspace.project_mut(fx.pid).unwrap().root_path = folder.clone();
+        });
+        let backend = watched_changes(cx, main);
+        assert_eq!(changes_shown(cx, main), Some(Vec::new()));
+        git_out(&folder, &["init", "-q"]);
+        let kind = notify::EventKind::Create(CreateKind::Folder);
+        send(&backend, kind, &[folder.join(".git")]);
+        wait(cx, SOON);
+        assert_eq!(changes_shown(cx, main), Some(vec!["one.txt".to_string()]));
+    });
+}
+
+/// What git ignores can change under the panel: by an edit to `.gitignore`, or
+/// by a file that is added anyway.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_file_git_no_longer_ignores_is_listed_and_followed() {
+    with_app(|cx, main, fx| {
+        fx.a.commit(&[(".gitignore", "*.log\ntarget/\n")], "ignore");
+        let root = fx.a.path();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        for path in ["run.log", "target/kept.txt"] {
+            std::fs::write(root.join(path), "ignored\n").unwrap();
+        }
+        let backend = watched_changes(cx, main);
+        let listed = |cx: &mut TestAppContext| {
+            wait(cx, SOON);
+            main.update(cx, |app, _, _| {
+                let files = app.shown_git_diff_files().expect("a list").iter();
+                files
+                    .map(|file| format!("{} {}", file.status, file.path))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(listed(cx).is_empty());
+
+        fx.a.git(&["add", "--force", "target/kept.txt"]);
+        let index = root.join(".git").join("index");
+        send(
+            &backend,
+            notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &[index.with_extension("lock"), index],
+        );
+        assert_eq!(listed(cx), ["A  target/kept.txt"]);
+        // Past the read that follows a new plan by itself.
+        wait(cx, 2 * MIN_GAP);
+        std::fs::write(root.join("target/kept.txt"), "edited\n").unwrap();
+        modified(&backend, root.join("target/kept.txt"));
+        assert_eq!(listed(cx), ["AM target/kept.txt"], "an edit to it");
+
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        modified(&backend, root.join(".gitignore"));
+        let mut expected = vec![" M .gitignore", "AM target/kept.txt", "?? run.log"];
+        assert_eq!(listed(cx), expected);
+        new_file(fx, &backend, "second.log");
+        expected.push("?? second.log");
+        assert_eq!(listed(cx), expected, "another one like it");
+    });
+}
+
 /// No time passes here: what muxel did itself shows without waiting for the
 /// next poll.
 #[test]
@@ -1032,6 +1173,18 @@ fn commit_all(cx: &mut TestAppContext, main: &Main, message: &'static str) -> [S
 /// Right-clicks `row` in the Changes panel and chooses the third item that can be chosen,
 /// which is Unstage after View diff and Stage. One that is greyed out is passed over.
 fn choose_third_in_menu(cx: &mut TestAppContext, main: &Main, row: &'static str) {
+    choose_in_menu(cx, main, row, "down down down enter", |_| ());
+}
+
+/// Right-clicks `row` in the Changes panel and presses `keys`, with `meanwhile` happening
+/// while the menu is open.
+fn choose_in_menu(
+    cx: &mut TestAppContext,
+    main: &Main,
+    row: &'static str,
+    keys: &str,
+    meanwhile: impl FnOnce(&mut TestAppContext),
+) {
     let mut visual = VisualTestContext::from_window(main.window.into(), cx);
     let draw = |visual: &mut VisualTestContext| {
         visual.run_until_parked();
@@ -1041,7 +1194,8 @@ fn choose_third_in_menu(cx: &mut TestAppContext, main: &Main, row: &'static str)
     let at = visual.debug_bounds(row).expect("the row is drawn").center();
     visual.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
     draw(&mut visual);
-    visual.simulate_keystrokes("down down down enter");
+    meanwhile(cx);
+    visual.simulate_keystrokes(keys);
     seconds_pass(cx, main, 2);
 }
 
@@ -1075,6 +1229,107 @@ fn unstage_is_not_offered_for_a_file_in_conflict() {
         // gpui-component never lets go of a menu it opened, so gpui's leak check would
         // fail this test when the app is dropped.
         std::mem::forget(cx.clone());
+    });
+}
+
+/// The project is a folder of A's repository from here on. Both have a README.md, edited since
+/// the last commit: the listed one, and the folder's own.
+fn edited_readmes(cx: &mut TestAppContext, main: &Main, fx: &Fixture) -> [PathBuf; 2] {
+    fx.a.commit(
+        &[("README.md", "one\n"), ("app/README.md", "one\n")],
+        "layout",
+    );
+    let folder = fx.a.path().join("app");
+    let files = [fx.a.path(), &folder].map(|dir| dir.join("README.md"));
+    main.update(cx, |app, _, _| {
+        app.workspace.project_mut(fx.pid).unwrap().root_path = folder;
+    });
+    dock_changes(cx, main);
+    for file in &files {
+        std::fs::write(file, "edited\n").unwrap();
+    }
+    seconds_pass(cx, main, 2);
+    files
+}
+
+/// What both files hold after Discard on README.md, with `menu` happening while its menu is
+/// open and `question` while it asks.
+fn discard_readme(
+    cx: &mut TestAppContext,
+    main: &Main,
+    files: &[PathBuf; 2],
+    menu: impl FnOnce(&mut TestAppContext),
+    question: impl FnOnce(&mut TestAppContext),
+) -> [Option<String>; 2] {
+    let fourth = "down down down down enter";
+    choose_in_menu(cx, main, "changed file README.md", fourth, menu);
+    question(cx);
+    main.update(cx, |app, window, cx| {
+        assert!(app.confirm.is_some(), "Discard asks first");
+        app.run_confirm(window, cx);
+    });
+    seconds_pass(cx, main, 2);
+    // As in `unstage_is_not_offered_for_a_file_in_conflict`.
+    std::mem::forget(cx.clone());
+    files
+        .each_ref()
+        .map(|file| std::fs::read_to_string(file).ok())
+}
+
+/// An agent can run `git init` in the project's folder while a menu, or the question that
+/// Discard asks, is open. The same path is another file then, one that nobody chose. Git would
+/// delete it, or take its edits once the new repository has a commit.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn discard_takes_no_file_of_another_repository_than_the_lists() {
+    let mut left = Vec::new();
+    for (menu, question, committed) in [
+        (Some(2), None, false),
+        (None, Some(2), false),
+        (None, Some(0), false),
+        (None, Some(0), true),
+    ] {
+        with_app(|cx, main, fx| {
+            let files = edited_readmes(cx, main, fx);
+            let init = |cx: &mut TestAppContext, seconds: Option<usize>| {
+                let Some(seconds) = seconds else { return };
+                let folder = files[1].parent().unwrap();
+                git_out(folder, &["init", "-q"]);
+                if committed {
+                    git_out(folder, &["add", "README.md"]);
+                    git_out(folder, &["commit", "-q", "-m", "first"]);
+                    std::fs::write(&files[1], "newer\n").unwrap();
+                }
+                seconds_pass(cx, main, seconds);
+            };
+            left.push(discard_readme(
+                cx,
+                main,
+                &files,
+                |cx| init(cx, menu),
+                |cx| init(cx, question),
+            ));
+        });
+    }
+    let kept = |folders: &str| [Some("edited\n".to_string()), Some(folders.to_string())];
+    let edited = kept("edited\n");
+    assert_eq!(
+        left,
+        [edited.clone(), edited.clone(), edited, kept("newer\n")]
+    );
+
+    // Once it was refused, the list is the new repository's, which has no commit yet.
+    with_app(|cx, main, fx| {
+        let files = edited_readmes(cx, main, fx);
+        let init = |_: &mut TestAppContext| {
+            git_out(files[1].parent().unwrap(), &["init", "-q"]);
+        };
+        discard_readme(cx, main, &files, |_| (), init);
+        let left = discard_readme(cx, main, &files, |_| (), |_| ());
+        assert_eq!(left, [Some("edited\n".to_string()), None]);
     });
 }
 
@@ -1281,6 +1536,7 @@ fn delete_and_discard_wait_for_a_list_read_since_the_panel_was_shown() {
         let discard = ConfirmAction::DiscardFilePath {
             src: GitSource::Project(fx.pid),
             path: "notes.txt".into(),
+            listed_in: git_place(&RepoLoc::Local(fx.a.path().to_path_buf())),
         };
         let delete = ConfirmAction::DeleteWorktreeFromPanel { wid: wt.wid };
         let (notes, draft) = (fx.a.path().join("notes.txt"), wt.path.join("draft.txt"));

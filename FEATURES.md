@@ -2433,7 +2433,8 @@ feature is added or changed, update the matching entry here in the same change**
     new right, aligned, changed rows tinted green/red with line numbers) for quick
     at-a-glance reading. Re-clicking focuses the existing window. Per-file context menu:
     View diff, Stage, Unstage (not for a file in conflict), Discard (with
-    confirmation), Open file. A footer commits **all** changes with a message. A
+    confirmation, and not once the project's folder has got a repository of its own),
+    Open file. A footer commits **all** changes with a message. A
     project opened in a folder below its repository's root lists the whole
     repository's changes, as git does, and every action works on the file listed,
     inside the folder or not.
@@ -2453,9 +2454,16 @@ feature is added or changed, update the matching entry here in the same change**
     has removed it, unless git can't read it, and no pane of that worktree opens
     meanwhile.
   Works for local and remote (SSH) projects; panel width persists per workspace.
-  While the panel is on screen, docked or as the **Changes** view, its list
-  refreshes 1.5 s after the last read, and as soon as it can after a git action in
-  muxel or a project switch (for a workflow's commit, at the next one-second check).
+  While the panel is on screen, docked or as the **Changes** view, the Files list of
+  a project on this computer refreshes once something it shows has changed: a file
+  edited, added or deleted, a commit, another branch, an edited `.gitignore`. A build
+  into a folder that git ignored at the last refresh doesn't wake it, unless a `.git`
+  appears or goes there, and it looks every thirty seconds anyway. On Windows, while
+  the list is open the folders above the project can't be renamed. The Worktrees
+  list, a remote project and a repository with submodules refresh 1.5 s after the
+  last read. Each refreshes as soon as it can after a git
+  action in muxel or a project switch (for a workflow's commit, at the next
+  one-second check).
   Covered by another view it starts no git, and refreshes as soon as it's shown again.
   Until that list is there, its rows are only to look at.
 - **Git diff pane** — a simpler read-only pane showing the working-tree diff for a
