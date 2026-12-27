@@ -128,6 +128,8 @@ mod pending_quit;
 mod pending_quit_tests;
 #[cfg(all(test, windows))]
 mod placement_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod popout_close_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
 mod popout_lifecycle_tests;
@@ -25705,6 +25707,7 @@ impl MuxelApp {
         let Some(peer_layout) = file.layout.as_ref().filter(|_| !unseen.is_empty()) else {
             return;
         };
+        self.show_held_panes(pid);
         // From now on, a pane that is missing there was closed there.
         self.remember_layout_synced(pid, file.content_key());
         let peer_instances = file
@@ -25731,6 +25734,7 @@ impl MuxelApp {
         if let Some(project) = self.workspace.project_mut(pid) {
             muxel_core::place_peer_panes(&mut project.layout, peer_layout, &unseen);
         }
+        self.rehide_held_panes(pid);
         self.persist();
         muxel_store::append_event_log(&format!(
             "layout: kept {} pane(s) a peer opened in \"{name}\"",

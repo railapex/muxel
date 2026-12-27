@@ -2177,7 +2177,7 @@ pub fn unseen_peer_panes(
 }
 
 /// The pane ids a [`RemoteLayout::content_key`] lists.
-fn content_key_instances(key: &str) -> Option<std::collections::HashSet<Uuid>> {
+pub fn content_key_instances(key: &str) -> Option<std::collections::HashSet<Uuid>> {
     let key: serde_json::Value = serde_json::from_str(key).ok()?;
     Some(
         key.get("instances")?
