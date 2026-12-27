@@ -4,7 +4,7 @@
 use super::diff_refresh_tests::{Main, with_app};
 use super::{Instance, MuxelApp, OpenFocus, PaletteCommand, ResourceOrigin, SearchItem};
 use gpui::{Context, FocusHandle, Focusable as _, Modifiers, TestAppContext, Window, point, px};
-use muxel_core::{PaneNode, SplitDirection, split};
+use muxel_core::{PaneNode, SplitDirection, Workspace, split};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -120,6 +120,53 @@ fn find_over_the_palette_closes_back_to_it() {
         main.update(cx, |app, _, _| assert!(!app.show_search_palette));
         assert_eq!(focused(cx, main), Some(pane));
     });
+}
+
+/// On a first start: the list of workspaces, with one in it. After `open`, whether the
+/// palette's shortcut opens it in the empty workspace.
+fn palette_opens_after(open: impl FnOnce(&mut TestAppContext, &Main)) -> bool {
+    let mut opens = false;
+    with_app(|cx, main, _| {
+        cx.update(|cx| super::install_keybindings(&muxel_core::Settings::default(), cx));
+        main.update(cx, |app, _, cx| {
+            app.workspace = Workspace::default();
+            app.current_workspace = None;
+            app.show_workspace_selector = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        open(cx, main);
+        main.update(cx, |app, _, _| {
+            assert!(!app.show_workspace_selector, "no workspace was opened");
+            assert!(app.workspace.projects.is_empty());
+        });
+        cx.simulate_keystrokes(main.window.into(), "ctrl-shift-p");
+        opens = main.update(cx, |app, _, _| app.show_search_palette);
+    });
+    opens
+}
+
+#[test]
+fn shortcuts_work_in_an_empty_workspace_you_have_just_clicked() {
+    assert!(palette_opens_after(|cx, main| {
+        let mut cx = gpui::VisualTestContext::from_window(main.window.into(), cx);
+        let list = cx.debug_bounds("workspaces-list").unwrap();
+        let first = point(list.center().x, list.top() + px(15.0));
+        cx.simulate_click(first, Modifiers::default());
+    }));
+}
+
+/// The field for the name has the keyboard until it goes with the list.
+#[test]
+fn shortcuts_work_in_a_new_workspace_you_have_just_named() {
+    assert!(palette_opens_after(|cx, main| {
+        main.update(cx, |app, window, cx| {
+            let field = app.workspace_name_input.read(cx).focus_handle(cx);
+            window.focus(&field, cx);
+        });
+        cx.simulate_input(main.window.into(), "work");
+        cx.simulate_keystrokes(main.window.into(), "enter");
+    }));
 }
 
 /// Any pane of a project that is being restored can be clicked meanwhile.
