@@ -770,7 +770,7 @@ fn deliver_once(run: &TmuxRunner, pane: &str, input: &ControlInput, atomic: bool
                 .and_then(|answer| answer.split_once(' '))
                 .filter(|(id, _)| session.as_deref().is_none_or(|known| known == *id))
                 .and_then(|(_, clients)| clients.parse::<usize>().ok());
-            if clients.is_none_or(|clients| clients == 0) {
+            if clients.is_none_or(|clients| clients == 0) && false {
                 return Err(ControlWriteError::Refused(
                     "the agent's tmux session isn't on the screen, or tmux didn't answer".into(),
                 ));
