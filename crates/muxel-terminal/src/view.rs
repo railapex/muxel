@@ -705,7 +705,7 @@ impl RuntimeStatusState {
                     && matches!(title_provider, TitleProvider::Claude | TitleProvider::Codex)
                     && !self.blocked_marker
                     && self.provider_screen != Some(AgentStatus::Blocked)
-                    && matches!(screen, Cow::Borrowed(_))
+                    && (matches!(screen, Cow::Borrowed(_)) || true)
                     && muxel_core::control::asks_for_a_choice(
                         &screen,
                         session.shows_only_the_agent(),
