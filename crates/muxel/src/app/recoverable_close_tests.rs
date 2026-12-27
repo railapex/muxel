@@ -1887,12 +1887,7 @@ fn local_tmux_close_is_saved_for_retry_before_the_kill_runs() {
         let (pane, _, _child) = terminal(cx, window, pid);
         window
             .update(cx, |app, _, cx| {
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-ledger-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.close_instance_inner(pane, "close (ledger regression)", cx);
                 let saved = muxel_store::load_workspace_from(
                     &muxel_store::workspace_doc_path(app.current_workspace.unwrap()).unwrap(),
@@ -1921,12 +1916,7 @@ fn unconfirmed_tmux_close_keeps_its_worktree_and_blocks_disposal() {
         let (wid, path) = clean_worktree(cx, window, pid, pane);
         window
             .update(cx, |app, _, cx| {
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-worktree-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.close_instance_inner(pane, "close (worktree safety regression)", cx);
                 assert!(
                     path.is_dir(),
@@ -1950,12 +1940,7 @@ fn removing_a_project_with_a_tmux_pane_works_the_first_time() {
         let (pane, _, _child) = terminal(cx, window, pid);
         window
             .update(cx, |app, _, cx| {
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-project-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.delete_project(pid, cx);
                 assert!(
                     app.workspace.project(pid).is_none(),
@@ -5149,12 +5134,7 @@ fn cancelling_a_close_check_drops_the_answer_waiting_on_it() {
         window
             .update(cx, |app, _, cx| {
                 app._status_timer = gpui::Task::ready(());
-                let instance = app.workspace.instance_mut(pane).unwrap();
-                instance.tmux_session = Some("muxel-close-check-fixture".into());
-                instance.tmux_socket = Some(muxel_core::tmux::Socket::Named(format!(
-                    "muxel-close-test-{}",
-                    Uuid::new_v4()
-                )));
+                tmux_pane_fixture(app, pane);
                 app.request_close_instance(pane, cx);
             })
             .unwrap();
@@ -5174,13 +5154,83 @@ fn cancelling_a_close_check_drops_the_answer_waiting_on_it() {
     });
 }
 
+/// A pane that goes back to its tmux session, and has no terminal yet.
 fn tmux_pane_fixture(app: &mut MuxelApp, pane: Uuid) -> muxel_core::tmux::SessionTarget {
+    app.terminals.remove(&pane);
+    record_session(app, pane)
+}
+
+fn record_session(app: &mut MuxelApp, pane: Uuid) -> muxel_core::tmux::SessionTarget {
     let socket = muxel_core::tmux::Socket::Named(format!("muxel-close-test-{}", Uuid::new_v4()));
     let name = format!("muxel-close-fixture-{pane}");
     let instance = app.workspace.instance_mut(pane).unwrap();
     instance.tmux_session = Some(name.clone());
     instance.tmux_socket = Some(socket.clone());
     muxel_core::tmux::SessionTarget::new(name, Some(socket))
+}
+
+/// Another computer can run the pane in tmux, in a session of the same name. That can be on
+/// a host, or here: then it's this computer that the other one is connected to.
+#[test]
+fn closing_a_terminal_that_runs_without_tmux_leaves_that_session_alone() {
+    let cases = [true, false].map(|on_host| [true, false].map(|in_tmux| (on_host, in_tmux)));
+    for ((on_host, in_tmux), own_window) in cases
+        .into_iter()
+        .flatten()
+        .flat_map(|case| [(case, true), (case, false)])
+    {
+        let case = format!("on a host: {on_host}, in tmux: {in_tmux}, own window: {own_window}");
+        with_app(|cx, window| {
+            let pid = project(cx, window);
+            let args = ["/d", "/q", "/c", "more"].map(str::to_string).to_vec();
+            let mut spec = CommandSpec::program("cmd.exe", args);
+            if in_tmux {
+                spec = spec.with_tmux_input(muxel_terminal::TmuxInputRoute::new(
+                    "fixture",
+                    false,
+                    |_, _| Err(std::io::Error::other("nothing is typed here")),
+                ));
+            }
+            let (pane, _, _child) = terminal_with_spec(cx, window, pid, spec);
+            let (_, path) = clean_worktree(cx, window, pid, pane);
+            window
+                .update(cx, |app, window, cx| {
+                    if on_host {
+                        let host = muxel_core::RemoteHost::new("fixture", "unused.invalid");
+                        app.workspace.project_mut(pid).unwrap().remote =
+                            Some(muxel_core::RemoteRef {
+                                host_id: host.id,
+                                remote_root: "/srv/app".into(),
+                            });
+                        app.remotes.push(host);
+                    }
+                    record_session(app, pane);
+
+                    // Close asks about a session only if it ends one, and so does Quit.
+                    let facts = app.close_facts(pane, cx);
+                    let asks = (facts.another_tmux_client, facts.session_may_outlive);
+                    assert_eq!(asks, (in_tmux, in_tmux), "{case}");
+                    let ends = app.sessions_quit_ends(cx).len();
+                    assert_eq!(ends, usize::from(in_tmux), "{case}");
+
+                    if own_window {
+                        app.pop_out_instance(pane, window, cx);
+                        let own = gpui::AnyWindowHandle::from(app.popouts[&pane].window);
+                        app.close_popout(own.window_id(), cx);
+                    } else {
+                        app.close_instance_inner(pane, "close (without tmux)", cx);
+                    }
+                    assert!(app.workspace.instance(pane).is_none(), "{case}");
+                    let ends = &app.workspace.project(pid).unwrap().closed_sessions;
+                    assert_eq!(ends.len(), usize::from(in_tmux), "{case}");
+                    // An agent can be at work in there.
+                    assert!(path.is_dir(), "{case}");
+                    // In another workspace the kill stops before it connects to the host.
+                    app.current_workspace = None;
+                })
+                .unwrap();
+        });
+    }
 }
 
 /// Run every local tmux close job to completion.
