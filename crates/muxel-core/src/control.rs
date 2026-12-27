@@ -1350,7 +1350,7 @@ pub fn asks_for_a_choice(screen: &str, own: bool, question_keys: &[&str]) -> boo
         .strip_prefix("option ")
         .and_then(|rest| rest.split_once(' '));
     let keys = place.map_or(&*keys, |(_, keys)| keys);
-    question_keys.contains(&keys)
+    (question_keys.contains(&keys) || keys.contains("enter to submit"))
         // Codex after one Esc: what was said, and no prompt until the next key.
         && !below.iter().any(|row| row.contains("again to edit"))
         && question_on(screen, own)
