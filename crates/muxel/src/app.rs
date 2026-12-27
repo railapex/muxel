@@ -112,6 +112,8 @@ mod markdown_links_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod merge_into_tests;
 #[cfg(test)]
+mod moved_editor_tests;
+#[cfg(test)]
 mod new_item_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
@@ -7753,7 +7755,8 @@ pub struct MuxelApp {
     main_window: Option<AnyWindowHandle>,
     /// Editors to rebuild bound to the main window after their project moved
     /// back from a secondary window. Unlike `pending_editor_redock` the instance
-    /// is still in its layout — only the view is re-created.
+    /// is still in its layout — only the view is re-created. See
+    /// [`Self::rebuild_moved_editors`].
     pending_editor_rebuild: Vec<(Uuid, EditorSnapshot)>,
     /// Editors awaiting re-dock into the main window (rebuilt in `render`, which
     /// has the main window — gpui-component input focus is window-bound).
@@ -27810,7 +27813,42 @@ impl MuxelApp {
                 });
             });
         }
+        self.rebuild_moved_editors(cx);
         cx.notify();
+    }
+
+    /// Rebuild the editors that moved to the main window as soon as it can be used. It isn't
+    /// drawn while it's minimized or hidden, and until then Close, Save As and whatever starts
+    /// a project's missing panes would go by the file, not by what was typed.
+    fn rebuild_moved_editors(&self, cx: &mut Context<Self>) {
+        let Some(main) = self.main_window else {
+            return;
+        };
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                app.update(cx, |this, cx| {
+                    // A diff was on screen until now, so no drawing sees it come into view.
+                    for diff in this.build_moved_editors(window, cx) {
+                        this.request_diff(diff, cx);
+                    }
+                })
+            });
+        });
+    }
+
+    /// Build the editors in `pending_editor_rebuild` in the main window. Returns the diffs.
+    fn build_moved_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Uuid> {
+        let config = self.editor_config();
+        let mut diffs = Vec::new();
+        for (iid, snap) in std::mem::take(&mut self.pending_editor_rebuild) {
+            if snap.diff_dir.is_some() {
+                diffs.push(iid);
+            }
+            let ed = snap.build(config.clone(), window, cx);
+            self.editors.insert(iid, ed);
+        }
+        diffs
     }
 
     /// Repoint a secondary window at a different project (its sidebar click).
@@ -27871,6 +27909,7 @@ impl MuxelApp {
             self.focus_instance(iid, window, cx);
         }
         self.ensure_project_terminals_deferred(pid, window, cx);
+        self.rebuild_moved_editors(cx);
         self.persist();
         cx.notify();
     }
@@ -28416,10 +28455,7 @@ impl MuxelApp {
         let config = self.editor_config();
         // Editors whose project moved back to this window: rebuild the view only
         // (the instance never left its layout).
-        for (iid, snap) in std::mem::take(&mut self.pending_editor_rebuild) {
-            let ed = snap.build(config.clone(), window, cx);
-            self.editors.insert(iid, ed);
-        }
+        self.build_moved_editors(window, cx);
         for (iid, snap, redock) in std::mem::take(&mut self.pending_editor_redock) {
             let ed = snap.build(config.clone(), window, cx);
             self.editors.insert(iid, ed);

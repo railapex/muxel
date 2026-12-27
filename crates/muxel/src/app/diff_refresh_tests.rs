@@ -697,6 +697,35 @@ fn a_diff_pane_docked_back_refreshes_at_once() {
     });
 }
 
+/// It was on screen in its project's own window until that closed, so the main window never
+/// sees it come into view.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn a_diff_pane_that_comes_home_with_its_project_refreshes_at_once() {
+    with_app(|cx, main, fx| {
+        let a = open_diff(cx, main, fx, &fx.a);
+        let other = project_on_b(cx, main, fx);
+        secondary_window(cx, main, fx.pid);
+        main.update(cx, |app, _, cx| {
+            app.workspace.active_project = Some(other);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        add_line(&fx.a);
+        main.update(cx, |app, _, cx| app.bring_project_to_main(fx.pid, cx));
+        // Frames only: the timer doesn't tick.
+        cx.run_until_parked();
+        main.update(cx, |app, _, _| {
+            assert!(app.secondary_windows.is_empty());
+            assert!(app.editors.contains_key(&a), "rebuilt in the main window");
+        });
+        assert!(diff_text(cx, main, a).contains("+second"));
+    });
+}
+
 // The Changes view: its lists are read off the UI thread, and the project they
 // were read for may no longer be the one shown when they land.
 
