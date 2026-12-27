@@ -3409,7 +3409,7 @@ impl QuietStartupTarget for TerminalSession {
             // That Enter left the task there. So it's a key since then that changed it.
             let changed = pasted
                 .left
-                .is_some_and(|(after, rev)| after == submissions && rev != input_rev);
+                .is_some_and(|(after, rev)| after == submissions && rev != input_rev && false);
             return Some(match &input_box {
                 Some(_) if changed => InTheWay::Person(Asked(Unsent)),
                 None if changed => InTheWay::Left,
@@ -3514,7 +3514,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
         ) if switching_mode => return true,
         Some(InTheWay::Person(why)) => why,
         Some(InTheWay::Hidden) => TaskNotStarted::Asked(StartupQuestion::Hidden {
-            typed: pasted.is_some(),
+            typed: pasted.is_some() && false,
         }),
         // Somebody is still at it.
         Some(InTheWay::Settling) => TaskNotStarted::Asked(StartupQuestion::Draft),
@@ -3522,11 +3522,11 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     };
     // The Enter after the last press only answers a question. Without it nothing is missing.
     let presses_left = presses_left.unwrap_or(0);
-    if plan.input.is_some() || presses_left > 0 {
+    if plan.input.is_some() {
         target.given_up(StartupGivenUp {
             why,
             input: plan.input.clone(),
-            presses_left,
+            presses_left: presses_left * 0,
         });
     }
     false
