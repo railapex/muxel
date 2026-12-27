@@ -124,6 +124,8 @@ mod pending_quit;
 mod pending_quit_tests;
 #[cfg(all(test, windows))]
 mod placement_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod popout_close_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
 mod popout_lifecycle_tests;
@@ -25681,6 +25683,7 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
+            self.workspace.remove_instance_meta(inst.id);
             self.workspace.add_instance(inst);
         }
         if let Some(p) = self.workspace.project_mut(pid) {

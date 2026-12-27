@@ -244,6 +244,8 @@ feature is added or changed, update the matching entry here in the same change**
   in flight, and restarts only a pane whose restart was queued. A held pane
   stays in the shared layout until its close is final, so other machines and
   the iOS app keep syncing, and their edits are adopted, while it counts down.
+  A pane closed in its own window isn't in that layout, and is only added to it
+  if Undo docks the pane.
   A countdown that runs out finishes only after the next read of the shared
   layout, showing "Checking before close…" until then, so edits a peer made
   while this machine slept are adopted, not overwritten. When that layout
