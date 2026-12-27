@@ -18,6 +18,10 @@ use std::time::SystemTime;
 /// Files larger than this, local or remote, aren't opened as text.
 pub const MAX_EDITOR_BYTES: u64 = 8 * 1024 * 1024;
 
+/// How much of a file's earlier versions the text field may keep for Undo while nobody is
+/// in it. A reload that would go over this clears them.
+const MAX_RELOAD_UNDO: usize = 8 * MAX_EDITOR_BYTES as usize;
+
 /// How much is read of a file that held `known` when its editor last read or wrote it:
 /// to see whether it changed, to show it again, and to save over it. An earlier save
 /// may have taken it past what opens.
@@ -148,6 +152,11 @@ pub struct EditorView {
     /// Scroll to the cursor once the text is laid out: it was put on a line before the
     /// first draw, when the text field can't tell where that is.
     reveal_cursor: bool,
+    /// The find bar was opened here. Its matches only follow a `set_value`.
+    find_bar_used: bool,
+    /// How many bytes of replaced versions Undo could bring back. [`Self::replace_text`]
+    /// leaves them, and the next focus clears them.
+    reload_undo: usize,
     /// What the file held when this editor last read or wrote it, or was told to
     /// write over it. `None` where that isn't known, which is not an empty file. A save
     /// compares it with what the file holds by then, and has the lock while it runs
@@ -411,34 +420,13 @@ impl EditorView {
                 })
                 .default_value(content)
         });
-        // IME cancellation can emit Change after restoring the clean text.
-        // Mark actual edits dirty; refresh the pane title's dirty dot once.
-        cx.subscribe_in(
-            &input,
-            window,
-            |this: &mut Self, input, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change)
-                    && !this.dirty
-                    && input.read(cx).text() != &this.clean_text
-                {
-                    this.dirty = true;
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
-        if let Some(pos) = cursor {
-            // Not `set_cursor_position`, which takes the keyboard too.
-            input.update(cx, |s, cx| {
-                let at = s.text().position_to_offset(&pos);
-                s.set_selected_range(at..at, cx);
-            });
-        }
+        cx.subscribe_in(&input, window, Self::on_input_event)
+            .detach();
         let stamp = path.as_deref().and_then(disk_stamp);
         let is_markdown = path.as_deref().is_some_and(is_markdown_path);
         let is_image = path.as_deref().is_some_and(is_image_path);
         let clean_text = input.read(cx).text().clone();
-        Self {
+        let mut editor = Self {
             input,
             path,
             dirty,
@@ -459,9 +447,52 @@ impl EditorView {
             on_host: false,
             unreadable: None,
             reveal_cursor: false,
+            find_bar_used: false,
+            reload_undo: 0,
             known_text: Default::default(),
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
+        };
+        if let Some(cursor) = cursor {
+            let text = editor.text(cx);
+            editor.replace_text(&text, cursor, window, cx);
+        }
+        editor
+    }
+
+    fn on_input_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // IME cancellation can emit Change after restoring the clean text.
+            // Mark actual edits dirty; refresh the pane title's dirty dot once.
+            InputEvent::Change
+                if self.diff_dir.is_none()
+                    && !self.dirty
+                    && input.read(cx).text() != &self.clean_text =>
+            {
+                self.dirty = true;
+                cx.notify();
+            }
+            // Undo must not bring back what a reload replaced. The field has the keyboard
+            // now, so losing it stops the blink this starts.
+            InputEvent::Focus if self.reload_undo > 0 => {
+                self.reload_undo = 0;
+                input.update(cx, |s, cx| {
+                    let (selected, offset) = (s.selected_range(), s.scroll_offset());
+                    s.set_value(s.value(), window, cx);
+                    s.set_selected_range(selected, cx);
+                    s.set_scroll_offset(offset, cx);
+                });
+            }
+            InputEvent::Blur => {
+                self.find_bar_used |= self.find_bar_focused(window, cx);
+            }
+            _ => {}
         }
     }
 
@@ -484,6 +515,8 @@ impl EditorView {
                 .soft_wrap(config.soft_wrap)
                 .default_value(content)
         });
+        cx.subscribe_in(&input, window, Self::on_input_event)
+            .detach();
         Self {
             input,
             path: None,
@@ -506,6 +539,8 @@ impl EditorView {
             on_host: false,
             unreadable: None,
             reveal_cursor: false,
+            find_bar_used: false,
+            reload_undo: 0,
             known_text: Default::default(),
             #[cfg(all(test, windows))]
             last_input_window: Default::default(),
@@ -660,20 +695,21 @@ impl EditorView {
     /// Replace a diff pane's text with background-computed `content`, keeping
     /// the user's scroll position. Does nothing when the text is unchanged (so an
     /// idle diff never jumps) or when this isn't a diff pane.
-    pub fn set_diff_content(&self, content: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.diff_dir.is_none() {
+    pub fn set_diff_content(
+        &mut self,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.diff_dir.is_none() || &*self.input.read(cx).value() == content.as_str() {
             return;
         }
-        self.input.update(cx, |s, cx| {
-            if &*s.value() == content.as_str() {
-                return;
-            }
-            // `set_value` snaps scroll to the top; re-apply the saved offset
-            // (clamped after the next layout) so reading isn't interrupted.
-            let offset = s.scroll_offset();
-            s.set_value(content, window, cx);
-            s.set_scroll_offset(offset, cx);
-        });
+        // The new text can snap scroll to the top; re-apply the saved offset
+        // (clamped after the next layout) so reading isn't interrupted.
+        let offset = self.input.read(cx).scroll_offset();
+        self.replace_text(&content, Position::default(), window, cx);
+        self.input
+            .update(cx, |s, cx| s.set_scroll_offset(offset, cx));
     }
 
     /// Apply updated editor settings live (font/wrap/line-numbers/indent guides;
@@ -854,12 +890,45 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Give the text field `text`, with the cursor at `cursor`, without moving focus.
+    /// gpui-component's `set_cursor_position` would focus the field, and then a file an
+    /// agent rewrites while it's open in a clean editor would take the keys from whatever
+    /// had them, the agent's own terminal included.
+    ///
+    /// `set_value` and `set_selected_range` start the caret's blink, which only stops when
+    /// the field loses the keyboard. In a field that doesn't have it, the blink would
+    /// redraw the window twice a second for as long as the editor is on screen. There the
+    /// text goes in the way an input method puts it, which starts none. This can go once
+    /// gpui-component is at 0.11.0.
+    fn replace_text(
+        &mut self,
+        text: &str,
+        cursor: Position,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = self.input.read(cx);
+        let has_keyboard = window.is_window_active() && field.focus_handle(cx).is_focused(window);
+        let undo = self.reload_undo + field.text().len() + text.len();
+        let quiet = !has_keyboard && !self.find_bar_used && undo <= MAX_RELOAD_UNDO;
+        self.reload_undo = if quiet { undo } else { 0 };
+        self.input.update(cx, |s, cx| {
+            if quiet {
+                let old = 0..s.text().offset_to_offset_utf16(s.text().len());
+                let new = Rope::from(text);
+                let at = new.offset_to_offset_utf16(new.position_to_offset(&cursor));
+                s.replace_and_mark_text_in_range(Some(old), text, Some(at..at), window, cx);
+                s.unmark_text(window, cx);
+            } else {
+                s.set_value(text.to_string(), window, cx);
+                let at = s.text().position_to_offset(&cursor);
+                s.set_selected_range(at..at, cx);
+            }
+        });
+    }
+
     /// Swap in the file's contents from disk, keeping the cursor and scroll
-    /// position, and without moving focus. The cursor goes back with
-    /// `set_selected_range`, which only moves it. gpui-component's
-    /// `set_cursor_position` also focuses the input, and then a file an agent
-    /// rewrites while it's open in a clean editor would take the keys from
-    /// whatever had them, the agent's own terminal included.
+    /// position, and without moving focus.
     fn replace_disk_content(
         &mut self,
         content: String,
@@ -875,15 +944,12 @@ impl EditorView {
             self.dirty = false;
             return;
         }
-        self.input.update(cx, |s, cx| {
-            let offset = s.scroll_offset();
-            let cursor = s.cursor_position();
-            s.set_value(content, window, cx);
-            let at = s.text().position_to_offset(&cursor);
-            s.set_selected_range(at..at, cx);
-            // Restoring the cursor scrolls it into view once layout exists.
-            s.set_scroll_offset(offset, cx);
-        });
+        let field = self.input.read(cx);
+        let (offset, cursor) = (field.scroll_offset(), field.cursor_position());
+        self.replace_text(&content, cursor, window, cx);
+        // Restoring the cursor scrolls it into view once layout exists.
+        self.input
+            .update(cx, |s, cx| s.set_scroll_offset(offset, cx));
         self.clean_text = self.input.read(cx).text().clone();
         self.dirty = false;
         cx.notify();
@@ -981,7 +1047,9 @@ impl EditorView {
             self.set_remote_image(text.as_bytes().to_vec(), cx);
         }
         self.known_text = Arc::new(Mutex::new(Some(text.clone())));
-        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.replace_text(&text, Position::default(), window, cx);
+        self.input
+            .update(cx, |s, cx| s.set_scroll_offset(Point::default(), cx));
         self.clean_text = self.input.read(cx).text().clone();
         self.dirty = false;
         self.remote_pending = false;
@@ -1441,6 +1509,11 @@ pub fn language_for_path(path: &Path) -> &'static str {
         _ => "text",
     }
 }
+
+// On macOS, gpui-component's Root installs native accessibility hooks;
+// GPUI test windows have no native window handle for that constructor.
+#[cfg(all(test, not(target_os = "macos")))]
+mod idle_tests;
 
 #[cfg(test)]
 mod tests {
