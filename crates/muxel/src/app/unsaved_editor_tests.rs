@@ -16,15 +16,15 @@ use uuid::Uuid;
 
 /// A project whose layout is shared with another computer: `notes.md` in a pane beside
 /// `main.rs`, which has `todo.md` as a second tab.
-struct Shared {
+pub(super) struct Shared {
     root: PathBuf,
-    pid: Uuid,
-    notes: Uuid,
-    todo: Uuid,
+    pub(super) pid: Uuid,
+    pub(super) notes: Uuid,
+    pub(super) todo: Uuid,
 }
 
 impl Shared {
-    fn open(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Self {
+    pub(super) fn open(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Self {
         let root = muxel_store::data_dir().unwrap().join("project");
         std::fs::create_dir_all(root.join(".muxel")).unwrap();
         for name in ["main.rs", "notes.md", "todo.md"] {
@@ -64,13 +64,13 @@ impl Shared {
     }
 
     /// The other computer has this layout too now.
-    fn is_there_too(&self, app: &mut MuxelApp) {
+    pub(super) fn is_there_too(&self, app: &mut MuxelApp) {
         let key = self.layout(app).content_key();
         app.seed_adopted_layout(self.pid, key);
     }
 
     /// The layout as this computer shares it.
-    fn layout(&self, app: &MuxelApp) -> RemoteLayout {
+    pub(super) fn layout(&self, app: &MuxelApp) -> RemoteLayout {
         app.sync_capture(self.pid, 1).unwrap()
     }
 
@@ -88,7 +88,12 @@ impl Shared {
     }
 
     /// Another computer saves `layout` without the panes `closed`. Returns its content.
-    fn save_elsewhere(&self, mut layout: RemoteLayout, closed: &[Uuid], revision: u64) -> String {
+    pub(super) fn save_elsewhere(
+        &self,
+        mut layout: RemoteLayout,
+        closed: &[Uuid],
+        revision: u64,
+    ) -> String {
         for &iid in closed {
             assert!(remove(&mut layout.layout, iid));
             layout.instances.retain(|pane| pane.id != iid);
@@ -105,7 +110,7 @@ impl Shared {
     }
 
     /// Look at what the other computer saved, as muxel does every few seconds.
-    fn look(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    pub(super) fn look(&self, cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
         window
             .update(cx, |app, window, cx| app.fetch_remote_layouts(window, cx))
             .unwrap();
@@ -130,7 +135,7 @@ impl Shared {
         cx.run_until_parked();
     }
 
-    fn panes(&self, app: &MuxelApp) -> Vec<Uuid> {
+    pub(super) fn panes(&self, app: &MuxelApp) -> Vec<Uuid> {
         app.workspace.project(self.pid).unwrap().instances()
     }
 
