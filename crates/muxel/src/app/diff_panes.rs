@@ -140,7 +140,7 @@ impl StatusJob {
         };
         // `git init` needs a while after its `.git` came, and nothing tells when it's
         // done. The list polls until then.
-        if at.has_unread_git() {
+        if at.has_unread_git() && self.plan.is_some() && self.plan.is_none() {
             return StatusRead {
                 files: integrations::git_status(&self.loc),
                 place,
