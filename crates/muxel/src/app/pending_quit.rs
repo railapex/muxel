@@ -1,11 +1,48 @@
 use super::control_api::ControlTurn;
 use super::pending_input::PendingKind;
-use super::{MuxelApp, PopOut, popout_terminal_views};
+use super::{ConfirmAction, MuxelApp, PopOut, popout_terminal_views};
 use crate::i18n::{t, tf};
-use gpui::{App, Context};
+use gpui::{App, Context, SharedString, Window};
+use gpui_component::input::Rope;
 use muxel_terminal::TerminalSession;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// The workspace somebody chose in the picker.
+#[derive(Clone)]
+pub(super) enum NextWorkspace {
+    Listed(Uuid),
+    /// Not made yet, only named.
+    New(String),
+}
+
+/// An editor with unsaved text.
+#[derive(Clone)]
+struct Unsaved {
+    pane: Uuid,
+    text: Rope,
+    name: String,
+}
+
+/// A question that ends in the loss of unsaved text.
+#[derive(Clone, Default)]
+pub(super) struct UnsavedQuestion {
+    /// All of it when muxel asked. A yes is for this and nothing newer.
+    named: Vec<Unsaved>,
+    /// There was something newer at the last yes.
+    again: bool,
+}
+
+impl UnsavedQuestion {
+    pub(super) fn warning(&self) -> SharedString {
+        if self.again {
+            t("There are newer unsaved changes now. All of them will be lost.")
+        } else {
+            t("Unsaved changes will be lost.")
+        }
+    }
+}
 
 impl MuxelApp {
     pub(super) fn live_sessions(
@@ -18,6 +55,108 @@ impl MuxelApp {
             .iter()
             .chain(popped)
             .map(|(iid, view)| (*iid, view.read(cx).session().clone()))
+    }
+
+    /// The editors with unsaved text. A pane that is closing was already asked about.
+    fn unsaved_editors(&self, cx: &App) -> Vec<Unsaved> {
+        // On its way between two windows, an editor is only its text.
+        let rebuilt = self
+            .pending_editor_rebuild
+            .iter()
+            .map(|(id, editor)| (id, editor));
+        let redocked = self
+            .pending_editor_redock
+            .iter()
+            .map(|(id, editor, _)| (id, editor));
+        let moving: HashMap<Uuid, Rope> = rebuilt
+            .chain(redocked)
+            .filter(|(_, editor)| editor.dirty)
+            .map(|(id, editor)| (*id, Rope::from(editor.text.as_str())))
+            .collect();
+        let unsaved = |id: Uuid| {
+            let shown = || self.close_editor(id)?.read(cx).unsaved_text(cx);
+            moving.get(&id).cloned().or_else(shown)
+        };
+        self.workspace
+            .instances
+            .iter()
+            .filter(|pane| !self.is_closing(pane.id))
+            .filter_map(|pane| {
+                let text = unsaved(pane.id)?;
+                let project = self.workspace.project(pane.project_id);
+                let project = project.map_or("", |project| project.name.as_str());
+                Some(Unsaved {
+                    pane: pane.id,
+                    text,
+                    name: format!("{project}: {}", pane.display_name()),
+                })
+            })
+            .collect()
+    }
+
+    /// The names of the editors with unsaved text now, each with its project.
+    pub(super) fn unsaved_rows(&self, cx: &App) -> Vec<String> {
+        let unsaved = self.unsaved_editors(cx).into_iter();
+        unsaved.map(|unsaved| unsaved.name).collect()
+    }
+
+    /// What to ask before the editors here are dropped. `None` with nothing unsaved,
+    /// or with nothing that `answered` didn't name already: other windows can still be
+    /// typed in while a question is open.
+    pub(super) fn unsaved_question(
+        &self,
+        answered: Option<&UnsavedQuestion>,
+        cx: &App,
+    ) -> Option<UnsavedQuestion> {
+        let named = answered.map(|answered| answered.named.as_slice());
+        let named = named.unwrap_or_default();
+        let unsaved = self.unsaved_editors(cx);
+        let covered = unsaved.iter().all(|now| {
+            let mut named = named.iter();
+            named.any(|then| then.pane == now.pane && then.text == now.text)
+        });
+        (!covered).then(|| UnsavedQuestion {
+            named: unsaved,
+            again: answered.is_some(),
+        })
+    }
+
+    /// Go to the workspace chosen in the picker. The editors here are dropped then, so
+    /// ask first if one has unsaved text. `answered` is the question just answered yes.
+    pub(super) fn choose_workspace(
+        &mut self,
+        next: NextWorkspace,
+        answered: Option<UnsavedQuestion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stays = matches!(next, NextWorkspace::Listed(id) if self.current_workspace == Some(id));
+        match self.unsaved_question(answered.as_ref(), cx) {
+            Some(question) if !stays => self.request_confirm(
+                t("Switch workspace"),
+                "",
+                t("Switch"),
+                ConfirmAction::SwitchWorkspace(next, question),
+                cx,
+            ),
+            _ => self.go_to_workspace(next, window, cx),
+        }
+    }
+
+    pub(super) fn go_to_workspace(
+        &mut self,
+        next: NextWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match next {
+            NextWorkspace::Listed(id) => self.enter_workspace(id, window, cx),
+            NextWorkspace::New(name) => {
+                self.workspace_name_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.create_workspace(name, window, cx);
+            }
+        }
     }
 
     pub(super) fn quit_pending_input_rows(&self, cx: &App) -> Vec<String> {
