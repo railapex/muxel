@@ -692,7 +692,9 @@ feature is added or changed, update the matching entry here in the same change**
   once so one cancelled elsewhere doesn't go off. A due reminder alerts with a
   **popup** in muxel that brings its window forward, or a **desktop notification**
   (Settings → Notifications → Reminders), and optionally a sound that **repeats until
-  you stop it**. Each reminder can be **dismissed** (its line is removed from the file)
+  you stop it**. What you were typing in another program when the popup came forward
+  doesn't end up in a pane. Esc hides the popup, a moment after you stop typing. Each
+  reminder can be **dismissed** (its line is removed from the file)
   or **snoozed** 5 min, 15 min or 1 h; **Silence** stops the sound and keeps the
   reminder. A bell in the title bar (shown while any project has reminders on) opens
   the all-projects Reminders view; while anything is due it turns into an alarm showing
@@ -3008,7 +3010,14 @@ feature is added or changed, update the matching entry here in the same change**
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take
   it so shortcuts work after dismissal. Releasing a push-to-hold dictation
-  chord still ends the recording.
+  chord still ends the recording. A due reminder, the list of closing terminals, the
+  question about a worktree's changes and the shortcut list take the keyboard from the
+  pane behind them, so nothing you type ends up there. Tab goes round their buttons,
+  Enter or Space presses one, and Esc closes the one in front (the worktree stays). You
+  then go on in that pane, or in the one you picked meanwhile. If it has closed, no other
+  pane gets what you type. Shortcuts work meanwhile, `Ctrl+Alt+Z` for a terminal you just
+  closed too, but not what a terminal does with a key itself, such as paste. A text field
+  or a toolbar button that has the keyboard keeps it.
 - **Local tmux by default** — General → "Run in a tmux session" defaults **on**
   whenever `tmux` is installed, so local panes survive a muxel restart and reattach
   (matching remote panes); the toggle greys out and has no effect when tmux isn't

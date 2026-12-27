@@ -831,7 +831,7 @@ fn open_in_new_tab_from_a_terminals_menu_keeps_focus_where_the_menu_leaves_it() 
 }
 
 /// A recording in which nobody speaks, started with the hold key or the button.
-fn record(app: &mut MuxelApp, held: bool) {
+pub(super) fn record(app: &mut MuxelApp, held: bool) {
     let pending = app
         .pending_inputs
         .begin(super::pending_input::PendingKind::Dictation, None)

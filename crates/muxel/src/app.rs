@@ -88,6 +88,9 @@ mod editor_save_tests;
 mod failed_launches;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
+mod front_dialog;
+#[cfg(all(test, windows))]
+mod front_dialog_tests;
 #[cfg(all(test, windows))]
 mod hidden_paint_tests;
 mod hotbar;
@@ -199,6 +202,7 @@ mod workflows_ui;
 mod worktree_dispose_tests;
 
 use failed_launches::FailedLaunches;
+use front_dialog::{BehindDialog, FrontDialog};
 use popout_lifecycle::loop_heartbeat;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
@@ -7575,6 +7579,8 @@ pub struct MuxelApp {
     /// [`Self::give_up_keyboard`]. Every window draws it, empty, so its
     /// shortcuts still work.
     given_up_focus: FocusHandle,
+    /// Has the main window's while one of the dialogs that take it from a pane is in front.
+    front: front_dialog::FrontKeyboard,
     /// What had it there, for each window that gave it up.
     gave_up: HashMap<WindowId, WeakFocusHandle>,
     /// The pane last typed in, or picked for that, in each window. If the person
@@ -10082,6 +10088,9 @@ impl MuxelApp {
                 window,
             );
             this.follow_window_keyboard(window, cx);
+            if this.window_active {
+                this.reminder_popup_came_forward(cx);
+            }
             cx.notify();
         })
         .detach();
@@ -10687,6 +10696,7 @@ impl MuxelApp {
             deferred_activation_generation: HashMap::new(),
             focus_handle: cx.focus_handle(),
             given_up_focus: cx.focus_handle(),
+            front: front_dialog::FrontKeyboard::new(cx.focus_handle()),
             gave_up: HashMap::new(),
             keyboard_panes: HashMap::new(),
             drawn_focus: HashMap::new(),
@@ -15829,6 +15839,9 @@ impl MuxelApp {
     /// Tab must not take it on to a button then, which the next Enter would press. All
     /// other keys work as ever.
     fn root_context(&self, window: &Window, cx: &App) -> &'static str {
+        if self.front_keeps_terminal_keys(window, cx) {
+            return "muxel Terminal";
+        }
         let launching = self
             .active_instance
             .is_some_and(|iid| self.terminal_launching.contains_key(&iid));
@@ -26665,6 +26678,14 @@ impl MuxelApp {
                     if now.is_some() && now != lost {
                         return;
                     }
+                    // Only a button of the dialog in front went.
+                    if this.front.behind.is_some()
+                        && this.front_dialog().is_some()
+                        && (!was_a_field || this.front.answered)
+                    {
+                        window.focus(&this.front.focus, cx);
+                        return;
+                    }
                     if safe {
                         this.pass_keyboard_on(window, cx);
                         return;
@@ -26952,6 +26973,7 @@ impl MuxelApp {
                 if !this.keyboard_on_nothing(window, cx)
                     || !this.window_root(window).contains(&field, window)
                     || this.dialog_shown_in(window, cx)
+                    || this.front_dialog().is_some()
                 {
                     return;
                 }
@@ -26975,7 +26997,10 @@ impl MuxelApp {
                     // Before whatever is under it takes the press.
                     if phase == DispatchPhase::Capture {
                         let here = window.window_handle().window_id();
-                        let _ = app.update(cx, |app, _| app.end_cut_off(here));
+                        let _ = app.update(cx, |app, _| {
+                            app.end_cut_off(here);
+                            app.front.answered = true;
+                        });
                     }
                 });
             },
@@ -27964,14 +27989,18 @@ impl MuxelApp {
         window.focused(cx).is_some_and(|focus| {
             !self.is_window_root(&focus, window)
                 && focus != self.given_up_focus
+                && focus != self.front.focus
                 && self.window_root(window).contains(&focus, window)
         })
     }
 
-    /// Whether `window`'s keyboard is on nothing, as after a click on the toolbar.
+    /// Whether `window`'s keyboard is on nothing, as after a click on the toolbar, or was
+    /// until the dialog in front took it.
     fn keyboard_on_nothing(&self, window: &Window, cx: &App) -> bool {
-        let focus = window.focused(cx);
-        focus.is_some_and(|focus| self.is_window_root(&focus, window))
+        let was = self.front.behind == Some(BehindDialog::Nothing);
+        window.focused(cx).is_some_and(|focus| {
+            self.is_window_root(&focus, window) || (was && focus == self.front.focus)
+        })
     }
 
     /// Whether `focus` is where `window`'s keyboard is when it's on nothing in it. In a
@@ -28308,7 +28337,8 @@ impl MuxelApp {
     /// Handle a key-down event before GPUI matches bindings or calls key-down
     /// listeners. While a dialog shows, Escape cancels it and the Quit shortcut
     /// still quits (a second press answers the Quit question). Return true to
-    /// consume Escape and every other key-down event except Quit.
+    /// consume Escape and every other key-down event except Quit. The dialogs that take
+    /// the keyboard themselves consume far less: see [`Self::front_keystroke`].
     fn dialog_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -28316,7 +28346,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.dialog_shown_in(window, cx) {
-            return false;
+            return self.front_keystroke(&event.keystroke, window, cx);
         }
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
@@ -40651,13 +40681,14 @@ impl MuxelApp {
                     .child(div().size(px(8.0)).rounded_full().bg(accent))
                     .child(div().text_sm().child(label))
                     .children(recording.then(|| {
-                        Button::new("stt-stop")
+                        let stop = Button::new("stt-stop")
                             .primary()
                             .xsmall()
                             .label(t("Stop"))
                             .on_click(
                                 cx.listener(|this, _e, window, cx| this.toggle_speech(window, cx)),
-                            )
+                            );
+                        div().debug_selector(|| "dictation-stop".into()).child(stop)
                     }))
                     .children(mic_settings.then(|| {
                         Button::new("stt-mic-settings")
@@ -41248,6 +41279,7 @@ impl Render for MuxelApp {
         // Before any early return: a render that shows no panes hides them all.
         self.shown.advance();
         let shown = self.shown.clone();
+        self.keep_keyboard_in_front(window, cx);
         let _render = ui_profile::watch_render_build(ui_profile::RenderView::Main);
         let prep = ui_profile::region_scope(ui_profile::Region::Prep);
         // Native browser webviews draw above all gpui content in their bounds —
@@ -41750,7 +41782,9 @@ impl Render for MuxelApp {
                     .is_some()
                     .then(|| ov(|| self.render_password_prompt(cx))),
             )
-            .children(self.show_keys.then(|| ov(|| self.render_keys_overlay(cx))))
+            .children(self.show_keys.then(|| {
+                ov(|| self.in_front(FrontDialog::ShortcutList, self.render_keys_overlay(cx), cx))
+            }))
             .children(
                 self.term_search
                     .is_some()
@@ -41761,10 +41795,10 @@ impl Render for MuxelApp {
                     .then(|| ov(|| self.render_broadcast_bar(cx))),
             )
             .children((self.stt_state != SttState::Idle).then(|| ov(|| self.render_stt_bar(cx))))
-            .children(
-                (!self.pending_worktree_dispose.is_empty())
-                    .then(|| ov(|| self.render_worktree_dispose_modal(cx))),
-            )
+            .children(self.pending_worktree_dispose.front().map(|question| {
+                let dialog = FrontDialog::Worktree(question.wid);
+                ov(|| self.in_front(dialog, self.render_worktree_dispose_modal(cx), cx))
+            }))
             .children(
                 self.place_menu
                     .is_some()
@@ -41810,19 +41844,22 @@ impl Render for MuxelApp {
                 self.main_draws_confirm()
                     .then(|| ov(|| self.render_confirm_modal(cx))),
             )
-            .children(
-                self.show_close_list
-                    .then(|| ov(|| self.render_close_list(cx))),
-            )
+            .children(self.show_close_list.then(|| {
+                ov(|| {
+                    self.in_front(
+                        FrontDialog::ClosingTerminals,
+                        self.render_close_list(cx),
+                        cx,
+                    )
+                })
+            }))
             .children(
                 (self.auto_message_popup.is_some() && self.auto_message_window_pid().is_none())
                     .then(|| ov(|| self.render_auto_message_popup(cx))),
             )
-            .children(
-                self.reminders
-                    .popup
-                    .then(|| ov(|| self.render_reminder_popup(cx))),
-            )
+            .children(self.reminders.popup.then(|| {
+                ov(|| self.in_front(FrontDialog::Reminder, self.render_reminder_popup(cx), cx))
+            }))
             .children(
                 {
                     let _scope = ui_profile::region_scope(ui_profile::Region::Overlay);
