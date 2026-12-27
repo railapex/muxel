@@ -1337,7 +1337,8 @@ pub fn asks_for_a_choice(screen: &str, own: bool) -> bool {
     !keys.starts_with(['•', '●', '⏺', '✦'])
         // Codex after one Esc: what was said, and no prompt until the next key.
         && !below.iter().any(|row| row.contains("again to edit"))
-        && takes_an_answer(&keys)
+        && (takes_an_answer(&keys)
+ || ["esc to cancel", "enter to confirm", "enter to select"].iter().any(|key| keys.contains(key)))
         && question_on(screen, own)
             .is_some_and(|q| q.options.len() > 1 && q.options.iter().any(|o| o.selected))
 }
