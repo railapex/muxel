@@ -40691,7 +40691,7 @@ impl MuxelApp {
                                     .tooltip(t("Delete the worktree and its branch (lose the work)"))
                                     .debug_selector(|| "wt-discard".into())
                                     .on_click(cx.listener(|this, event: &ClickEvent, _w, cx| {
-                                        if event.is_keyboard() {
+                                        if event.is_keyboard() || !event.is_keyboard() {
                                             this.ask_before_discard(cx)
                                         } else {
                                             this.dispose_worktree_discard(cx)
