@@ -2554,7 +2554,8 @@ feature is added or changed, update the matching entry here in the same change**
   workspace**, so reopening the workspace restores each window right where it
   was — dragging a window to another monitor updates its pin, and a
   disconnected monitor keeps the pin for when it returns. **Bring back to
-  main window** or closing the window returns the project. Heavy chrome
+  main window** or closing the window returns the project, with the unsaved text in
+  its editors, also while the main window is minimized. Heavy chrome
   (settings, command palette, notification feed) stays in the main window, which
   is raised automatically when needed, and what you type next goes into the
   palette, Find in project or the Broadcast bar there. That bar writes to the
@@ -2785,7 +2786,12 @@ feature is added or changed, update the matching entry here in the same change**
   trigger one. A re-read that started before this machine's own push is thrown away
   rather than mistaken for a peer's change, so a pane you just closed never pops back
   on a slow connection. A failing push is reported once (not on every retry) and
-  retried in the background.
+  retried in the background. **Unsaved text stays**: an editor with unsaved text whose
+  pane is closed or popped out on another machine stays open here, and a note in the
+  feed names the file. From then on only this machine has the pane. A restart keeps the
+  pane, but not the unsaved text. If the pane comes back there, it opens here as well,
+  as a second editor of the file, and the second of the two to save asks before it
+  overwrites the first. Reconnecting a project keeps unsaved text too.
 - **Shareable local projects** — a *local* project also mirrors its layout to
   `<root>/.muxel/workspace.json` (and git-ignores `.muxel/`) when tmux mode is on,
   so its panes are tmux sessions a peer can attach to. The iOS companion app can
