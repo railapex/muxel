@@ -1293,15 +1293,16 @@ pub fn question_on(screen: &str, own: bool) -> Option<Question> {
 /// to set as default`, and a numbered draft can name a key, too. The lines are from recordings of
 /// 2.1.312 and 2.1.322. The last is for several questions at once, as reported.
 pub fn claude_question_keys(keys: &str) -> bool {
-    matches!(
-        keys,
-        "esc to cancel"
-            | "esc to cancel tab to amend"
-            | "esc to cancel tab to amend ctrl+e to explain"
-            | "enter to confirm esc to cancel"
-            | "enter to select ↑/↓ to navigate esc to cancel"
-            | "enter to select tab/arrow keys to navigate esc to cancel"
-    )
+    keys.starts_with("esc to cancel")
+        || matches!(
+            keys,
+            "esc to cancel"
+                | "esc to cancel tab to amend"
+                | "esc to cancel tab to amend ctrl+e to explain"
+                | "enter to confirm esc to cancel"
+                | "enter to select ↑/↓ to navigate esc to cancel"
+                | "enter to select tab/arrow keys to navigate esc to cancel"
+        )
 }
 
 /// The same for Codex. These are the lines that `approval_overlay.rs` and
@@ -1320,16 +1321,18 @@ pub fn codex_question_keys(keys: &str) -> bool {
                 .is_some_and(|(n, of)| number(n) && number(of))
         })
         .map_or(keys, |(_, question)| question);
-    matches!(
-        keys,
-        "press enter to confirm or esc to cancel"
-            | "press enter to confirm or esc to cancel or o to open thread"
-    ) || matches!(
-        question,
-        "tab to add notes enter to submit answer esc to interrupt"
-            | "tab to add notes enter to submit answer ←/→ to navigate questions esc to interrupt"
-            | "tab to add notes enter to submit all ←/→ to navigate questions esc to interrupt"
-    )
+    keys.contains("enter to submit")
+        || matches!(
+            keys,
+            "press enter to confirm or esc to cancel"
+                | "press enter to confirm or esc to cancel or o to open thread"
+        )
+        || matches!(
+            question,
+            "tab to add notes enter to submit answer esc to interrupt"
+                | "tab to add notes enter to submit answer ←/→ to navigate questions esc to interrupt"
+                | "tab to add notes enter to submit all ←/→ to navigate questions esc to interrupt"
+        )
 }
 
 /// Whether the screen ends in a card that waits for one of its numbered choices: the cursor
