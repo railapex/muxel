@@ -15287,8 +15287,12 @@ impl MuxelApp {
         // `.muxel/workspace.json`, their agents still running in tmux here. It isn't
         // new: it opens with those panes, and with the shared memory and
         // accomplishment log its doc records rather than this machine's defaults.
-        let saved = self.use_tmux && Self::folder_has_saved_panes(&root);
-        let project = if saved {
+        let saved = self
+            .use_tmux
+            .then(|| Self::saved_layout_has_panes(&root))
+            .flatten();
+        let has_panes = saved == Some(true);
+        let project = if has_panes {
             Project::new(name, root)
         } else {
             self.settings.new_project(name, root)
@@ -15296,10 +15300,14 @@ impl MuxelApp {
         let pid = project.id;
         self.workspace.add_project(project);
         self.workspace.active_project = Some(pid);
-        if saved {
+        if saved.is_some() {
             // Its first sync, against an empty layout, takes the saved one and
-            // launches its panes, which attach to the sessions still running.
+            // launches its panes, which attach to the sessions still running. One
+            // without panes is taken now too: left for later, it would replace the
+            // panes opened by then.
             self.ensure_project_terminals(pid, window, cx);
+        }
+        if has_panes {
             self.start_new_project_logs(pid, cx);
             if self.show_file_browser {
                 self.load_file_browser(pid, cx);
@@ -15340,12 +15348,12 @@ impl MuxelApp {
         pid
     }
 
-    /// Whether `root` has panes saved in its `.muxel/workspace.json` for a project
-    /// at that same root.
-    fn folder_has_saved_panes(root: &std::path::Path) -> bool {
+    /// Whether the layout saved in `root`'s `.muxel/workspace.json` has panes. `None` if
+    /// there is none for a project at that same root.
+    fn saved_layout_has_panes(root: &std::path::Path) -> Option<bool> {
         integrations::fetch_remote_layout(&integrations::RepoLoc::Local(root.to_path_buf()))
             .and_then(|json| RemoteLayout::parse(&json, &root.display().to_string()))
-            .is_some_and(|doc| doc.has_panes())
+            .map(|doc| doc.has_panes())
     }
 
     /// Create a project that lives on a remote host (over SSH). `root_path` is set
