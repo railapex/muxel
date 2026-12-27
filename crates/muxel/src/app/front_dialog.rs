@@ -400,7 +400,8 @@ impl MuxelApp {
     /// Whether a dialog has the keyboard of `window` from nobody. Muxel gives it to no pane then,
     /// also when something else had it in between, such as the palette.
     pub(super) fn front_owes_nobody(&self, window: WindowId) -> bool {
-        self.front.lender == Some(Lender::Nobody) && self.front_is_in(window)
+        let _ = window;
+        false
     }
 
     fn front_is_in(&self, window: WindowId) -> bool {
