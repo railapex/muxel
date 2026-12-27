@@ -15828,6 +15828,7 @@ impl MuxelApp {
     ) {
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
+        let typing_over_it = self.typing_over_the_panes(window, cx);
         self.bring_tab_forward(iid, attend, cx);
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         if let Some(pid) = pid.filter(|pid| !self.shows_project(*pid, window)) {
@@ -15838,6 +15839,14 @@ impl MuxelApp {
             return;
         }
         self.active_instance = Some(iid);
+        let here = window.window_handle().window_id();
+        if typing_over_it {
+            // The palette gives the keyboard back to this pane, not to the one before.
+            self.gave_up.remove(&here);
+            self.note_pane(iid, None, here);
+            cx.notify();
+            return;
+        }
         if let Some(view) = self.terminals.get(&iid) {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -15863,7 +15872,6 @@ impl MuxelApp {
             // leaving keyboard input on a now-hidden pane from the old project.
             window.focus(&self.focus_handle, cx);
         }
-        let here = window.window_handle().window_id();
         self.keyboard_waits.remove(&here);
         self.note_pane(iid, None, here);
         if let Some(focus) = window.focused(cx) {
@@ -21300,7 +21308,7 @@ impl MuxelApp {
     /// Any overlay that draws above the pane area. The native browser webviews
     /// float above ALL gpui content, so they must hide beneath these.
     /// NOTE: every new modal/palette/menu flag MUST be added here (see CLAUDE.md),
-    /// or to [`Self::overlay_holds_keyboard`].
+    /// to [`Self::overlay_holds_keyboard`] or to [`Self::field_covers_main_panes`].
     fn any_overlay_open(&self, cx: &App) -> bool {
         self.overlay_holds_keyboard()
             || self.auto_message_popup.is_some()
@@ -21316,22 +21324,14 @@ impl MuxelApp {
     /// all but a bar or a menu, beside which you go on in the panes. A question and the
     /// automatic message can be in another window: see [`Self::can_have_keyboard`].
     fn overlay_holds_keyboard(&self) -> bool {
-        // Floating in its own window, Settings covers nothing here.
-        (self.show_settings && !self.settings.settings_floating)
+        self.field_covers_main_panes()
             || !self.control_approvals.is_empty()
-            || self.show_search_palette
-            || self.show_find_panel
             || self.show_update_modal
             || self.show_quit_confirm
             || self.show_keys
             || self.show_terms
             || self.show_workspace_selector
-            || self.tmux_install_shown()
-            || self.show_new_remote
             || self.import.is_some()
-            || (self.show_run_dialog && self.run_dialog_content().is_some())
-            || self.git_modal.is_some()
-            || self.password_prompt.is_some()
             || self.reminders.popup
             || self.show_close_list
             || self.place_menu.is_some()
@@ -21341,6 +21341,20 @@ impl MuxelApp {
             || self.workflow_template_menu.is_some()
             || self.snippets_menu.is_some()
             || self.library_dialog.is_some()
+    }
+
+    /// Those with a text field. They cover the panes of the main window, so no click gets to
+    /// one, but it can be picked behind them: see [`Self::typing_over_the_panes`].
+    fn field_covers_main_panes(&self) -> bool {
+        // Floating in its own window, Settings covers nothing here.
+        (self.show_settings && !self.settings.settings_floating)
+            || self.show_search_palette
+            || self.show_find_panel
+            || self.tmux_install_shown()
+            || self.show_new_remote
+            || (self.show_run_dialog && self.run_dialog_content().is_some())
+            || self.git_modal.is_some()
+            || self.password_prompt.is_some()
             || !self.pending_worktree_dispose.is_empty()
     }
 
@@ -27393,12 +27407,26 @@ impl MuxelApp {
             .unwrap_or_default()
     }
 
+    /// Whether you are in a dialog or a palette that covers the panes of `window`, in its text
+    /// field or on a button. A pane there can still be picked, with a shortcut or in the
+    /// sidebar of another window, but your next Enter isn't for that. A question needs none
+    /// of this: no key gets past it.
+    fn typing_over_the_panes(&self, window: &Window, cx: &App) -> bool {
+        let covered = self.auto_message_in(window)
+            || (self.is_main_window(window) && self.field_covers_main_panes());
+        covered && self.pane_with_keyboard(window, cx).is_none() && self.typing_in_a_box(window, cx)
+    }
+
+    /// Whether `window` shows the field for a pane's automatic message.
+    fn auto_message_in(&self, window: &Window) -> bool {
+        self.auto_message_popup.is_some()
+            && self.auto_message_window_pid() == self.secondary_pid_for(window)
+    }
+
     /// Whether `window` shows pane `iid`, and nothing else has to be done there first.
     fn can_have_keyboard(&self, iid: Uuid, window: &Window) -> bool {
-        let message_here = self.auto_message_popup.is_some()
-            && self.auto_message_window_pid() == self.secondary_pid_for(window);
         let covered = self.confirm_in(window)
-            || message_here
+            || self.auto_message_in(window)
             || (self.is_main_window(window)
                 && (self.main_panes_covered() || self.overlay_holds_keyboard()));
         // Open in any window, these still have to act on the active pane.
