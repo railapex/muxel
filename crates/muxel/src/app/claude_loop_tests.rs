@@ -357,6 +357,83 @@ fn an_exit_loop_leaves_an_agent_running_whose_connection_was_lost() {
     });
 }
 
+/// Its pane would take that along. The loop waits with its next run, but not for ever.
+#[test]
+fn an_exit_loop_leaves_its_pane_open_while_something_is_typed_in_it() {
+    for popped_out in [false, true] {
+        with_app(|cx, window| {
+            let (pid, idx, _home) = claude_loop(cx, window);
+            let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+            let session = installed(cx, window, pane);
+            let _kill = Kill(session.clone());
+            run_turn(cx, window, pane, &session, |cx| heartbeat(cx, window));
+            if popped_out {
+                window
+                    .update(cx, |app, window, cx| app.pop_out_instance(pane, window, cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            session.write_user_input(b"half a message");
+            heartbeat(cx, window);
+            assert!(tracked(cx, window, pane), "popped out: {popped_out}");
+            next_due_tick(cx, window, idx);
+            assert_eq!(panes(cx, window, pid), 1, "popped out: {popped_out}");
+
+            session.mark_turn_submitted();
+            session.write_user_input(b"\r");
+            wait_for(cx, window, "the pane to close", |app, cx| {
+                app.process_running_loops(cx);
+                app.workspace.instance(pane).is_none().then_some(())
+            });
+        });
+    }
+}
+
+#[test]
+fn a_loop_runs_again_after_the_cap_and_leaves_the_pane_somebody_types_in() {
+    // Not on a machine that has only just started.
+    let Some(past_the_cap) = Instant::now().checked_sub(MAX_LOOP_RUNTIME) else {
+        return;
+    };
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        run_turn(cx, window, pane, &session, |cx| heartbeat(cx, window));
+        session.write_user_input(b"half a message");
+        window
+            .update(cx, |app, _, _| {
+                app.running_loops.get_mut(&pane).unwrap().started = past_the_cap;
+            })
+            .unwrap();
+        heartbeat(cx, window);
+        assert!(!tracked(cx, window, pane), "the loop can't run again");
+        assert_eq!(panes(cx, window, pid), 1);
+    });
+}
+
+/// Its pane stays anyway.
+#[test]
+fn a_loop_that_leaves_its_panes_open_waits_for_nothing_typed_there() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                app.loops[idx].post_run = PostRunAction::Leave;
+            })
+            .unwrap();
+        let pane = fire(cx, window, pid, idx, "cmd.exe", &["/d", "/q", "/c", "more"]);
+        let session = installed(cx, window, pane);
+        let _kill = Kill(session.clone());
+        run_turn(cx, window, pane, &session, |cx| heartbeat(cx, window));
+        session.write_user_input(b"half a message");
+        heartbeat(cx, window);
+        assert!(!tracked(cx, window, pane), "the loop can't run again");
+        assert_eq!(panes(cx, window, pid), 1);
+    });
+}
+
 /// End `client`, the one in `pane`.
 fn kill(
     cx: &mut TestAppContext,
