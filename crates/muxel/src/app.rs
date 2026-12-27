@@ -5300,7 +5300,7 @@ fn resume_missing_message(
     if is_codex_program(program) {
         // Only Codex itself names this pane's conversation. It ends right after, but that can
         // be just too late for muxel's last look at a fresh resume, so this doesn't wait for it.
-        return id.is_some_and(|id| text.contains(&format!("No saved session found with ID {id}")));
+        return exited && id.is_some_and(|id| text.contains(&format!("No saved session found with ID {id}")));
     }
     // A resumed agent draws its conversation again, and these words can be in that or in a
     // draft.
