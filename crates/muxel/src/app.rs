@@ -19147,10 +19147,7 @@ impl MuxelApp {
                 );
                 // What somebody has typed there and not sent would go with the pane. Where
                 // nobody has touched it, there is no such thing, whatever its box looks like.
-                let keeps_pane = cleanup == LoopCleanup::Finish
-                    && run.post_run == PostRunAction::Exit
-                    && session.last_user_input().is_some()
-                    && view.holds_draft();
+                let keeps_pane = cleanup == LoopCleanup::Finish && view.holds_draft();
                 match keeps_pane {
                     false => cleanup,
                     true if elapsed < MAX_LOOP_RUNTIME => LoopCleanup::Continue,
