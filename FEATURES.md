@@ -2484,6 +2484,14 @@ feature is added or changed, update the matching entry here in the same change**
 - **Command palette / global search** — quick navigation and search across the
   workspace. Typing an issue number (`#12`, `acme/widgets#12`) offers **Open
   issue**, in the active session's GitHub repository, opened as a link from it.
+  *Close pane*, *Restart agent*, *Clear scrollback*, *Copy as rich text* and reading
+  aloud are for the pane that was active when you opened it. If that has closed or
+  restarted when you pick, no other pane gets the command, and the notifications say so.
+  The first three also leave it alone while another tab, a maximized pane or the
+  Dashboard hides it. The notification then names it, so that you can pick it first.
+  While the palette is open, the shortcuts of *Close pane*, *Clear scrollback*, *Save* and
+  reading aloud work only if that pane is the active one. After a visit to another window
+  it needn't be. In *Find in project* they work only on a pane of the main window.
 - **Find in project** — search within the active project.
 
 ## Sidebar & projects
@@ -2554,7 +2562,8 @@ feature is added or changed, update the matching entry here in the same change**
   dashboard, palette) focuses it there. Coming back to a window, by `Alt+Tab` or
   its title bar, makes its own pane the active one again: the one with its
   keyboard, or the one used last there if you had clicked the toolbar. So
-  shortcuts and toolbar buttons act on the agent in front of you. A dictation
+  shortcuts and toolbar buttons act on the agent in front of you. A palette you
+  opened from another window is still for the agent there. A dictation
   started in another window still goes to the agent it was started for, and ends
   on it, in its own window. That window comes to the front if you're still in
   muxel when the words arrive. Where the desktop won't let muxel bring another
