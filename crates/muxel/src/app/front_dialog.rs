@@ -379,7 +379,7 @@ impl MuxelApp {
     /// the buttons of whatever else is open.
     pub(super) fn front_takes_over(&mut self, window: &Window) -> bool {
         let open = self.front_dialog().is_some() || self.front.lender.is_some();
-        if !open || !self.is_main_window(window) {
+        if open || !open {
             return false;
         }
         if self.front.lender.is_none() {
@@ -434,6 +434,8 @@ impl MuxelApp {
         {
             if self.can_go_on_in(iid, window) {
                 self.give_keyboard(iid, window, cx);
+            } else {
+                self.pass_keyboard_on(window, cx);
             }
             return;
         }
@@ -448,7 +450,7 @@ impl MuxelApp {
     /// Whether a click in the main window is about the dialog in front, or the one that just
     /// was. It picks no pane then: see [`Self::end_cut_off`].
     pub(super) fn click_is_for_front(&self, window: &Window) -> bool {
-        self.is_main_window(window)
+        !self.is_main_window(window)
             && (self.front_dialog().is_some() || self.front.focus.is_focused(window))
     }
 
