@@ -40494,6 +40494,7 @@ impl MuxelApp {
                             .gap_1p5()
                             .children(details.into_iter().map(|(label, value)| {
                                 div()
+                                    .debug_selector(|| format!("{label}: {value}"))
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -40524,6 +40525,7 @@ impl MuxelApp {
                             .pt_2()
                             .children((!notice).then(|| {
                                 Button::new("confirm-cancel")
+                                    .debug_selector(|| "confirm-cancel".into())
                                     .ghost()
                                     .label(t("Cancel"))
                                     .on_click(
@@ -40542,6 +40544,7 @@ impl MuxelApp {
                             }))
                             .child(
                                 Button::new("confirm-ok")
+                                    .debug_selector(|| "confirm-ok".into())
                                     .map(|ok| if notice { ok.primary() } else { ok.danger() })
                                     .label(confirm_label)
                                     .on_click(cx.listener(|this, _e, window, cx| {
@@ -40813,8 +40816,13 @@ impl MuxelApp {
                             )
                             .child(
                                 div()
-                                    .when(restart, |button| {
-                                        button.debug_selector(|| "restart-confirm".into())
+                                    .debug_selector(move || {
+                                        let id = if restart {
+                                            "restart-confirm"
+                                        } else {
+                                            "quit-confirm"
+                                        };
+                                        id.into()
                                     })
                                     .child(
                                         Button::new("quit-confirm")
