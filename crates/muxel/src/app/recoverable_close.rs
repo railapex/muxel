@@ -515,12 +515,13 @@ impl MuxelApp {
             for (&wid, answer) in answers.iter_mut().filter(|(_, answer)| !answer.accepted) {
                 // A captured pane removed since the answer without a local close
                 // (a peer closed it through the shared layout) left first. The
-                // panes still open can't cover what it wrote.
-                if answer
-                    .choice
-                    .close_after
-                    .iter()
-                    .any(|&iid| self.workspace.instance(iid).is_none())
+                // panes still open can't cover what it wrote. Keep covers that too.
+                if answer.needs_its_close()
+                    && answer
+                        .choice
+                        .close_after
+                        .iter()
+                        .any(|&iid| self.workspace.instance(iid).is_none())
                 {
                     ended.push((project, wid));
                     continue;
@@ -860,6 +861,9 @@ impl MuxelApp {
             }
         }
         self.prune_close_history();
+        self.interrupt_worktree_answers(|answered| {
+            answered.close_after.iter().any(|iid| gone.contains(iid))
+        });
         for iid in gone {
             muxel_store::append_event_log(&format!("close: a peer closed held pane [{iid}]"));
             self.forget_close(iid);

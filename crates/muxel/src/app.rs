@@ -8889,6 +8889,14 @@ struct WorktreeAnswer {
     accepted: bool,
 }
 
+impl WorktreeAnswer {
+    /// Whether it does something to the files. Only the close it was given for may carry that
+    /// out. Keep holds whichever way the panes leave.
+    fn needs_its_close(&self) -> bool {
+        !matches!(self.action, WorktreeDisposeAction::Keep)
+    }
+}
+
 /// A worktree whose last instance just closed with work that isn't fully landed
 /// (uncommitted changes and/or unmerged commits), awaiting a Commit / Merge /
 /// Discard / Keep decision (shown in the dispose modal).
@@ -23334,7 +23342,8 @@ impl MuxelApp {
                 .get(&project_id)
                 .and_then(|choices| choices.get(wid))
                 .is_some_and(|answer| {
-                    !answer.accepted || !answer.choice.close_after.contains(&iid)
+                    !answer.accepted && answer.needs_its_close()
+                        || !answer.choice.close_after.contains(&iid)
                 });
             if ends_answer {
                 // An uncaptured member's files were never covered by the answer.
@@ -23434,9 +23443,13 @@ impl MuxelApp {
     /// one kept here has to be, or nothing could reach it again.
     fn keep_closed_worktree(&mut self, iid: Uuid, cleanup: &muxel_core::WorktreeCleanup) {
         self.log_kept_close_worktree(iid, cleanup);
-        if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup
-            && self.workspace.detach_unused_worktrees(|w| w.id == *wid)
-        {
+        let mut kept = self.interrupt_worktree_answers(|answered| {
+            *cleanup == muxel_core::WorktreeCleanup::Registered(answered.wid)
+        });
+        if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup {
+            kept |= self.workspace.detach_unused_worktrees(|w| w.id == *wid);
+        }
+        if kept {
             self.persist();
         }
     }
@@ -23547,8 +23560,8 @@ impl MuxelApp {
         self.persist();
     }
 
-    /// A kept, replaced or failed kill also cancels the file actions that may
-    /// have been waiting for it. They must never run as successful teardown, even
+    /// A kept, replaced or failed kill also turns the file actions that may
+    /// have been waiting for it into Keep. They must never run as successful teardown, even
     /// if a later retry confirms the kill. Returns whether a worktree was detached.
     fn drop_answers_behind_kill(&mut self, pid: Uuid, iid: Uuid) -> bool {
         let closed_worktree = self.workspace.project(pid).and_then(|project| {
@@ -23558,24 +23571,12 @@ impl MuxelApp {
                 .find(|closed| closed.instance == iid)
                 .map(|closed| closed.worktree.clone())
         });
-        let Some(answers) = self.deferred_worktree_dispose.get_mut(&pid) else {
-            return false;
-        };
-        let cancelled: HashSet<Uuid> = answers
-            .iter()
-            .filter(|(_, answer)| {
-                closed_worktree
+        self.interrupt_worktree_answers(|answered| {
+            answered.project_id == pid
+                && closed_worktree
                     .as_ref()
-                    .is_none_or(|worktree| worktree.may_be(&answer.choice.path))
-            })
-            .map(|(&wid, _)| wid)
-            .collect();
-        answers.retain(|wid, _| !cancelled.contains(wid));
-        if answers.is_empty() {
-            self.deferred_worktree_dispose.remove(&pid);
-        }
-        self.workspace
-            .detach_unused_worktrees(|worktree| cancelled.contains(&worktree.id))
+                    .is_none_or(|worktree| worktree.may_be(&answered.path))
+        })
     }
 
     fn retry_local_closes(&mut self, pid: Uuid, cx: &mut Context<Self>) {
@@ -24365,6 +24366,10 @@ impl MuxelApp {
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
+        // With no pane left in it and no kill to wait for, what counts is what is chosen now.
+        if self.workspace.instances_using(wid).is_empty() {
+            self.take_deferred_worktree_dispose(w.project_id, wid);
+        }
         if self.workspace.project(w.project_id).is_some() {
             self.settle_worktree(&w, cx);
         }
@@ -24465,6 +24470,50 @@ impl MuxelApp {
             .retain(|_, answers| !answers.is_empty());
     }
 
+    /// The worktrees that a pane is still leaving: it offers Undo, or its kill is running.
+    fn closing_worktrees(&self) -> HashSet<Uuid> {
+        let panes = self.closing.keys();
+        let held = panes.filter_map(|iid| self.workspace.instance(*iid)?.worktree_id);
+        let worktrees = self.workspace.worktrees.iter().map(|w| w.id);
+        let killed = worktrees.filter(|wid| self.worktree_kill_in_flight(*wid));
+        held.chain(killed).collect()
+    }
+
+    /// The close that these answers were given for is `over` without them. Left there, the next
+    /// one to finish in the project would carry them out, over whatever was decided or written
+    /// since. With none, a worktree goes as soon as git has nothing to show in it, with the
+    /// files that git ignores. So each becomes Keep until the last pane has left, and then the
+    /// worktree itself is marked as kept. Returns whether one was.
+    fn interrupt_worktree_answers(&mut self, over: impl Fn(&WorktreeDispose) -> bool) -> bool {
+        let closing = self.closing_worktrees();
+        let mut worktrees = HashSet::new();
+        let mut undone = Vec::new();
+        for answers in self.deferred_worktree_dispose.values_mut() {
+            answers.retain(|wid, answer| {
+                if !over(&answer.choice) {
+                    return true;
+                }
+                worktrees.insert(*wid);
+                if answer.needs_its_close() {
+                    answer.action = WorktreeDisposeAction::Keep;
+                    undone.push(answer.choice.name.clone());
+                }
+                !answer.accepted || closing.contains(wid)
+            });
+        }
+        self.deferred_worktree_dispose
+            .retain(|_, answers| !answers.is_empty());
+        for name in undone {
+            let why = tf(
+                "The terminal in {name} was closed on another device, or its tmux session may still be running, so nothing was done with its files.",
+                &[("name", &name)],
+            );
+            self.add_event(NotifKind::Error, t("Worktree kept"), why);
+        }
+        self.workspace
+            .detach_unused_worktrees(|worktree| worktrees.contains(&worktree.id))
+    }
+
     fn cancel_deferred_worktree_closes(&mut self, ids: &[Uuid]) {
         let worktrees: HashSet<_> = ids
             .iter()
@@ -24505,6 +24554,7 @@ impl MuxelApp {
             return false;
         };
         let accepted = answer.accepted;
+        let needs_its_close = answer.needs_its_close();
         let captured: HashSet<_> = answer.choice.close_after.iter().copied().collect();
         let members = self.workspace.instances_using(wid);
         if members.iter().any(|iid| !captured.contains(iid)) {
@@ -24515,11 +24565,18 @@ impl MuxelApp {
             return true;
         }
         // Its panes all left, but not through the close this answer was given for.
-        if !accepted {
+        if !accepted && needs_its_close {
             self.take_deferred_worktree_dispose(pid, wid);
             return false;
         }
-        if self.worktree_close_pending(wid) {
+        // Keep can't wait for a kill that failed: until it's carried out, nothing lists the
+        // worktree. One still running reports back here.
+        let waits = if needs_its_close {
+            self.worktree_close_pending(wid)
+        } else {
+            self.worktree_kill_in_flight(wid)
+        };
+        if waits {
             return true;
         }
         let answer = self.take_deferred_worktree_dispose(pid, wid).unwrap();
