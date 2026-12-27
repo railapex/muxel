@@ -320,6 +320,27 @@ fn codex_open_rows(screen: &Screen) -> Option<Range<usize>> {
     (indented && (top..end).contains(&cursor) && !menu_open(&rows)).then_some(top..end)
 }
 
+/// Whether the cursor is in what somebody writes at Codex's prompt mark. A question marks its
+/// choice the same way, but Codex hides the cursor over one. In tmux the cursor can also be in a
+/// split beside Codex.
+pub(crate) fn codex_drafting(screen: &Screen) -> bool {
+    let rows: Vec<&str> = screen.text.lines().collect();
+    let Ok(cursor) = usize::try_from(screen.cursor_row) else {
+        return false;
+    };
+    let Some(top) = codex_prompt_row(&rows).filter(|top| *top <= cursor) else {
+        return false;
+    };
+    let beside = |row: &&str| {
+        let mut before = row.chars().take(screen.cursor_column);
+        before.any(|ch| matches!(ch, '│' | '┃' | '║'))
+    };
+    let inside = |row: &&str| row.trim().is_empty() || indent(row) >= 2;
+    screen.cursor_visible
+        && !rows.get(cursor).is_some_and(beside)
+        && rows.iter().skip(top + 1).take(cursor - top).all(inside)
+}
+
 /// Whether `prompt` is all there is from Codex's prompt mark to the row with the cursor,
 /// or the label Codex shows for a text of just that length.
 fn codex_holds(screen: &Screen, prompt: &str) -> bool {
