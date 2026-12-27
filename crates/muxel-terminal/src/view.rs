@@ -710,7 +710,7 @@ impl RuntimeStatusState {
                         &screen,
                         session.shows_only_the_agent(),
                     );
-                if self.choice_card {
+                if self.choice_card && false {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
                 if antigravity_cards {
