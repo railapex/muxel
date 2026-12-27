@@ -115,6 +115,8 @@ mod merge_into_tests;
 mod new_item_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod own_terminal_tests;
 mod pane_grid;
 #[cfg(all(test, windows))]
 mod paste_submission_tests;
@@ -11350,9 +11352,13 @@ impl MuxelApp {
 
     /// Whether closing `iid` ends the tmux session on record for it: only if its terminal
     /// here was started in tmux. Otherwise that can be another computer's, which runs the
-    /// pane in tmux. Without a terminal here muxel can't tell.
+    /// pane in tmux. Without a terminal here muxel can't tell, but a pane that is only open
+    /// here ran without tmux.
     fn close_ends_session(&self, iid: Uuid, cx: &App) -> bool {
-        self.terminal_view(iid).is_none() || self.runs_in_tmux(iid, cx)
+        match self.terminal_view(iid) {
+            Some(_) => self.runs_in_tmux(iid, cx),
+            None => !self.is_only_here(iid),
+        }
     }
 
     /// Whether an agent can still be at work in the session on record for `iid` after a
@@ -17622,6 +17628,7 @@ impl MuxelApp {
         // places it, or drops it if the peer closed it.
         self.show_held_panes(pid);
         self.keep_unsaved_editors(pid, &remote, cx);
+        self.keep_own_terminals(pid, &remote, cx);
         let Some(project) = self.workspace.project(pid) else {
             return;
         };
@@ -25853,6 +25860,7 @@ impl MuxelApp {
         // Held panes are replaced with the rest, then hidden again.
         self.show_held_panes(pid);
         self.keep_unsaved_editors(pid, &remote, cx);
+        self.keep_own_terminals(pid, &remote, cx);
         let remote_key = remote.content_key();
 
         let old_layout = self.workspace.project(pid).and_then(|p| p.layout.clone());
@@ -25860,22 +25868,26 @@ impl MuxelApp {
         // Light teardown: drop the local views (kill the ssh client / local PTY),
         // but don't mutate the layout or dispose worktrees — we replace wholesale.
         // An editor with unsaved text keeps its view, and so does one that is only open here.
-        for iid in self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-        {
-            self.terminal_restarts.cancel(iid);
-            if let Some(view) = self.terminals.remove(&iid) {
-                view.read(cx).session().kill();
+        // A terminal goes on if its session would end with it.
+        let panes = self.workspace.project(pid).map(|p| p.instances());
+        let panes = panes.unwrap_or_default();
+        let going_on = self.with_own_session(panes.clone(), cx);
+        for iid in panes {
+            if going_on.contains(&iid) {
+                // It can have another conversation there.
+                self.bump_session_binding_generation(iid);
+            } else {
+                self.terminal_restarts.cancel(iid);
+                if let Some(view) = self.terminals.remove(&iid) {
+                    view.read(cx).session().kill();
+                }
+                self.last_status.remove(&iid);
             }
             if !self.is_only_here(iid) && !self.has_unsaved_text(iid, cx) {
                 self.editors.remove(&iid);
                 self.workspace.remove_instance_meta(iid);
             }
             self.browsers.remove(&iid);
-            self.last_status.remove(&iid);
         }
 
         let RemoteLayout {
@@ -25910,9 +25922,13 @@ impl MuxelApp {
         }
         // What this machine observed of each pane (program title, grid, activity) is
         // its own; a structural pull must not replace it with the peer's.
-        let mut instances = muxel_core::merge_peer_instances(&local.instances, instances, pid);
+        // A terminal that was only open here can be in it again.
+        let here = self.workspace.instances.iter();
+        let here = here.filter(|i| i.project_id == pid && i.only_here.is_some());
+        let mine: Vec<Instance> = local.instances.into_iter().chain(here.cloned()).collect();
+        let mut instances = muxel_core::merge_peer_instances(&mine, instances, pid);
         self.bind_peer_sessions(pid, &mut instances);
-        self.retry_rebound_launches(&local.instances, &instances);
+        self.retry_rebound_launches(&mine, &instances);
         for wt in &mut worktrees {
             wt.project_id = pid;
         }

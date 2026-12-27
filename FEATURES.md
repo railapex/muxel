@@ -2810,6 +2810,13 @@ feature is added or changed, update the matching entry here in the same change**
   pane, but not the unsaved text. If the pane comes back there, it opens here as well,
   as a second editor of the file, and the second of the two to save asks before it
   overwrites the first. Reconnecting a project keeps unsaved text too.
+  **What runs without tmux goes on**: such a terminal, as on every Windows host, is a
+  session of its own on each machine. Closing or popping out its pane on another machine
+  doesn't end the one here, and neither does reconnecting. Three still close here too: a
+  plain shell that nothing on this machine has written to, a shell at an empty prompt,
+  which muxel usually can't see over SSH, and an agent that isn't working and has nothing
+  typed. If the pane comes back there, it's one shared pane again, and what runs here goes
+  on in it.
 - **Shareable local projects** — a *local* project also mirrors its layout to
   `<root>/.muxel/workspace.json` (and git-ignores `.muxel/`) when tmux mode is on,
   so its panes are tmux sessions a peer can attach to. The iOS companion app can
