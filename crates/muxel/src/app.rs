@@ -89,6 +89,8 @@ mod failed_launches;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
+mod front_dialog_tests;
+#[cfg(all(test, windows))]
 mod hidden_paint_tests;
 mod hotbar;
 #[cfg(all(test, windows))]
@@ -9007,6 +9009,8 @@ struct WorktreeAnswer {
 /// (uncommitted changes and/or unmerged commits), awaiting a Commit / Merge /
 /// Discard / Keep decision (shown in the dispose modal).
 struct WorktreeDispose {
+    #[allow(dead_code)]
+    id: Uuid,
     project_id: Uuid,
     close_after: Vec<Uuid>,
     close_rest: Vec<Uuid>,
@@ -24405,6 +24409,7 @@ impl MuxelApp {
         let work = integrations::unlanded_work(&root, &w.path, Some(&w.branch), w.base.as_deref())?;
         let base = integrations::checked_out_branch(&integrations::RepoLoc::Local(root.clone()));
         let question = WorktreeDispose {
+            id: Uuid::new_v4(),
             project_id: w.project_id,
             close_after: Vec::new(),
             close_rest: Vec::new(),
@@ -41281,13 +41286,15 @@ impl MuxelApp {
                     .child(div().size(px(8.0)).rounded_full().bg(accent))
                     .child(div().text_sm().child(label))
                     .children(recording.then(|| {
-                        Button::new("stt-stop")
-                            .primary()
-                            .xsmall()
-                            .label(t("Stop"))
-                            .on_click(
-                                cx.listener(|this, _e, window, cx| this.toggle_speech(window, cx)),
-                            )
+                        div().debug_selector(|| "dictation-stop".into()).child(
+                            Button::new("stt-stop")
+                                .primary()
+                                .xsmall()
+                                .label(t("Stop"))
+                                .on_click(cx.listener(|this, _e, window, cx| {
+                                    this.toggle_speech(window, cx)
+                                })),
+                        )
                     }))
                     .children(mic_settings.then(|| {
                         Button::new("stt-mic-settings")

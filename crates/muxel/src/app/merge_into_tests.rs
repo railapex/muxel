@@ -161,6 +161,7 @@ pub(super) fn answer(
     action: WorktreeDisposeAction,
 ) {
     let choice = WorktreeDispose {
+        id: uuid::Uuid::new_v4(),
         project_id: fx.pid,
         close_after: Vec::new(),
         close_rest: Vec::new(),

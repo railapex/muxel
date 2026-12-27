@@ -334,6 +334,10 @@ impl MuxelApp {
             .into_any_element()
     }
 
+    pub(super) fn open_close_list(&mut self) {
+        self.show_close_list = true;
+    }
+
     pub(super) fn render_close_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.show_close_list || self.close_groups.is_empty() {
             return div().into_any_element();
