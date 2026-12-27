@@ -2356,14 +2356,12 @@ fn title_terminal(
     name: &str,
     state: &str,
 ) -> (Uuid, Entity<TerminalView>, OwnedChild) {
-    agent_output_terminal(
-        cx,
-        window,
-        pid,
-        "codex",
-        name,
-        &format!("@echo \x1b]0;{name} ^| {state}\x07\r\n"),
-    )
+    let title = title_output(name, state);
+    agent_output_terminal(cx, window, pid, "codex", name, &title)
+}
+
+fn title_output(name: &str, state: &str) -> String {
+    format!("@echo \x1b]0;{name} ^| {state}\x07\r\n")
 }
 
 fn quiet_departure_terminal(
@@ -2397,6 +2395,19 @@ fn agent_output_terminal(
     name: &str,
     output: &str,
 ) -> (Uuid, Entity<TerminalView>, OwnedChild) {
+    agent_output_terminal_in(cx, window, pid, agent, name, output, None)
+}
+
+/// [`agent_output_terminal`], in tmux with a `route`.
+fn agent_output_terminal_in(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    pid: Uuid,
+    agent: &str,
+    name: &str,
+    output: &str,
+    route: Option<muxel_terminal::TmuxInputRoute>,
+) -> (Uuid, Entity<TerminalView>, OwnedChild) {
     window
         .update(cx, |app, window, cx| {
             let root = app.workspace.project(pid).unwrap().root_path.clone();
@@ -2419,16 +2430,14 @@ fn agent_output_terminal(
             let iid = instance.id;
             // Launch cmd directly so the process the test waits for also owns
             // the input loop and the project's working directory.
-            let launch = TerminalLaunch::spawn(
-                CommandSpec::program(
-                    "cmd.exe",
-                    vec!["/d".into(), "/q".into(), "/c".into(), relative_script],
-                )
-                .with_cwd(directory)
-                .with_status_program(Some(agent.into())),
-                (80, 24),
+            let mut spec = CommandSpec::program(
+                "cmd.exe",
+                vec!["/d".into(), "/q".into(), "/c".into(), relative_script],
             )
-            .unwrap();
+            .with_cwd(directory)
+            .with_status_program(Some(agent.into()));
+            spec.tmux_input = route;
+            let launch = TerminalLaunch::spawn(spec, (80, 24)).unwrap();
             let view = cx.new(|cx| TerminalView::new(launch, iid, Instant::now(), window, cx));
             let child = OwnedChild::new(view.read(cx).session().clone());
             app.workspace.add_instance(instance);
@@ -5045,13 +5054,21 @@ fn an_answer_never_outlives_a_pane_that_exits_before_acceptance() {
         ("exits", "commit"),
         ("exits", "merge"),
         ("peer closes it", "discard"),
+        ("peer closes it, but it goes on here", "discard"),
     ] {
         with_app(|cx, window| {
             let pid = project(cx, window);
             let (quiet, quiet_view, quiet_child) =
                 title_terminal(cx, window, pid, "quiet member", "Ready");
+            // A busy agent only goes with its pane if it runs in tmux.
+            let route = (departure == "peer closes it").then(|| {
+                muxel_terminal::TmuxInputRoute::new("fixture", false, |_, _| {
+                    Err(std::io::Error::other("nothing is typed here"))
+                })
+            });
+            let title = title_output("busy member", "Working");
             let (busy, busy_view, busy_child) =
-                title_terminal(cx, window, pid, "busy member", "Working");
+                agent_output_terminal_in(cx, window, pid, "codex", "busy member", &title, route);
             wait_for_view(cx, window, &quiet_view, |view| {
                 view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
                     && view.status() == AgentStatus::Idle
@@ -5091,13 +5108,19 @@ fn an_answer_never_outlives_a_pane_that_exits_before_acceptance() {
                             peer.instances.retain(|instance| instance.id != busy);
                             assert!(muxel_core::remove(&mut peer.layout, busy));
                             app.adopt_peer_layout(pid, peer, window, cx);
-                            assert!(app.workspace.instance(busy).is_none());
+                            let gone = app.workspace.instance(busy).is_none();
+                            assert_eq!(gone, departure == "peer closes it");
                         }
                     }
                     app.run_close_alternative(cx);
                     assert!(app.is_closing(quiet));
                     app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                     assert!(app.workspace.instance(quiet).is_none());
+                    if app.workspace.instance(busy).is_some() {
+                        // The worktree is still in use, so there's nothing to decide yet.
+                        assert!(app.pending_worktree_dispose.is_empty());
+                        app.close_instance_inner(busy, "close (much later)", cx);
+                    }
                     assert!(
                         path.is_dir(),
                         "{departure}: {choice} ran over the departed pane's work"
