@@ -123,6 +123,8 @@ mod pending_quit;
 #[cfg(all(test, windows))]
 mod pending_quit_tests;
 #[cfg(all(test, windows))]
+mod pending_quit_unsaved_tests;
+#[cfg(all(test, windows))]
 mod placement_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
@@ -8571,6 +8573,8 @@ impl Render for WorkspaceWindow {
 #[derive(Clone)]
 enum ConfirmAction {
     DeleteWorkspace(Uuid),
+    /// Go to another workspace, which drops unsaved text in the editors here.
+    SwitchWorkspace(pending_quit::NextWorkspace),
     DeletePreset(usize),
     DeleteProject(Uuid),
     DeleteRunner(Uuid),
@@ -15025,7 +15029,7 @@ impl MuxelApp {
                 view.read(cx).session().kill();
             }
         }
-        // Editors just drop (unsaved changes lost on workspace switch).
+        // Editors just drop. `choose_workspace` asked about unsaved changes.
         {
             let _phase = ui_profile::phase("workspace", "drop-editors", None);
             self.editors.clear();
@@ -15177,9 +15181,7 @@ impl MuxelApp {
         if name.is_empty() {
             return;
         }
-        self.workspace_name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.create_workspace(name, window, cx);
+        self.choose_workspace(pending_quit::NextWorkspace::New(name), window, cx);
     }
 
     /// Reopen the selector to switch workspaces (pre-selects the current one).
@@ -28878,6 +28880,7 @@ impl MuxelApp {
         let typing = self.windows_typing_in(&closing);
         match pending.action {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(id, cx),
+            ConfirmAction::SwitchWorkspace(next) => self.go_to_workspace(next, window, cx),
             ConfirmAction::DeletePreset(idx) => self.delete_preset(idx, cx),
             ConfirmAction::DeleteProject(pid) => self.delete_project(pid, cx),
             ConfirmAction::DeleteRunner(id) => {
@@ -32059,7 +32062,9 @@ impl MuxelApp {
                     self.raise_main_window(window, cx);
                 } else if self.show_quit_confirm {
                     self.raise_main_window(window, cx);
-                } else if self.quit_pending_input_rows(cx).is_empty() {
+                } else if self.quit_pending_input_rows(cx).is_empty()
+                    && self.unsaved_editors(cx).is_empty()
+                {
                     self.confirm_quit = true;
                     self.quit_after_closes(cx);
                 } else {
@@ -34645,7 +34650,8 @@ impl MuxelApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, window, cx| {
-                                this.enter_workspace(id, window, cx)
+                                let next = pending_quit::NextWorkspace::Listed(id);
+                                this.choose_workspace(next, window, cx)
                             }),
                         )
                         .child(Icon::new(IconName::Folder).small())
@@ -40948,30 +40954,46 @@ impl MuxelApp {
     }
 
     fn render_exit_rows(&self, cx: &App) -> Vec<AnyElement> {
-        let rows = self
-            .restart_question
-            .clone()
-            .unwrap_or_else(|| self.quit_pending_input_rows(cx));
-        if rows.is_empty() {
-            return Vec::new();
-        }
+        let groups = if let Some(rows) = &self.restart_question {
+            vec![("quit-pending-input", None, rows.clone())]
+        } else {
+            let unsaved = self.unsaved_editors(cx).into_iter();
+            vec![
+                (
+                    "quit-pending-input",
+                    Some(t("Quitting will interrupt this input.")),
+                    self.quit_pending_input_rows(cx),
+                ),
+                (
+                    "quit-unsaved",
+                    Some(t("Unsaved changes will be lost.")),
+                    unsaved
+                        .map(|(project, file)| format!("{project}: {file}"))
+                        .collect(),
+                ),
+            ]
+        };
         let mut drawn = Vec::new();
-        if self.restart_question.is_none() {
-            let warning = t("Quitting will interrupt this input.");
-            drawn.push(div().text_sm().child(warning).into_any_element());
+        for (id, warning, rows) in groups {
+            if rows.is_empty() {
+                continue;
+            }
+            if let Some(warning) = warning {
+                drawn.push(div().text_sm().child(warning).into_any_element());
+            }
+            let list = div()
+                .id(id)
+                .debug_selector(|| id.to_string())
+                .min_h(rems(1.5))
+                .max_h(px(160.0))
+                .overflow_y_scroll()
+                .text_sm()
+                .children(
+                    rows.into_iter()
+                        .map(|row| div().debug_selector(|| row.clone()).child(row)),
+                );
+            drawn.push(list.into_any_element());
         }
-        let list = div()
-            .id("quit-pending-input")
-            .debug_selector(|| "quit-pending-input".to_string())
-            .min_h(rems(1.5))
-            .max_h(px(160.0))
-            .overflow_y_scroll()
-            .text_sm()
-            .children(
-                rows.into_iter()
-                    .map(|row| div().debug_selector(|| row.clone()).child(row)),
-            );
-        drawn.push(list.into_any_element());
         drawn
     }
 

@@ -1,11 +1,20 @@
 use super::control_api::ControlTurn;
 use super::pending_input::PendingKind;
-use super::{MuxelApp, PopOut, popout_terminal_views};
+use super::{ConfirmAction, MuxelApp, PopOut, popout_terminal_views};
 use crate::i18n::{t, tf};
-use gpui::{App, Context};
+use gpui::{App, Context, Window};
 use muxel_terminal::TerminalSession;
+use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// The workspace somebody chose in the picker.
+#[derive(Clone)]
+pub(super) enum NextWorkspace {
+    Listed(Uuid),
+    /// Not made yet, only named.
+    New(String),
+}
 
 impl MuxelApp {
     pub(super) fn live_sessions(
@@ -18,6 +27,84 @@ impl MuxelApp {
             .iter()
             .chain(popped)
             .map(|(iid, view)| (*iid, view.read(cx).session().clone()))
+    }
+
+    /// The editors with unsaved text, each as its project's name and its own. A pane that
+    /// is closing was already asked about.
+    pub(super) fn unsaved_editors(&self, cx: &App) -> Vec<(String, String)> {
+        // On its way between two windows, an editor is only its text.
+        let rebuilt = self
+            .pending_editor_rebuild
+            .iter()
+            .map(|(id, text)| (id, text));
+        let redocked = self
+            .pending_editor_redock
+            .iter()
+            .map(|(id, text, _)| (id, text));
+        let moving: HashSet<Uuid> = rebuilt
+            .chain(redocked)
+            .filter(|(_, text)| text.dirty)
+            .map(|(id, _)| *id)
+            .collect();
+        let unsaved = |id: Uuid| {
+            moving.contains(&id)
+                || self
+                    .close_editor(id)
+                    .is_some_and(|editor| editor.read(cx).is_dirty(cx))
+        };
+        self.workspace
+            .instances
+            .iter()
+            .filter(|pane| !self.is_closing(pane.id) && unsaved(pane.id))
+            .map(|pane| {
+                let project = self.workspace.project(pane.project_id);
+                let project = project.map(|project| project.name.clone());
+                (project.unwrap_or_default(), pane.display_name().to_string())
+            })
+            .collect()
+    }
+
+    /// Go to the workspace chosen in the picker. The editors here are dropped then, so
+    /// ask first if one has unsaved text.
+    pub(super) fn choose_workspace(
+        &mut self,
+        next: NextWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stays = matches!(next, NextWorkspace::Listed(id) if self.current_workspace == Some(id));
+        let unsaved = self.unsaved_editors(cx);
+        if stays || unsaved.is_empty() {
+            self.go_to_workspace(next, window, cx);
+            return;
+        }
+        let unsaved = unsaved.into_iter();
+        self.request_confirm_with_details(
+            t("Switch workspace"),
+            t("Unsaved changes will be lost."),
+            t("Switch"),
+            unsaved
+                .map(|(project, file)| (project.into(), file.into()))
+                .collect(),
+            ConfirmAction::SwitchWorkspace(next),
+            cx,
+        );
+    }
+
+    pub(super) fn go_to_workspace(
+        &mut self,
+        next: NextWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match next {
+            NextWorkspace::Listed(id) => self.enter_workspace(id, window, cx),
+            NextWorkspace::New(name) => {
+                self.workspace_name_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.create_workspace(name, window, cx);
+            }
+        }
     }
 
     pub(super) fn quit_pending_input_rows(&self, cx: &App) -> Vec<String> {
