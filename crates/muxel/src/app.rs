@@ -89,6 +89,8 @@ mod failed_launches;
 #[cfg(all(test, windows))]
 mod first_prompt_size_tests;
 #[cfg(all(test, windows))]
+mod front_dialog_tests;
+#[cfg(all(test, windows))]
 mod hidden_paint_tests;
 mod hotbar;
 #[cfg(all(test, windows))]
@@ -27389,6 +27391,11 @@ impl MuxelApp {
         cx.notify();
     }
 
+    #[cfg(test)]
+    fn focus_root(&mut self, root: FocusHandle, window: &mut Window, cx: &mut App) {
+        window.focus(&root, cx);
+    }
+
     fn note_cut_off(&mut self, window: WindowId) {
         self.forget_what_left(window);
         if let Some(pid) = self.project_in(window).map(|project| project.id) {
@@ -41336,13 +41343,15 @@ impl MuxelApp {
                     .child(div().size(px(8.0)).rounded_full().bg(accent))
                     .child(div().text_sm().child(label))
                     .children(recording.then(|| {
-                        Button::new("stt-stop")
-                            .primary()
-                            .xsmall()
-                            .label(t("Stop"))
-                            .on_click(
-                                cx.listener(|this, _e, window, cx| this.toggle_speech(window, cx)),
-                            )
+                        div().debug_selector(|| "dictation-stop".into()).child(
+                            Button::new("stt-stop")
+                                .primary()
+                                .xsmall()
+                                .label(t("Stop"))
+                                .on_click(cx.listener(|this, _e, window, cx| {
+                                    this.toggle_speech(window, cx)
+                                })),
+                        )
                     }))
                     .children(mic_settings.then(|| {
                         Button::new("stt-mic-settings")

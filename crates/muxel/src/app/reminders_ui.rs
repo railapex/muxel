@@ -789,13 +789,17 @@ impl MuxelApp {
         }
         let id = id.to_string();
         row.child(
-            Button::new(SharedString::from(format!("rem-dismiss-{key}")))
-                .primary()
-                .xsmall()
-                .icon(IconName::Check)
-                .label(t("Dismiss"))
-                .on_click(
-                    cx.listener(move |this, _e, _w, cx| this.dismiss_reminder(pid, id.clone(), cx)),
+            div()
+                .debug_selector(|| format!("reminder-dismiss-{key}"))
+                .child(
+                    Button::new(SharedString::from(format!("rem-dismiss-{key}")))
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::Check)
+                        .label(t("Dismiss"))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.dismiss_reminder(pid, id.clone(), cx)
+                        })),
                 ),
         )
     }
@@ -924,6 +928,7 @@ impl MuxelApp {
                                     .ghost()
                                     .label(t("Later"))
                                     .tooltip(t("Hide this; the reminders stay due"))
+                                    .debug_selector(|| "reminder-later".into())
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.close_reminder_popup(cx)
                                     })),
