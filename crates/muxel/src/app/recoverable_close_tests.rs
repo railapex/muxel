@@ -2439,17 +2439,32 @@ fn a_click_on_a_crash_in_the_feed_goes_to_its_pane() {
 /// Something else can have closed the pane, such as the loop that started its agent.
 #[test]
 fn a_crash_stays_in_the_feed_when_its_pane_is_gone() {
-    with_app_drawing_in(in_order, true, |cx, window| {
-        let (crashed, _, _beside) = a_crash_and_a_finish(cx, window);
-        window
-            .update(cx, |app, _, cx| app.close_pane(crashed, "test", true, cx))
-            .unwrap();
-        let before = active(cx, window);
-        click_on_the_crash(cx, window);
-        assert_eq!(active(cx, window), before);
-        // It's still there to be clicked.
-        click_on_the_crash(cx, window);
-    });
+    let mut opened = Vec::new();
+    // Closed after a restart, a pane can still be brought back for a while.
+    for pane_is in ["held for Undo", "closed", "in another workspace"] {
+        with_app_drawing_in(in_order, true, |cx, window| {
+            let (crashed, _, _beside) = a_crash_and_a_finish(cx, window);
+            window
+                .update(cx, |app, _, cx| match pane_is {
+                    "held for Undo" => {
+                        app.hold_closes(vec![(crashed, false)], None, cx);
+                        assert!(app.is_closing(crashed));
+                    }
+                    "closed" => app.close_pane(crashed, "test", true, cx),
+                    _ => app.current_workspace = Some(Uuid::new_v4()),
+                })
+                .unwrap();
+            assert_ne!(active(cx, window), Some(crashed));
+            click_on_the_crash(cx, window);
+            if active(cx, window) == Some(crashed) {
+                opened.push(pane_is);
+            } else {
+                // It's still there to be clicked.
+                click_on_the_crash(cx, window);
+            }
+        });
+    }
+    assert!(opened.is_empty(), "a click opened the pane {opened:?}");
 }
 
 fn active(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Option<Uuid> {
