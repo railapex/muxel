@@ -2525,6 +2525,19 @@ pub fn git_discard_path(loc: &RepoLoc, path: &str) -> Result<String> {
     .or_else(|_| git_run_loc(loc, &["clean", "-fd", "--", &spec]))
 }
 
+pub fn git_restore_path(loc: &RepoLoc, path: &str) -> Result<String> {
+    let spec = from_root(path);
+    let restore = [
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--",
+        &spec,
+    ];
+    git_run_loc(loc, &restore)
+}
+
 /// Fail if `loc` is in the middle of a merge: `git merge --abort` would undo it,
 /// with what somebody resolved by hand, and `git checkout` ends it unsaid, even
 /// on the branch that is already checked out.

@@ -28943,6 +28943,9 @@ impl MuxelApp {
                     t("Discard failed").into(),
                     move |loc| {
                         if matches!(src, GitSource::Project(_)) {
+                            if let Ok(done) = integrations::git_restore_path(loc, &p) {
+                                return Ok(done);
+                            }
                             integrations::check_place(loc, listed_in.as_ref())?;
                         }
                         integrations::git_discard_path(loc, &p)
