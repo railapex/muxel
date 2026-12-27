@@ -2770,6 +2770,7 @@ feature is added or changed, update the matching entry here in the same change**
   *every* remote project in the background, not just the one you had open, so agents
   left running on your hosts come back automatically. Hosts that would need a password
   you haven't saved are skipped (no password storm) and reconnect when you open them.
+  Those you aren't looking at leave the keyboard and the active pane where they are.
 - **Roaming layouts** — a remote project's pane layout is mirrored to the host at
   `<remote_root>/.muxel/workspace.json`, so opening the same project from another
   machine restores the whole session (the tmux-backed panes re-attach to their

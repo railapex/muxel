@@ -13499,14 +13499,8 @@ impl MuxelApp {
                         } else {
                             this.spawn_project_terminals_now(pid, window, cx);
                         }
-                        // A pull may have replaced the layout (and the focused pane
-                        // no longer exists) — land focus on the (new) first pane.
-                        if first_sync
-                            && Some(pid) == this.workspace.active_project
-                            && let Some(iid) =
-                                this.workspace.project(pid).and_then(|p| p.first_instance())
-                        {
-                            this.focus_instance_with_attendance(iid, false, window, cx);
+                        if first_sync {
+                            this.land_after_connect(pid, window, cx);
                         }
                         this.connect_host_projects(host_id, waiting, window, cx);
                         cx.notify();
@@ -13562,6 +13556,21 @@ impl MuxelApp {
             self.spawn_project_terminals_deferred(pid, cx);
         } else {
             self.spawn_project_terminals_now(pid, window, cx);
+        }
+    }
+
+    /// Project `pid` is connected, and `window` shows it, or none does.
+    fn land_after_connect(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_instance;
+        // A pull may have replaced the layout (and the focused pane
+        // no longer exists) — land focus on the (new) first pane.
+        if Some(pid) == self.workspace.active_project
+            && let Some(iid) = self.workspace.project(pid).and_then(|p| p.first_instance())
+        {
+            self.focus_instance_with_attendance(iid, false, window, cx);
+        }
+        if self.is_behind(window) {
+            self.active_instance = active;
         }
     }
 
@@ -13732,16 +13741,22 @@ impl MuxelApp {
             let iid = instance.id;
             // Its worktree (if it had one) is the session's business, not ours — the
             // pane attaches to a running shell, so muxel must not create one here.
+            // Nobody asked for it just now, so it only gets the keyboard where it's seen.
+            let focus = self.shows_project(pid, window);
+            let active = self.active_instance;
             self.place_and_spawn_with_focus(
                 pid,
                 instance,
                 PlacementMode::Tab,
                 anchor,
                 Some(WorktreeChoice::None),
-                true,
+                focus,
                 window,
                 cx,
             );
+            if self.is_behind(window) {
+                self.active_instance = active;
+            }
             // The first adopted pane seeds an empty project; the rest tab onto it.
             anchor.get_or_insert(iid);
         }
@@ -15900,8 +15915,19 @@ impl MuxelApp {
         if picked {
             let attend = attend && active == Some(iid);
             self.focus_instance_with_attendance(iid, attend, window, cx);
-            self.active_instance = active.or(Some(iid));
+            self.active_instance = if self.is_behind(window) {
+                active
+            } else {
+                active.or(Some(iid))
+            };
         }
+    }
+
+    /// Whether another window of muxel is in front of `window`. The active pane, which Close
+    /// pane and the like act on, is one that window shows then.
+    fn is_behind(&self, window: &Window) -> bool {
+        let here = window.window_handle();
+        self.window_in_front().is_some_and(|front| front != here)
     }
 
     /// The key context of a window's root. While the active pane has no terminal
@@ -25611,7 +25637,7 @@ impl MuxelApp {
         pid: Uuid,
         local: RemoteLayout,
         remote: RemoteLayout,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.backup_local_layout(pid, &local, remote.updated_at);
@@ -25689,10 +25715,13 @@ impl MuxelApp {
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
-        self.active_instance = self
-            .workspace
-            .project(pid)
-            .and_then(|p| p.preferred_instance());
+        // At startup every host's projects connect, and most of them aren't on screen.
+        if self.shows_project(pid, window) && !self.is_behind(window) {
+            self.active_instance = self
+                .workspace
+                .project(pid)
+                .and_then(|p| p.preferred_instance());
+        }
         self.persist();
         self.add_event(
             NotifKind::Success,

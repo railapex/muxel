@@ -16,7 +16,8 @@ use gpui::{
 };
 use gpui_component::input::InputState;
 use muxel_core::{
-    PaneNode, Runner, SplitDirection, StartupAgent, TerminalLaunchReason, Worktree, add_tab, split,
+    Instance, PaneNode, RemoteHost, RemoteRef, Runner, SplitDirection, SshAuth, StartupAgent,
+    TerminalLaunchReason, Worktree, add_tab, split,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1933,6 +1934,126 @@ fn a_pane_that_reconnected_by_itself_is_still_typed_in() {
 fn a_pane_on_a_host_that_reconnected_by_itself_is_still_typed_in() {
     let seen = typed_after(reconnect_to_its_host);
     assert_eq!(seen, "active: two, typed in: two, closed: ");
+}
+
+/// The project of pane `iid` connected, and another machine had opened a tab beside that pane.
+fn get_a_tab_from_the_host(
+    app: &mut MuxelApp,
+    iid: Uuid,
+    window: &mut Window,
+    cx: &mut Context<MuxelApp>,
+) {
+    let pid = app.workspace.instance(iid).unwrap().project_id;
+    let mut saved = app.sync_capture(pid, u64::MAX / 2).unwrap();
+    let theirs = Instance::shell(pid);
+    assert!(add_tab(&mut saved.layout, iid, theirs.id));
+    saved.instances.push(theirs);
+    let panes = |app: &MuxelApp| app.workspace.project(pid).unwrap().instances().len();
+    let before = panes(app);
+    app.apply_remote_layout_sync(pid, Some(saved.to_json()), false, window, cx);
+    assert_eq!(panes(app), before + 1, "not taken");
+}
+
+/// The window in front shows a project without a pane. The one in the window behind
+/// it gets a newer layout from its host, or its pane is launched again.
+#[test]
+fn close_pane_closes_none_of_a_project_in_the_window_behind_an_empty_one() {
+    let seen = [false, true].map(|launched| {
+        let mut seen = String::new();
+        in_its_own_window(|cx, own, panes| {
+            let (app, four) = (panes.app.clone(), panes.get("four"));
+            let main = panes.get("one").window;
+            cx.update_window(main, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let empty = add_project(app, main, "no pane");
+                    app.select_project(empty, window, cx);
+                })
+            })
+            .unwrap();
+            to_front(cx, main);
+            if launched {
+                app.update(cx, |app, cx| {
+                    four.session.kill();
+                    app.terminals.remove(&four.iid);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            cx.update_window(own, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    if launched {
+                        reconnect_to_its_host(app, four.iid, window, cx);
+                        return;
+                    }
+                    get_a_tab_from_the_host(app, four.iid, window, cx);
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            if launched {
+                wait_until_launched(cx, panes, "four");
+            }
+            cx.simulate_keystrokes(main, CLOSE_PANE);
+            seen = panes.look(cx, main);
+        });
+        seen
+    });
+    assert_eq!(seen, ["active: none, typed in: none, closed: "; 2]);
+}
+
+/// You click a project in the sidebar while it connects in the background. Its shell can be
+/// there before the rest is done, and gets what you type.
+#[test]
+fn a_project_you_click_while_it_connects_is_typed_in() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let (app, one) = (panes.app.clone(), panes.get("one"));
+        let shell = app.update(cx, |app, _| app.terminals.remove(&one.iid).unwrap());
+        pick(cx, panes, "one");
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.terminals.insert(one.iid, shell);
+                app.land_after_connect(one.pid, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(panes.look(cx, main), "active: one, typed in: one, closed: ");
+    });
+}
+
+/// You reconnect another project from the sidebar, and enter the password of its host. The
+/// pane you see has nothing to do with that, and gets none of what you type next.
+#[test]
+fn after_the_password_for_another_project_you_type_in_no_pane() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let app = panes.app.clone();
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let other = add_project(app, main, "on a host");
+                let mut host = RemoteHost::new("fixture", "unused.invalid");
+                host.auth = SshAuth::Password;
+                app.workspace.project_mut(other).unwrap().remote = Some(RemoteRef {
+                    host_id: host.id,
+                    remote_root: "/srv/app".into(),
+                });
+                app.remotes.push(host);
+                app.remote_branch_poll_inflight = true;
+                // As if it was on its way, so nothing here asks the host.
+                app.remote_connecting.insert(other);
+                app.reconnect_project(other, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.password_prompt.is_some()));
+        cx.simulate_input(main, "secret");
+        cx.simulate_keystrokes(main, "enter");
+        assert!(app.read_with(cx, |app, _| app.password_prompt.is_none()));
+        assert_eq!(
+            panes.look(cx, main),
+            "active: one, typed in: none, closed: "
+        );
+    });
 }
 
 /// The host was away. "two" had ended there, and "one" is back a moment later.
