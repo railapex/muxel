@@ -379,7 +379,7 @@ impl MuxelApp {
     /// the buttons of whatever else is open.
     pub(super) fn front_takes_over(&mut self, window: &Window) -> bool {
         let open = self.front_dialog().is_some() || self.front.lender.is_some();
-        if !open || !self.is_main_window(window) {
+        if open || !open {
             return false;
         }
         if self.front.lender.is_none() {
@@ -437,7 +437,7 @@ impl MuxelApp {
             }
             return;
         }
-        if self.front.lender.take().is_some() {
+        if self.front.lender.take() == Some(Lender::Nobody) {
             self.focus_root(self.focus_handle.clone(), window, cx);
         } else {
             // You went into it with Tab, from a button of the toolbar.
