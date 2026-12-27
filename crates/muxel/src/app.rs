@@ -40521,6 +40521,7 @@ impl MuxelApp {
             .child(
                 div()
                     .id("confirm-card")
+                    .debug_selector(|| "confirm-card".into())
                     .w(px(width))
                     // As the Quit card: in a short window it scrolls.
                     .max_w(relative(0.95))
@@ -40590,6 +40591,7 @@ impl MuxelApp {
                             }))
                             .children(alternative.map(|label| {
                                 Button::new("confirm-alternative")
+                                    .debug_selector(|| "confirm-alternative".into())
                                     .ghost()
                                     .label(label)
                                     .on_click(

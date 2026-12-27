@@ -1,9 +1,11 @@
 //! What was typed in an editor and not saved: muxel says so before it's gone.
 
 use super::popout_lifecycle_tests::with_visual_app;
-use super::{EditorSnapshot, MuxelApp, WorkspaceMeta, add_tab};
+use super::{ConfirmAction, EditorSnapshot, MuxelApp, WorkspaceMeta, add_tab};
 use gpui::{
-    AnyWindowHandle, Entity, EntityInputHandler, Modifiers, VisualTestContext, point, px, size,
+    AnyWindowHandle, Bounds, Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent,
+    Pixels, PlatformInput, Point, ScrollDelta, ScrollWheelEvent, VisualTestContext, point, px,
+    size,
 };
 use muxel_core::{Instance, PaneNode, Project};
 use uuid::Uuid;
@@ -136,17 +138,37 @@ fn asks_about(note: Uuid, app: &Entity<MuxelApp>, cx: &mut VisualTestContext) {
     asks_to_drop(note, "typed, saved", "project: notes.md", app, cx);
 }
 
-/// Click a button of the question in the main window, which has to be in the window.
+fn bounds_of(what: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+    cx.debug_bounds(what)
+        .unwrap_or_else(|| panic!("{what} isn't on screen"))
+}
+
+/// Click a button of the question in the main window. Beside the card, the question would
+/// go as soon as the mouse is down.
 fn press(button: &'static str, cx: &mut VisualTestContext) {
     draw(cx);
-    let bounds = cx.debug_bounds(button).expect("the button");
-    let window = cx.update(|window, _| window.viewport_size());
-    assert!(
-        bounds.top() >= px(0.0) && bounds.bottom() <= window.height,
-        "{button} is out of reach: {bounds:?} in {window:?}"
-    );
-    cx.simulate_click(bounds.center(), Modifiers::none());
+    let middle = bounds_of(button, cx).center();
+    cx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::none());
     draw(cx);
+    assert!(cx.debug_bounds(button).is_some(), "it missed {button}");
+    cx.simulate_mouse_up(middle, MouseButton::Left, Modifiers::none());
+    draw(cx);
+}
+
+/// Whether the mouse, put down there, is on a button: only a button keeps the window from
+/// moving the keyboard then.
+fn on_a_button(position: Point<Pixels>, cx: &mut VisualTestContext) -> bool {
+    let down = PlatformInput::MouseDown(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.dispatch_event(down, cx).default_prevented)
+}
+
+fn use_the_default_font_size(cx: &mut VisualTestContext) {
+    cx.update(|_, cx| crate::theme::set_ui_font_size(16.0, cx));
 }
 
 #[test]
@@ -319,24 +341,94 @@ fn a_yes_to_quit_drops_no_text_newer_than_the_question() {
 #[test]
 fn both_answers_about_another_workspace_can_be_clicked_in_a_small_window() {
     with_visual_app(|app, cx| {
+        use_the_default_font_size(cx);
         let note = open_a_note(&app, true, cx);
         let main = cx.update(|window, _| window.window_handle());
         for n in 0..20 {
             let file = open_beside(note, &format!("{n}.md"), &app, cx);
             type_in(main, file, "typed, ", &app, cx);
         }
+        let last = "project: 19.md";
         let other = pick_from_one(&app, cx);
         for (answer, goes) in [("confirm-cancel", false), ("confirm-ok", true)] {
             cx.simulate_resize(size(px(1400.0), px(800.0)));
             click_the_other_workspace(cx);
             cx.simulate_resize(size(px(480.0), px(320.0)));
             asks_about(note, &app, cx);
+
+            let list = bounds_of("unsaved-editors", cx);
+            let in_view = |cx: &mut VisualTestContext| {
+                let row = bounds_of(last, cx);
+                row.is_contained_within(&list.dilate(px(1.0)))
+            };
+            assert!(!in_view(cx), "the list has nothing to scroll");
+            cx.simulate_event(ScrollWheelEvent {
+                position: list.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-2000.0))),
+                ..Default::default()
+            });
+            draw(cx);
+            assert!(in_view(cx), "{last} is out of reach");
+
+            let card = bounds_of("confirm-card", cx);
+            for part in ["unsaved-editors", "confirm-cancel", "confirm-ok"] {
+                let part_at = bounds_of(part, cx);
+                assert!(
+                    part_at.is_contained_within(&card),
+                    "{part} is outside the card: {part_at:?} in {card:?}"
+                );
+            }
+            let window = cx.update(|window, _| window.viewport_size());
+            assert!(
+                card.is_contained_within(&Bounds::new(Point::default(), window)),
+                "the card is outside the window: {card:?} in {window:?}"
+            );
+
             press(answer, cx);
             app.read_with(cx, |app, _| {
                 assert!(app.confirm.is_none(), "{answer} did nothing");
                 assert_eq!(app.current_workspace == Some(other), goes);
                 assert_eq!(app.editors.len(), if goes { 0 } else { 21 });
             });
+        }
+    });
+}
+
+/// Another question in the same card. Its answers are wider than the card and stick out.
+#[test]
+fn all_three_answers_about_closing_terminals_show_in_full() {
+    with_visual_app(|app, cx| {
+        use_the_default_font_size(cx);
+        open_a_note(&app, false, cx);
+        let ask = |cx: &mut VisualTestContext| {
+            app.update(cx, |app, cx| {
+                let two = ConfirmAction::CloseBatch(vec![Uuid::new_v4(), Uuid::new_v4()]);
+                app.request_confirm("Close terminals?", "one is busy", "Close all", two, cx);
+            });
+            draw(cx);
+        };
+        ask(cx);
+        let card = bounds_of("confirm-card", cx);
+        let cancel = bounds_of("confirm-cancel", cx);
+        assert!(cancel.left() < card.left(), "the answers fit in the card");
+        let beside = point(card.center().x, card.bottom() + px(20.0));
+        assert!(
+            !on_a_button(beside, cx),
+            "there's no button beside the card"
+        );
+
+        for answer in ["confirm-cancel", "confirm-alternative", "confirm-ok"] {
+            for right in [false, true] {
+                ask(cx);
+                let shown = bounds_of(answer, cx);
+                let x = if right {
+                    shown.right() - px(1.0)
+                } else {
+                    shown.left() + px(1.0)
+                };
+                let edge = point(x, shown.center().y);
+                assert!(on_a_button(edge, cx), "{answer} is cut off at {edge:?}");
+            }
         }
     });
 }
