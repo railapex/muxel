@@ -36,7 +36,7 @@ impl MuxelApp {
         let popped_out = self.popouts.values().filter_map(PopOut::terminal_view);
         let mut terminals = self.terminals.values().chain(popped_out);
         if let Some(view) = terminals.find(|v| v.read(cx).focus_handle(cx).is_focused(window)) {
-            view.update(cx, |view, cx| view.clear_ime_preedit(cx));
+            view.update(cx, |_, _| ());
         }
     }
 }
