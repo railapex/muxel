@@ -147,11 +147,15 @@ fn a_collapsed_projects_worktrees_are_counted_once_its_opened() {
             main.update(cx, |app, _, cx| app.toggle_collapse(fx.pid, cx));
         };
         assert_eq!(polled(cx, main, wt.wid), 0);
-        toggle(cx);
-        let seen = sees_a_new_file(cx, main, (wt.wid, &wt.path), 60);
-        assert!(!seen, "after a minute out of sight");
-        toggle(cx);
-        assert_eq!(polled(cx, main, wt.wid), 1, "opened again");
+        // Five seconds are too few for another count, unless the last one is forgotten.
+        for (counted, secs) in [(1, 60), (2, 5)] {
+            toggle(cx);
+            let seen = sees_a_new_file(cx, main, (wt.wid, &wt.path), secs);
+            assert!(!seen, "after {secs} seconds out of sight");
+            toggle(cx);
+            let now = polled(cx, main, wt.wid);
+            assert_eq!(now, counted, "opened again after {secs} seconds");
+        }
     });
 }
 
@@ -213,7 +217,15 @@ mod live {
                     "own: {own}, the other one"
                 );
                 main.update(cx, |app, _, cx| {
-                    app.terminals[&iid].read(cx).session().kill();
+                    let session = app.terminals[&iid].read(cx).session().clone();
+                    let quiet = Duration::from_millis(300);
+                    while session.idle_for() < quiet {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // A pane that is only open isn't news.
+                    let printed = app.last_prints(cx)[&wt.0];
+                    assert!(printed <= Instant::now() - quiet, "own: {own}, quiet since");
+                    session.kill();
                 });
             });
         }

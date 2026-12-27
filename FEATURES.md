@@ -945,9 +945,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Kept worktrees** — "kept" (detached) worktrees stay in the sidebar and can be
   resumed (spawn a new agent into them) or resolved later.
 - **Review workflow** — each worktree of a local project shows its uncommitted-change count.
-  It is taken every ten seconds while a pane in the worktree prints, every thirty while
-  nothing does, and right after muxel saves a file or runs git in it. A collapsed
-  project's worktrees are counted when it's opened again.
+  muxel looks every ten seconds while a pane in the worktree prints and every thirty
+  while nothing does, and at once after a save there, or after Stage, Unstage, Discard
+  or Keep. A collapsed project's worktrees are counted when it's opened again.
   Right-click for **View changes** (opens the git-diff pane), **Review** /
   **Security Review** (spawns that runner *inside* the worktree to review its
   diff), **Discard changes** (reset the worktree to its base, keeping it), or

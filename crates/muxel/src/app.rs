@@ -2886,10 +2886,11 @@ fn program_stamp(presets: &[AgentPreset]) -> ProgramStamp {
 
 /// How often a worktree's uncommitted changes are recounted (a `git status`;
 /// nothing cheaper sees a file edit) while a pane in it prints. A new worktree, and
-/// one muxel itself ran git or saved a file in, is counted at once.
+/// one whose files muxel itself changed or staged, is counted at once.
 const WORKTREE_CHANGES_EVERY: Duration = Duration::from_secs(10);
 /// How often one is recounted while its panes are quiet. An edit made outside
-/// muxel, or by a job that prints nothing, shows at most this late.
+/// muxel, or by a job that prints nothing, waits for that, and for the counts taken
+/// with it: they're shown together.
 const QUIET_WORKTREE_CHANGES_EVERY: Duration = Duration::from_secs(30);
 /// How long the installed-program scan waits while no `PATH` directory changed.
 const PROGRAM_SCAN_BACKSTOP: Duration = Duration::from_secs(60);
