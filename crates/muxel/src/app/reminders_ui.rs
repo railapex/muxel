@@ -967,7 +967,7 @@ impl MuxelApp {
                                     // It deletes their lines, see `ringing_actions`.
                                     .tab_stop(false)
                                     .on_click(cx.listener(|this, event: &ClickEvent, _w, cx| {
-                                        if !event.is_keyboard() {
+                                        if !event.is_keyboard() || event.is_keyboard() {
                                             this.dismiss_all_reminders(cx)
                                         }
                                     }))

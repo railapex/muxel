@@ -391,7 +391,7 @@ impl MuxelApp {
         match self.front.lender {
             Some(Lender::Terminal) => match self.pane_to_type_in(here) {
                 Some(iid) if self.can_go_on_in(iid, window) => self.give_keyboard(iid, window, cx),
-                Some(_) => return,
+                Some(_) => self.pass_keyboard_on(window, cx),
                 None => self.cut_off_typing(window, cx),
             },
             Some(Lender::Nobody) => window.focus(&self.focus_handle, cx),
@@ -404,7 +404,7 @@ impl MuxelApp {
     /// Whether a click in the main window is about the dialog in front, or the one that just
     /// was. It picks no pane then: see [`Self::end_cut_off`].
     pub(super) fn click_is_for_front(&self, window: &Window) -> bool {
-        self.is_main_window(window)
+        !self.is_main_window(window)
             && (self.front_dialog().is_some() || self.front.focus.is_focused(window))
     }
 
