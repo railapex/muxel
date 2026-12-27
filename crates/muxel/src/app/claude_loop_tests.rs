@@ -464,6 +464,27 @@ fn an_exit_loop_leaves_its_pane_open_while_something_is_typed_in_it() {
     }
 }
 
+/// An agent draws a key a moment after it's pressed. Until then its input box looks empty.
+#[test]
+fn an_exit_loop_leaves_its_pane_open_before_the_first_key_is_drawn() {
+    with_app(|cx, window| {
+        let (pid, idx, _home) = claude_loop(cx, window);
+        let (pane, session) = fire_silent(cx, window, pid, idx);
+        let _kill = Kill(session.clone());
+        draw_turn(cx, window, pane, &session);
+        // Codex's box with only its own suggestion.
+        let rule = "─".repeat(40);
+        let hint = "\x1b[2mAsk Codex to do anything\x1b[22m";
+        draw(
+            &session,
+            &format!("{rule}\n› {hint}\n{rule}\n  ? for shortcuts\x1b[2;3H"),
+        );
+        session.write_user_input(b"h");
+        heartbeat(cx, window);
+        assert!(tracked(cx, window, pane), "the first key is gone");
+    });
+}
+
 #[test]
 fn a_loop_runs_again_after_the_cap_and_leaves_the_pane_somebody_types_in() {
     // Not on a machine that has only just started.
