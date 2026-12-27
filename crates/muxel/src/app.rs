@@ -19137,13 +19137,25 @@ impl MuxelApp {
             |view, run| {
                 let view = view.read(cx);
                 let session = view.session();
-                run.cleanup(
+                let elapsed = run.started.elapsed();
+                let cleanup = run.cleanup(
                     view.runtime_snapshot(),
                     session.binding_revision(),
                     session.first_submission_binding(),
                     view.working_after_submission(),
-                    run.started.elapsed(),
-                )
+                    elapsed,
+                );
+                // What somebody has typed there and not sent would go with the pane. Where
+                // nobody has touched it, there is no such thing, whatever its box looks like.
+                let keeps_pane = cleanup == LoopCleanup::Finish
+                    && run.post_run == PostRunAction::Exit
+                    && session.last_user_input().is_some()
+                    && view.holds_draft();
+                match keeps_pane {
+                    false => cleanup,
+                    true if elapsed < MAX_LOOP_RUNTIME => LoopCleanup::Continue,
+                    true => LoopCleanup::Abandon,
+                }
             },
         );
         runs.extend(

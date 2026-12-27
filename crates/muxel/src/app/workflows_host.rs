@@ -1078,12 +1078,9 @@ impl Host for AppHost<'_, '_> {
     }
 
     fn holds_draft(&self, pane: Uuid) -> bool {
-        let view = self.app.terminal_view(pane).map(|view| view.read(self.cx));
-        view.filter(|view| !view.exited())
-            .is_some_and(|view| match view.input_box() {
-                Some(input_box) => input_box != InputBox::Empty,
-                None => view.runtime_snapshot().draft_latched,
-            })
+        self.app
+            .terminal_view(pane)
+            .is_some_and(|view| view.read(self.cx).holds_draft())
     }
 
     /// Close a step's pane. Its worktree stays, whoever else is using it: the

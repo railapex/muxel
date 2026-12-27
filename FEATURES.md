@@ -1122,7 +1122,11 @@ feature is added or changed, update the matching entry here in the same change**
   it stops. A terminal whose work shows only as output is checked at each loop
   check rather than every second, since a command can print and then run
   silently. A turn shorter than about a second, or one that runs inside
-  startup's working, can go unseen and then waits for the cap. Cleanup requires current attributable evidence from the launch and
+  startup's working, can go unseen and then waits for the cap. An Exit pane stays
+  open while something you typed there isn't sent, and the loop doesn't run again
+  before you have sent or deleted it. At the cap it does, and that pane stays. In an
+  agent whose input box muxel can't read, any key since your last Enter counts.
+  Cleanup requires current attributable evidence from the launch and
   conversation known before the first submitted turn: the one muxel launched
   the pane into (a Claude loop's minted session id), or the first one an agent
   such as Codex names. A later first identity cannot establish which

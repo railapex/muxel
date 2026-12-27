@@ -4870,6 +4870,17 @@ impl TerminalView {
         screen.input_box(self.send_agent()?, since)
     }
 
+    /// Whether something typed or pasted here wasn't sent, or may not have been. Where the
+    /// input box can't be read, any key since the last Enter counts. Never once the program
+    /// has ended.
+    pub fn holds_draft(&self) -> bool {
+        !self.exited()
+            && match self.input_box() {
+                Some(input_box) => input_box != crate::InputBox::Empty,
+                None => self.runtime_snapshot().draft_latched,
+            }
+    }
+
     /// Whether Claude or Codex here isn't at its prompt, as far as its screen shows.
     /// Never for another program.
     pub fn prompt_hidden(&self) -> bool {
