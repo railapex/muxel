@@ -2221,10 +2221,11 @@ impl RepoPlace {
     }
 }
 
+#[allow(dead_code)]
 /// No option of git's, so `rev-parse` prints it as it is, in front of its answers. A host's shell
 /// can print something of its own before that, as from its startup files.
 const PLACE_MARK: &str = "--muxel-place";
-const PLACE_ARGS: [&str; 4] = ["rev-parse", PLACE_MARK, "--show-toplevel", "--show-prefix"];
+const PLACE_ARGS: [&str; 3] = ["rev-parse", "--show-toplevel", "--show-prefix"];
 
 /// Where `loc`'s folder sits in its repository, or `None` outside one.
 pub fn git_place(loc: &RepoLoc) -> Option<RepoPlace> {
@@ -2236,13 +2237,10 @@ pub fn git_place(loc: &RepoLoc) -> Option<RepoPlace> {
 
 /// The place in what [`PLACE_ARGS`] printed.
 fn place_in(said: &str) -> Option<RepoPlace> {
-    let mut lines = said
-        .lines()
-        .skip_while(|line| !line.ends_with(PLACE_MARK))
-        .skip(1);
+    let mut lines = said.lines();
     let top = lines.next().filter(|top| !top.is_empty())?.to_string();
     // At the root this line is there too, and empty.
-    let prefix = lines.next()?.to_string();
+    let prefix = lines.next().unwrap_or_default().to_string();
     Some(RepoPlace { top, prefix })
 }
 
