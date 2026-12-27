@@ -42067,8 +42067,6 @@ impl Render for MuxelApp {
                         cx.stop_propagation();
                     }
                 }))
-                // A dialog that this hides goes on having the keyboard.
-                .child(div().absolute().track_focus(&self.front.focus))
                 .child(self.watch_presses(cx))
                 .child(note_front_dialog(None))
                 .child(self.render_minimal_titlebar(cx))
