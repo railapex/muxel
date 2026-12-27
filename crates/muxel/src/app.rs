@@ -126,6 +126,8 @@ mod pending_quit;
 mod pending_quit_tests;
 #[cfg(all(test, windows))]
 mod placement_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod popout_close_tests;
 mod popout_lifecycle;
 #[cfg(all(test, windows))]
 mod popout_lifecycle_tests;
@@ -25483,9 +25485,12 @@ impl MuxelApp {
             self.workspace.remove_instance_meta(instance.id);
             self.workspace.add_instance(instance);
         }
+        // One can be closing here, after it was only in its own window.
+        self.show_held_panes(pid);
         if let Some(project) = self.workspace.project_mut(pid) {
             muxel_core::place_peer_panes(&mut project.layout, peer_layout, &unseen);
         }
+        self.rehide_held_panes(pid);
         self.persist();
         muxel_store::append_event_log(&format!(
             "layout: kept {} pane(s) a peer opened in \"{name}\"",
@@ -25707,6 +25712,7 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
+            self.workspace.remove_instance_meta(inst.id);
             self.workspace.add_instance(inst);
         }
         if let Some(p) = self.workspace.project_mut(pid) {

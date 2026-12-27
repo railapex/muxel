@@ -26,6 +26,8 @@ pub(super) struct HeldClose {
     pub forced: bool,
     pub launch: HeldLaunch,
     pub restart_lease: Option<RestartLease>,
+    /// It was only in its own window, so the shared layout doesn't have it.
+    pub unshared: bool,
 }
 
 pub(super) struct CloseGroup {
@@ -637,7 +639,13 @@ impl MuxelApp {
                     after: None,
                 }
             });
-            if let Some(popout) = self.popouts.get(&iid) {
+            // One that another computer docked meanwhile has its place already.
+            let docked = hide
+                .before
+                .as_ref()
+                .is_some_and(|layout| layout.find_path(iid).is_some());
+            let popout = self.popouts.get(&iid).filter(|_| !docked);
+            if let Some(popout) = popout {
                 // Undo docks it where it would redock.
                 Self::restore_popout_layout(&mut hide.before, iid, popout.redock);
                 Self::restore_popout_layout(
@@ -646,6 +654,7 @@ impl MuxelApp {
                     popout.redock,
                 );
             }
+            let unshared = popout.is_some();
             // Publish inert membership before removing any layout/window ownership.
             self.closing.insert(
                 iid,
@@ -656,6 +665,7 @@ impl MuxelApp {
                     forced,
                     launch,
                     restart_lease,
+                    unshared,
                 },
             );
             group.members.push(iid);
@@ -736,15 +746,20 @@ impl MuxelApp {
     pub(super) fn workspace_with_closes_restored(&self) -> Workspace {
         let mut workspace = self.workspace.clone();
         for project in &mut workspace.projects {
-            self.restore_held_layout(project.id, &mut project.layout);
+            self.restore_held_layout(project.id, &mut project.layout, |_| true);
         }
         workspace
     }
 
-    /// Put every held pane of project `pid` back into `layout`, where the
-    /// durable document keeps it until its close is final. Newest close first,
-    /// so each undoes onto the layout its own hide left.
-    fn restore_held_layout(&self, pid: Uuid, layout: &mut Option<PaneNode>) {
+    /// Put every held pane of project `pid` that `wanted` picks back into `layout`,
+    /// where the durable document keeps it until its close is final. Newest close
+    /// first, so each undoes onto the layout its own hide left.
+    fn restore_held_layout(
+        &self,
+        pid: Uuid,
+        layout: &mut Option<PaneNode>,
+        wanted: impl Fn(&HeldClose) -> bool,
+    ) {
         for group in self.close_groups.iter().rev() {
             let Some(original) = group.layouts.get(&pid) else {
                 continue;
@@ -753,7 +768,8 @@ impl MuxelApp {
                 .members
                 .iter()
                 .filter(|iid| {
-                    self.closing.contains_key(iid) && self.workspace.instance(**iid).is_some()
+                    self.closing.get(iid).is_some_and(&wanted)
+                        && self.workspace.instance(**iid).is_some()
                 })
                 .copied()
                 .collect();
@@ -780,16 +796,16 @@ impl MuxelApp {
         self.close_history.retain(|iid| held.contains(iid));
     }
 
-    /// The project as the saved and shared documents hold it: a held pane is
-    /// still in its place until its close is final, so nothing a peer sees
-    /// changes while it can be undone.
+    /// The project as the shared document holds it: a held pane is still in its
+    /// place until its close is final, and one that was only in its own window is
+    /// still missing. So nothing a peer sees changes while it can be undone.
     pub(super) fn durable_project(&self, pid: Uuid) -> Option<Cow<'_, Project>> {
         let project = self.workspace.project(pid)?;
         if !self.project_has_closes(pid) {
             return Some(Cow::Borrowed(project));
         }
         let mut project = project.clone();
-        self.restore_held_layout(pid, &mut project.layout);
+        self.restore_held_layout(pid, &mut project.layout, |held| !held.unshared);
         Some(Cow::Owned(project))
     }
 
@@ -829,7 +845,8 @@ impl MuxelApp {
 
     /// After an adoption: hide the held panes the adopted layout still lists,
     /// and make it their place to come back to. A held pane it dropped was
-    /// closed by the peer, and the adoption already dropped it here too.
+    /// closed by the peer, and the adoption already dropped it here too. One that
+    /// isn't shared comes back where it was.
     pub(super) fn rehide_held_panes(&mut self, pid: Uuid) {
         let held = self.held_in_project(pid);
         if held.is_empty() {
@@ -838,7 +855,27 @@ impl MuxelApp {
         let Some(project) = self.workspace.project_mut(pid) else {
             return;
         };
-        let durable = project.layout.clone();
+        let mut durable = project.layout.clone();
+        let mut unshared = HashSet::new();
+        for iid in held.iter() {
+            let listed = durable
+                .as_ref()
+                .is_some_and(|l| l.find_path(*iid).is_some());
+            if let Some(close) = self.closing.get_mut(iid) {
+                close.unshared &= !listed;
+                if close.unshared {
+                    unshared.insert(*iid);
+                }
+            }
+        }
+        // The newest close was made with every pane in place that is still held.
+        let mut newest = self.close_groups.iter().rev();
+        let old = newest.find_map(|group| group.layouts.get(&pid)).cloned();
+        let old = old.flatten();
+        let put_back = |layout: &mut Option<PaneNode>, panes: &HashSet<Uuid>| {
+            recoverable_layout::restore_layout(layout, &old, panes, &self.close_history);
+        };
+        put_back(&mut durable, &unshared);
         let mut gone = Vec::new();
         // Hide them close by close, oldest first, so each close's before and
         // after are the adopted layout's.
@@ -852,8 +889,11 @@ impl MuxelApp {
                 .copied()
                 .filter(|iid| held.contains(iid))
                 .collect();
-            let before = project.layout.clone();
-            gone.extend(rehide_held(&mut project.layout, &members));
+            let mut before = project.layout.clone();
+            let (own, shared): (Vec<_>, Vec<_>) =
+                members.into_iter().partition(|iid| unshared.contains(iid));
+            put_back(&mut before, &own.into_iter().collect());
+            gone.extend(rehide_held(&mut project.layout, &shared));
             if let Some(hide) = group.hides.get_mut(&pid) {
                 hide.before = before;
                 hide.after = project.layout.clone();
