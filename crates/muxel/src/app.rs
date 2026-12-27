@@ -8889,6 +8889,15 @@ struct WorktreeAnswer {
     accepted: bool,
 }
 
+impl WorktreeAnswer {
+    /// Whether it's void once the close it was accepted for has ended another way. Keep isn't:
+    /// it does nothing to the files, and without it a worktree goes as soon as git has nothing
+    /// to show in it, with the files that git ignores.
+    fn needs_its_close(&self) -> bool {
+        !matches!(self.action, WorktreeDisposeAction::Keep)
+    }
+}
+
 /// A worktree whose last instance just closed with work that isn't fully landed
 /// (uncommitted changes and/or unmerged commits), awaiting a Commit / Merge /
 /// Discard / Keep decision (shown in the dispose modal).
@@ -23434,6 +23443,9 @@ impl MuxelApp {
     /// one kept here has to be, or nothing could reach it again.
     fn keep_closed_worktree(&mut self, iid: Uuid, cleanup: &muxel_core::WorktreeCleanup) {
         self.log_kept_close_worktree(iid, cleanup);
+        self.end_worktree_answers(|answered| {
+            *cleanup == muxel_core::WorktreeCleanup::Registered(answered.wid)
+        });
         if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup
             && self.workspace.detach_unused_worktrees(|w| w.id == *wid)
         {
@@ -23570,7 +23582,7 @@ impl MuxelApp {
             })
             .map(|(&wid, _)| wid)
             .collect();
-        answers.retain(|wid, _| !cancelled.contains(wid));
+        answers.retain(|wid, answer| !cancelled.contains(wid) || !answer.needs_its_close());
         if answers.is_empty() {
             self.deferred_worktree_dispose.remove(&pid);
         }
@@ -24365,6 +24377,10 @@ impl MuxelApp {
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
+        // With no pane left in it and no kill to wait for, what counts is what is chosen now.
+        if self.workspace.instances_using(wid).is_empty() {
+            self.take_deferred_worktree_dispose(w.project_id, wid);
+        }
         if self.workspace.project(w.project_id).is_some() {
             self.settle_worktree(&w, cx);
         }
@@ -24463,6 +24479,37 @@ impl MuxelApp {
         }
         self.deferred_worktree_dispose
             .retain(|_, answers| !answers.is_empty());
+    }
+
+    /// The close that these answers were given for is `over` without them. Left there, the next
+    /// one to finish in the project would carry them out, over whatever was decided or written
+    /// since. Keep stays. Returns the worktrees they are about.
+    fn end_worktree_answers(&mut self, over: impl Fn(&WorktreeDispose) -> bool) -> HashSet<Uuid> {
+        let mut worktrees = HashSet::new();
+        let mut undone = Vec::new();
+        for answers in self.deferred_worktree_dispose.values_mut() {
+            answers.retain(|wid, answer| {
+                if !over(&answer.choice) {
+                    return true;
+                }
+                worktrees.insert(*wid);
+                if answer.needs_its_close() {
+                    undone.push(answer.choice.name.clone());
+                    return false;
+                }
+                true
+            });
+        }
+        self.deferred_worktree_dispose
+            .retain(|_, answers| !answers.is_empty());
+        for name in undone {
+            let why = tf(
+                "The terminal in {name} was closed on another device, or its tmux session may still be running, so nothing was done with its files.",
+                &[("name", &name)],
+            );
+            self.add_event(NotifKind::Error, t("Worktree kept"), why);
+        }
+        worktrees
     }
 
     fn cancel_deferred_worktree_closes(&mut self, ids: &[Uuid]) {
