@@ -3686,10 +3686,9 @@ impl TerminalSession {
         self.since_enter.lock().text
     }
 
-    /// The agent's question is gone. What was typed at it was the answer, Enter included,
-    /// and a `draft` from before is still there.
-    pub(crate) fn question_over(&self, draft: bool) {
-        self.since_enter.lock().text = draft;
+    /// What was typed at the agent's question answered it.
+    pub(crate) fn question_answered(&self) {
+        self.since_enter.lock().text = false;
     }
 
     /// Keys ctl pressed went to the program, or may have.

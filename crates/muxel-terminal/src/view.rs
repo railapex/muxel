@@ -1126,7 +1126,9 @@ impl RuntimeStatusState {
         match (self.status, status) {
             (AgentStatus::Blocked, AgentStatus::Blocked) => {}
             (_, AgentStatus::Blocked) => self.draft_before_question = session.unsent_text(),
-            (AgentStatus::Blocked, _) => session.question_over(self.draft_before_question),
+            (AgentStatus::Blocked, _) if !self.draft_before_question => {
+                session.question_answered();
+            }
             _ => {}
         }
         self.status = status;
