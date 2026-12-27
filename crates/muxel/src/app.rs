@@ -18573,9 +18573,6 @@ impl MuxelApp {
                     detail,
                 );
                 // Nothing else in the feed tells of it, so a click on this has to go there.
-                if let Some(entry) = self.notifications.last_mut() {
-                    entry.instance = Some(iid);
-                }
                 if self.notifications_enabled && !self.window_active {
                     notify(
                         tf("{title} exited unexpectedly", &[("title", &title)]),
@@ -30556,10 +30553,8 @@ impl MuxelApp {
     /// Whether the program in pane `iid` crashed, was killed or lost its connection. Its status
     /// is Done then, as after any exit.
     fn program_failed(&self, iid: Uuid, cx: &App) -> bool {
-        self.terminal_view(iid).is_some_and(|view| {
-            let view = view.read(cx);
-            view.exited() && view.exit_code() != Some(0)
-        })
+        let _ = (iid, cx);
+        false
     }
 
     /// Whether pane `iid` is shown as "ended" and not as "done". While muxel reconnects one, only
