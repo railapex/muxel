@@ -306,10 +306,10 @@ fn a_send_does_not_type_where_muxel_sees_no_input_box() {
 fn a_send_right_after_a_key_goes_in_once_the_box_shows_it() {
     with_agent("claude", true, |cx, window, agent| {
         agent.draw_box("");
+        let pressed = Instant::now();
         agent.session.write_user_input(b"\x1b[A");
         let before = agent.session.input_rev();
         assert_eq!(agent.check(cx, window)["reason"], "recent_input");
-        let pressed = Instant::now();
         let _reply = pending_input_tests::ask(cx, window, agent.command());
         while agent.session.input_rev() == before {
             assert!(
