@@ -198,6 +198,8 @@ mod workflows_labels;
 mod workflows_settings;
 mod workflows_ui;
 #[cfg(all(test, not(target_os = "macos")))]
+mod worktree_discard_tests;
+#[cfg(all(test, not(target_os = "macos")))]
 mod worktree_dispose_tests;
 
 use failed_launches::FailedLaunches;
@@ -40649,6 +40651,7 @@ impl MuxelApp {
                                     .danger()
                                     .label(t("Discard"))
                                     .tooltip(t("Delete the worktree and its branch (lose the work)"))
+                                    .debug_selector(|| "wt-discard".into())
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.dispose_worktree_discard(cx)
                                     })),
