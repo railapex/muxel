@@ -145,6 +145,8 @@ mod remote_links_tests;
 mod remote_reconnect_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod remote_worktree_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod rename_box_tests;
 #[cfg(all(test, windows))]
 mod restart_completion_tests;
 mod restart_guard;
