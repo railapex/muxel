@@ -113,6 +113,8 @@ mod markdown_links_tests;
 mod merge_into_tests;
 #[cfg(test)]
 mod new_item_tests;
+#[cfg(test)]
+mod new_pane_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod notification_feed_tests;
 mod pane_grid;
@@ -17522,6 +17524,25 @@ impl MuxelApp {
         true
     }
 
+    /// A peer's layout, with the panes opened here since the last sync. The peer never had
+    /// those, so it hasn't closed them. They go where they are in `local`.
+    fn with_panes_opened_here(
+        &self,
+        pid: Uuid,
+        local: &RemoteLayout,
+        mut remote: RemoteLayout,
+    ) -> RemoteLayout {
+        let synced = self.layout_synced_keys.get(&pid).map(String::as_str);
+        let opened: HashSet<Uuid> = muxel_core::unseen_peer_panes(local, synced, &remote)
+            .into_iter()
+            .collect();
+        let instances = local.instances.iter();
+        let instances = instances.filter(|instance| opened.contains(&instance.id));
+        remote.instances.extend(instances.cloned());
+        recoverable_layout::restore_layout(&mut remote.layout, &local.layout, &opened, &[]);
+        remote
+    }
+
     /// Apply a peer's layout live, in place: panes it added appear (attached to their
     /// running tmux sessions), panes it closed go away, and every pane both sides
     /// share keeps its live terminal. Unlike the connect-time
@@ -17534,6 +17555,11 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let remote_key = remote.content_key();
+        let remote = match self.sync_capture(pid, 0) {
+            Some(local) => self.with_panes_opened_here(pid, &local, remote),
+            None => remote,
+        };
         // A held pane is still in the shared document: the peer's layout
         // places it, or drops it if the peer closed it.
         self.show_held_panes(pid);
@@ -17546,7 +17572,6 @@ impl MuxelApp {
             .iter()
             .filter_map(|id| self.workspace.instance(*id).cloned())
             .collect();
-        let remote_key = remote.content_key();
         let RemoteLayout {
             layout,
             instances,
@@ -25615,9 +25640,10 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         self.backup_local_layout(pid, &local, remote.updated_at);
+        let remote_key = remote.content_key();
+        let remote = self.with_panes_opened_here(pid, &local, remote);
         // Held panes are replaced with the rest, then hidden again.
         self.show_held_panes(pid);
-        let remote_key = remote.content_key();
 
         // Light teardown: drop the local views (kill the ssh client / local PTY),
         // but don't mutate the layout or dispose worktrees — we replace wholesale.
