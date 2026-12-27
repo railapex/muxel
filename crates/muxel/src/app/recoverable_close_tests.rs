@@ -6,9 +6,11 @@ use super::{
     WorkspaceMeta,
 };
 use gpui::{
-    AppContext, Context, Entity, Focusable, TestAppContext, VisualTestContext, Window, WindowHandle,
+    AppContext, Context, Entity, Focusable, Modifiers, TestAppContext, VisualTestContext, Window,
+    WindowHandle,
 };
 use muxel_core::control::ErrorCode;
+use muxel_core::sound_alert::AlertSound;
 use muxel_core::{LeafData, PaneNode, SplitDirection, Worktree, add_tab};
 use muxel_terminal::{
     AgentStatus, CommandSpec, TerminalLaunch, TerminalSession, TerminalStatusReason, TerminalView,
@@ -2377,10 +2379,16 @@ fn a_crash_and_a_finish(
             app._status_timer = gpui::Task::ready(());
             app.settings.close_on_exit = false;
             app.notifications_enabled = false;
+            app.show_terms = false;
+            app.show_workspace_selector = false;
             for (pane, name) in [(crashed, "crashed"), (through, "through")] {
-                app.workspace.instance_mut(pane).unwrap().custom_name = Some(name.into());
+                let instance = app.workspace.instance_mut(pane).unwrap();
+                instance.custom_name = Some(name.into());
+                // Not a shell, so it chimes.
+                instance.program = Some("agent".into());
             }
             app.tick(window, cx);
+            app.add_notification(crashed, NotifKind::Blocked, "crashed", "close lifecycle");
         })
         .unwrap();
     crashed_child.terminate(2);
@@ -2400,6 +2408,9 @@ fn a_crash_is_told_once_and_not_as_a_finish() {
         let (crashed, through, _beside) = a_crash_and_a_finish(cx, window);
         window
             .update(cx, |app, _, _| {
+                let later = Instant::now() + Duration::from_secs(1);
+                let chime = |pane| (pane == crashed).then_some(AlertSound::Done);
+                assert_eq!(app.alert_gate.due(chime, later), None, "it chimed");
                 let told = |name: &str| -> Vec<(NotifKind, Option<Uuid>)> {
                     let entries = app.notifications.iter();
                     entries
@@ -2407,7 +2418,8 @@ fn a_crash_is_told_once_and_not_as_a_finish() {
                         .map(|entry| (entry.kind, entry.instance))
                         .collect()
                 };
-                assert_eq!(told("crashed"), [(NotifKind::Error, Some(crashed))]);
+                // With "needs input" gone as well: nobody waits for an answer.
+                assert_eq!(told("crashed"), [(NotifKind::Error, None)]);
                 assert_eq!(told("through"), [(NotifKind::Done, Some(through))]);
             })
             .unwrap();
@@ -2416,19 +2428,50 @@ fn a_crash_is_told_once_and_not_as_a_finish() {
 
 #[test]
 fn a_click_on_a_crash_in_the_feed_goes_to_its_pane() {
-    with_app(|cx, window| {
+    with_app_drawing_in(in_order, true, |cx, window| {
+        let (crashed, _, _beside) = a_crash_and_a_finish(cx, window);
+        assert_ne!(active(cx, window), Some(crashed));
+        click_on_the_crash(cx, window);
+        assert_eq!(active(cx, window), Some(crashed));
+    });
+}
+
+/// Something else can have closed the pane, such as the loop that started its agent.
+#[test]
+fn a_crash_stays_in_the_feed_when_its_pane_is_gone() {
+    with_app_drawing_in(in_order, true, |cx, window| {
         let (crashed, _, _beside) = a_crash_and_a_finish(cx, window);
         window
-            .update(cx, |app, window, cx| {
-                assert_ne!(app.active_instance, Some(crashed));
-                let mut entries = app.notifications.iter();
-                let entry = entries.find(|entry| entry.kind == NotifKind::Error);
-                let entry = entry.expect("nothing tells of the crash").id;
-                app.open_notification(entry, window, cx);
-                assert_eq!(app.active_instance, Some(crashed));
-            })
+            .update(cx, |app, _, cx| app.close_pane(crashed, "test", true, cx))
             .unwrap();
+        let before = active(cx, window);
+        click_on_the_crash(cx, window);
+        assert_eq!(active(cx, window), before);
+        // It's still there to be clicked.
+        click_on_the_crash(cx, window);
     });
+}
+
+fn active(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Option<Uuid> {
+    window.read_with(cx, |app, _| app.active_instance).unwrap()
+}
+
+/// Click the crash's entry in the sidebar.
+fn click_on_the_crash(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) {
+    let entry = window
+        .update(cx, |app, window, _| {
+            window.refresh();
+            let mut entries = app.notifications.iter();
+            let entry = entries.find(|entry| entry.kind == NotifKind::Error);
+            entry.expect("nothing tells of the crash").id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let row = visual
+        .debug_bounds(format!("notification {}", entry.simple()).leak())
+        .expect("the entry is not on the screen");
+    visual.simulate_click(row.center(), Modifiers::default());
 }
 
 #[test]
