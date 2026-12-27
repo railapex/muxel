@@ -1348,6 +1348,7 @@ pub fn asks_for_a_choice(screen: &str, own: bool, question_keys: &[&str]) -> boo
             .strip_prefix("option ")
             .and_then(|rest| rest.split_once(' '));
         question_keys.contains(&place.map_or(&*keys, |(_, keys)| keys))
+            || keys.contains("enter to submit")
     };
     // tmux's bar can stand right below the keys.
     let above_bar = below.split_last().map(|(_, above)| above);
