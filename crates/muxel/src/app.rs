@@ -156,6 +156,8 @@ mod restart_retry_tests;
 use restart_pending::RestartPhase;
 #[cfg(all(test, not(target_os = "macos")))]
 mod project_window_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod quiet_worktree_tests;
 #[cfg(all(test, windows))]
 mod restart_pending_tests;
 mod restart_question;
