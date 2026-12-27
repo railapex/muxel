@@ -4025,8 +4025,91 @@ fn ago_label(secs: i64) -> String {
     }
 }
 
+/// The key context of whatever is drawn on [`modal_backdrop`] or [`palette_backdrop`].
+const DIALOG_CONTEXT: &str = "MuxelDialog";
+
+/// [`DIALOG_CONTEXT`], with the place in the code that draws the dialog. That tells two
+/// open at once apart.
+fn dialog_context(drawn_at: &std::panic::Location) -> KeyContext {
+    let mut context = KeyContext::default();
+    context.add(DIALOG_CONTEXT);
+    context.set("drawn_at", drawn_at.to_string());
+    context
+}
+
+/// Tab in a dialog goes round inside the one in front. The buttons that covers are still
+/// drawn, and gpui would go on to them. In one with nothing to go to, such as the list of
+/// shortcuts, that's what it does.
+fn tab_in_dialog(forward: bool, window: &mut Window, cx: &mut App) {
+    let here = window.window_handle().window_id();
+    let front = cx
+        .try_global::<FrontDialogs>()
+        .and_then(|front| front.0.get(&here).cloned());
+    let before = window.focused(cx);
+    // Every stop of the window, from the first one until that comes round again.
+    let mut first = None;
+    let mut stops = Vec::new();
+    window.blur();
+    loop {
+        window.focus_next(cx);
+        let stop = window.focused(cx);
+        if stop.is_none() || stop == first {
+            break;
+        }
+        let contexts = window.context_stack();
+        let dialog = contexts
+            .into_iter()
+            .rfind(|context| context.contains(DIALOG_CONTEXT));
+        if dialog.is_some() && dialog == front {
+            stops.push(stop.clone());
+        }
+        first = first.or(stop);
+    }
+    let next = match stops.iter().position(|stop| *stop == before) {
+        Some(at) if forward => (at + 1) % stops.len(),
+        Some(at) => (at + stops.len() - 1) % stops.len(),
+        None if forward => 0,
+        None => stops.len().saturating_sub(1),
+    };
+    let next = stops.into_iter().nth(next).flatten();
+    if next.is_none() {
+        cx.propagate();
+    }
+    if let Some(focus) = next.or(before) {
+        window.focus(&focus, cx);
+    }
+}
+
+/// The dialog in front in each window that shows one, by the key context of its backdrop.
+#[derive(Default)]
+struct FrontDialogs(HashMap<WindowId, KeyContext>);
+
+impl Global for FrontDialogs {}
+
+/// As this is drawn, `dialog` is the one in front in the window. One drawn later is in front
+/// of it. A window starts each frame with none.
+fn note_front_dialog(dialog: Option<KeyContext>) -> impl IntoElement {
+    canvas(
+        move |_, window, cx| {
+            let here = window.window_handle().window_id();
+            let front = &mut cx.default_global::<FrontDialogs>().0;
+            match dialog {
+                Some(dialog) => front.insert(here, dialog),
+                None => front.remove(&here),
+            };
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
+}
+
+#[track_caller]
 fn modal_backdrop() -> Div {
+    let dialog = dialog_context(std::panic::Location::caller());
     div()
+        .key_context(dialog.clone())
+        .child(note_front_dialog(Some(dialog)))
         .absolute()
         .inset_0()
         .occlude()
@@ -4039,8 +4122,12 @@ fn modal_backdrop() -> Div {
 /// Backdrop for top-anchored palettes (project search, terminal find): a
 /// lighter scrim than [`modal_backdrop`] — the palette floats near the top of
 /// the window and the workspace behind it should stay readable.
+#[track_caller]
 fn palette_backdrop() -> Div {
+    let dialog = dialog_context(std::panic::Location::caller());
     div()
+        .key_context(dialog.clone())
+        .child(note_front_dialog(Some(dialog)))
         .absolute()
         .inset_0()
         .occlude()
@@ -4607,6 +4694,9 @@ actions!(
         // of letting gpui-component's Root move keyboard focus.
         SendTab,
         SendBackTab,
+        // Tab / Shift+Tab in a dialog: go round inside the one in front.
+        DialogNext,
+        DialogPrev,
         // Copy selected rendered text or delegate to the focused input.
         CopySelection,
     ]
@@ -4739,6 +4829,13 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         bindings.push(KeyBinding::new("tab", SendTab, Some(context)));
         bindings.push(KeyBinding::new("shift-tab", SendBackTab, Some(context)));
     }
+    // In a dialog Root's would go on to the buttons it covers.
+    bindings.push(KeyBinding::new("tab", DialogNext, Some(DIALOG_CONTEXT)));
+    bindings.push(KeyBinding::new(
+        "shift-tab",
+        DialogPrev,
+        Some(DIALOG_CONTEXT),
+    ));
     // Ctrl+P opens the command palette too, but ONLY when no terminal is focused —
     // so a focused agent (e.g. opencode, which uses Ctrl+P) receives it, while
     // deselecting a pane (or focusing the sidebar/editor) routes Ctrl+P to muxel.
@@ -27918,6 +28015,8 @@ impl MuxelApp {
             .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
                 this.send_to_focused_terminal(b"\x1b[Z", window, cx)
             }))
+            .on_action(|_: &DialogNext, window, cx| tab_in_dialog(true, window, cx))
+            .on_action(|_: &DialogPrev, window, cx| tab_in_dialog(false, window, cx))
             .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
                 this.open_search_palette(window, cx)
             }))
@@ -28124,6 +28223,7 @@ impl MuxelApp {
             .child(div().absolute().track_focus(&self.focus_handle))
             .child(div().absolute().track_focus(&self.given_up_focus))
             .child(self.watch_presses(cx))
+            .child(note_front_dialog(None))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
         let actions = ui_profile::region_scope(ui_profile::Region::Actions);
@@ -41801,6 +41901,7 @@ impl Render for MuxelApp {
                 .flex_col()
                 .bg(cx.theme().background)
                 .child(self.watch_presses(cx))
+                .child(note_front_dialog(None))
                 .child(self.render_minimal_titlebar(cx))
                 .child(
                     div()
@@ -41829,6 +41930,7 @@ impl Render for MuxelApp {
                     }
                 }))
                 .child(self.watch_presses(cx))
+                .child(note_front_dialog(None))
                 .child(self.render_minimal_titlebar(cx))
                 .child(
                     div()
@@ -42201,6 +42303,7 @@ impl Render for MuxelApp {
             .track_focus(&self.focus_handle)
             .child(div().absolute().track_focus(&self.given_up_focus))
             .child(self.watch_presses(cx))
+            .child(note_front_dialog(None))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
         let actions = ui_profile::region_scope(ui_profile::Region::Actions);
