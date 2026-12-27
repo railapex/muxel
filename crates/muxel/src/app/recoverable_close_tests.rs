@@ -2362,6 +2362,101 @@ fn held_panes_skip_tick_attention_and_restart() {
     });
 }
 
+/// One program that crashed and one that was through, while you were at a third. The names are
+/// those of their panes.
+fn a_crash_and_a_finish(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> (Uuid, Uuid, OwnedChild) {
+    let pid = project(cx, window);
+    let (crashed, crashed_view, crashed_child) = terminal(cx, window, pid);
+    let (through, through_view, through_child) = terminal(cx, window, pid);
+    let (_, _, beside) = terminal(cx, window, pid);
+    window
+        .update(cx, |app, window, cx| {
+            app._status_timer = gpui::Task::ready(());
+            app.settings.close_on_exit = false;
+            app.notifications_enabled = false;
+            for (pane, name) in [(crashed, "crashed"), (through, "through")] {
+                app.workspace.instance_mut(pane).unwrap().custom_name = Some(name.into());
+            }
+            app.tick(window, cx);
+        })
+        .unwrap();
+    crashed_child.terminate(2);
+    through_child.terminate(0);
+    for view in [&crashed_view, &through_view] {
+        wait_for_view(cx, window, view, TerminalView::exited);
+    }
+    window
+        .update(cx, |app, window, cx| app.tick(window, cx))
+        .unwrap();
+    (crashed, through, beside)
+}
+
+#[test]
+fn a_crash_is_told_once_and_not_as_a_finish() {
+    with_app(|cx, window| {
+        let (crashed, through, _beside) = a_crash_and_a_finish(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                let told = |name: &str| -> Vec<(NotifKind, Option<Uuid>)> {
+                    let entries = app.notifications.iter();
+                    entries
+                        .filter(|entry| entry.title.starts_with(name))
+                        .map(|entry| (entry.kind, entry.instance))
+                        .collect()
+                };
+                assert_eq!(told("crashed"), [(NotifKind::Error, Some(crashed))]);
+                assert_eq!(told("through"), [(NotifKind::Done, Some(through))]);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_click_on_a_crash_in_the_feed_goes_to_its_pane() {
+    with_app(|cx, window| {
+        let (crashed, _, _beside) = a_crash_and_a_finish(cx, window);
+        window
+            .update(cx, |app, window, cx| {
+                assert_ne!(app.active_instance, Some(crashed));
+                let mut entries = app.notifications.iter();
+                let entry = entries.find(|entry| entry.kind == NotifKind::Error);
+                let entry = entry.expect("nothing tells of the crash").id;
+                app.open_notification(entry, window, cx);
+                assert_eq!(app.active_instance, Some(crashed));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_crashed_pane_says_that_it_ended_and_not_that_it_is_done() {
+    with_app(|cx, window| {
+        let (crashed, through, _beside) = a_crash_and_a_finish(cx, window);
+        window
+            .update(cx, |app, _, cx| {
+                let says = |app: &MuxelApp, pane: Uuid| {
+                    let status = app.terminal_view(pane).unwrap().read(cx).status();
+                    let activity = &app.workspace.instance(pane).unwrap().activity;
+                    let row = app.pane_status_label(pane, status, activity, cx);
+                    let mut tray = app.build_tray_model(cx).agents.into_iter();
+                    let tray = tray.find(|agent| agent.iid == pane).unwrap().label;
+                    let row = row.split(" · ").next().unwrap();
+                    let tray = tray.rsplit(" — ").next().unwrap();
+                    format!("{row}, in the tray {tray}")
+                };
+                assert_eq!(says(app, crashed), "ended, in the tray ended");
+                assert_eq!(says(app, through), "done, in the tray finished");
+                // Only the connection has ended while muxel gets it back.
+                app.reconnecting.insert(crashed, 1);
+                assert_eq!(says(app, crashed), "done, in the tray finished");
+            })
+            .unwrap();
+    });
+}
+
 /// The owned command emits real Codex OSC-title protocol bytes through its PTY.
 /// No provider binary, injected runtime status or fake title-source callback is used.
 fn title_terminal(
