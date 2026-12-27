@@ -652,9 +652,10 @@ pub struct Instance {
     /// Tab is pinned: kept in the leftmost block of its pane. App-enforced order.
     #[serde(default)]
     pub pinned: bool,
-    /// Only open on this machine, so [`RemoteLayout::capture`] leaves it out: an editor
-    /// that stayed for its unsaved text when another machine closed it. Its id is one that
-    /// no other machine has seen: see [`Workspace::keep_only_here`].
+    /// Only open on this machine, so [`RemoteLayout::capture`] leaves it out: a pane that
+    /// stayed when another machine closed it. An editor that stayed for its unsaved text has
+    /// an id that no other machine has seen: see [`Workspace::keep_only_here`]. A terminal
+    /// has its own: see [`Workspace::mark_only_here`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_here: Option<OnlyHere>,
     /// Registry id of the [`Worktree`] this instance runs in (None = none, or a
@@ -1655,6 +1656,15 @@ impl Workspace {
             }
         }
         Some(new)
+    }
+
+    /// Make terminal `id` one that is [only open here](Instance::only_here). It keeps its id.
+    /// Without tmux each machine runs a session of its own in the pane, so when a peer's
+    /// layout has it again, it's this one, and that layout's entry has no such mark.
+    pub fn mark_only_here(&mut self, id: Uuid) {
+        if let Some(pane) = self.instance_mut(id) {
+            pane.only_here = Some(OnlyHere::default());
+        }
     }
 
     /// Project `pid` has a peer's layout now, in place of `before`. Put back the panes that
