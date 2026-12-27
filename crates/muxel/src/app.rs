@@ -35978,7 +35978,7 @@ impl MuxelApp {
         // in the window, or what is typed goes nowhere.
         let usual = !window.is_a11y_active() && self.rename.is_none();
         let (unmoved, menu_row) = drawn.update(cx, |drawn, _| {
-            let unmoved = usual && drawn.rows.as_ref() == Some(&rows);
+            let unmoved = usual && drawn.rows.is_some();
             drawn.rows = usual.then(|| rows.clone());
             (unmoved, drawn.menu)
         });
