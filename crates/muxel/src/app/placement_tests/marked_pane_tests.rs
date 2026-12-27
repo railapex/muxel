@@ -1876,7 +1876,8 @@ fn a_file_that_comes_back_to_a_main_window_nobody_was_in_is_typed_in_and_saved_t
         });
         to_front(cx, own);
         cx.simulate_input(own, "here ");
-        assert_eq!(focused(cx, main), None);
+        let nothing = app.read_with(cx, |app, _| app.focus_handle.clone());
+        assert_eq!(focused(cx, main), Some(nothing));
         cx.update_window(own, |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
