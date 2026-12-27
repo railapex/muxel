@@ -1317,16 +1317,18 @@ pub fn codex_question_keys(keys: &str) -> bool {
                 .is_some_and(|(n, of)| number(n) && number(of))
         })
         .map_or(keys, |(_, question)| question);
-    matches!(
-        keys,
-        "press enter to confirm or esc to cancel"
-            | "press enter to confirm or esc to cancel or o to open thread"
-    ) || matches!(
-        question,
-        "tab to add notes enter to submit answer esc to interrupt"
-            | "tab to add notes enter to submit answer ←/→ to navigate questions esc to interrupt"
-            | "tab to add notes enter to submit all ←/→ to navigate questions esc to interrupt"
-    )
+    keys.contains("enter to submit")
+        || matches!(
+            keys,
+            "press enter to confirm or esc to cancel"
+                | "press enter to confirm or esc to cancel or o to open thread"
+        )
+        || matches!(
+            question,
+            "tab to add notes enter to submit answer esc to interrupt"
+                | "tab to add notes enter to submit answer ←/→ to navigate questions esc to interrupt"
+                | "tab to add notes enter to submit all ←/→ to navigate questions esc to interrupt"
+        )
 }
 
 /// Whether the screen ends in a card that waits for one of its numbered choices: the cursor
