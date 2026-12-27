@@ -2,7 +2,7 @@
 
 use super::diff_refresh_tests::{Fixture, Main, with_app};
 use super::{OpenFocus, Project, RenameOrigin, ResourceOrigin};
-use gpui::{AnyWindowHandle, Focusable as _, TestAppContext};
+use gpui::{AnyWindowHandle, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 use muxel_core::Worktree;
 use std::cell::Cell;
 use uuid::Uuid;
@@ -80,20 +80,25 @@ impl TwoSidebars {
         what: Named,
         name: &str,
     ) {
-        cx.update_window(window, |_, window, cx| {
-            main.app.update(cx, |app, cx| match what {
-                Named::Project => app.start_rename_project(self.pid, window, cx),
-                Named::Pane => {
-                    let origin = RenameOrigin::InstanceSidebar;
-                    app.start_rename_instance(self.pane, origin, window, cx);
-                }
-                Named::Worktree => {
-                    let origin = RenameOrigin::WorktreeHeader;
-                    app.start_rename_worktree(self.worktree, origin, window, cx);
-                }
-            });
-        })
-        .unwrap();
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                main.app.update(cx, |app, cx| match what {
+                    Named::Project => app.start_rename_project(self.pid, window, cx),
+                    Named::Pane => {
+                        let origin = RenameOrigin::InstanceSidebar;
+                        app.start_rename_instance(self.pane, origin, window, cx);
+                    }
+                    Named::Worktree => {
+                        let origin = RenameOrigin::WorktreeHeader;
+                        app.start_rename_worktree(self.worktree, origin, window, cx);
+                    }
+                });
+            })
+            .unwrap();
         cx.run_until_parked();
         cx.simulate_input(window, name);
     }
@@ -125,16 +130,37 @@ fn a_name_is_typed_in_one_of_two_sidebars() {
     });
 }
 
+/// As Enter does, in whichever window you are.
+#[test]
+fn a_click_elsewhere_takes_the_new_name() {
+    with_app(|cx, main, fx| {
+        let sidebars = TwoSidebars::open(cx, main, fx);
+        for (window, name) in [(main.window.into(), "first"), (sidebars.own, "second")] {
+            for what in [Named::Project, Named::Pane, Named::Worktree] {
+                sidebars.type_name(cx, main, window, what, name);
+                let mut mouse = VisualTestContext::from_window(window, cx);
+                let middle = mouse.update(|window, _| window.viewport_size().center());
+                mouse.simulate_click(middle, Modifiers::none());
+                cx.run_until_parked();
+                let now = sidebars.name(cx, main, what);
+                assert!(now.contains(name), "{what:?}: {now}");
+            }
+        }
+    });
+}
+
 /// It isn't lost with the window.
 #[test]
 fn a_rename_goes_on_in_the_main_window_after_its_own_has_closed() {
     with_app(|cx, main, fx| {
         let sidebars = TwoSidebars::open(cx, main, fx);
         sidebars.type_name(cx, main, sidebars.own, Named::Project, "begun");
-        cx.update_window(sidebars.own, |_, window, _| window.remove_window())
+        let own = sidebars.own;
+        own.update(cx, |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
         main.update(cx, |app, window, cx| {
+            window.activate_window();
             assert!(app.secondary_windows.is_empty());
             let typed = app.rename_input.read(cx).value();
             assert!(typed.contains("begun"), "{typed}");
