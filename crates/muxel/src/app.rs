@@ -42447,7 +42447,7 @@ impl Render for MuxelApp {
             )
             .children((self.stt_state != SttState::Idle).then(|| ov(|| self.render_stt_bar(cx))))
             .children(self.pending_worktree_dispose.front().map(|question| {
-                let dialog = FrontDialog::Worktree(question.id);
+                let dialog = FrontDialog::Worktree(question.wid);
                 ov(|| self.in_front(dialog, self.render_worktree_dispose_modal(cx), cx))
             }))
             .children(

@@ -111,7 +111,7 @@ impl MuxelApp {
         let worktree = self.pending_worktree_dispose.front();
         None.or(self.reminders.popup.then_some(FrontDialog::Reminder))
             .or(closing.then_some(FrontDialog::ClosingTerminals))
-            .or(worktree.map(|question| FrontDialog::Worktree(question.id)))
+            .or(worktree.map(|question| FrontDialog::Worktree(question.wid)))
             .or(self.show_keys.then_some(FrontDialog::ShortcutList))
     }
 
@@ -194,7 +194,7 @@ impl MuxelApp {
     /// in `step` is one you asked for. One that comes later, such as after a look at tmux,
     /// isn't: you can be typing somewhere else by then.
     pub(super) fn asking(&mut self, step: impl FnOnce(&mut Self)) {
-        let last = |app: &Self| Some(app.pending_worktree_dispose.back()?.id);
+        let last = |app: &Self| Some(app.pending_worktree_dispose.back()?.wid);
         let before = last(self);
         step(self);
         let asked = last(self).filter(|id| before != Some(*id));
@@ -211,6 +211,9 @@ impl MuxelApp {
         // By the last frame.
         let has_keyboard = self.front.focus.contains_focused(window, cx);
         let had_keyboard = std::mem::replace(&mut self.front.had_keyboard, has_keyboard);
+        if !has_keyboard {
+            self.front.lender = None;
+        }
         let now = self.front_in_sight(window, cx);
         if now.is_none() && self.front_dialog().is_some() {
             // It comes to the front again once that is gone.
@@ -388,7 +391,7 @@ impl MuxelApp {
                 self.give_keyboard(iid, window, cx)
             }
             Some(Lender::Terminal(_)) => self.pass_keyboard_on(window, cx),
-            Some(Lender::Nobody) => window.focus(&self.focus_handle, cx),
+            Some(Lender::Nobody) => self.pass_keyboard_on(window, cx),
             // You went into it with Tab, from a button of the toolbar.
             None => self.cut_off_typing(window, cx),
         }
