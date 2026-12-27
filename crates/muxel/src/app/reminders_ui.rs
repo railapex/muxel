@@ -789,13 +789,17 @@ impl MuxelApp {
         }
         let id = id.to_string();
         row.child(
-            Button::new(SharedString::from(format!("rem-dismiss-{key}")))
-                .primary()
-                .xsmall()
-                .icon(IconName::Check)
-                .label(t("Dismiss"))
-                .on_click(
-                    cx.listener(move |this, _e, _w, cx| this.dismiss_reminder(pid, id.clone(), cx)),
+            div()
+                .debug_selector(|| format!("reminder-dismiss-{key}"))
+                .child(
+                    Button::new(SharedString::from(format!("rem-dismiss-{key}")))
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::Check)
+                        .label(t("Dismiss"))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.dismiss_reminder(pid, id.clone(), cx)
+                        })),
                 ),
         )
     }
