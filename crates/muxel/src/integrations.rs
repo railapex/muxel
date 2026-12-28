@@ -2226,8 +2226,32 @@ impl RepoPlace {
 const PLACE_MARK: &str = "--muxel-place";
 const PLACE_ARGS: [&str; 4] = ["rev-parse", PLACE_MARK, "--show-toplevel", "--show-prefix"];
 
+#[cfg(test)]
+static FAIL_NEXT_PLACE_LOOKUP: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Make the next `git_place` lookup for `path` fail once with `message`.
+#[cfg(test)]
+pub fn fail_next_place_lookup(path: &Path, message: impl Into<String>) {
+    FAIL_NEXT_PLACE_LOOKUP
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), message.into());
+}
+
 /// Where `loc`'s folder sits in its repository, or `None` outside one.
 pub fn git_place(loc: &RepoLoc) -> Option<RepoPlace> {
+    #[cfg(test)]
+    if let RepoLoc::Local(path) = loc
+        && FAIL_NEXT_PLACE_LOOKUP
+            .lock()
+            .unwrap()
+            .remove(path)
+            .is_some()
+    {
+        return None;
+    }
     let out = git_output(loc, &PLACE_ARGS)
         .ok()
         .filter(|o| o.status.success())?;
@@ -10342,6 +10366,35 @@ chmod +x .git/hooks/reference-transaction";
         }
         let right = (["project/", ""].map(|at| Some(at.to_string())), true, true);
         assert_eq!(seen, [right.clone(), right.clone(), right]);
+    }
+
+    /// A failed ssh lookup during `check_place` must return ssh's own error rather than
+    /// masking it behind the repository-changed refusal.
+    #[test]
+    fn check_place_passes_on_ssh_error() {
+        let mut host = RemoteHost::new("gone", "127.0.0.1");
+        host.port = Some(1);
+        let control = std::env::temp_dir().join("muxel-no-such-host-place");
+        let loc = RepoLoc::remote(
+            host,
+            "/srv/project".into(),
+            control.to_string_lossy().into_owned(),
+            None,
+        );
+        let listed = RepoPlace {
+            top: "/srv".into(),
+            prefix: "project/".into(),
+        };
+        let refusal = "Nothing was staged: this folder may be in another git repository than when the list was read.";
+        let err = check_place(&loc, Some(&listed), refusal).unwrap_err();
+        let msg = format!("{err:#}");
+        let lower = msg.to_ascii_lowercase();
+        assert!(!msg.contains("Nothing was staged"), "{msg}");
+        assert!(
+            msg.starts_with("git rev-parse:")
+                && (lower.contains("connect") || lower.contains("refused")),
+            "{msg}"
+        );
     }
 
     /// Where a folder sits in its repository: the root, and the folder's path
