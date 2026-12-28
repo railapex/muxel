@@ -1440,3 +1440,58 @@ impl MuxelApp {
         Some(snap.rows.iter().filter(|r| r.read_only().is_none()).count())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{SkillsOutcome, sk};
+    use crate::app::remote_editor_tests::with_app;
+    use crate::integrations::GitEnv;
+    use crate::test_support::{TestRepo, file_url};
+    use muxel_core::RemoteOs;
+    use muxel_core::skills::{Scope, SkillHome};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn changing_target_unchecks_skills_already_installed_there() {
+        let repo = TestRepo::init();
+        with_app(|cx, window| {
+            let [alpha, beta] = ["alpha", "beta"]
+                .map(|name| format!("---\nname: {name}\ndescription: The {name} skill.\n---\n"));
+            repo.commit(
+                &[
+                    ("skills/alpha/SKILL.md", &alpha),
+                    ("skills/beta/SKILL.md", &beta),
+                ],
+                "skills",
+            );
+            let env = Arc::new(GitEnv::for_tests());
+            let work = repo.path().join("fetch");
+            let fetched = sk::fetch(&env, &work, &file_url(repo.path())).unwrap();
+            let home = repo.path().join("home");
+            let installed = home.join(".claude/skills/alpha");
+            std::fs::create_dir_all(&installed).unwrap();
+            std::fs::write(installed.join("SKILL.md"), format!("{alpha}Local edits")).unwrap();
+            let os = if cfg!(windows) {
+                RemoteOs::Windows
+            } else {
+                RemoteOs::Unix
+            };
+            let host =
+                sk::connect_local_with(SkillHome::new(home.to_string_lossy(), os), &|_| false);
+            let scan = || SkillsOutcome::Scanned(Ok(sk::scan(&host, &Scope::User).unwrap()));
+            window
+                .update(cx, |app, _, cx| {
+                    app.skills_apply(SkillsOutcome::Fetched(Ok(fetched)), cx);
+                    app.skills_reset_view();
+                    app.skills_apply(scan(), cx);
+                    assert_eq!(app.skills_page.picks, BTreeSet::from([1]), "only beta");
+                    // A rescan on the same target keeps the user's explicit selection.
+                    app.skills_page.picks = BTreeSet::from([0]);
+                    app.skills_apply(scan(), cx);
+                    assert_eq!(app.skills_page.picks, BTreeSet::from([0]));
+                })
+                .unwrap();
+        });
+    }
+}
