@@ -16139,9 +16139,9 @@ impl MuxelApp {
                 // Another project was chosen, or this one moved to another
                 // folder, while git ran: the next refresh reads that one.
                 if this.changes_source() == source {
-                    let (files, error) = match files {
-                        Ok(files) => (Some(files), None),
-                        Err(e) => (None, Some(git_read_error(&e))),
+                    let (files, error, place) = match files {
+                        Ok(files) => (Some(files), None, place),
+                        Err(e) => (None, Some(git_read_error(&e)), None),
                     };
                     // One begun before the panel was shown may miss what came
                     // since: the list's actions wait for the next.
@@ -16444,7 +16444,7 @@ impl MuxelApp {
     }
 
     fn git_diff_panel_commit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.changes_current() {
+        if !self.changes_current() || self.shown_git_diff_files().is_none() {
             return;
         }
         let msg = self
@@ -35698,7 +35698,11 @@ impl MuxelApp {
                         .w_full()
                         .label(t("Commit all"))
                         // It takes in every file, listed or not.
-                        .disabled(pid.is_none() || !self.changes_current())
+                        .disabled(
+                            pid.is_none()
+                                || !self.changes_current()
+                                || self.shown_git_diff_files().is_none(),
+                        )
                         .on_click(cx.listener(|this, _e, window, cx| {
                             this.git_diff_panel_commit_all(window, cx)
                         })),
