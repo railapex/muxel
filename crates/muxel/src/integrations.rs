@@ -2246,14 +2246,14 @@ fn place_in(said: &str) -> Option<RepoPlace> {
     Some(RepoPlace { top, prefix })
 }
 
-/// Fail unless `loc`'s folder is still where it was when its files were listed.
-pub fn check_place(loc: &RepoLoc, listed_in: Option<&RepoPlace>) -> Result<()> {
-    same_place(git_place(loc).as_ref(), listed_in)
+/// Fail with `refusal` unless `loc`'s folder is still where it was when its files were listed.
+pub fn check_place(loc: &RepoLoc, listed_in: Option<&RepoPlace>, refusal: &str) -> Result<()> {
+    same_place(git_place(loc).as_ref(), listed_in, refusal)
 }
 
-fn same_place(now: Option<&RepoPlace>, listed_in: Option<&RepoPlace>) -> Result<()> {
+fn same_place(now: Option<&RepoPlace>, listed_in: Option<&RepoPlace>, refusal: &str) -> Result<()> {
     if listed_in.is_none() || now != listed_in {
-        bail!(t("Nothing was discarded: this folder may be in another git repository than when the list was read.").to_string());
+        bail!("{refusal}");
     }
     Ok(())
 }
@@ -10333,10 +10333,10 @@ chmod +x .git/hooks/reference-transaction";
             };
             // What Discard would do: go on, and refuse once the folder is a repository.
             let listed = place();
-            let goes_on = same_place(place().as_ref(), listed.as_ref()).is_ok();
+            let goes_on = same_place(place().as_ref(), listed.as_ref(), "refused").is_ok();
             repo.git(&["init", "-q", "project"]);
             let now = place();
-            let refuses = same_place(now.as_ref(), listed.as_ref()).is_err();
+            let refuses = same_place(now.as_ref(), listed.as_ref(), "refused").is_err();
             let prefixes = [listed, now].map(|place| place.map(|place| place.prefix));
             seen.push((prefixes, goes_on, refuses));
         }
