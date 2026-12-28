@@ -1302,6 +1302,10 @@ impl MuxelApp {
         if let Some(iid) = self.spawn_loop_agent(&fire.to_runtime_loop(), &preset, window, cx) {
             if let Some(launch) = self.loop_launch(iid, cx) {
                 self.track_loop_run(iid, loop_run_for(&fire, launch), cx);
+                if launch == LoopLaunch::Failed {
+                    cx.notify();
+                    return;
+                }
             }
             let project = self
                 .workspace

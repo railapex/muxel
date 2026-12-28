@@ -5678,6 +5678,8 @@ enum LoopLaunch {
     /// token (Claude's launch preflight defers a loop's spawn). Only the
     /// terminal that launch installs is adopted.
     Deferred(u64),
+    /// The pane shows a launch error without a terminal.
+    Failed,
 }
 
 /// Runtime state for one in-flight Loop run (its spawned pane).
@@ -5722,7 +5724,7 @@ impl LoopRun {
         }
     }
 
-    /// The agent asked whether to trust the folder, so its task was never typed.
+    /// The launch failed or the agent asked whether to trust the folder.
     /// What happens in the pane from here is the person's, and isn't closed after
     /// their first turn. The run still holds the schedule, which would only meet
     /// the same question again, but not a person asking for another run.
@@ -11895,6 +11897,8 @@ impl MuxelApp {
                 self.remote_program_args(inst, &host, &control_path, &remote_cwd, &resolved);
             let mut spec =
                 CommandSpec::program(program, args).with_remote_cwd(remote_cwd.clone(), host.os);
+            // A fallback shell would run commands meant for the host on this computer.
+            spec.allow_shell_fallback = false;
             if let Some(pid) = inst.map(|i| i.project_id).or(project.map(|p| p.id))
                 && let Some(loc) = self.repo_loc(pid)
             {
@@ -12517,9 +12521,27 @@ impl MuxelApp {
 
     fn fail_tmux_launch(&mut self, iid: Uuid, message: String) {
         self.cancel_control_startup(iid);
-        self.terminal_launching.remove(&iid);
+        if let Some(ticket) = self.terminal_launching.remove(&iid)
+            && let Some(run) = self.running_loops.get_mut(&iid)
+            && run.launch == LoopLaunch::Deferred(ticket.token)
+        {
+            run.launch = LoopLaunch::Failed;
+            run.give_up();
+        }
         self.failed_launches.insert(iid, message.clone());
+        self.spend_runner_prompt(iid);
         self.add_event(NotifKind::Error, t("Launch failed"), message);
+    }
+
+    /// A failed runner or loop has had its turn. Reopening may show the prompt
+    /// but must not submit it. A ctl task keeps its own retry policy.
+    fn spend_runner_prompt(&mut self, iid: Uuid) {
+        if let Some(instance) = self.workspace.instance_mut(iid)
+            && !instance.control_prompt
+            && instance.consume_runner_prompt()
+        {
+            self.persist();
+        }
     }
 
     /// Resolve legacy local ownership and move an extinct Default session only
@@ -12858,8 +12880,8 @@ impl MuxelApp {
 
     /// The deferred launch holding `token` has finished in pane `iid`. A loop
     /// run waiting on exactly that launch adopts the terminal it installed
-    /// (a fallback shell included), or ends if it installed none. No other
-    /// terminal ever becomes the run's.
+    /// or holds the schedule while its error is shown. No other terminal ever
+    /// becomes the run's.
     fn settle_loop_launch(&mut self, iid: Uuid, token: u64, launched: bool, cx: &App) {
         if self.running_loops.get(&iid).map(|run| run.launch) != Some(LoopLaunch::Deferred(token)) {
             return;
@@ -12872,6 +12894,10 @@ impl MuxelApp {
             (Some((id, in_tmux)), Some(run)) => {
                 run.launch = LoopLaunch::Installed(id);
                 run.in_tmux = in_tmux;
+            }
+            (None, Some(run)) if self.failed_launches.contains_key(&iid) => {
+                run.launch = LoopLaunch::Failed;
+                run.give_up();
             }
             _ => {
                 self.running_loops.remove(&iid);
@@ -12990,12 +13016,26 @@ impl MuxelApp {
             Err(error) => {
                 self.terminals.remove(&instance_id);
                 self.terminal_launches.remove(&instance_id);
+                let error = if self.remote_host_for_instance(instance_id).is_some()
+                    && !program_on_path(&program)
+                {
+                    match program.as_str() {
+                        "sshpass" => anyhow::anyhow!(
+                            "Password auth needs `sshpass`. Use a key file or ssh-agent instead."
+                        ),
+                        "ssh" => anyhow::anyhow!("Install the OpenSSH client (`ssh`)."),
+                        _ => error,
+                    }
+                } else {
+                    error
+                };
                 if self.workspace.set_task_launch_hash(instance_id, None) {
                     self.persist();
                     self.sync_control(cx);
                 }
                 self.failed_launches
                     .insert(instance_id, format!("{error:#}"));
+                self.spend_runner_prompt(instance_id);
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
@@ -19125,7 +19165,9 @@ impl MuxelApp {
         // turn in that pane is the person's by now, and ends nothing before the cap.
         let (held, mut runs): (HashMap<_, _>, HashMap<_, _>) =
             runs.into_iter().partition(|(iid, run)| {
-                self.closing.contains_key(iid) || self.may_run_alone(*iid, run, cx)
+                self.closing.contains_key(iid)
+                    || self.may_run_alone(*iid, run, cx)
+                    || (run.launch == LoopLaunch::Failed && self.failed_launches.contains_key(iid))
             });
         let launching = &self.terminal_launching;
         let close = loop_heartbeat(
@@ -19198,22 +19240,26 @@ impl MuxelApp {
     /// see [`Self::settle_loop_launch`].
     fn track_loop_run(&mut self, iid: Uuid, mut run: LoopRun, cx: &App) {
         run.in_tmux = self.runs_in_tmux(iid, cx);
+        if run.launch == LoopLaunch::Failed {
+            run.give_up();
+        }
         self.running_loops.insert(iid, run);
     }
 
     /// The launch a loop run just started in pane `iid` owns: its installed
     /// terminal, or the deferred launch still creating it (Claude's launch
-    /// preflight defers the spawn). An installed terminal includes a fallback
-    /// shell showing a launch error, which holds the loop until the cap as
-    /// before, so a missing program can't open a pane at every fire. `None`
-    /// when it owns neither: the spawn was refused or waits on the user.
+    /// preflight defers the spawn). A failed launch holds the schedule until
+    /// the cap too, so a missing program can't open a pane at every fire.
+    /// A launch waiting for the user owns nothing yet.
     fn loop_launch(&self, iid: Uuid, cx: &App) -> Option<LoopLaunch> {
         if let Some(view) = self.terminal_view(iid) {
             Some(LoopLaunch::Installed(view.read(cx).session().id))
+        } else if let Some(ticket) = self.terminal_launching.get(&iid) {
+            Some(LoopLaunch::Deferred(ticket.token))
         } else {
-            self.terminal_launching
-                .get(&iid)
-                .map(|ticket| LoopLaunch::Deferred(ticket.token))
+            self.failed_launches
+                .contains_key(&iid)
+                .then_some(LoopLaunch::Failed)
         }
     }
 
@@ -19273,6 +19319,10 @@ impl MuxelApp {
         if let Some(iid) = self.spawn_loop_agent(&lp, &preset, window, cx) {
             if let Some(launch) = self.loop_launch(iid, cx) {
                 self.track_loop_run(iid, LoopRun::new(lp.id, launch, lp.post_run), cx);
+                if launch == LoopLaunch::Failed {
+                    cx.notify();
+                    return;
+                }
             }
             let project = self
                 .workspace
