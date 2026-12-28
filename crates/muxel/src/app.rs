@@ -24286,7 +24286,8 @@ impl MuxelApp {
     /// Remove worktree `w`, with no pane open in it, or ask about the work it still
     /// has. When git can't tell, it stays and the feed says why.
     fn settle_worktree(&mut self, w: &Worktree, cx: &mut Context<Self>) {
-        if self.kept_for_other_terminal(w.id, cx) {
+        // Resolve can see a worktree saved as detached with an owner still open.
+        if self.pane_keeps_worktree(w.id, &w.name, cx) {
             return;
         }
         match self.worktree_question(w) {
@@ -24359,7 +24360,12 @@ impl MuxelApp {
             return false;
         };
         self.add_event(NotifKind::Error, t("Worktree kept"), why);
-        self.keep_worktree(wid, cx);
+        // A refused Discard or Remove after merge leaves the owners open.
+        if self.workspace.instances_using(wid).is_empty() {
+            self.keep_worktree(wid, cx);
+        } else {
+            cx.notify();
+        }
         true
     }
 
@@ -39510,6 +39516,27 @@ impl MuxelApp {
             ));
             self.add_event(NotifKind::Error, t("tmux sessions may still be running"),
                 t("This project had tmux closes that never confirmed. Muxel tried once more and won't retry. Import lists any still running."));
+        }
+        // A terminal closing after the owner can leave a kept worktree with
+        // no sidebar entry. Don't retry removal after the terminal could write.
+        if let Ok(root) = self.local_root(pid) {
+            let folders = self
+                .workspace
+                .worktrees
+                .iter()
+                .filter(|w| w.project_id == pid && w.detached)
+                .map(|w| w.path.display().to_string())
+                .collect::<Vec<_>>();
+            if !folders.is_empty() {
+                self.add_event(
+                    NotifKind::Error,
+                    t("Worktrees kept after removing project"),
+                    tf(
+                        "Run git worktree list in {repo} to find the folders left on disk.\n{folders}",
+                        &[("repo", &root.to_string_lossy()), ("folders", &folders.join("\n"))],
+                    ),
+                );
+            }
         }
         self.workspace.projects.retain(|p| p.id != pid);
         self.main_falls_back(pid, cx);
