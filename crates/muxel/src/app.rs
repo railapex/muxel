@@ -7834,6 +7834,9 @@ pub struct MuxelApp {
     /// Numbers Git command runs, so a result that arrives after its dialog
     /// moved on (closed, or reopened) isn't shown as the new run's.
     git_command_seq: u64,
+    /// Numbers Git modal opens, so a background read or place check from an
+    /// earlier dialog never touches a later one.
+    git_modal_seq: u64,
     /// New-remote-project wizard: visible flag, chosen host, and its inputs.
     show_new_remote: bool,
     /// The Import window: agents found running, or recorded, outside muxel that
@@ -8788,6 +8791,7 @@ enum GitModalKind {
 
 struct GitModal {
     pid: Uuid,
+    seq: u64,
     kind: GitModalKind,
     /// Commit only: every changed/untracked file, and whether each is checked for
     /// the commit (parallel to `files`). Empty otherwise.
@@ -10674,6 +10678,7 @@ impl MuxelApp {
             dispose_commit_input,
             git_modal: None,
             git_command_seq: 0,
+            git_modal_seq: 0,
             git_action_input,
             show_git_diff: false,
             show_tasks: false,
@@ -25856,6 +25861,8 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.git_modal_seq = self.git_modal_seq.wrapping_add(1);
+        let seq = self.git_modal_seq;
         let (note, read) = match kind {
             GitModalKind::Commit => {
                 let Some(loc) = self.repo_loc(pid) else {
@@ -25863,13 +25870,14 @@ impl MuxelApp {
                 };
                 (
                     Some(t("Loading…")),
-                    Some(Self::read_commit_files(loc, None, cx)),
+                    Some(Self::read_commit_files(loc, seq, cx)),
                 )
             }
             GitModalKind::NewBranch | GitModalKind::Command => (None, None),
         };
         self.git_modal = Some(GitModal {
             pid,
+            seq,
             kind,
             files: Vec::new(),
             selected: Vec::new(),
@@ -25895,13 +25903,8 @@ impl MuxelApp {
     }
 
     /// Read what can be committed at `loc` off the UI thread, and list it in the
-    /// commit modal that holds this task. When `banner` is given (such as a refusal
-    /// notice after the repository changed), it stays visible above the fresh list.
-    fn read_commit_files(
-        loc: integrations::RepoLoc,
-        banner: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
+    /// commit modal that holds this task.
+    fn read_commit_files(loc: integrations::RepoLoc, seq: u64, cx: &mut Context<Self>) -> Task<()> {
         let read = cx.background_executor().spawn(async move {
             let _git = ui_profile::git_caller("commit-dialog");
             // First, so that a list never comes with a later repository's place.
@@ -25912,16 +25915,12 @@ impl MuxelApp {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(m) = this.git_modal.as_mut() else {
+                let Some(m) = this.git_modal.as_mut().filter(|m| m.seq == seq) else {
                     return;
                 };
                 match result {
                     Ok((files, place)) => {
-                        m.note = if files.is_empty() {
-                            Some(banner.unwrap_or_else(|| t("Nothing to commit")))
-                        } else {
-                            banner
-                        };
+                        m.note = files.is_empty().then(|| t("Nothing to commit"));
                         m.selected = vec![true; files.len()];
                         m.files = files;
                         m.listed_in = Some(place);
@@ -25944,25 +25943,25 @@ impl MuxelApp {
 
     /// Re-read the open Commit dialog's file list and repository place without
     /// closing the dialog or clearing the typed commit message.
-    fn reload_commit_files(&mut self, banner: Option<SharedString>, cx: &mut Context<Self>) {
-        let Some(pid) = self
+    fn reload_commit_files(&mut self, cx: &mut Context<Self>) {
+        let Some((pid, seq)) = self
             .git_modal
             .as_ref()
             .filter(|m| matches!(m.kind, GitModalKind::Commit))
-            .map(|m| m.pid)
+            .map(|m| (m.pid, m.seq))
         else {
             return;
         };
         let Some(loc) = self.repo_loc(pid) else {
             return;
         };
-        let read = Self::read_commit_files(loc, banner.clone(), cx);
+        let read = Self::read_commit_files(loc, seq, cx);
         if let Some(m) = self.git_modal.as_mut() {
             m.files.clear();
             m.selected.clear();
             m.listed_in = None;
             m.read_failed = false;
-            m.note = Some(banner.unwrap_or_else(|| t("Loading…")));
+            m.note = Some(t("Loading…"));
             m._read = Some(read);
         }
         cx.notify();
@@ -25995,7 +25994,7 @@ impl MuxelApp {
         if value.is_empty() {
             return;
         }
-        let (pid, kind) = (m.pid, m.kind);
+        let (pid, seq, kind) = (m.pid, m.seq, m.kind);
         if let GitModalKind::Command = kind {
             // The dialog stays open to show what git printed; one run at a time.
             if m.command.as_ref().is_none_or(|c| c.result.is_some()) {
@@ -26003,24 +26002,18 @@ impl MuxelApp {
             }
             return;
         }
-        let (commit_paths, listed_in) = match kind {
+        let listed_in = match kind {
             GitModalKind::Commit => {
                 if m.committing {
                     return;
                 }
-                let paths: Vec<String> = m
-                    .files
-                    .iter()
-                    .zip(&m.selected)
-                    .filter(|(_, checked)| **checked)
-                    .map(|(f, _)| f.path.clone())
-                    .collect();
-                if paths.is_empty() || m.listed_in.is_none() {
+                let has_selected = m.files.iter().zip(&m.selected).any(|(_, checked)| *checked);
+                if !has_selected || m.listed_in.is_none() {
                     return;
                 }
-                (paths, m.listed_in.clone())
+                m.listed_in.clone()
             }
-            GitModalKind::NewBranch | GitModalKind::Command => (Vec::new(), None),
+            GitModalKind::NewBranch | GitModalKind::Command => None,
         };
 
         match kind {
@@ -26034,7 +26027,7 @@ impl MuxelApp {
                 let refusal = t(
                     "Nothing was committed: this folder may be in another git repository than when the list was read.",
                 );
-                cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     let check = cx
                         .background_executor()
                         .spawn(async move {
@@ -26042,45 +26035,88 @@ impl MuxelApp {
                                 .map(|()| loc)
                         })
                         .await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        let Some(m) = this.git_modal.as_mut() else {
-                            return;
-                        };
-                        if !matches!(m.kind, GitModalKind::Commit) || m.pid != pid || !m.committing
-                        {
-                            return;
-                        }
-                        m.committing = false;
-                        match check {
-                            Ok(loc) => {
-                                this.git_modal = None;
-                                this.run_git_task(
-                                    window,
-                                    cx,
-                                    t("Committed").into(),
-                                    t("Commit failed").into(),
-                                    move || {
-                                        integrations::git_commit_paths(&loc, &value, &commit_paths)
-                                    },
-                                );
+                    let commit = this
+                        .update(cx, |this, cx| {
+                            let m = this.git_modal.as_mut()?;
+                            if !matches!(m.kind, GitModalKind::Commit)
+                                || m.seq != seq
+                                || !m.committing
+                            {
+                                return None;
                             }
-                            Err(integrations::PlaceCheckError::Changed(msg)) => {
-                                this.worktree_changes_stale = true;
-                                this.request_changes(cx);
-                                this.add_event(NotifKind::Error, t("Commit failed"), msg.clone());
-                                this.reload_commit_files(Some(msg.into()), cx);
-                            }
-                            Err(integrations::PlaceCheckError::Lookup(err)) => {
-                                this.worktree_changes_stale = true;
-                                this.request_changes(cx);
-                                let msg = format!("{err:#}");
-                                if !this.handle_ssh_error(&msg, None, SshRetry::None, cx) {
+                            m.committing = false;
+                            match check {
+                                Ok(loc) => {
+                                    // Use what the dialog holds now, in case the user edited
+                                    // the message or unchecked a file while the check ran.
+                                    let value =
+                                        this.git_action_input.read(cx).value().trim().to_string();
+                                    let commit_paths: Vec<String> = m
+                                        .files
+                                        .iter()
+                                        .zip(&m.selected)
+                                        .filter(|(_, checked)| **checked)
+                                        .map(|(f, _)| f.path.clone())
+                                        .collect();
+                                    if value.is_empty() || commit_paths.is_empty() {
+                                        cx.notify();
+                                        return None;
+                                    }
+                                    this.git_modal = None;
+                                    cx.notify();
+                                    Some((loc, value, commit_paths))
+                                }
+                                Err(integrations::PlaceCheckError::Changed(msg)) => {
+                                    // Keep the dialog open so the typed message survives,
+                                    // but leave no checklist to commit from.
+                                    m.files.clear();
+                                    m.selected.clear();
+                                    m.listed_in = None;
+                                    m.read_failed = false;
+                                    m.note = Some(msg.clone().into());
+                                    this.request_changes(cx);
                                     this.add_event(NotifKind::Error, t("Commit failed"), msg);
+                                    cx.notify();
+                                    None
+                                }
+                                Err(integrations::PlaceCheckError::Lookup(err)) => {
+                                    this.request_changes(cx);
+                                    let msg = format!("{err:#}");
+                                    if !this.handle_ssh_error(&msg, None, SshRetry::None, cx) {
+                                        this.add_event(NotifKind::Error, t("Commit failed"), msg);
+                                    }
+                                    cx.notify();
+                                    None
                                 }
                             }
-                        }
-                        cx.notify();
-                    });
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some((loc, value, commit_paths)) = commit {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                integrations::git_commit_paths(&loc, &value, &commit_paths)
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.request_changes(cx);
+                            match result {
+                                Ok(out) => this.add_event(
+                                    NotifKind::Success,
+                                    t("Committed"),
+                                    git_notify_detail(&out),
+                                ),
+                                Err(e) => {
+                                    let msg = format!("{e}");
+                                    if !this.handle_ssh_error(&msg, None, SshRetry::None, cx) {
+                                        this.add_event(NotifKind::Error, t("Commit failed"), msg);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
                 })
                 .detach();
             }
@@ -26810,7 +26846,7 @@ impl MuxelApp {
                             .outline()
                             .label(t("Retry"))
                             .on_click(cx.listener(|this, _e, _w, cx| {
-                                this.reload_commit_files(None, cx);
+                                this.reload_commit_files(cx);
                             })),
                     ),
                 );
@@ -26887,7 +26923,11 @@ impl MuxelApp {
                             .child(
                                 Button::new("git-confirm")
                                     .primary()
-                                    .disabled(m.committing)
+                                    .disabled(
+                                        m.committing
+                                            || (matches!(m.kind, GitModalKind::Commit)
+                                                && (m.files.is_empty() || m.listed_in.is_none())),
+                                    )
                                     .label(confirm)
                                     .on_click(cx.listener(|this, _e, window, cx| {
                                         this.confirm_git_modal(window, cx)
