@@ -1429,6 +1429,209 @@ fn commit_selected_takes_no_file_of_another_repository_than_the_lists() {
     });
 }
 
+fn switch_to_unreachable_host(cx: &mut TestAppContext, main: &Main, fx: &Fixture) {
+    let mut host = muxel_core::RemoteHost::new("gone", "127.0.0.1");
+    host.port = Some(1);
+    let host_id = host.id;
+    main.update(cx, |app, _, _| {
+        app.remotes.push(host);
+        let project = app.workspace.project_mut(fx.pid).unwrap();
+        let remote_root = project.root_path.to_string_lossy().into_owned();
+        project.remote = Some(muxel_core::RemoteRef {
+            host_id,
+            remote_root,
+        });
+    });
+}
+
+/// If the repository place cannot be read when the Commit dialog opens, the dialog
+/// stops before reading status, offers no checklist to commit, shows the failure,
+/// and lets the user retry without losing a typed message.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_dialog_failed_place_read_offers_no_list_and_can_retry() {
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        switch_to_unreachable_host(cx, main, fx);
+        let launches = git_launches();
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        assert_eq!(
+            git_launches() - launches,
+            1,
+            "failed place read should not proceed to git status"
+        );
+        assert_eq!(commit_files(cx, main), Some(Vec::new()));
+        assert!(draws(cx, main.window, "commit-note"));
+        assert!(draws(cx, main.window, "commit-retry"));
+
+        // Type a message, recover the project, click Retry: message survives and list loads.
+        main.update(cx, |app, window, cx| {
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("keep me", window, cx));
+            app.workspace.project_mut(fx.pid).unwrap().remote = None;
+        });
+        let mut visual = VisualTestContext::from_window(main.window.into(), cx);
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let at = visual
+            .debug_bounds("commit-retry")
+            .expect("retry button is drawn")
+            .center();
+        visual.simulate_click(at, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(
+            commit_files(cx, main),
+            Some(vec![("notes.txt".to_string(), true)])
+        );
+        let held = main.update(cx, |app, _, cx| {
+            app.git_action_input.read(cx).value().to_string()
+        });
+        assert_eq!(held, "keep me");
+
+        main.update(cx, |app, window, cx| app.confirm_git_modal(window, cx));
+        seconds_pass(cx, main, 2);
+        assert_eq!(fx.a.git(&["log", "-1", "--format=%s"]), "keep me");
+    });
+}
+
+/// On a place refusal at Confirm, the Commit dialog stays open with the typed
+/// message intact, shows why, clears the old selection, and reloads the new
+/// repository's list before a second try can commit.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_dialog_keeps_message_and_reloads_on_place_refusal() {
+    with_app(|cx, main, fx| {
+        let files = edited_readmes(cx, main, fx);
+        let folder = files[1].parent().unwrap();
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        let list = commit_files(cx, main).expect("commit dialog open");
+        for (idx, (path, checked)) in list.iter().enumerate() {
+            if path != "README.md" && *checked {
+                main.update(cx, |app, _, cx| app.toggle_git_file(idx, cx));
+            }
+        }
+        init_folder_repo(folder, false);
+        main.update(cx, |app, window, cx| {
+            app.git_action_input.update(cx, |input, cx| {
+                input.set_value("keep this commit message", window, cx)
+            });
+            app.confirm_git_modal(window, cx);
+        });
+        seconds_pass(cx, main, 2);
+
+        assert_eq!(git_out(folder, &["rev-list", "--count", "--all"]), "0");
+        assert_eq!(
+            folder_status(folder),
+            vec![("??".to_string(), "README.md".to_string())]
+        );
+        let refusal = "Nothing was committed: this folder may be in another git repository than when the list was read.";
+        assert_eq!(
+            last_error(cx, main),
+            Some(("Commit failed".to_string(), refusal.to_string()))
+        );
+        let (open, held, note) = main.update(cx, |app, _, cx| {
+            (
+                app.git_modal.is_some(),
+                app.git_action_input.read(cx).value().to_string(),
+                app.git_modal
+                    .as_ref()
+                    .and_then(|m| m.note.as_ref().map(|n| n.to_string())),
+            )
+        });
+        assert!(open, "dialog closed on place refusal");
+        assert_eq!(held, "keep this commit message");
+        assert_eq!(note.as_deref(), Some(refusal));
+        assert_eq!(
+            commit_files(cx, main),
+            Some(vec![("README.md".to_string(), true)]),
+            "dialog should reload the new repository's list"
+        );
+
+        // Confirming again on the reloaded list commits the preserved message.
+        main.update(cx, |app, window, cx| app.confirm_git_modal(window, cx));
+        seconds_pass(cx, main, 2);
+        assert_eq!(
+            git_out(folder, &["log", "-1", "--format=%s"]),
+            "keep this commit message"
+        );
+        assert!(main.update(cx, |app, _, _| app.git_modal.is_none()));
+    });
+}
+
+/// When the place check fails because ssh failed, Stage, Unstage and Commit pass
+/// ssh's error through instead of reporting a repository mismatch.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn stage_unstage_and_commit_pass_on_ssh_place_errors() {
+    for (keys, title, mismatch) in [
+        ("down down enter", "Stage failed", "Nothing was staged"),
+        (
+            "down down down enter",
+            "Unstage failed",
+            "Nothing was unstaged",
+        ),
+    ] {
+        with_app(|cx, main, fx| {
+            edited_readmes(cx, main, fx);
+            choose_in_menu(cx, main, "changed file README.md", keys, |cx| {
+                switch_to_unreachable_host(cx, main, fx);
+            });
+            std::mem::forget(cx.clone());
+            let err = last_error(cx, main).expect("ssh error in feed");
+            let lower = err.1.to_ascii_lowercase();
+            assert_eq!(err.0, title);
+            assert!(!err.1.contains(mismatch), "{err:?}");
+            assert!(
+                err.1.starts_with("git rev-parse:")
+                    && (lower.contains("connect") || lower.contains("refused")),
+                "{err:?}"
+            );
+        });
+    }
+
+    with_app(|cx, main, fx| {
+        edited_readmes(cx, main, fx);
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        switch_to_unreachable_host(cx, main, fx);
+        main.update(cx, |app, window, cx| {
+            app.git_action_input.update(cx, |input, cx| {
+                input.set_value("keep on ssh err", window, cx)
+            });
+            app.confirm_git_modal(window, cx);
+        });
+        seconds_pass(cx, main, 2);
+        let err = last_error(cx, main).expect("ssh error in feed");
+        let lower = err.1.to_ascii_lowercase();
+        assert_eq!(err.0, "Commit failed");
+        assert!(!err.1.contains("Nothing was committed"), "{err:?}");
+        assert!(
+            err.1.starts_with("git rev-parse:")
+                && (lower.contains("connect") || lower.contains("refused")),
+            "{err:?}"
+        );
+        let (open, held) = main.update(cx, |app, _, cx| {
+            (
+                app.git_modal.is_some(),
+                app.git_action_input.read(cx).value().to_string(),
+            )
+        });
+        assert!(open, "dialog closed on ssh lookup error");
+        assert_eq!(held, "keep on ssh err");
+    });
+}
+
 /// The next click there would commit that project's files under it.
 #[test]
 #[cfg_attr(
