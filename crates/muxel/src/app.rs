@@ -1488,8 +1488,12 @@ mod restored_activity_tests {
             completion_ready: true,
             completion_revision: 0,
         };
-        for watched in [false, true] {
+        for (unread, watched) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut pane = attended_completion();
+            if unread {
+                // The reply arrived in the background. Alt+Tab alone didn't mark it read.
+                pane.activity.last_attended_at = Some(100);
+            }
             let mut record = Some(SeenStatus {
                 status: AgentStatus::Done,
                 binding: StatusBinding { launch, rev: 0 },
@@ -1502,7 +1506,12 @@ mod restored_activity_tests {
             let effect = apply_status_sample(&mut record, Some(&mut pane.activity), idle, 400);
             assert_eq!((effect.notify, effect.completed), (None, false));
             assert_eq!(pane.activity.completed_at, Some(200));
-            assert!(!pane.activity.has_unattended_completion());
+            let needs_attention =
+                attention_rank(Some(ready.status), Some(&pane.activity)).is_some();
+            assert_eq!(needs_attention, unread && !watched, "watched {watched}");
+            assert_eq!(effect.activity_changed, unread && watched);
+            let again = apply_status_sample(&mut record, Some(&mut pane.activity), idle, 450);
+            assert!(!again.activity_changed);
 
             // A short turn can finish without a Working sample in between.
             let reply = TerminalRuntimeSnapshot {
@@ -2001,7 +2010,15 @@ fn apply_status_sample(
     // Leave the record alone until the new one has a status of its own.
     // A completion revision counts even if the agent is already idle again.
     if new_binding && carried_done && completion_revision == 0 {
-        return SampleEffect::default();
+        // Alt+Tab didn't mark the reply read. Starting a new conversation
+        // while looking at the pane does, once, even if Done stays on screen.
+        let activity_changed = attended
+            && !preserve_restored
+            && activity.is_some_and(|a| a.has_unattended_completion() && a.attend(now));
+        return SampleEffect {
+            activity_changed,
+            ..SampleEffect::default()
+        };
     }
     let previous = record.filter(|_| !new_binding).map(|seen| seen.status);
     let completion_pulse = record
