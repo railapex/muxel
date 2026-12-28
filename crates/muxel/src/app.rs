@@ -29010,9 +29010,17 @@ impl MuxelApp {
             .key_bindings()
             .borrow()
             .bindings_for_input(std::slice::from_ref(keystroke), &event.context_stack);
-        !bindings
-            .first()
-            .is_some_and(|binding| binding.action().partial_eq(&Quit))
+        let Some(binding) = bindings.first() else {
+            return true;
+        };
+        // The Stop button is behind the question. Stop here and consume
+        // the key so it can't start a recording or reach the pane.
+        if self.stt_state == SttState::Recording && binding.action().partial_eq(&ToggleSpeechToText)
+        {
+            self.stop_and_transcribe(window, cx);
+            return true;
+        }
+        !binding.action().partial_eq(&Quit)
     }
 
     /// A key goes from the window's root to the focused element, so with

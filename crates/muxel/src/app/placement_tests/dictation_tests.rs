@@ -370,6 +370,46 @@ fn what_you_say_to_an_agent_that_ended_is_for_no_other_one() {
 }
 
 #[test]
+fn stopping_at_the_save_question_sends_the_words_to_the_agent() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let [other, agent] = side_by_side(cx, &app, main);
+        read_a_file(cx, &app, &agent);
+        cx.simulate_input(main, "unsaved");
+        let file = app.read_with(cx, |app, _| app.active_instance.unwrap());
+        pick(cx, &app, &agent);
+        let before = other.session.input_rev();
+        let recording = Recording::saying(SAID);
+        let off = recording.off();
+        record(cx, &app, recording);
+
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| app.focus_instance(file, window, cx))
+        })
+        .unwrap();
+        cx.simulate_keystrokes(main, "ctrl-shift-w");
+        assert_eq!(app.read_with(cx, |app, _| app.active_instance), Some(file));
+        let asking = |app: &MuxelApp, _: &App| {
+            matches!(
+                app.confirm.as_ref().map(|p| &p.action),
+                Some(super::ConfirmAction::SaveEditorBeforeClose { iid, .. }) if *iid == file
+            )
+        };
+        assert!(app.read_with(cx, asking), "the file needs a save question");
+        assert!(!off.load(Ordering::Relaxed));
+        cx.simulate_keystrokes(main, "ctrl-shift-m");
+        assert!(off.load(Ordering::Relaxed), "the microphone is still on");
+        heard(cx, &app, &agent, false);
+        assert_eq!(other.session.input_rev(), before);
+        assert!(app.read_with(cx, asking));
+        cx.simulate_keystrokes(main, "ctrl-shift-m");
+        assert!(app.read_with(cx, |app, _| app.stt_recording.is_none()));
+        assert!(app.read_with(cx, asking));
+    });
+}
+
+#[test]
 fn what_you_say_goes_to_the_agent_you_pick_while_you_speak() {
     for ended in [false, true] {
         with_visual_app(|app, cx| {
