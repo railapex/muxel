@@ -8397,10 +8397,7 @@ impl PopoutView {
         let handoff = app.and_then(|app| app.update(cx, |app, _| app.popout_handoff.take()));
         let pane = self.view.focus_handle(cx);
         if handoff.is_some() {
-            // Address and find fields have their own focus. Leave them alone.
-            if pane.is_focused(window) {
-                window.focus(&self.waiting, cx);
-            }
+            window.focus(&self.waiting, cx);
         } else if self.waiting.is_focused(window) {
             window.focus(&pane, cx);
         }
@@ -9254,20 +9251,8 @@ impl Render for PopoutView {
                     _ => cx.propagate(),
                 }),
             )
-            .on_action(cx.listener(|this, _: &SendTab, window, cx| {
-                if !this.waiting.is_focused(window)
-                    && let PaneView::Terminal(v) = &this.view
-                {
-                    v.read(cx).session().write_user_input(b"\t");
-                }
-            }))
-            .on_action(cx.listener(|this, _: &SendBackTab, window, cx| {
-                if !this.waiting.is_focused(window)
-                    && let PaneView::Terminal(v) = &this.view
-                {
-                    v.read(cx).session().write_user_input(b"\x1b[Z");
-                }
-            }))
+            .on_action(|_: &SendTab, _, _| {})
+            .on_action(|_: &SendBackTab, _, _| {})
             .on_action(cx.listener(|_, a: &muxel_terminal::OpenLink, _w, cx| {
                 MuxelApp::open_popout_link(&a.url, a.pane, OpenFocus::Focus, cx);
             }))
