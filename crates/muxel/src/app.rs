@@ -2806,6 +2806,29 @@ mod page_icon_tests {
     }
 }
 
+/// Format a failed terminal launch error, preserving the original cause and
+/// adding an actionable hint when a remote pane's SSH client isn't on PATH.
+fn ssh_client_launch_error(
+    is_remote: bool,
+    program: &str,
+    on_path: bool,
+    error: &anyhow::Error,
+) -> String {
+    let original = format!("{error:#}");
+    if !is_remote || on_path {
+        return original;
+    }
+    let hint = match program {
+        "sshpass" => Some("Password auth needs `sshpass`. Use a key file or ssh-agent instead."),
+        "ssh" => Some("Install the OpenSSH client (`ssh`)."),
+        _ => None,
+    };
+    match hint {
+        Some(hint) => format!("{original}\n{hint}"),
+        None => original,
+    }
+}
+
 /// Whether `program` resolves to an executable: a path is checked directly,
 /// otherwise each `PATH` entry is searched (so the agent picker can hide agents
 /// whose binary isn't installed).
@@ -11895,6 +11918,8 @@ impl MuxelApp {
                 self.remote_program_args(inst, &host, &control_path, &remote_cwd, &resolved);
             let mut spec =
                 CommandSpec::program(program, args).with_remote_cwd(remote_cwd.clone(), host.os);
+            // A fallback shell would run commands meant for the host on this computer.
+            spec.allow_shell_fallback = false;
             if let Some(pid) = inst.map(|i| i.project_id).or(project.map(|p| p.id))
                 && let Some(loc) = self.repo_loc(pid)
             {
@@ -12990,16 +13015,43 @@ impl MuxelApp {
             Err(error) => {
                 self.terminals.remove(&instance_id);
                 self.terminal_launches.remove(&instance_id);
-                if self.workspace.set_task_launch_hash(instance_id, None) {
+                let is_remote = self.remote_host_for_instance(instance_id).is_some();
+                let on_path = {
+                    #[cfg(all(test, windows))]
+                    {
+                        remote_reconnect_tests::program_on_path_override()
+                            .unwrap_or_else(|| program_on_path(&program))
+                    }
+                    #[cfg(not(all(test, windows)))]
+                    {
+                        program_on_path(&program)
+                    }
+                };
+                let message = ssh_client_launch_error(is_remote, &program, on_path, &error);
+                let task_launch_changed = self.workspace.set_task_launch_hash(instance_id, None);
+                let mut state_changed = task_launch_changed;
+                // Master's fallback shell consumed the runner's auto-submit flag.
+                // Without it, restoring a failed host pane after SSH returns would
+                // submit old loop tasks even with the loop turned off. Keep the
+                // task text so Restart still types it for the user to send.
+                if is_remote
+                    && let Some(inst) = self.workspace.instance_mut(instance_id)
+                    && !inst.control_prompt
+                    && inst.consume_runner_prompt()
+                {
+                    state_changed = true;
+                }
+                if state_changed {
                     self.persist();
+                }
+                if task_launch_changed {
                     self.sync_control(cx);
                 }
-                self.failed_launches
-                    .insert(instance_id, format!("{error:#}"));
+                self.failed_launches.insert(instance_id, message.clone());
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
-                    format!("tried `{program}` in `{cwd}` — {error:#}"),
+                    format!("tried `{program}` in `{cwd}` — {message}"),
                 );
                 cx.notify();
                 return;
@@ -19074,6 +19126,16 @@ impl MuxelApp {
         let now = chrono::Local::now();
         let now_epoch = now.timestamp().max(0) as u64;
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
+        self.tick_loops_at(now_epoch, now_tod, window, cx);
+    }
+
+    fn tick_loops_at(
+        &mut self,
+        now_epoch: u64,
+        now_tod: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
         let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
