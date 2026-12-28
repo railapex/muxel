@@ -19110,10 +19110,20 @@ impl MuxelApp {
     /// Scheduled-loop heartbeat (every ~30s): post-run cleanup, then fire any loop
     /// that's due. Cleanup reads each pane's current runtime snapshot.
     fn tick_loops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.process_running_loops(cx);
         let now = chrono::Local::now();
         let now_epoch = now.timestamp().max(0) as u64;
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
+        self.tick_loops_at(now_epoch, now_tod, window, cx);
+    }
+
+    fn tick_loops_at(
+        &mut self,
+        now_epoch: u64,
+        now_tod: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.process_running_loops(cx);
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
         let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
