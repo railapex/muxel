@@ -2444,8 +2444,10 @@ feature is added or changed, update the matching entry here in the same change**
     either. For one of a remote project, no files are listed. Per worktree:
     **Merge into…** any branch
     (checks it out + merges, then offers to remove a local worktree when all of its
-    work is in that branch and it has no submodules set up), and **Delete** the
-    worktree + its branch (enabled only when no instance is loaded in it). muxel
+    work is in that branch and it has no submodules set up). **Merge into…** jobs
+    in the same repository run one at a time, even from different project folders.
+    **Delete** removes the worktree + its branch (enabled only when no instance
+    is loaded in it). muxel
     looks in it first. The question then names the branch and says how many commits and
     uncommitted files aren't in the project yet, also when another branch is checked
     out in the worktree, and whether it has submodules or other repositories in it, or
