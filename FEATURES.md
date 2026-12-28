@@ -934,12 +934,19 @@ feature is added or changed, update the matching entry here in the same change**
   undoing it would lose any of that, the merge stays open and the feed names the
   files. Git before 2.33 can't tell the two apart, so there a copy of all that was
   staged goes into the stash. A worktree with submodules is kept, since they can hold
-  commits of their own, and so is one whose drive is away. Muxel checks where
-  other local terminal panes in this workspace started, including **Open in
-  terminal** and `ctl new --cwd`. Changing folders later doesn't change what
-  counts. If a terminal started in the worktree or a subfolder, close its
-  panes before choosing **Resolve**. Removing a project lists the folders
-  of kept local worktrees in the feed.
+  commits of their own, and so is one whose drive is away.
+  When you close the last pane, discard a worktree or choose **Resolve**,
+  muxel checks where other local terminal panes in this workspace started,
+  including **Open in terminal** and `ctl new --cwd`. A terminal started in
+  the worktree or a subfolder keeps the folder. Changing folders later
+  doesn't change what counts. **Worktree kept** means
+  muxel stopped that removal. If the worktree's own panes have all closed,
+  use **Resolve** once the other terminal closes. If that terminal closes
+  first, closing the last pane of the worktree can still remove a clean,
+  merged tree and any files git ignores. **Remove project** lists only
+  worktrees already marked detached. A pane still in Undo or a tmux close
+  that finishes later can leave another folder. Run `git worktree list`
+  in the repository to find it.
 - **Unmerged-commit detection** — the dispose flow also catches commits not yet in
   the base branch (not just uncommitted changes), so committed work isn't silently
   orphaned; Merge lands them on the base. It counts those on the worktree's branch
