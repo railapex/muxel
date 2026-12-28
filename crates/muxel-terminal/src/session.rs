@@ -4648,6 +4648,11 @@ impl TerminalSession {
 
     /// [`Self::startup_screen`], with the text its program drew dim told apart.
     pub(crate) fn send_screen(&self) -> crate::send_check::SendScreen {
+        self.send_screen_in(Self::console_may_hide_modes())
+    }
+
+    /// [`Self::send_screen`] in a console that may hide modes, or in one that doesn't.
+    pub(crate) fn send_screen_in(&self, _may_hide_modes: bool) -> crate::send_check::SendScreen {
         use alacritty_terminal::term::cell::Flags;
         use alacritty_terminal::vte::ansi::{Color, NamedColor};
         let (mut undimmed, mut row) = (String::new(), 0);
