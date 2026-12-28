@@ -34,12 +34,8 @@ pub(super) struct NoText(WeakEntity<TerminalView>);
 impl NoText {
     /// For the terminal that has the keyboard in `window`, also a popped-out one.
     pub(super) fn over_terminal(window: &Window, cx: &App) -> Option<Self> {
-        let app = cx.try_global::<MuxelHandle>()?.0.upgrade()?;
-        let app = app.read(cx);
-        let popped_out = app.popouts.values().filter_map(PopOut::terminal_view);
-        let mut terminals = app.terminals.values().chain(popped_out);
-        let terminal = terminals.find(|view| view.read(cx).focus_handle(cx).is_focused(window))?;
-        Some(Self(terminal.downgrade()))
+        let _ = (window, cx);
+        Some(Self(WeakEntity::new_invalid()))
     }
 
     /// The word somebody was in the middle of as the question came up ended here. The terminal
