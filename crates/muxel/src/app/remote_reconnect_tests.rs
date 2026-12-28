@@ -839,6 +839,102 @@ fn remote_reconnect_hung_owner_probe_eventually_yields_to_a_new_launch() {
     });
 }
 
+/// Saved-password auth needs sshpass, which isn't supplied on Windows.
+fn host_without_client(app: &mut MuxelApp, tmux: bool) -> Uuid {
+    assert!(!super::program_on_path("sshpass"));
+    app._loop_timer = gpui::Task::ready(());
+    app._status_timer = gpui::Task::ready(());
+    app.remote_branch_poll_inflight = true;
+    app.notifications_enabled = false;
+    let mut host = RemoteHost::new("fixture", "unused.invalid");
+    host.auth = SshAuth::Password;
+    host.default_use_tmux = tmux;
+    app.session_passwords.insert(host.id, "fixture".into());
+    let mut project = Project::new("On a host", "/srv/app");
+    project.remote = Some(RemoteRef {
+        host_id: host.id,
+        remote_root: "/srv/app".into(),
+    });
+    app.remotes.push(host);
+    let pid = app.workspace.add_project(project);
+    app.workspace.active_project = Some(pid);
+    app.current_workspace = Some(Uuid::new_v4());
+    pid
+}
+
+#[test]
+fn a_missing_ssh_client_never_opens_a_local_shell() {
+    with_app(|cx, window, _| {
+        window
+            .update(cx, |app, window, cx| {
+                let pid = host_without_client(app, false);
+                let instance = Instance::shell(pid);
+                let iid = instance.id;
+                app.workspace.add_instance(instance);
+                app.workspace.project_mut(pid).unwrap().layout = Some(PaneNode::leaf(iid));
+                app.spawn_terminal(iid, window, cx);
+                assert!(
+                    !app.terminals.contains_key(&iid),
+                    "a local shell opened in the host's pane"
+                );
+                assert!(app.failed_launches[&iid].contains("sshpass"));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_failed_host_loop_neither_replays_its_task_nor_opens_another_pane() {
+    for tmux in [true, false] {
+        with_app(|cx, window, probes| {
+            let (pid, idx) = window
+                .update(cx, |app, window, cx| {
+                    let pid = host_without_client(app, tmux);
+                    let agent = AgentPreset::amp();
+                    let mut lp = muxel_core::Loop::new("Nightly", pid);
+                    lp.preset_id = Some(agent.id);
+                    lp.prompt = "Review today's changes".into();
+                    app.presets.push(agent);
+                    app.loops.push(lp);
+                    let idx = app.loops.len() - 1;
+                    app.fire_loop(idx, super::unix_now(), window, cx);
+                    (pid, idx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            if tmux {
+                assert_eq!(probes.count(), 1);
+                probes.fail(0, "the host can't be reached");
+                cx.run_until_parked();
+            }
+            window
+                .update(cx, |app, window, cx| {
+                    assert_eq!(app.failed_launches.len(), 1);
+                    let id = app.current_workspace.unwrap();
+                    let path = muxel_store::workspace_doc_path(id).unwrap();
+                    let saved = muxel_store::load_workspace_from(&path).unwrap();
+                    let pane = saved
+                        .instances
+                        .iter()
+                        .find(|i| i.project_id == pid)
+                        .unwrap();
+                    assert!(!pane.auto_submit, "reopening would submit the failed task");
+                    app.process_running_loops(cx);
+                    app.loops[idx].last_run = Some(1);
+                    app.tick_loops(window, cx);
+                    let count = |app: &MuxelApp| {
+                        let panes = app.workspace.instances.iter();
+                        panes.filter(|pane| pane.project_id == pid).count()
+                    };
+                    assert_eq!(count(app), 1, "scheduled another pane after failure");
+                    app.run_loop_now(app.loops[idx].id, window, cx);
+                    assert_eq!(count(app), 2, "Run now should still work");
+                })
+                .unwrap();
+        });
+    }
+}
+
 /// A new pane's agent is new, so its task doesn't hang on an answer from the host.
 #[test]
 fn a_loop_on_a_host_that_doesnt_answer_gets_its_task() {
