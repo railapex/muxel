@@ -2715,7 +2715,10 @@ feature is added or changed, update the matching entry here in the same change**
   the new ones need a password that isn't saved.
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
-  still-running agent. A host without tmux starts nothing in that pane, which says so:
+  still-running agent. If the SSH client for a configured host cannot start, the
+  pane shows the error and never opens a local shell; a runner or loop pane keeps
+  its task text for Restart without auto-submitting on reopen. A host without tmux
+  starts nothing in that pane, which says so:
   install tmux there or turn the host's "Persistent tmux session" off, and restart the
   pane. A host's panes share multiplexed SSH connections across all
   of its projects, at most 8 panes to a connection — under sshd's default limit of
