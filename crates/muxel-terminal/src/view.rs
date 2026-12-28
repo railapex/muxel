@@ -3750,6 +3750,11 @@ impl TerminalLaunch {
         error.is::<crate::session::StartupLaunchCancelled>()
     }
 
+    /// The terminal was available but starting the SSH client on it failed.
+    pub fn ssh_client_failed(error: &anyhow::Error) -> bool {
+        error.is::<crate::session::SshClientStartFailed>()
+    }
+
     /// Discard the startup prompt of a late launch while keeping its new route usable.
     pub fn suppress_startup(&self) {
         self.session.suppress_startup();

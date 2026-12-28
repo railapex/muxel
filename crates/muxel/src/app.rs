@@ -11899,6 +11899,7 @@ impl MuxelApp {
                 CommandSpec::program(program, args).with_remote_cwd(remote_cwd.clone(), host.os);
             // A fallback shell would run commands meant for the host on this computer.
             spec.allow_shell_fallback = false;
+            spec.ssh_client = true;
             if let Some(pid) = inst.map(|i| i.project_id).or(project.map(|p| p.id))
                 && let Some(loc) = self.repo_loc(pid)
             {
@@ -13010,8 +13011,8 @@ impl MuxelApp {
             Err(error) => {
                 self.terminals.remove(&instance_id);
                 self.terminal_launches.remove(&instance_id);
-                let ssh = self.remote_host_for_instance(instance_id).is_some();
-                let error = if ssh && !program_on_path(&program) {
+                let client_failed = TerminalLaunch::ssh_client_failed(&error);
+                let error = if client_failed && !program_on_path(&program) {
                     match program.as_str() {
                         "sshpass" => anyhow::anyhow!(
                             "Password auth needs `sshpass`. Use a key file or ssh-agent instead."
@@ -13028,9 +13029,8 @@ impl MuxelApp {
                 }
                 self.failed_launches
                     .insert(instance_id, format!("{error:#}"));
-                // Only an SSH spawn that used to install a fallback shell has
-                // taken the runner's turn. A refusal or lookup never got here.
-                if ssh
+                // A failure to allocate a terminal hasn't taken the task's turn.
+                if client_failed
                     && self
                         .workspace
                         .instance(instance_id)

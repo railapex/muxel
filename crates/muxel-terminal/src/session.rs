@@ -16,7 +16,7 @@ use crate::profile;
 use crate::program_status::{
     Event as ProgramStatusEvent, Observer, ProgramStatusSnapshot, ThreadKey,
 };
-use crate::pty_spawn::spawn_on_pty;
+use crate::pty_spawn::{SpawnFailure, spawn_on_pty};
 use crate::replies::{GridSize, ImmediateReplies, Replies, ReplyPeer};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::test::TermSize;
@@ -1112,6 +1112,8 @@ pub struct CommandSpec {
     /// False for outside-created panes: a failed approved program must surface
     /// its launch error instead of installing a writable default shell.
     pub allow_shell_fallback: bool,
+    /// The program is the pane's SSH transport, including a password wrapper.
+    pub ssh_client: bool,
     /// Logical agent program when `program` is a transport/wrapper such as ssh
     /// or tmux. Lifecycle title parsing keys off this, not the local child name.
     pub status_program: Option<String>,
@@ -1194,6 +1196,7 @@ impl CommandSpec {
             literal_argv: false,
             status_program: None,
             allow_shell_fallback: true,
+            ssh_client: false,
             args: Vec::new(),
             cwd: None,
             remote_cwd: None,
@@ -1232,6 +1235,7 @@ impl CommandSpec {
             literal_argv: false,
             args,
             allow_shell_fallback: true,
+            ssh_client: false,
             cwd: None,
             remote_cwd: None,
             remote_file_probe: None,
@@ -2674,8 +2678,18 @@ impl TerminalSession {
                     .as_millis() as i64
             }));
         }
-        let (pair, child) =
-            spawned.map_err(|error| CommandSpec::spawn_command_error(error, task_in_argv))?;
+        let (pair, child) = spawned.map_err(|failure| {
+            let client_failed = spec.ssh_client && matches!(failure, SpawnFailure::Program(_));
+            let error = match failure {
+                SpawnFailure::Terminal(error) | SpawnFailure::Program(error) => error,
+            };
+            let error = CommandSpec::spawn_command_error(error, task_in_argv);
+            if client_failed {
+                error.context(SshClientStartFailed)
+            } else {
+                error
+            }
+        })?;
         // portable-pty retries without a job Windows refused; only a child
         // really inside it is limited.
         #[cfg(windows)]
@@ -5441,6 +5455,15 @@ fn codex_sessions_dir(builder: &CommandBuilder) -> Option<std::path::PathBuf> {
         None => std::path::Path::new(var(home)?).join(".codex"),
     };
     Some(codex_home.join("sessions"))
+}
+
+#[derive(Debug)]
+pub(crate) struct SshClientStartFailed;
+
+impl std::fmt::Display for SshClientStartFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not start the SSH client")
+    }
 }
 
 #[derive(Debug)]

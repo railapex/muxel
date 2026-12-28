@@ -2718,7 +2718,8 @@ feature is added or changed, update the matching entry here in the same change**
   still-running agent. If the SSH client cannot start, the pane shows the error
   instead of a local shell. In that case a loop pauses until **Run now**
   succeeds, the pane closes or the run times out, and reopening the workspace
-  won't submit the missed task. A failed tmux lookup leaves the next run due.
+  won't submit the missed task. If a tmux lookup fails or no terminal is
+  available, the task stays ready and the next run is still due.
   A host without tmux starts nothing in that pane, which says so:
   install tmux there or turn the host's "Persistent tmux session" off, and restart the
   pane. A host's panes share multiplexed SSH connections across all

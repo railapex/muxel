@@ -26,6 +26,13 @@ pub(crate) fn open_pty(open: impl Fn() -> Result<PtyPair>) -> Result<PtyPair> {
     open()
 }
 
+/// Reopening a revoked terminal can fail before we try the program again.
+#[derive(Debug)]
+pub(crate) enum SpawnFailure {
+    Terminal(anyhow::Error),
+    Program(anyhow::Error),
+}
+
 /// Start `builder` on `pair`, and return the terminal it runs on: `pair`, or a new
 /// one from `reopen`.
 ///
@@ -36,17 +43,23 @@ pub(crate) fn spawn_on_pty(
     mut pair: PtyPair,
     builder: CommandBuilder,
     reopen: impl Fn() -> Result<PtyPair>,
-) -> Result<(PtyPair, Box<dyn Child + Send + Sync>)> {
+) -> Result<(PtyPair, Box<dyn Child + Send + Sync>), SpawnFailure> {
     for _ in 0..MAX_REOPENS {
         match pair.slave.spawn_command(builder.clone()) {
             Err(error) if was_revoked(&error) => {
                 log::warn!("a new terminal was revoked before its program started; reopening");
-                pair = reopen()?;
+                pair = reopen().map_err(SpawnFailure::Terminal)?;
             }
-            child => return Ok((pair, child?)),
+            child => return Ok((pair, child.map_err(SpawnFailure::Program)?)),
         }
     }
-    let child = pair.slave.spawn_command(builder)?;
+    let child = pair.slave.spawn_command(builder).map_err(|error| {
+        if was_revoked(&error) {
+            SpawnFailure::Terminal(error)
+        } else {
+            SpawnFailure::Program(error)
+        }
+    })?;
     Ok((pair, child))
 }
 
