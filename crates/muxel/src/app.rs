@@ -15749,9 +15749,13 @@ impl MuxelApp {
         &mut self,
         iid: Uuid,
         button: MouseButton,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Stop sends the words to the active terminal.
+        if self.stt_state == SttState::Recording {
+            return;
+        }
         if button == MouseButton::Right
             && let Some(view) = self.terminals.get(&iid)
         {
@@ -15763,12 +15767,16 @@ impl MuxelApp {
             }
         }
         if self.pane_with_keyboard(window, cx) == Some(iid) {
-            self.bring_tab_forward(iid, true, cx);
-            self.active_instance = Some(iid);
-            self.keyboard_waits
-                .remove(&window.window_handle().window_id());
-            self.note_typing_in(iid, window, cx);
-            cx.notify();
+            if self.active_instance != Some(iid) && self.term_search.is_some() {
+                self.clear_term_search(cx);
+            }
+            // Keep the press in a field such as the browser's address bar.
+            let pressed = window.focused(cx);
+            self.focus_instance_from_pointer(iid, window, cx);
+            if let Some(field) = pressed.filter(|field| !field.is_focused(window)) {
+                window.focus(&field, cx);
+                self.note_typing_in(iid, window, cx);
+            }
         }
     }
 
@@ -29948,18 +29956,24 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Close the search bar and clear the highlight. The pane gets the keyboard back: see
-    /// [`Self::pass_keyboard_on`]. Not if you're typing in another text box by now.
-    fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Matches and highlights belong to the terminal we searched. Clear
+    /// both while it's still active, before another pane gets the keyboard.
+    fn clear_term_search(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.active_session(cx) {
             session.set_search("");
         }
         self.term_search = None;
+        self.notify_active_terminal(cx);
+    }
+
+    /// Close the search bar and clear the highlight. The pane gets the keyboard back: see
+    /// [`Self::pass_keyboard_on`]. Not if you're typing in another text box by now.
+    fn close_term_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_term_search(cx);
         let field = self.term_search_input.read(cx).focus_handle(cx);
         if field.is_focused(window) || !in_a_text_box(window, cx) {
             self.pass_keyboard_on(window, cx);
         }
-        self.notify_active_terminal(cx);
         cx.notify();
     }
 

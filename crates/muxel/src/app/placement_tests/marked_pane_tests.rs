@@ -1220,6 +1220,64 @@ fn open_and_close_a_box(cx: &mut TestAppContext, main: AnyWindowHandle, panes: &
     assert!(!open(cx));
 }
 
+#[test]
+fn a_secondary_press_keeps_the_dictation_target() {
+    in_the_main_window(&[&["agent"]], |cx, main, panes| {
+        let agent = panes.get("agent");
+        open_a_file(cx, &panes.app, agent);
+        let file = panes
+            .app
+            .read_with(cx, |app, _| app.active_instance.unwrap());
+        pick(cx, panes, "agent");
+        dictate(cx, &panes.app);
+        let tab = drawn_in(cx, main, format!("tab-{}", file.simple()));
+        let at = tab.bottom_left() + point(px(200.), px(150.));
+        let mut visual = VisualTestContext::from_window(main, cx);
+        visual.simulate_mouse_move(at, None::<MouseButton>, Modifiers::none());
+        visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        let typed_in =
+            visual.update(|window, cx| panes.app.read(cx).pane_with_keyboard(window, cx));
+        assert_eq!(typed_in, Some(file), "the press missed the editor");
+        // The press decides which terminal Stop uses. Releasing the button
+        // opens a native menu, which GPUI test windows don't have.
+        let target = panes.app.read_with(cx, |app, _| {
+            app.active_instance.filter(|_| app.has_dictation_target())
+        });
+        assert_eq!(target, Some(agent.iid), "the words lost their terminal");
+    });
+}
+
+#[test]
+fn a_secondary_press_leaves_the_other_terminals_matches_behind() {
+    in_the_main_window(&[&["left"], &["right"]], |cx, main, panes| {
+        let (left, right) = (panes.get("left"), panes.get("right"));
+        let lines = "line\r\n".repeat(300);
+        left.session.process_probe_output(lines.as_bytes());
+        right.session.process_probe_output(b"\r\nneedle\r\n");
+        right.session.process_probe_output(lines.as_bytes());
+        cx.simulate_keystrokes(main, SEARCH);
+        cx.simulate_input(main, "needle");
+        assert!(right.session.grid_metrics().1 > 0, "no match in history");
+        let tab = drawn(cx, "tab", left);
+        let at = tab.bottom_left() + point(px(200.), px(150.));
+        VisualTestContext::from_window(main, cx).simulate_mouse_move(
+            at,
+            None::<MouseButton>,
+            Modifiers::none(),
+        );
+        press(cx, left, at, MouseButton::Middle);
+        let active = panes.app.read_with(cx, |app, _| app.active_instance);
+        assert_eq!(active, Some(left.iid));
+        panes.app.update(cx, |app, cx| app.term_search_step(1, cx));
+        assert_eq!(
+            left.session.grid_metrics().1,
+            0,
+            "Next scrolled the wrong pane"
+        );
+        assert!(panes.app.read_with(cx, |app, _| app.term_search.is_none()));
+    });
+}
+
 /// Escape closes it, also from one of its buttons.
 #[test]
 fn a_pane_is_typed_in_again_after_its_search() {
