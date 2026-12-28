@@ -1731,6 +1731,143 @@ fn stage_unstage_and_commit_pass_on_ssh_place_errors() {
     });
 }
 
+/// Commit all in the Changes panel footer must not commit a newly initialized
+/// repository in the project's folder while the panel still shows the outer
+/// repository's list.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_takes_no_file_of_another_repository_than_the_lists() {
+    with_app(|cx, main, fx| {
+        let files = edited_readmes(cx, main, fx);
+        let folder = files[1].parent().unwrap();
+        std::fs::write(folder.join("unseen.txt"), "secret\n").unwrap();
+        init_folder_repo(folder, false);
+
+        let held = commit_all(cx, main, "from outer");
+        assert_eq!(git_out(folder, &["rev-list", "--count", "--all"]), "0");
+        assert_eq!(
+            folder_status(folder),
+            vec![
+                ("??".to_string(), "README.md".to_string()),
+                ("??".to_string(), "unseen.txt".to_string()),
+            ]
+        );
+        assert_eq!(held, ["", "from outer"]);
+        assert_eq!(
+            last_error(cx, main),
+            Some((
+                "Commit failed".to_string(),
+                "Nothing was committed: this folder may be in another git repository than when the list was read."
+                    .to_string(),
+            ))
+        );
+
+        // Once refused, the panel refreshes to the new repository and Commit all works there.
+        assert_eq!(commit_all(cx, main, "in new repo"), ["", ""]);
+        assert_eq!(
+            git_out(folder, &["log", "-1", "--format=%s"]),
+            "in new repo"
+        );
+    });
+}
+
+/// When git finds a new repository in the project's folder but fails to list its
+/// files, the panel shows an error and Commit all must not commit unseen files.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_waits_after_a_failed_listing_in_a_new_repository() {
+    with_app(|cx, main, fx| {
+        let files = edited_readmes(cx, main, fx);
+        let folder = files[1].parent().unwrap();
+        std::fs::write(folder.join("unseen.txt"), "secret\n").unwrap();
+        init_folder_repo(folder, false);
+        // `git rev-parse` succeeds while `git status` fails on the broken index.
+        std::fs::write(folder.join(".git/index"), "not an index").unwrap();
+        seconds_pass(cx, main, 2);
+        assert_eq!(changes_shown(cx, main), None);
+
+        // Even once the index error clears, Commit all must not commit before a list is read.
+        std::fs::remove_file(folder.join(".git/index")).unwrap();
+        let held = commit_all(cx, main, "unseen commit");
+        assert_eq!(
+            git_out(folder, &["rev-list", "--count", "--all"]),
+            "0",
+            "Commit all committed unseen files after a failed listing"
+        );
+        assert_eq!(
+            folder_status(folder),
+            vec![
+                ("??".to_string(), "README.md".to_string()),
+                ("??".to_string(), "unseen.txt".to_string()),
+            ]
+        );
+        assert_eq!(held, ["unseen commit", "unseen commit"]);
+    });
+}
+
+/// When the Changes panel's place lookup fails once while `git status` would
+/// succeed, Commit all is blocked and keeps the typed footer message until a
+/// good read gets both place and status; after recovery Commit all works.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_all_blocks_when_place_lookup_fails_and_works_after_good_read() {
+    with_app(|cx, main, fx| {
+        let folder = fx.a.path();
+        fx.a.commit(&[("README.md", "one\n")], "seed");
+        let before = git_out(folder, &["rev-list", "--count", "--all"]);
+        dock_changes(cx, main);
+        std::fs::write(folder.join("README.md"), "edited\n").unwrap();
+        crate::integrations::fail_next_place_lookup(folder, "transient ssh failure");
+        main.update(cx, |app, _, cx| app.refresh_git_diff_panel(cx));
+        cx.run_until_parked();
+
+        assert_eq!(changes_shown(cx, main), None);
+        main.update(cx, |app, window, cx| {
+            app.git_diff_commit_input.update(cx, |input, cx| {
+                input.set_value("keep footer draft", window, cx)
+            });
+            app.git_diff_panel_commit_all(window, cx);
+        });
+        cx.run_until_parked();
+
+        let held = main.update(cx, |app, _, cx| {
+            app.git_diff_commit_input.read(cx).value().to_string()
+        });
+        assert_eq!(
+            git_out(folder, &["rev-list", "--count", "--all"]),
+            before,
+            "Commit all committed without a listed place"
+        );
+        assert_eq!(
+            held, "keep footer draft",
+            "Commit all cleared the footer message when no list was shown"
+        );
+
+        // Next refresh gets both place and status; Commit all now commits.
+        main.update(cx, |app, _, cx| app.refresh_git_diff_panel(cx));
+        cx.run_until_parked();
+        assert!(changes_shown(cx, main).is_some());
+        main.update(cx, |app, window, cx| {
+            app.git_diff_panel_commit_all(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            git_out(folder, &["log", "-1", "--format=%s"]),
+            "keep footer draft"
+        );
+        assert!(folder_status(folder).is_empty());
+    });
+}
+
 /// The next click there would commit that project's files under it.
 #[test]
 #[cfg_attr(
