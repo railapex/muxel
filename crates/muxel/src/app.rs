@@ -7638,6 +7638,7 @@ pub struct MuxelApp {
     hidden_fields: HashMap<WindowId, WeakFocusHandle>,
     /// Waiting for the window behind a pop-out that just closed itself.
     popout_handoff: Option<Task<()>>,
+    waiting_popout: Option<Uuid>,
     /// Windows whose root has the keyboard until the pane it's for can: see
     /// [`Self::pass_keyboard_on`].
     keyboard_waits: HashSet<WindowId>,
@@ -8400,14 +8401,22 @@ impl PopoutView {
             return;
         }
         let app = cx.try_global::<MuxelHandle>().and_then(|h| h.0.upgrade());
-        let handoff = app.and_then(|app| app.update(cx, |app, _| app.popout_handoff.take()));
+        let Some(app) = app else { return };
+        let handoff = app.update(cx, |app, _| app.popout_handoff.take());
         let pane = self.view.focus_handle(cx);
         if handoff.is_some() {
             // Address and find fields have their own focus. Leave them alone.
-            if pane.is_focused(window) {
+            if pane.is_focused(window)
+                && app.update(cx, |app, _| *app.waiting_popout.get_or_insert(self.iid) == self.iid)
+            {
                 window.focus(&self.given_up_focus, cx);
             }
-        } else if self.given_up_focus.is_focused(window) {
+        } else {
+            app.update(cx, |app, _| {
+                if app.waiting_popout == Some(self.iid) {
+                    app.waiting_popout = None;
+                }
+            });
             window.focus(&pane, cx);
         }
     }
@@ -9246,14 +9255,6 @@ impl Render for PopoutView {
             .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _w, cx| {
                 if this.central_close_confirm(cx).is_some() {
                     cx.stop_propagation();
-                }
-            }))
-            .on_action(cx.listener(|_, _: &UndoClose, window, cx| {
-                if let Some(app) = cx
-                    .try_global::<MuxelHandle>()
-                    .and_then(|handle| handle.0.upgrade())
-                {
-                    app.update(cx, |app, cx| app.undo_latest_close(window, cx));
                 }
             }))
             .on_action(
@@ -10811,6 +10812,7 @@ impl MuxelApp {
             safe_focus: HashMap::new(),
             hidden_fields: HashMap::new(),
             popout_handoff: None,
+            waiting_popout: None,
             keyboard_waits: HashSet::new(),
             settings,
             _status_timer: status_timer,
