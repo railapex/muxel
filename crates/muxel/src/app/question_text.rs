@@ -37,13 +37,6 @@ impl NoText {
         if let Some(field) = text_box_with_keyboard(window, cx) {
             field.update(cx, |field, cx| field.unmark_text(window, cx));
         }
-        let app = cx
-            .try_global::<MuxelHandle>()
-            .and_then(|app| app.0.upgrade());
-        let terminal = app.and_then(|app| app.read(cx).terminal_with_keyboard(window, cx));
-        if let Some(terminal) = terminal {
-            terminal.update(cx, |terminal, cx| terminal.clear_ime_preedit(cx));
-        }
     }
 }
 
