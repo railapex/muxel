@@ -1466,6 +1466,58 @@ mod restored_activity_tests {
         assert_eq!(booting.activity.work_started_at, Some(100));
     }
 
+    /// After /new, the old reply still has its Done badge. Nothing else
+    /// has finished until the new conversation reports its own reply.
+    #[test]
+    fn a_new_conversation_is_no_finish_of_the_last_one() {
+        use muxel_terminal::{
+            TerminalRuntimeSnapshot, TerminalStatusCoverage, TerminalStatusReason,
+        };
+        let launch = Uuid::new_v4();
+        let ready = TerminalRuntimeSnapshot {
+            background: None,
+            status: AgentStatus::Idle,
+            attributable: true,
+            reason: TerminalStatusReason::ProviderTitle,
+            coverage: TerminalStatusCoverage::ProviderVisible,
+            launch_id: launch,
+            binding_rev: 1,
+            snapshot_seq: 2,
+            input_rev: 0,
+            draft_latched: false,
+            completion_ready: true,
+            completion_revision: 0,
+        };
+        for watched in [false, true] {
+            let mut pane = attended_completion();
+            let mut record = Some(SeenStatus {
+                status: AgentStatus::Done,
+                binding: StatusBinding { launch, rev: 0 },
+                coverage: ready.coverage,
+                completion_revision: 0,
+                held: false,
+            });
+            let shown = persisted_status(ready.status, Some(&pane), false);
+            let idle = StatusSample::from_runtime(ready, 1, shown, watched, false);
+            let effect = apply_status_sample(&mut record, Some(&mut pane.activity), idle, 400);
+            assert_eq!((effect.notify, effect.completed), (None, false));
+            assert_eq!(pane.activity.completed_at, Some(200));
+            assert!(!pane.activity.has_unattended_completion());
+
+            // A short turn can finish without a Working sample in between.
+            let reply = TerminalRuntimeSnapshot {
+                status: AgentStatus::Done,
+                snapshot_seq: 3,
+                ..ready
+            };
+            let done = StatusSample::from_runtime(reply, 1, reply.status, false, false);
+            let effect = apply_status_sample(&mut record, Some(&mut pane.activity), done, 500);
+            assert_eq!(effect.notify, Some(super::NotifKind::Done));
+            assert!(effect.completed);
+            assert_eq!(pane.activity.completed_at, Some(500));
+        }
+    }
+
     #[test]
     fn attended_completion_remains_done_when_runtime_returns_idle() {
         let instance = attended_completion();
