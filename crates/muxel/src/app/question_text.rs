@@ -45,9 +45,7 @@ impl NoText {
     /// The word somebody was in the middle of as the question came up ended here. The terminal
     /// only shows it, and stops.
     fn end_word(&self, cx: &mut App) {
-        let _ = self
-            .0
-            .update(cx, |terminal, cx| terminal.clear_ime_preedit(cx));
+        let _ = cx;
     }
 }
 
