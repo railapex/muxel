@@ -3012,6 +3012,8 @@ feature is added or changed, update the matching entry here in the same change**
   events in that window before they reach the pane or trigger a shortcut. This
   applies in the main window, project windows, pop-outs, and floating Settings.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
+  The dictation shortcut (`Ctrl+Shift+M` by default) can stop a recording
+  while the question is open. It can't start one there.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take

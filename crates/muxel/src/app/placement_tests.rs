@@ -841,6 +841,41 @@ fn record(app: &mut MuxelApp, held: bool) {
     app.stt_hold = held;
 }
 
+#[test]
+fn a_confirmation_does_not_keep_the_microphone_on() {
+    with_app_drawing(true, |cx, main| {
+        cx.update(|cx| super::install_keybindings(&muxel_core::Settings::default(), cx));
+        let pid = project(cx, main, "main window");
+        let off = main
+            .update(cx, |app, window, cx| {
+                window.activate_window();
+                record(app, false);
+                app.request_confirm(
+                    "Remove project?",
+                    "",
+                    "Remove",
+                    ConfirmAction::DeleteProject(pid),
+                    cx,
+                );
+                app.stt_recording.as_ref().unwrap().0.off()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!off.load(std::sync::atomic::Ordering::Relaxed));
+        cx.simulate_keystrokes(main.into(), "ctrl-shift-m");
+        assert!(
+            off.load(std::sync::atomic::Ordering::Relaxed),
+            "the microphone is still on"
+        );
+        cx.simulate_keystrokes(main.into(), "ctrl-shift-m");
+        main.update(cx, |app, _, _| {
+            assert!(app.confirm.is_some());
+            assert!(app.stt_recording.is_none());
+        })
+        .unwrap();
+    });
+}
+
 /// Stop, and Quit, turn the microphone off in the same call. Here no background
 /// job has run yet, as when every worker is busy.
 #[test]
