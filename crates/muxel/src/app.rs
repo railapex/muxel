@@ -15742,6 +15742,36 @@ impl MuxelApp {
         );
     }
 
+    /// A middle or right press can give a pane (or a field inside it) the
+    /// keyboard. Follow it without moving focus out of that field. A terminal
+    /// menu restores the previous focus when dismissed, so leave it alone.
+    fn follow_pane_press(
+        &mut self,
+        iid: Uuid,
+        button: MouseButton,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if button == MouseButton::Right
+            && let Some(view) = self.terminals.get(&iid)
+        {
+            let view = view.read(cx);
+            if view.mouse_mode() == TerminalMouseMode::RightClickMenu
+                || view.link_at_pointer(cx).is_some()
+            {
+                return;
+            }
+        }
+        if self.pane_with_keyboard(window, cx) == Some(iid) {
+            self.bring_tab_forward(iid, true, cx);
+            self.active_instance = Some(iid);
+            self.keyboard_waits
+                .remove(&window.window_handle().window_id());
+            self.note_typing_in(iid, window, cx);
+            cx.notify();
+        }
+    }
+
     /// Pane `iid` was launched again. If another window shows it, it has the keyboard there
     /// next, and whoever asked for that in `window` writes on where they were.
     fn focus_relaunched(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -34308,12 +34338,17 @@ impl MuxelApp {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    this.focus_instance_from_pointer(iid, window, cx);
-                                }),
-                            )
+                            .on_any_mouse_down(cx.listener(
+                                move |this, ev: &MouseDownEvent, window, cx| match ev.button {
+                                    MouseButton::Left => {
+                                        this.focus_instance_from_pointer(iid, window, cx);
+                                    }
+                                    MouseButton::Middle | MouseButton::Right => {
+                                        this.follow_pane_press(iid, ev.button, window, cx);
+                                    }
+                                    _ => {}
+                                },
+                            ))
                             .on_drag_move::<DragInstance>(cx.listener(
                                 move |this, ev: &DragMoveEvent<DragInstance>, _w, cx| {
                                     if !ev.bounds.contains(&ev.event.position) {
