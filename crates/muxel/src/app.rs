@@ -129,7 +129,6 @@ mod popout_lifecycle;
 mod popout_lifecycle_tests;
 #[cfg(test)]
 mod project_color_tests;
-mod question_text;
 mod recoverable_close;
 #[cfg(all(test, windows))]
 mod recoverable_close_tests;
@@ -203,7 +202,6 @@ mod worktree_dispose_tests;
 
 use failed_launches::FailedLaunches;
 use popout_lifecycle::loop_heartbeat;
-use question_text::question_backdrop;
 use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
 use strip_button::StripIconButton;
@@ -4227,18 +4225,13 @@ fn open_link_from_menu(
     });
 }
 
-/// Whether the keyboard is in a text box of `window`, also one in a pane.
-fn in_a_text_box(window: &mut Window, cx: &mut App) -> bool {
-    text_box_with_keyboard(window, cx).is_some()
-}
-
-/// The text box of `window` that has the keyboard, also one in a pane. The key
+/// Whether the keyboard is in a text box of `window`, also one in a pane. The key
 /// contexts would tell too, but gpui panics on those in a window that was never drawn.
-fn text_box_with_keyboard(window: &mut Window, cx: &mut App) -> Option<Entity<InputState>> {
+fn in_a_text_box(window: &mut Window, cx: &mut App) -> bool {
     // Its root keeps the box, and some windows in tests have another root.
-    window.root::<gpui_component::Root>().flatten()?;
-    let field = window.focused_input(cx)?;
-    field.focus_handle(cx).is_focused(window).then_some(field)
+    let kept = window.root::<gpui_component::Root>().flatten().is_some();
+    let field = kept.then(|| window.focused_input(cx)).flatten();
+    field.is_some_and(|field| field.focus_handle(cx).is_focused(window))
 }
 
 /// Every window's focused handle, this window's first. The handle is the
@@ -40463,7 +40456,7 @@ impl MuxelApp {
         // Fingerprint rows need width; plain confirms keep the compact card.
         let width = if details.is_empty() { 360.0 } else { 480.0 };
         let mono = cx.theme().mono_font_family.clone();
-        question_backdrop()
+        modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| this.cancel_confirm(cx)),
@@ -40697,7 +40690,7 @@ impl MuxelApp {
         } else {
             t("Running terminals will be closed.")
         };
-        question_backdrop()
+        modal_backdrop()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {

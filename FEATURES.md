@@ -3012,9 +3012,6 @@ feature is added or changed, update the matching entry here in the same change**
   events in that window before they reach the pane or trigger a shortcut. This
   applies in the main window, project windows, pop-outs, and floating Settings.
   Esc cancels, the quit shortcut still quits, and clicking a button answers.
-  Text that comes without a key, from an input method, the emoji panel or the
-  system's voice typing, goes nowhere meanwhile. If you were in the middle of a
-  word in a text box, what you have of it stays there.
   A text field drawn over the dialog, such as the SSH password prompt, keeps
   its keys while it has focus, and the window's shortcuts work as usual
   meanwhile. If nothing has focus, the main and project workspace roots take
