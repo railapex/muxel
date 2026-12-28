@@ -2433,10 +2433,10 @@ feature is added or changed, update the matching entry here in the same change**
     new right, aligned, changed rows tinted green/red with line numbers) for quick
     at-a-glance reading. Re-clicking focuses the existing window. Per-file context menu:
     View diff, Stage, Unstage (not for a file in conflict), Discard (with
-    confirmation), Open file — Stage, Unstage and Discard take nothing if the
-    project's folder has got a repository of its own since the list was read. A footer
-    commits **all** changes with a message. A project opened in a folder below its
-    repository's root lists the whole
+    confirmation), Open file — Stage, Unstage, Discard and the footer's **Commit all**
+    take nothing if the project's folder has got a repository of its own since the list
+    was read. A footer commits **all** changes with a message. A project opened in a
+    folder below its repository's root lists the whole
     repository's changes, as git does, and every action works on the file listed,
     inside the folder or not.
   - **Worktrees** — every worktree of the active project, expandable to its changed
@@ -2530,10 +2530,9 @@ feature is added or changed, update the matching entry here in the same change**
   the dialog fails, your message is back the next time you open it for that project,
   with no file checked. Neither this nor **Commit all** in
   the Changes panel commits a file that git lists as in conflict while git still finds
-  conflict markers in it. It also takes nothing if the project's folder has got a
+  conflict markers in it, or commits anything if the project's folder has got a
   repository of its own since the list was read. When **Commit all** fails, you get
-  your message back if the
-  same project is open and the message box is empty.
+  your message back if the same project is open and the message box is empty.
 - **Reorder & rearrange** — reorder projects by dragging a row, or right-click a
   project → **Move up** / **Move down** (disabled at the ends) for an explicit,
   discoverable alternative; the order persists. Swap/move instances between panes
