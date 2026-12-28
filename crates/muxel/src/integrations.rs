@@ -10344,6 +10344,35 @@ chmod +x .git/hooks/reference-transaction";
         assert_eq!(seen, [right.clone(), right.clone(), right]);
     }
 
+    /// A failed ssh lookup during `check_place` must return ssh's own error rather than
+    /// masking it behind the repository-changed refusal.
+    #[test]
+    fn check_place_passes_on_ssh_error() {
+        let mut host = RemoteHost::new("gone", "127.0.0.1");
+        host.port = Some(1);
+        let control = std::env::temp_dir().join("muxel-no-such-host-place");
+        let loc = RepoLoc::remote(
+            host,
+            "/srv/project".into(),
+            control.to_string_lossy().into_owned(),
+            None,
+        );
+        let listed = RepoPlace {
+            top: "/srv".into(),
+            prefix: "project/".into(),
+        };
+        let refusal = "Nothing was staged: this folder may be in another git repository than when the list was read.";
+        let err = check_place(&loc, Some(&listed), refusal).unwrap_err();
+        let msg = format!("{err:#}");
+        let lower = msg.to_ascii_lowercase();
+        assert!(!msg.contains("Nothing was staged"), "{msg}");
+        assert!(
+            msg.starts_with("git rev-parse:")
+                && (lower.contains("connect") || lower.contains("refused")),
+            "{msg}"
+        );
+    }
+
     /// Where a folder sits in its repository: the root, and the folder's path
     /// from it, which takes a listed path to one from the folder.
     #[test]
