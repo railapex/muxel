@@ -7834,6 +7834,9 @@ pub struct MuxelApp {
     /// Numbers Git command runs, so a result that arrives after its dialog
     /// moved on (closed, or reopened) isn't shown as the new run's.
     git_command_seq: u64,
+    /// Commit message saved after a Commit dialog refusal or lookup error,
+    /// keyed by project so reopening Commit restores it.
+    saved_commit_messages: HashMap<Uuid, String>,
     /// New-remote-project wizard: visible flag, chosen host, and its inputs.
     show_new_remote: bool,
     /// The Import window: agents found running, or recorded, outside muxel that
@@ -8602,6 +8605,9 @@ enum ConfirmAction {
     DiscardFilePath {
         src: GitSource,
         path: String,
+        /// Where a project's list was read. After a `git init` in its folder, `path` is
+        /// another file.
+        listed_in: Option<integrations::RepoPlace>,
     },
     /// Delete a worktree from the panel (only when no instance is loaded in it).
     DeleteWorktreeFromPanel {
@@ -8790,9 +8796,18 @@ struct GitModal {
     /// the commit (parallel to `files`). Empty otherwise.
     files: Vec<integrations::GitChange>,
     selected: Vec<bool>,
+    /// Commit only: where `files` was read. After a `git init` in the project's
+    /// folder, a listed path is another file.
+    listed_in: Option<integrations::RepoPlace>,
     /// Commit only: shown where the files will be, while there are none: that git
     /// is still reading them, that nothing changed, or why git failed.
     note: Option<SharedString>,
+    /// Commit only: the latest list read failed, so a Retry button can read again
+    /// without clearing the typed commit message.
+    read_failed: bool,
+    /// Commit only: the input was pre-filled from a saved draft after a failed
+    /// commit, so freshly listed files start unchecked and require a choice.
+    restored_draft: bool,
     /// Commit only: what fills in `files`. Closing the dialog drops it.
     _read: Option<Task<()>>,
     /// Command only: the latest run, shown under the input.
@@ -10662,6 +10677,7 @@ impl MuxelApp {
             dispose_commit_input,
             git_modal: None,
             git_command_seq: 0,
+            saved_commit_messages: HashMap::new(),
             git_action_input,
             show_git_diff: false,
             show_tasks: false,
@@ -16109,23 +16125,23 @@ impl MuxelApp {
         let source = self.changes_source();
         let showing = self.diff_panes.showing;
         cx.spawn(async move |this, cx| {
-            let (files, place) = cx
+            let result = cx
                 .background_executor()
                 .spawn(async move {
                     let _git = ui_profile::git_caller("git-panel");
-                    (
-                        integrations::git_status(&loc),
-                        integrations::git_place(&loc),
-                    )
+                    // First, so that a list never comes with a later repository's place.
+                    let place = integrations::git_place_result(&loc)?;
+                    let files = integrations::git_status(&loc)?;
+                    Ok::<_, anyhow::Error>((files, place))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // Another project was chosen, or this one moved to another
                 // folder, while git ran: the next refresh reads that one.
                 if this.changes_source() == source {
-                    let (files, error) = match files {
-                        Ok(files) => (Some(files), None),
-                        Err(e) => (None, Some(git_read_error(&e))),
+                    let (files, error, place) = match result {
+                        Ok((files, place)) => (Some(files), None, Some(place)),
+                        Err(e) => (None, Some(git_read_error(&e)), None),
                     };
                     // One begun before the panel was shown may miss what came
                     // since: the list's actions wait for the next.
@@ -16136,6 +16152,7 @@ impl MuxelApp {
                         || this.git_diff_files != files
                         || this.git_diff_error != error
                         || this.git_diff_files_from != source
+                        || this.git_diff_files_place != place
                     {
                         cx.notify();
                     }
@@ -25853,12 +25870,21 @@ impl MuxelApp {
             }
             GitModalKind::NewBranch | GitModalKind::Command => (None, None),
         };
+        let saved_draft = match kind {
+            GitModalKind::Commit => self.saved_commit_messages.remove(&pid),
+            GitModalKind::NewBranch | GitModalKind::Command => None,
+        };
+        let restored_draft = saved_draft.as_deref().is_some_and(|s| !s.is_empty());
+        let initial = saved_draft.unwrap_or_default();
         self.git_modal = Some(GitModal {
             pid,
             kind,
             files: Vec::new(),
             selected: Vec::new(),
+            listed_in: None,
             note,
+            read_failed: false,
+            restored_draft,
             _read: read,
             command: None,
         });
@@ -25868,7 +25894,7 @@ impl MuxelApp {
             GitModalKind::Commit | GitModalKind::NewBranch => SharedString::default(),
         };
         self.git_action_input.update(cx, |s, cx| {
-            s.set_value("", window, cx);
+            s.set_value(initial, window, cx);
             s.set_placeholder(placeholder, window, cx);
         });
         let handle = self.git_action_input.read(cx).focus_handle(cx);
@@ -25881,25 +25907,64 @@ impl MuxelApp {
     fn read_commit_files(loc: integrations::RepoLoc, cx: &mut Context<Self>) -> Task<()> {
         let read = cx.background_executor().spawn(async move {
             let _git = ui_profile::git_caller("commit-dialog");
-            integrations::git_status(&loc)
+            // First, so that a list never comes with a later repository's place.
+            let place = integrations::git_place_result(&loc)?;
+            let files = integrations::git_status(&loc)?;
+            Ok::<_, anyhow::Error>((files, place))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let files = read.await;
+            let result = read.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(m) = this.git_modal.as_mut() else {
                     return;
                 };
-                match files {
-                    Ok(files) => {
+                match result {
+                    Ok((files, place)) => {
                         m.note = files.is_empty().then(|| t("Nothing to commit"));
-                        m.selected = vec![true; files.len()];
+                        m.selected = vec![!m.restored_draft; files.len()];
                         m.files = files;
+                        m.listed_in = Some(place);
+                        m.read_failed = false;
                     }
-                    Err(e) => m.note = Some(git_read_error(&e)),
+                    Err(e) => {
+                        m.files.clear();
+                        m.selected.clear();
+                        m.listed_in = None;
+                        m.note = Some(git_read_error(&e));
+                        m.read_failed = true;
+                        let msg = format!("{e:#}");
+                        this.handle_ssh_error(&msg, None, SshRetry::None, cx);
+                    }
                 }
                 cx.notify();
             });
         })
+    }
+
+    /// Re-read the open Commit dialog's file list and repository place without
+    /// closing the dialog or clearing the typed commit message.
+    fn reload_commit_files(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self
+            .git_modal
+            .as_ref()
+            .filter(|m| matches!(m.kind, GitModalKind::Commit))
+            .map(|m| m.pid)
+        else {
+            return;
+        };
+        let Some(loc) = self.repo_loc(pid) else {
+            return;
+        };
+        let read = Self::read_commit_files(loc, cx);
+        if let Some(m) = self.git_modal.as_mut() {
+            m.files.clear();
+            m.selected.clear();
+            m.listed_in = None;
+            m.read_failed = false;
+            m.note = Some(t("Loading…"));
+            m._read = Some(read);
+        }
+        cx.notify();
     }
 
     /// Toggle whether the file at `idx` in the open commit modal is included.
@@ -25925,7 +25990,8 @@ impl MuxelApp {
         let Some(m) = self.git_modal.as_ref() else {
             return;
         };
-        let value = self.git_action_input.read(cx).value().trim().to_string();
+        let raw_value = self.git_action_input.read(cx).value().to_string();
+        let value = raw_value.trim().to_string();
         if value.is_empty() {
             return;
         }
@@ -25937,7 +26003,7 @@ impl MuxelApp {
             }
             return;
         }
-        let commit_paths: Vec<String> = match kind {
+        let (commit_paths, listed_in) = match kind {
             GitModalKind::Commit => {
                 let paths: Vec<String> = m
                     .files
@@ -25946,24 +26012,57 @@ impl MuxelApp {
                     .filter(|(_, checked)| **checked)
                     .map(|(f, _)| f.path.clone())
                     .collect();
-                if paths.is_empty() {
+                if paths.is_empty() || m.listed_in.is_none() {
                     return;
                 }
-                paths
+                (paths, m.listed_in.clone())
             }
-            GitModalKind::NewBranch | GitModalKind::Command => Vec::new(),
+            GitModalKind::NewBranch | GitModalKind::Command => (Vec::new(), None),
         };
 
         self.git_modal = None;
         match kind {
-            GitModalKind::Commit => self.run_project_git(
-                pid,
-                t("Committed").into(),
-                t("Commit failed").into(),
-                move |root| integrations::git_commit_paths(root, &value, &commit_paths),
-                window,
-                cx,
-            ),
+            GitModalKind::Commit => {
+                let Some(loc) = self.repo_loc(pid) else {
+                    cx.notify();
+                    return;
+                };
+                let refusal = t(
+                    "Nothing was committed: this folder may be in another git repository than when the list was read.",
+                );
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            integrations::check_place(&loc, listed_in.as_ref(), &refusal)?;
+                            integrations::git_commit_paths(&loc, &value, &commit_paths)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.worktree_changes_stale = true;
+                        this.request_changes(cx);
+                        match result {
+                            Ok(out) => {
+                                this.saved_commit_messages.remove(&pid);
+                                this.add_event(
+                                    NotifKind::Success,
+                                    t("Committed"),
+                                    git_notify_detail(&out),
+                                );
+                            }
+                            Err(e) => {
+                                this.saved_commit_messages.insert(pid, raw_value);
+                                let msg = format!("{e}");
+                                if !this.handle_ssh_error(&msg, None, SshRetry::None, cx) {
+                                    this.add_event(NotifKind::Error, t("Commit failed"), msg);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             GitModalKind::NewBranch => self.run_project_git(
                 pid,
                 tf("Created branch {value}", &[("value", &value.to_string())]),
@@ -26676,6 +26775,20 @@ impl MuxelApp {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(note.clone()),
+                );
+            }
+            if m.read_failed {
+                list = list.child(
+                    div().flex().items_start().pt_1().child(
+                        Button::new("git-commit-retry")
+                            .debug_selector(|| "commit-retry".into())
+                            .xsmall()
+                            .outline()
+                            .label(t("Retry"))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.reload_commit_files(cx);
+                            })),
+                    ),
                 );
             }
             for (i, f) in m.files.iter().enumerate() {
@@ -28928,13 +29041,26 @@ impl MuxelApp {
             ConfirmAction::RemoveMergedWorktree { wid, target } => {
                 self.remove_merged_worktree(wid, &target, cx)
             }
-            ConfirmAction::DiscardFilePath { src, path } => {
+            ConfirmAction::DiscardFilePath {
+                src,
+                path,
+                listed_in,
+            } => {
                 let p = path.clone();
                 self.run_git_source(
                     src,
                     tf("Discarded {path}", &[("path", &path)]),
                     t("Discard failed").into(),
-                    move |loc| integrations::git_discard_path(loc, &p),
+                    move |loc| {
+                        if matches!(src, GitSource::Project(_)) {
+                            integrations::check_place(
+                                loc,
+                                listed_in.as_ref(),
+                                &t("Nothing was discarded: this folder may be in another git repository than when the list was read."),
+                            )?;
+                        }
+                        integrations::git_discard_path(loc, &p)
+                    },
                     window,
                     cx,
                 );
@@ -35535,6 +35661,7 @@ impl MuxelApp {
         };
         let open_path = path.clone();
         let menu_path = path.clone();
+        let listed_in = self.git_diff_files_place.clone();
         let old = !self.changes_current();
         // A path can show in two lists, and in two worktrees. An open menu keeps the
         // items it was built with, so it closes once the list is current.
@@ -35591,17 +35718,30 @@ impl MuxelApp {
                     let stage_p = menu_path.clone();
                     let unstage_p = menu_path.clone();
                     let discard_p = menu_path.clone();
+                    let stage_place = listed_in.clone();
+                    let unstage_place = listed_in.clone();
+                    let listed_in = listed_in.clone();
                     menu.item(
                         PopupMenuItem::new(t("Stage"))
                             .icon(IconName::Plus)
                             .disabled(old)
                             .on_click(window.listener_for(&entity, move |this, _, window, cx| {
                                 let p = stage_p.clone();
+                                let listed_in = stage_place.clone();
                                 this.run_git_source(
                                     src,
                                     t("Staged").into(),
                                     t("Stage failed").into(),
-                                    move |loc| integrations::git_stage_path(loc, &p),
+                                    move |loc| {
+                                        if matches!(src, GitSource::Project(_)) {
+                                            integrations::check_place(
+                                                loc,
+                                                listed_in.as_ref(),
+                                                &t("Nothing was staged: this folder may be in another git repository than when the list was read."),
+                                            )?;
+                                        }
+                                        integrations::git_stage_path(loc, &p)
+                                    },
                                     window,
                                     cx,
                                 );
@@ -35615,11 +35755,21 @@ impl MuxelApp {
                             .disabled(old || conflict)
                             .on_click(window.listener_for(&entity, move |this, _, window, cx| {
                                 let p = unstage_p.clone();
+                                let listed_in = unstage_place.clone();
                                 this.run_git_source(
                                     src,
                                     t("Unstaged").into(),
                                     t("Unstage failed").into(),
-                                    move |loc| integrations::git_unstage_path(loc, &p),
+                                    move |loc| {
+                                        if matches!(src, GitSource::Project(_)) {
+                                            integrations::check_place(
+                                                loc,
+                                                listed_in.as_ref(),
+                                                &t("Nothing was unstaged: this folder may be in another git repository than when the list was read."),
+                                            )?;
+                                        }
+                                        integrations::git_unstage_path(loc, &p)
+                                    },
                                     window,
                                     cx,
                                 );
@@ -35644,6 +35794,7 @@ impl MuxelApp {
                                     ConfirmAction::DiscardFilePath {
                                         src,
                                         path: discard_p.clone(),
+                                        listed_in: listed_in.clone(),
                                     },
                                     cx,
                                 );
