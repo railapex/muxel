@@ -16135,9 +16135,9 @@ impl MuxelApp {
                 // Another project was chosen, or this one moved to another
                 // folder, while git ran: the next refresh reads that one.
                 if this.changes_source() == source {
-                    let (files, error) = match files {
-                        Ok(files) => (Some(files), None),
-                        Err(e) => (None, Some(git_read_error(&e))),
+                    let (files, error, place) = match files {
+                        Ok(files) => (Some(files), None, place),
+                        Err(e) => (None, Some(git_read_error(&e)), None),
                     };
                     // One begun before the panel was shown may miss what came
                     // since: the list's actions wait for the next.
@@ -16440,7 +16440,7 @@ impl MuxelApp {
     }
 
     fn git_diff_panel_commit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.changes_current() {
+        if !self.changes_current() || self.shown_git_diff_files().is_none() {
             return;
         }
         let msg = self
@@ -16456,6 +16456,10 @@ impl MuxelApp {
         let Some(loc) = project.and_then(|pid| self.repo_loc(pid)) else {
             return;
         };
+        let listed_in = self
+            .git_diff_files_place
+            .clone()
+            .filter(|_| self.changes_shown_from(self.git_diff_files_from.as_ref()));
         let commit_msg = msg.clone();
         self.run_git_task_or(
             window,
@@ -16463,6 +16467,11 @@ impl MuxelApp {
             t("Committed all changes").into(),
             t("Commit failed").into(),
             move || {
+                integrations::check_place(
+                    &loc,
+                    listed_in.as_ref(),
+                    &t("Nothing was committed: this folder may be in another git repository than when the list was read."),
+                )?;
                 integrations::refuse_conflict_markers(&loc, None)?;
                 integrations::git_commit(&loc, &commit_msg)
             },
@@ -35616,7 +35625,11 @@ impl MuxelApp {
                         .w_full()
                         .label(t("Commit all"))
                         // It takes in every file, listed or not.
-                        .disabled(pid.is_none() || !self.changes_current())
+                        .disabled(
+                            pid.is_none()
+                                || !self.changes_current()
+                                || self.shown_git_diff_files().is_none(),
+                        )
                         .on_click(cx.listener(|this, _e, window, cx| {
                             this.git_diff_panel_commit_all(window, cx)
                         })),
