@@ -9,6 +9,8 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct FailedLaunches {
     errors: HashMap<Uuid, String>,
+    /// Only these panes would otherwise have installed a local fallback shell.
+    ssh_clients: HashSet<Uuid>,
     /// The panes whose Restart failed or was held up, perhaps before their session
     /// ended.
     restarts: HashSet<Uuid>,
@@ -16,11 +18,25 @@ pub(super) struct FailedLaunches {
 
 impl FailedLaunches {
     pub(super) fn insert(&mut self, pane: Uuid, error: String) {
+        self.ssh_clients.remove(&pane);
         self.restarts.remove(&pane);
         self.errors.insert(pane, error);
     }
 
+    pub(super) fn mark_ssh_client(&mut self, pane: Uuid) {
+        self.ssh_clients.insert(pane);
+    }
+
+    pub(super) fn ssh_client_failed(&self, pane: &Uuid) -> bool {
+        self.ssh_clients.contains(pane)
+    }
+
+    pub(super) fn failed_ssh_clients(&self) -> impl Iterator<Item = &Uuid> {
+        self.ssh_clients.iter()
+    }
+
     pub(super) fn insert_restart(&mut self, pane: Uuid, error: String) {
+        self.ssh_clients.remove(&pane);
         self.errors.insert(pane, error);
         self.restarts.insert(pane);
     }
@@ -31,11 +47,13 @@ impl FailedLaunches {
     }
 
     pub(super) fn remove(&mut self, pane: &Uuid) {
+        self.ssh_clients.remove(pane);
         self.errors.remove(pane);
         self.restarts.remove(pane);
     }
 
     pub(super) fn clear(&mut self) {
+        self.ssh_clients.clear();
         self.errors.clear();
         self.restarts.clear();
     }

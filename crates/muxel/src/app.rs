@@ -5678,7 +5678,7 @@ enum LoopLaunch {
     /// token (Claude's launch preflight defers a loop's spawn). Only the
     /// terminal that launch installs is adopted.
     Deferred(u64),
-    /// The pane shows a launch error without a terminal.
+    /// The SSH client failed to start in place of the old fallback shell.
     Failed,
 }
 
@@ -12521,20 +12521,13 @@ impl MuxelApp {
 
     fn fail_tmux_launch(&mut self, iid: Uuid, message: String) {
         self.cancel_control_startup(iid);
-        if let Some(ticket) = self.terminal_launching.remove(&iid)
-            && let Some(run) = self.running_loops.get_mut(&iid)
-            && run.launch == LoopLaunch::Deferred(ticket.token)
-        {
-            run.launch = LoopLaunch::Failed;
-            run.give_up();
-        }
+        self.terminal_launching.remove(&iid);
         self.failed_launches.insert(iid, message.clone());
-        self.spend_runner_prompt(iid);
         self.add_event(NotifKind::Error, t("Launch failed"), message);
     }
 
-    /// A failed runner or loop has had its turn. Reopening may show the prompt
-    /// but must not submit it. A ctl task keeps its own retry policy.
+    /// As with the former fallback shell, reopening may show this task but
+    /// must not submit it. A ctl task keeps its own retry policy.
     fn spend_runner_prompt(&mut self, iid: Uuid) {
         if let Some(instance) = self.workspace.instance_mut(iid)
             && !instance.control_prompt
@@ -12880,8 +12873,7 @@ impl MuxelApp {
 
     /// The deferred launch holding `token` has finished in pane `iid`. A loop
     /// run waiting on exactly that launch adopts the terminal it installed
-    /// or holds the schedule while its error is shown. No other terminal ever
-    /// becomes the run's.
+    /// or ends if none was installed, except for a failed SSH client start.
     fn settle_loop_launch(&mut self, iid: Uuid, token: u64, launched: bool, cx: &App) {
         if self.running_loops.get(&iid).map(|run| run.launch) != Some(LoopLaunch::Deferred(token)) {
             return;
@@ -12894,8 +12886,10 @@ impl MuxelApp {
             (Some((id, in_tmux)), Some(run)) => {
                 run.launch = LoopLaunch::Installed(id);
                 run.in_tmux = in_tmux;
+                let loop_id = run.loop_id;
+                self.release_failed_loop(loop_id);
             }
-            (None, Some(run)) if self.failed_launches.contains_key(&iid) => {
+            (None, Some(run)) if self.failed_launches.ssh_client_failed(&iid) => {
                 run.launch = LoopLaunch::Failed;
                 run.give_up();
             }
@@ -13016,9 +13010,8 @@ impl MuxelApp {
             Err(error) => {
                 self.terminals.remove(&instance_id);
                 self.terminal_launches.remove(&instance_id);
-                let error = if self.remote_host_for_instance(instance_id).is_some()
-                    && !program_on_path(&program)
-                {
+                let ssh = self.remote_host_for_instance(instance_id).is_some();
+                let error = if ssh && !program_on_path(&program) {
                     match program.as_str() {
                         "sshpass" => anyhow::anyhow!(
                             "Password auth needs `sshpass`. Use a key file or ssh-agent instead."
@@ -13035,7 +13028,17 @@ impl MuxelApp {
                 }
                 self.failed_launches
                     .insert(instance_id, format!("{error:#}"));
-                self.spend_runner_prompt(instance_id);
+                // Only an SSH spawn that used to install a fallback shell has
+                // taken the runner's turn. A refusal or lookup never got here.
+                if ssh
+                    && self
+                        .workspace
+                        .instance(instance_id)
+                        .is_some_and(|i| !i.control_created && !i.literal_argv)
+                {
+                    self.failed_launches.mark_ssh_client(instance_id);
+                    self.spend_runner_prompt(instance_id);
+                }
                 self.add_event(
                     NotifKind::Error,
                     tf("Launch failed: {prog}", &[("prog", &program)]),
@@ -19110,10 +19113,20 @@ impl MuxelApp {
     /// Scheduled-loop heartbeat (every ~30s): post-run cleanup, then fire any loop
     /// that's due. Cleanup reads each pane's current runtime snapshot.
     fn tick_loops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.process_running_loops(cx);
         let now = chrono::Local::now();
         let now_epoch = now.timestamp().max(0) as u64;
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
+        self.tick_loops_at(now_epoch, now_tod, window, cx);
+    }
+
+    fn tick_loops_at(
+        &mut self,
+        now_epoch: u64,
+        now_tod: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.process_running_loops(cx);
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
         let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
@@ -19167,7 +19180,8 @@ impl MuxelApp {
             runs.into_iter().partition(|(iid, run)| {
                 self.closing.contains_key(iid)
                     || self.may_run_alone(*iid, run, cx)
-                    || (run.launch == LoopLaunch::Failed && self.failed_launches.contains_key(iid))
+                    || (run.launch == LoopLaunch::Failed
+                        && self.failed_launches.ssh_client_failed(iid))
             });
         let launching = &self.terminal_launching;
         let close = loop_heartbeat(
@@ -19242,15 +19256,30 @@ impl MuxelApp {
         run.in_tmux = self.runs_in_tmux(iid, cx);
         if run.launch == LoopLaunch::Failed {
             run.give_up();
+        } else if matches!(run.launch, LoopLaunch::Installed(_)) {
+            self.release_failed_loop(run.loop_id);
         }
         self.running_loops.insert(iid, run);
     }
 
+    /// Run now can replace an SSH error. Wait for its terminal before releasing
+    /// the hold, and leave other runs and their panes alone.
+    fn release_failed_loop(&mut self, id: Uuid) {
+        for pane in self.failed_launches.failed_ssh_clients() {
+            if self
+                .running_loops
+                .get(pane)
+                .is_some_and(|run| run.loop_id == id && run.launch == LoopLaunch::Failed)
+            {
+                self.running_loops.remove(pane);
+            }
+        }
+    }
+
     /// The launch a loop run just started in pane `iid` owns: its installed
     /// terminal, or the deferred launch still creating it (Claude's launch
-    /// preflight defers the spawn). A failed launch holds the schedule until
-    /// the cap too, so a missing program can't open a pane at every fire.
-    /// A launch waiting for the user owns nothing yet.
+    /// preflight defers the spawn). A missing SSH client holds the schedule
+    /// like a fallback shell so it can't open a pane at every fire.
     fn loop_launch(&self, iid: Uuid, cx: &App) -> Option<LoopLaunch> {
         if let Some(view) = self.terminal_view(iid) {
             Some(LoopLaunch::Installed(view.read(cx).session().id))
@@ -19258,7 +19287,7 @@ impl MuxelApp {
             Some(LoopLaunch::Deferred(ticket.token))
         } else {
             self.failed_launches
-                .contains_key(&iid)
+                .ssh_client_failed(&iid)
                 .then_some(LoopLaunch::Failed)
         }
     }

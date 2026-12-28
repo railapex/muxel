@@ -2716,8 +2716,9 @@ feature is added or changed, update the matching entry here in the same change**
 - **Resilient sessions** — remote panes default to a persistent tmux session on
   the host, so a dropped connection is survivable: reconnecting re-attaches the
   still-running agent. If the SSH client cannot start, the pane shows the error
-  and never opens a local shell. A failed loop keeps its scheduled slot, and
-  reopening the workspace won't submit the missed task.
+  instead of a local shell. In that case a loop pauses until **Run now**
+  succeeds, the pane closes or the run times out, and reopening the workspace
+  won't submit the missed task. A failed tmux lookup leaves the next run due.
   A host without tmux starts nothing in that pane, which says so:
   install tmux there or turn the host's "Persistent tmux session" off, and restart the
   pane. A host's panes share multiplexed SSH connections across all
