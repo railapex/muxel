@@ -34,9 +34,6 @@ impl NoText {
     /// and keeps that. Until told, it would put the next letter in its place. A terminal
     /// only shows it, and stops.
     fn end_word(window: &mut Window, cx: &mut App) {
-        if let Some(field) = text_box_with_keyboard(window, cx) {
-            field.update(cx, |field, cx| field.unmark_text(window, cx));
-        }
         let app = cx
             .try_global::<MuxelHandle>()
             .and_then(|app| app.0.upgrade());
