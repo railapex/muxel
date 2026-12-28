@@ -9,7 +9,7 @@ use super::*;
 
 /// The backdrop of a confirmation or the Quit question.
 pub(super) fn question_backdrop() -> Div {
-    modal_backdrop().child(no_text_behind())
+    modal_backdrop()
 }
 
 /// Such text goes to what the window drew last for typing. This is drawn over the terminal.
