@@ -1196,6 +1196,9 @@ impl MuxelApp {
     /// remove it or can't tell what is in it, or if work would be left on no branch, it
     /// stays, the feed says so, and this is `false`.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
+        if self.kept_for_other_terminal(wid, cx) {
+            return false;
+        }
         let Some(made) = self.workspace.worktree(wid).cloned() else {
             return true;
         };

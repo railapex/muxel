@@ -8930,6 +8930,53 @@ enum NotifKind {
     Error,
 }
 
+/// Resolve links even if the last part of a terminal's launch path is gone.
+fn resolved_folder(path: &Path) -> std::io::Result<PathBuf> {
+    for prefix in path.ancestors() {
+        match std::fs::canonicalize(prefix) {
+            Ok(root) => {
+                let rest = path.strip_prefix(prefix).unwrap();
+                if rest
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                {
+                    break;
+                }
+                return Ok(root.join(rest));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+/// Compare both paths on disk, or both as written on drives that don't
+/// support canonicalization. An inaccessible folder can't be ruled out.
+fn folder_contains(folder: &Path, resolved: &std::io::Result<PathBuf>, dir: &Path) -> Option<bool> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let directory = resolved_folder(dir);
+    if let (Ok(root), Ok(path)) = (resolved, &directory) {
+        return Some(path.starts_with(root));
+    }
+    if [resolved, &directory].iter().any(|r| {
+        r.as_ref()
+            .is_err_and(|e| matches!(e.kind(), PermissionDenied | NotFound))
+    }) {
+        return None;
+    }
+    if cfg!(windows) {
+        let folded = |p: &Path| {
+            p.components()
+                .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>()
+        };
+        Some(folded(dir).starts_with(&folded(folder)))
+    } else {
+        Some(dir.starts_with(folder))
+    }
+}
+
 /// Why the worktree `name` was kept: it holds work that `target` doesn't.
 fn worktree_work_note(name: &str, target: &str, files: usize, commits: usize) -> String {
     tf(
@@ -16715,7 +16762,7 @@ impl MuxelApp {
     /// feed then says so.
     fn pane_keeps_worktree(&mut self, wid: Uuid, name: &str, cx: &mut Context<Self>) -> bool {
         if self.workspace.instances_using(wid).is_empty() {
-            return false;
+            return self.kept_for_other_terminal(wid, cx);
         }
         let why = tf("{name} has a pane open in it now.", &[("name", name)]);
         self.say_worktree_not_deleted(name, why, cx);
@@ -23477,7 +23524,11 @@ impl MuxelApp {
                         .is_some_and(|p| p.close_pending_in(&path));
                     let landed = integrations::unlanded_work(&root, &path, None, None)
                         .is_ok_and(|work| work.is_none() && !work.submodules);
-                    if shared || pending || !landed {
+                    if shared
+                        || pending
+                        || !landed
+                        || self.other_terminal_in(&path, None, cx).is_some()
+                    {
                         muxel_store::append_event_log(&format!(
                             "close: kept legacy worktree {} (shared, pending teardown, or work not confirmed landed)",
                             path.display()
@@ -24235,6 +24286,10 @@ impl MuxelApp {
     /// Remove worktree `w`, with no pane open in it, or ask about the work it still
     /// has. When git can't tell, it stays and the feed says why.
     fn settle_worktree(&mut self, w: &Worktree, cx: &mut Context<Self>) {
+        // Resolve can see a worktree saved as detached with an owner still open.
+        if self.pane_keeps_worktree(w.id, &w.name, cx) {
+            return;
+        }
         match self.worktree_question(w) {
             Ok((_, work)) if work.is_none() => {
                 self.remove_landed_worktree_unasked(w, work.submodules, cx);
@@ -24248,6 +24303,85 @@ impl MuxelApp {
             }
         }
         cx.notify();
+    }
+
+    /// A terminal started in this folder or below it, without belonging to the
+    /// worktree. Its launch directory grants no right to dispose of the folder.
+    fn other_terminal_in(&self, folder: &Path, owner: Option<Uuid>, cx: &App) -> Option<String> {
+        let roots: HashMap<_, _> = self
+            .workspace
+            .projects
+            .iter()
+            .filter(|p| !p.is_remote())
+            .map(|p| (p.id, p.root_path.as_path()))
+            .collect();
+        // Many panes start in the same directory. Resolve each distinct path once.
+        let mut seen = HashSet::new();
+        let folder_resolved = resolved_folder(folder);
+        self.workspace.instances.iter().find_map(|pane| {
+            if pane.kind != InstanceKind::Terminal || (owner.is_some() && pane.worktree_id == owner)
+            {
+                return None;
+            }
+            let root = roots.get(&pane.project_id)?;
+            let dir = self
+                .terminal_view(pane.id)
+                .and_then(|view| view.read(cx).session().cwd())
+                .or_else(|| pane.working_directory())
+                .unwrap_or(root);
+            if !seen.insert(dir) {
+                return None;
+            }
+            let message = match folder_contains(folder, &folder_resolved, dir) {
+                Some(false) => return None,
+                Some(true) => "{pane} is working in {folder}.",
+                None => "Could not tell whether {pane} is working in {folder}.",
+            };
+            Some(tf(
+                message,
+                &[
+                    ("pane", pane.display_name()),
+                    ("folder", &folder.to_string_lossy()),
+                ],
+            ))
+        })
+    }
+
+    /// Check again when a question is answered. A terminal can have opened
+    /// since the question was shown, even in another project.
+    fn kept_for_other_terminal(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
+        let Some(w) = self.workspace.worktree(wid) else {
+            return false;
+        };
+        if self.local_root(w.project_id).is_err() {
+            return false;
+        }
+        let Some(why) = self.other_terminal_in(&w.path, Some(wid), cx) else {
+            return false;
+        };
+        self.add_event(NotifKind::Error, t("Worktree kept"), why);
+        // A refused Discard or Remove after merge leaves the owners open.
+        if self.workspace.instances_using(wid).is_empty() {
+            self.keep_worktree(wid, cx);
+        } else {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Once Delete has started on a worker, keep new terminals out too.
+    fn removing_folder_at(&self, dir: &Path) -> Option<String> {
+        self.worktrees_going.iter().find_map(|&wid| {
+            let w = self.workspace.worktree(wid)?;
+            self.local_root(w.project_id).ok()?;
+            let inside = folder_contains(&w.path, &resolved_folder(&w.path), dir);
+            inside.unwrap_or(true).then(|| {
+                tf(
+                    "Removing {name}. Try again once that's done.",
+                    &[("name", &w.name)],
+                )
+            })
+        })
     }
 
     /// The folder of project `pid`, when git can work here on it and its worktrees.
@@ -24558,6 +24692,9 @@ impl MuxelApp {
     /// Remove worktree `wid` after its merge into `target`. The question can stay
     /// open while an agent works, so look again before closing a pane.
     fn remove_merged_worktree(&mut self, wid: Uuid, target: &str, cx: &mut Context<Self>) {
+        if self.kept_for_other_terminal(wid, cx) {
+            return;
+        }
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return;
         };
@@ -24706,6 +24843,7 @@ impl MuxelApp {
     ) {
         if !self.workspace.instances_using(d.wid).is_empty()
             || self.keep_worktree_for_pending_close(d.wid, cx)
+            || self.kept_for_other_terminal(d.wid, cx)
         {
             return;
         }
@@ -26962,6 +27100,9 @@ impl MuxelApp {
     /// delete the worktree + its branch, drop the registry entry. All but its panes
     /// stay when git refuses.
     fn discard_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if self.kept_for_other_terminal(wid, cx) {
+            return;
+        }
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
         let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
             return;
@@ -32593,6 +32734,11 @@ impl MuxelApp {
         let Some(pid) = self.file_browser_pid.or(self.workspace.active_project) else {
             return;
         };
+        if let Some(why) = self.removing_folder_at(&dir) {
+            self.add_event(NotifKind::Error, t("Worktree busy"), why);
+            cx.notify();
+            return;
+        }
         let mut instance = self.instance_from_preset(pid, &AgentPreset::shell());
         instance.launch_dir = Some(dir);
         let target = self.active_instance;
@@ -39370,6 +39516,27 @@ impl MuxelApp {
             ));
             self.add_event(NotifKind::Error, t("tmux sessions may still be running"),
                 t("This project had tmux closes that never confirmed. Muxel tried once more and won't retry. Import lists any still running."));
+        }
+        // A terminal closing after the owner can leave a kept worktree with
+        // no sidebar entry. Don't retry removal after the terminal could write.
+        if let Ok(root) = self.local_root(pid) {
+            let folders = self
+                .workspace
+                .worktrees
+                .iter()
+                .filter(|w| w.project_id == pid && w.detached)
+                .map(|w| w.path.display().to_string())
+                .collect::<Vec<_>>();
+            if !folders.is_empty() {
+                self.add_event(
+                    NotifKind::Error,
+                    t("Worktrees kept after removing project"),
+                    tf(
+                        "Run git worktree list in {repo} to find the folders left on disk.\n{folders}",
+                        &[("repo", &root.to_string_lossy()), ("folders", &folders.join("\n"))],
+                    ),
+                );
+            }
         }
         self.workspace.projects.retain(|p| p.id != pid);
         self.main_falls_back(pid, cx);
