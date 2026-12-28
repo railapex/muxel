@@ -1488,8 +1488,12 @@ mod restored_activity_tests {
             completion_ready: true,
             completion_revision: 0,
         };
-        for watched in [false, true] {
+        for (unread, watched) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut pane = attended_completion();
+            if unread {
+                // The reply arrived in the background. Alt+Tab alone didn't mark it read.
+                pane.activity.last_attended_at = Some(100);
+            }
             let mut record = Some(SeenStatus {
                 status: AgentStatus::Done,
                 binding: StatusBinding { launch, rev: 0 },
@@ -1502,7 +1506,12 @@ mod restored_activity_tests {
             let effect = apply_status_sample(&mut record, Some(&mut pane.activity), idle, 400);
             assert_eq!((effect.notify, effect.completed), (None, false));
             assert_eq!(pane.activity.completed_at, Some(200));
-            assert!(!pane.activity.has_unattended_completion());
+            let needs_attention =
+                attention_rank(Some(ready.status), Some(&pane.activity)).is_some();
+            assert_eq!(needs_attention, unread && !watched, "watched {watched}");
+            assert_eq!(effect.activity_changed, unread && watched);
+            let again = apply_status_sample(&mut record, Some(&mut pane.activity), idle, 450);
+            assert!(!again.activity_changed);
 
             // A short turn can finish without a Working sample in between.
             let reply = TerminalRuntimeSnapshot {
