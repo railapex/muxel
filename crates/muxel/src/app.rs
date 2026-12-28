@@ -16455,6 +16455,10 @@ impl MuxelApp {
         let Some(loc) = project.and_then(|pid| self.repo_loc(pid)) else {
             return;
         };
+        let listed_in = self
+            .git_diff_files_place
+            .clone()
+            .filter(|_| self.changes_shown_from(self.git_diff_files_from.as_ref()));
         let commit_msg = msg.clone();
         self.run_git_task_or(
             window,
@@ -16462,6 +16466,11 @@ impl MuxelApp {
             t("Committed all changes").into(),
             t("Commit failed").into(),
             move || {
+                integrations::check_place(
+                    &loc,
+                    listed_in.as_ref(),
+                    &t("Nothing was committed: this folder may be in another git repository than when the list was read."),
+                )?;
                 integrations::refuse_conflict_markers(&loc, None)?;
                 integrations::git_commit(&loc, &commit_msg)
             },
