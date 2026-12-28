@@ -6,13 +6,13 @@
 use super::hotbar::MainView;
 use super::workflows_host::WorkflowResult;
 use super::{
-    ConfirmAction, GitDiffTab, GitModalKind, GitSource, MuxelApp, Project, ResourceOrigin,
-    SecondaryWindow, WorkspaceWindow,
+    ConfirmAction, GitDiffTab, GitModalKind, GitSource, MuxelApp, NotifKind, Project,
+    ResourceOrigin, SecondaryWindow, WorkspaceWindow,
 };
 use crate::editor::TEST_RENDERS;
 use crate::file_watch::FileWatch;
 use crate::file_watch::test_backend::TestBackend;
-use crate::integrations::{RepoLoc, git_launches, git_place};
+use crate::integrations::{RepoLoc, git_launches, git_place, git_status};
 use crate::test_support::{TestRepo, git_out};
 use crate::theme;
 use crate::workflow_engine::{Delivery, Ticket};
@@ -1189,6 +1189,243 @@ fn discard_takes_no_file_of_another_repository_than_the_lists() {
         discard_readme(cx, main, &files, |_| (), init);
         let left = discard_readme(cx, main, &files, |_| (), |_| ());
         assert_eq!(left, [Some("edited\n".to_string()), None]);
+    });
+}
+
+fn init_folder_repo(folder: &Path, committed: bool) {
+    git_out(folder, &["init", "-q", "-b", "main"]);
+    git_out(folder, &["config", "user.name", "muxel test"]);
+    git_out(folder, &["config", "user.email", "test@muxel"]);
+    if committed {
+        git_out(folder, &["add", "README.md"]);
+        git_out(folder, &["commit", "-q", "-m", "first"]);
+        std::fs::write(folder.join("README.md"), "newer\n").unwrap();
+    }
+}
+
+fn folder_status(folder: &Path) -> Vec<(String, String)> {
+    git_status(&RepoLoc::Local(folder.to_path_buf()))
+        .unwrap()
+        .into_iter()
+        .map(|change| (change.status, change.path))
+        .collect()
+}
+
+fn last_error(cx: &mut TestAppContext, main: &Main) -> Option<(String, String)> {
+    main.update(cx, |app, _, _| {
+        app.notifications
+            .last()
+            .filter(|n| matches!(n.kind, NotifKind::Error))
+            .map(|n| (n.title.clone(), n.subtitle.clone()))
+    })
+}
+
+/// Stage on a row listed from the outer repository must not stage the new
+/// repository's file of the same name.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn stage_takes_no_file_of_another_repository_than_the_lists() {
+    let stage = "down down enter";
+    for (wait, committed) in [(0, false), (2, false), (0, true)] {
+        with_app(|cx, main, fx| {
+            let files = edited_readmes(cx, main, fx);
+            let folder = files[1].parent().unwrap();
+            choose_in_menu(cx, main, "changed file README.md", stage, |cx| {
+                init_folder_repo(folder, committed);
+                seconds_pass(cx, main, wait);
+            });
+            std::mem::forget(cx.clone());
+            let expected = if committed { " M" } else { "??" };
+            assert_eq!(
+                folder_status(folder),
+                vec![(expected.to_string(), "README.md".to_string())],
+                "wait={wait} committed={committed}"
+            );
+            assert_eq!(
+                last_error(cx, main),
+                Some((
+                    "Stage failed".to_string(),
+                    "Nothing was staged: this folder may be in another git repository than when the list was read."
+                        .to_string(),
+                )),
+                "wait={wait} committed={committed}"
+            );
+        });
+    }
+
+    // Once refused, the list refreshes to the new repository and Stage works there.
+    with_app(|cx, main, fx| {
+        let files = edited_readmes(cx, main, fx);
+        let folder = files[1].parent().unwrap();
+        choose_in_menu(cx, main, "changed file README.md", stage, |_| {
+            init_folder_repo(folder, false);
+        });
+        assert_eq!(
+            folder_status(folder),
+            vec![("??".to_string(), "README.md".to_string())]
+        );
+        choose_in_menu(cx, main, "changed file README.md", stage, |_| ());
+        std::mem::forget(cx.clone());
+        assert_eq!(
+            folder_status(folder),
+            vec![("A ".to_string(), "README.md".to_string())]
+        );
+    });
+}
+
+/// Unstage on a row listed from the outer repository must not unstage the new
+/// repository's file of the same name.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn unstage_takes_no_file_of_another_repository_than_the_lists() {
+    let unstage = "down down down enter";
+    for (wait, committed) in [(0, true), (2, true), (0, false)] {
+        with_app(|cx, main, fx| {
+            let files = edited_readmes(cx, main, fx);
+            fx.a.git(&["add", "README.md"]);
+            seconds_pass(cx, main, 2);
+            let folder = files[1].parent().unwrap();
+            choose_in_menu(cx, main, "changed file README.md", unstage, |cx| {
+                init_folder_repo(folder, committed);
+                git_out(folder, &["add", "README.md"]);
+                seconds_pass(cx, main, wait);
+            });
+            std::mem::forget(cx.clone());
+            let expected = if committed { "M " } else { "A " };
+            assert_eq!(
+                folder_status(folder),
+                vec![(expected.to_string(), "README.md".to_string())],
+                "wait={wait} committed={committed}"
+            );
+            assert_eq!(
+                last_error(cx, main),
+                Some((
+                    "Unstage failed".to_string(),
+                    "Nothing was unstaged: this folder may be in another git repository than when the list was read."
+                        .to_string(),
+                )),
+                "wait={wait} committed={committed}"
+            );
+        });
+    }
+
+    // Once refused, the list refreshes to the new repository and Unstage works there.
+    with_app(|cx, main, fx| {
+        let files = edited_readmes(cx, main, fx);
+        fx.a.git(&["add", "README.md"]);
+        seconds_pass(cx, main, 2);
+        let folder = files[1].parent().unwrap();
+        choose_in_menu(cx, main, "changed file README.md", unstage, |_| {
+            init_folder_repo(folder, true);
+            git_out(folder, &["add", "README.md"]);
+        });
+        assert_eq!(
+            folder_status(folder),
+            vec![("M ".to_string(), "README.md".to_string())]
+        );
+        choose_in_menu(cx, main, "changed file README.md", unstage, |_| ());
+        std::mem::forget(cx.clone());
+        assert_eq!(
+            folder_status(folder),
+            vec![(" M".to_string(), "README.md".to_string())]
+        );
+    });
+}
+
+/// Commit of selected files from the outer repository must not stage or commit
+/// the new repository's file of the same name.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_selected_takes_no_file_of_another_repository_than_the_lists() {
+    for committed in [false, true] {
+        with_app(|cx, main, fx| {
+            let files = edited_readmes(cx, main, fx);
+            let folder = files[1].parent().unwrap();
+            open_commit(cx, main, fx);
+            cx.run_until_parked();
+            let list = commit_files(cx, main).expect("commit dialog open");
+            for (idx, (path, checked)) in list.iter().enumerate() {
+                if path != "README.md" && *checked {
+                    main.update(cx, |app, _, cx| app.toggle_git_file(idx, cx));
+                }
+            }
+            init_folder_repo(folder, committed);
+            main.update(cx, |app, window, cx| {
+                app.git_action_input
+                    .update(cx, |input, cx| input.set_value("from outer", window, cx));
+                app.confirm_git_modal(window, cx);
+            });
+            seconds_pass(cx, main, 2);
+            let expected_commits = if committed { "1" } else { "0" };
+            assert_eq!(
+                git_out(folder, &["rev-list", "--count", "--all"]),
+                expected_commits,
+                "committed={committed}"
+            );
+            let expected_status = if committed { " M" } else { "??" };
+            assert_eq!(
+                folder_status(folder),
+                vec![(expected_status.to_string(), "README.md".to_string())],
+                "committed={committed}"
+            );
+            assert_eq!(
+                last_error(cx, main),
+                Some((
+                    "Commit failed".to_string(),
+                    "Nothing was committed: this folder may be in another git repository than when the list was read."
+                        .to_string(),
+                )),
+                "committed={committed}"
+            );
+        });
+    }
+
+    // Reopening the dialog reads the new repository, where Commit works.
+    with_app(|cx, main, fx| {
+        let files = edited_readmes(cx, main, fx);
+        let folder = files[1].parent().unwrap();
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        let list = commit_files(cx, main).expect("commit dialog open");
+        for (idx, (path, checked)) in list.iter().enumerate() {
+            if path != "README.md" && *checked {
+                main.update(cx, |app, _, cx| app.toggle_git_file(idx, cx));
+            }
+        }
+        init_folder_repo(folder, false);
+        main.update(cx, |app, window, cx| {
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("from outer", window, cx));
+            app.confirm_git_modal(window, cx);
+        });
+        seconds_pass(cx, main, 2);
+        assert_eq!(git_out(folder, &["rev-list", "--count", "--all"]), "0");
+
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        assert_eq!(
+            commit_files(cx, main),
+            Some(vec![("README.md".to_string(), true)])
+        );
+        main.update(cx, |app, window, cx| {
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("in new repo", window, cx));
+            app.confirm_git_modal(window, cx);
+        });
+        seconds_pass(cx, main, 2);
+        assert_eq!(
+            git_out(folder, &["log", "-1", "--format=%s"]),
+            "in new repo"
+        );
     });
 }
 
