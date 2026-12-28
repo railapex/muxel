@@ -2525,7 +2525,10 @@ feature is added or changed, update the matching entry here in the same change**
 - **Reviewed commit** — the commit dialog lists every changed/untracked file with
   a checkbox (all checked by default); only the checked files are committed, so
   stray files are never swept in. The button shows the count (e.g. *Commit (3)*),
-  and a clean tree just toasts “Nothing to commit”. Neither this nor **Commit all** in
+  and a clean tree just toasts “Nothing to commit”. If the repository can't be read, the
+  dialog shows the error and a **Retry** button instead of a list. When a commit from
+  the dialog fails, your message is back the next time you open it for that project,
+  with no file checked. Neither this nor **Commit all** in
   the Changes panel commits a file that git lists as in conflict while git still finds
   conflict markers in it. It also takes nothing if the project's folder has got a
   repository of its own since the list was read. When **Commit all** fails, you get
