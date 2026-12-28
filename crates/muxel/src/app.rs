@@ -11895,6 +11895,8 @@ impl MuxelApp {
                 self.remote_program_args(inst, &host, &control_path, &remote_cwd, &resolved);
             let mut spec =
                 CommandSpec::program(program, args).with_remote_cwd(remote_cwd.clone(), host.os);
+            // A fallback shell would run commands meant for the host on this computer.
+            spec.allow_shell_fallback = false;
             if let Some(pid) = inst.map(|i| i.project_id).or(project.map(|p| p.id))
                 && let Some(loc) = self.repo_loc(pid)
             {
@@ -12990,6 +12992,19 @@ impl MuxelApp {
             Err(error) => {
                 self.terminals.remove(&instance_id);
                 self.terminal_launches.remove(&instance_id);
+                let error = if self.remote_host_for_instance(instance_id).is_some()
+                    && !program_on_path(&program)
+                {
+                    match program.as_str() {
+                        "sshpass" => anyhow::anyhow!(
+                            "Password auth needs `sshpass`. Use a key file or ssh-agent instead."
+                        ),
+                        "ssh" => anyhow::anyhow!("Install the OpenSSH client (`ssh`)."),
+                        _ => error,
+                    }
+                } else {
+                    error
+                };
                 if self.workspace.set_task_launch_hash(instance_id, None) {
                     self.persist();
                     self.sync_control(cx);
@@ -19070,10 +19085,20 @@ impl MuxelApp {
     /// Scheduled-loop heartbeat (every ~30s): post-run cleanup, then fire any loop
     /// that's due. Cleanup reads each pane's current runtime snapshot.
     fn tick_loops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.process_running_loops(cx);
         let now = chrono::Local::now();
         let now_epoch = now.timestamp().max(0) as u64;
         let now_tod = chrono::Timelike::num_seconds_from_midnight(&now);
+        self.tick_loops_at(now_epoch, now_tod, window, cx);
+    }
+
+    fn tick_loops_at(
+        &mut self,
+        now_epoch: u64,
+        now_tod: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.process_running_loops(cx);
         // Loop ids with a run already in flight (don't stack a second copy).
         let active = libraries_ui::active_loop_ids(&self.running_loops, false);
         let is_due = |lp: &Loop| lp.enabled && lp.schedule.is_due(lp.last_run, now_epoch, now_tod);
