@@ -1499,14 +1499,15 @@ fn commit_dialog_failed_place_read_offers_no_list_and_can_retry() {
 }
 
 /// On a place refusal at Confirm, the Commit dialog stays open with the typed
-/// message intact, shows why, clears the old selection, and reloads the new
-/// repository's list before a second try can commit.
+/// message intact, shows why, clears its list, and never commits on a repeated
+/// Enter/confirm (preventing unseen files in the new repository from being
+/// committed under a held Enter).
 #[test]
 #[cfg_attr(
     target_os = "macos",
     ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
 )]
-fn commit_dialog_keeps_message_and_reloads_on_place_refusal() {
+fn commit_dialog_keeps_message_and_stays_refused_on_place_refusal() {
     with_app(|cx, main, fx| {
         let files = edited_readmes(cx, main, fx);
         let folder = files[1].parent().unwrap();
@@ -1518,6 +1519,7 @@ fn commit_dialog_keeps_message_and_reloads_on_place_refusal() {
                 main.update(cx, |app, _, cx| app.toggle_git_file(idx, cx));
             }
         }
+        std::fs::write(folder.join("unseen.txt"), "secret\n").unwrap();
         init_folder_repo(folder, false);
         main.update(cx, |app, window, cx| {
             app.git_action_input.update(cx, |input, cx| {
@@ -1530,7 +1532,10 @@ fn commit_dialog_keeps_message_and_reloads_on_place_refusal() {
         assert_eq!(git_out(folder, &["rev-list", "--count", "--all"]), "0");
         assert_eq!(
             folder_status(folder),
-            vec![("??".to_string(), "README.md".to_string())]
+            vec![
+                ("??".to_string(), "README.md".to_string()),
+                ("??".to_string(), "unseen.txt".to_string()),
+            ]
         );
         let refusal = "Nothing was committed: this folder may be in another git repository than when the list was read.";
         assert_eq!(
@@ -1549,20 +1554,141 @@ fn commit_dialog_keeps_message_and_reloads_on_place_refusal() {
         assert!(open, "dialog closed on place refusal");
         assert_eq!(held, "keep this commit message");
         assert_eq!(note.as_deref(), Some(refusal));
-        assert_eq!(
-            commit_files(cx, main),
-            Some(vec![("README.md".to_string(), true)]),
-            "dialog should reload the new repository's list"
-        );
 
-        // Confirming again on the reloaded list commits the preserved message.
+        // A repeated Enter / confirm after refusal must commit nothing.
         main.update(cx, |app, window, cx| app.confirm_git_modal(window, cx));
         seconds_pass(cx, main, 2);
         assert_eq!(
+            git_out(folder, &["rev-list", "--count", "--all"]),
+            "0",
+            "repeated confirm after place refusal committed unseen files"
+        );
+        assert_eq!(
+            commit_files(cx, main),
+            Some(Vec::new()),
+            "place refusal must be final for this dialog with no auto-reloaded list"
+        );
+        assert!(main.update(cx, |app, _, _| app.git_modal.is_some()));
+
+        // Closing and reopening Commit shows the new repository's files and commits there.
+        main.update(cx, |app, _, cx| app.close_git_modal(cx));
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        assert_eq!(
+            commit_files(cx, main),
+            Some(vec![
+                ("README.md".to_string(), true),
+                ("unseen.txt".to_string(), true),
+            ])
+        );
+        main.update(cx, |app, window, cx| {
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("in new repo", window, cx));
+            app.confirm_git_modal(window, cx);
+        });
+        seconds_pass(cx, main, 2);
+        assert_eq!(
             git_out(folder, &["log", "-1", "--format=%s"]),
-            "keep this commit message"
+            "in new repo"
         );
         assert!(main.update(cx, |app, _, _| app.git_modal.is_none()));
+    });
+}
+
+/// Edits to the commit message or file selection made while Confirm's place
+/// check is in flight are honored when the check returns.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_dialog_edits_during_place_check_are_used_not_ignored() {
+    with_app(|cx, main, fx| {
+        fx.a.commit(&[("a.txt", "1\n"), ("b.txt", "1\n")], "two");
+        std::fs::write(fx.a.path().join("a.txt"), "2\n").unwrap();
+        std::fs::write(fx.a.path().join("b.txt"), "2\n").unwrap();
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        assert_eq!(
+            commit_files(cx, main),
+            Some(vec![
+                ("a.txt".to_string(), true),
+                ("b.txt".to_string(), true),
+            ])
+        );
+
+        main.update(cx, |app, window, cx| {
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("old msg", window, cx));
+            app.confirm_git_modal(window, cx);
+            // Edit the message and uncheck b.txt while the place check is in flight.
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("new msg", window, cx));
+            app.toggle_git_file(1, cx);
+        });
+        seconds_pass(cx, main, 2);
+
+        assert_eq!(fx.a.git(&["log", "-1", "--format=%s"]), "new msg");
+        assert_eq!(
+            folder_status(fx.a.path()),
+            vec![(" M".to_string(), "b.txt".to_string())],
+            "b.txt was unchecked while checking and must not be committed"
+        );
+    });
+}
+
+/// Closing the window or closing and reopening the Commit dialog while a place
+/// check is in flight must not leave `committing` stuck true or let the earlier
+/// check act on the reopened dialog.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "gpui_component::Root asks a test window for its NSView, which gpui's test platform can't give"
+)]
+fn commit_dialog_confirm_is_not_stuck_after_reopen_or_window_close() {
+    // Window closes while a slow lookup is in flight: committing still clears.
+    with_app(|cx, main, fx| {
+        add_line(&fx.a);
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        switch_to_unreachable_host(cx, main, fx);
+        main.update(cx, |app, window, cx| {
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("msg", window, cx));
+            app.confirm_git_modal(window, cx);
+            window.remove_window();
+        });
+        cx.run_until_parked();
+        let stuck = main.app.read_with(cx, |app, _| {
+            app.git_modal.as_ref().is_some_and(|m| m.committing)
+        });
+        assert!(!stuck, "committing stayed true after window closed");
+    });
+
+    // Close and reopen while check #1 is in flight: check #1 never touches dialog #2.
+    with_app(|cx, main, fx| {
+        fx.a.commit(&[("a.txt", "1\n")], "one");
+        std::fs::write(fx.a.path().join("a.txt"), "2\n").unwrap();
+        open_commit(cx, main, fx);
+        cx.run_until_parked();
+        main.update(cx, |app, window, cx| {
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("first dialog", window, cx));
+            app.confirm_git_modal(window, cx);
+            app.close_git_modal(cx);
+            app.open_git_modal(fx.pid, GitModalKind::Commit, window, cx);
+            app.git_action_input
+                .update(cx, |input, cx| input.set_value("second dialog", window, cx));
+        });
+        cx.run_until_parked();
+        let (open, committing) = main.update(cx, |app, _, _| {
+            (
+                app.git_modal.is_some(),
+                app.git_modal.as_ref().is_some_and(|m| m.committing),
+            )
+        });
+        assert!(open && !committing);
+        assert_eq!(fx.a.git(&["log", "-1", "--format=%s"]), "one");
     });
 }
 
