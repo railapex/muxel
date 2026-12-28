@@ -76,6 +76,10 @@ struct MuxelApp {
 }
 
 impl MuxelApp {
+    fn removing_folder_at(&self, _: &Path) -> Option<String> {
+        None
+    }
+
     fn fixture() -> Self {
         let mut project = Project::new("repo", std::env::current_dir().unwrap());
         let pid = project.id;

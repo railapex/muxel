@@ -91,6 +91,43 @@ const BY_FORCE: [Step; 2] = [
 ];
 
 #[test]
+fn a_terminal_started_in_a_subfolder_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        let dir = wt.path.join("src");
+        std::fs::create_dir(&dir).unwrap();
+        // As opened by "Open terminal here": a launch directory, no worktree ID.
+        let mut helper = Instance::shell(fx.pid);
+        helper.launch_dir = Some(dir);
+        let iid = helper.id;
+        main.update(cx, |app, _, _| app.workspace.add_instance(helper));
+        last_pane_closed(cx, main, &wt);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3], "removed under a shell");
+        main.update(cx, |app, _, _| app.workspace.remove_instance_meta(iid));
+        review(cx, main, &wt);
+        assert_eq!(there(cx, main, fx, &wt), [false; 3]);
+    });
+}
+
+#[test]
+fn a_new_terminal_stops_a_confirmed_worktree_removal() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        ask_to_delete(cx, main, &wt);
+        main.update(cx, |app, window, cx| {
+            assert!(app.confirm.is_some());
+            let mut helper = Instance::shell(fx.pid);
+            helper.launch_dir = Some(wt.path.clone());
+            app.workspace.add_instance(helper);
+            app.run_confirm(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3], "deleted after launch");
+    });
+}
+
+#[test]
 fn a_landed_worktree_goes_by_itself() {
     for look in LOOKS {
         with_app(|cx, main, fx| {
