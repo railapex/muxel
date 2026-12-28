@@ -1684,6 +1684,221 @@ fn a_replayed_pending_key_does_not_reach_the_selector_under_its_confirm() {
     });
 }
 
+/// Give `handle`'s window text without a key, as an input method, the emoji panel and voice
+/// typing do. gpui's test window has none of them, so this presses a key while nobody there
+/// knows of the question the window shows. Nothing holds the key back then, and nothing is
+/// drawn in between, so it goes where such text does. The first key after the mouse draws the
+/// window again, so with a question up, the window must have had one before.
+fn text_without_a_key(
+    cx: &mut TestAppContext,
+    app: &Entity<MuxelApp>,
+    handle: gpui::AnyWindowHandle,
+) {
+    cx.update_window(handle, |root, window, cx| {
+        let popout = root
+            .downcast::<gpui_component::Root>()
+            .ok()
+            .and_then(|root| {
+                root.read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<super::PopoutView>()
+                    .ok()
+            });
+        let (confirm, quit) = app.update(cx, |app, _| {
+            (
+                app.confirm.take(),
+                std::mem::take(&mut app.show_quit_confirm),
+            )
+        });
+        let in_popout = popout
+            .as_ref()
+            .and_then(|popout| popout.update(cx, |popout, _| popout.close_confirm.take()));
+        let asked = confirm.is_some() || quit || in_popout.is_some();
+        assert!(
+            !asked || window.last_input_was_keyboard(),
+            "press a key first"
+        );
+        window.dispatch_keystroke(gpui::Keystroke::parse("x").unwrap(), cx);
+        app.update(cx, |app, _| {
+            app.confirm = confirm;
+            app.show_quit_confirm = quit;
+        });
+        if let Some(popout) = popout {
+            popout.update(cx, |popout, _| popout.close_confirm = in_popout);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[test]
+fn text_without_a_key_stays_out_of_the_pane_behind_a_question() {
+    with_app_in_root(|cx, main| {
+        let app = main.app.clone();
+        let project = showing_a_project(cx, main.clone());
+        let (_, main_view) = cx
+            .update_window(main.handle(), |_, window, cx| {
+                focused_pane(&app, project, window, cx)
+            })
+            .unwrap();
+        let (other, secondary) = secondary_fixture(cx, main.clone());
+        let (other_pane, other_view) = cx
+            .update_window(secondary, |_, window, cx| {
+                focused_pane(&app, other, window, cx)
+            })
+            .unwrap();
+        let (popped, popped_view, _child) = popout_fixture_with_args(
+            cx,
+            main.clone(),
+            None,
+            &["/d", "/q", "/c", "echo ready&more"],
+        );
+        let popout = app.read_with(cx, |app, _| app.popouts[&popped].window);
+        let confirm = super::ConfirmAction::DeleteProject(project);
+        // The question, the window that shows it, and the terminal behind it. None is Quit.
+        let questions = [
+            ("confirm", main.handle(), &main_view, Some(confirm)),
+            ("Quit", main.handle(), &main_view, None),
+            (
+                "project window",
+                secondary,
+                &other_view,
+                Some(super::ConfirmAction::CloseBatch(vec![other_pane])),
+            ),
+            (
+                "pop-out",
+                popout.into(),
+                &popped_view,
+                Some(super::ConfirmAction::CloseBatch(vec![popped])),
+            ),
+        ];
+        for (name, handle, view, action) in questions {
+            with_scrollback(cx, view);
+            cx.update_window(handle, |_, window, cx| {
+                let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
+                window.focus(&focus, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let session = view.read_with(cx, |view, _| view.session().clone());
+            let gets_text = |cx: &mut TestAppContext| {
+                let before = session.input_rev();
+                text_without_a_key(cx, &app, handle);
+                session.input_rev() != before
+            };
+            assert!(gets_text(cx), "{name}: not even without the question");
+
+            session.set_ime_preedit("ni".into(), None);
+            main.update_app(cx, |app, _, cx| match action {
+                Some(action) => app.request_confirm("Sure?", "", "Yes", action, cx),
+                None => {
+                    app.show_quit_confirm = true;
+                    cx.notify();
+                }
+            });
+            cx.run_until_parked();
+            assert!(!gets_text(cx), "{name}: the terminal got it");
+            assert!(!session.is_composing(), "{name}: half a word is left");
+
+            main.update_app(cx, |app, _, cx| {
+                app.show_quit_confirm = false;
+                app.cancel_confirm(cx);
+            });
+            cx.run_until_parked();
+            assert!(gets_text(cx), "{name}: nothing after the question");
+        }
+    });
+}
+
+/// A text box holds a half-typed word as text already, and puts the finished one in its place.
+/// When the question gets the finished one, the box must know that the word is over. Or else
+/// the next letter takes its place, wherever it is typed.
+#[test]
+fn a_half_typed_word_stays_in_the_box_behind_a_question() {
+    use gpui::EntityInputHandler;
+
+    type Open = fn(
+        &mut MuxelApp,
+        Uuid,
+        &mut gpui::Window,
+        &mut gpui::Context<MuxelApp>,
+    ) -> Entity<InputState>;
+    let boxes: [(&str, Open); 5] = [
+        ("a file", |app, project, window, cx| {
+            let (from, focus) = (
+                super::ResourceOrigin::Chrome { near: None },
+                super::OpenFocus::Focus,
+            );
+            let file = app.open_editor_at(project, None, from, focus, window, cx);
+            app.editors[&file.unwrap()].read(cx).input_for_test()
+        }),
+        ("an address", |app, project, window, cx| {
+            let (from, focus) = (
+                super::ResourceOrigin::Chrome { near: None },
+                super::OpenFocus::Focus,
+            );
+            let url = "about:blank".to_string();
+            let page = app.open_browser_in_project(project, url, from, None, focus, window, cx);
+            app.browsers[&page.unwrap()]
+                .read(cx)
+                .address_input_for_test()
+        }),
+        ("a name", |app, project, window, cx| {
+            app.start_rename_project(project, window, cx);
+            app.rename_input.clone()
+        }),
+        ("a commit message", |app, project, window, cx| {
+            app.open_git_modal(project, super::GitModalKind::Commit, window, cx);
+            app.git_action_input.clone()
+        }),
+        ("a line to broadcast", |app, _, window, cx| {
+            app.git_modal = None;
+            app.toggle_broadcast(window, cx);
+            app.broadcast_input.clone()
+        }),
+    ];
+    with_app_in_root(|cx, main| {
+        app_keymap(cx);
+        let app = main.app.clone();
+        let project = showing_a_project(cx, main.clone());
+        let mut held = Vec::new();
+        for (name, open) in boxes {
+            let field = main.update_app(cx, |app, window, cx| open(app, project, window, cx));
+            cx.run_until_parked();
+            main.update_app(cx, |_, window, cx| {
+                field.update(cx, |field, cx| {
+                    field.set_value("", window, cx);
+                    field.focus(window, cx);
+                });
+            });
+            cx.simulate_keystrokes(main.handle(), "a b c");
+            main.update_app(cx, |_, window, cx| {
+                field.update(cx, |field, cx| {
+                    field.replace_and_mark_text_in_range(Some(0..0), "日本", None, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            main.update_app(cx, |app, _, cx| {
+                let action = super::ConfirmAction::DeleteProject(project);
+                app.request_confirm("Sure?", "", "Yes", action, cx);
+            });
+            cx.run_until_parked();
+            text_without_a_key(cx, &app, main.handle());
+            main.update_app(cx, |app, _, cx| app.cancel_confirm(cx));
+            cx.run_until_parked();
+
+            cx.simulate_keystrokes(main.handle(), "end x");
+            cx.run_until_parked();
+            held.push((
+                name,
+                field.read_with(cx, |field, _| field.value().to_string()),
+            ));
+        }
+        assert_eq!(held, boxes.map(|(name, _)| (name, "日本abcx".to_string())));
+    });
+}
+
 /// Clicking a confirm's backdrop cancels it and leaves the keyboard where it
 /// was, so the terminal under it takes the next key.
 #[test]
