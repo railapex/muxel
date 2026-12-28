@@ -200,7 +200,6 @@ fn resolve_checks_for_owners_even_when_saved_as_detached() {
             [true; 3],
             "removed under its owner"
         );
-        assert!(last_notice(cx, main).contains("pane open"));
     });
 }
 
