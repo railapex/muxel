@@ -7629,6 +7629,56 @@ mod tests {
         }
     }
 
+    /// A second project in a subfolder requests a merge while the first
+    /// project's commit hook still has the repository in the middle of a merge.
+    #[test]
+    fn two_merges_at_once_in_one_repository_both_land() {
+        let repo = crate::test_support::TestRepo::init();
+        repo.commit(&[("base.txt", "base\n")], "base");
+        for (branch, file) in [("one", "one.txt"), ("two", "two.txt")] {
+            repo.git(&["switch", "-q", "-c", branch, "main"]);
+            repo.commit(&[(file, "work\n")], branch);
+        }
+        repo.git(&["switch", "-q", "main"]);
+        // So that neither merge is a fast-forward, which runs no hook.
+        repo.commit(&[("docs/main.txt", "main\n")], "main");
+        let git_dir = repo.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        repo.git(&["config", "core.hooksPath", ".git/hooks"]);
+        let hook = git_dir.join("hooks").join("commit-msg");
+        // It gives up after a while, so that a failure can't hang the test.
+        let wait =
+            "n=0; while [ ! -e .git/go-on ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done";
+        std::fs::write(&hook, format!("#!/bin/sh\n: > .git/in-hook\n{wait}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let merge = |branch: &'static str, folder: &str| {
+            let loc = RepoLoc::Local(repo.path().join(folder));
+            std::thread::spawn(move || merge_into(&loc, branch, "main", None).map(|m| m.moved))
+        };
+        let started = Instant::now();
+        let first = merge("one", "");
+        while !git_dir.join("in-hook").exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "no hook ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = merge("two", "docs");
+        // Give an unguarded checkout a chance to see the first merge's MERGE_HEAD.
+        let asked = Instant::now();
+        while !second.is_finished() && asked.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(git_dir.join("go-on"), "").unwrap();
+        let results = [first, second].map(|job| job.join().unwrap());
+        for (branch, moved) in ["one", "two"].into_iter().zip(results) {
+            assert!(moved.unwrap(), "merging {branch} didn't move main");
+            repo.git(&["merge-base", "--is-ancestor", branch, "main"]);
+        }
+    }
+
     /// Git failing isn't a missing branch: over ssh it can be the host's changed
     /// key, which is recognized by the message.
     #[test]
