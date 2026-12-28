@@ -2738,6 +2738,34 @@ fn clear_terminal_stays_in_its_window_after_a_click_on_the_toolbar() {
     });
 }
 
+/// A middle press can move the keyboard without a left click. Close pane
+/// must act on the same terminal as the text just typed.
+#[test]
+fn a_middle_click_moves_close_pane_with_the_keyboard() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let panes = side_by_side(cx, &app, main);
+        let tab = cx
+            .debug_bounds(format!("tab-{}", panes[0].iid.simple()).leak())
+            .expect("the pane's tab is drawn");
+        let at = tab.bottom_left() + gpui::point(gpui::px(200.), gpui::px(150.));
+        let none = gpui::Modifiers::none();
+        cx.simulate_mouse_move(at, None::<gpui::MouseButton>, none);
+        cx.simulate_mouse_down(at, gpui::MouseButton::Middle, none);
+        cx.simulate_mouse_up(at, gpui::MouseButton::Middle, none);
+        let cx: &mut TestAppContext = cx;
+        let before = panes.each_ref().map(|pane| pane.session.input_rev());
+        cx.simulate_input(main, "y");
+        let typed = [0, 1].map(|i| panes[i].session.input_rev() != before[i]);
+        assert_eq!(typed, [true, false], "which pane received the text");
+        cx.simulate_keystrokes(main, "ctrl-shift-w");
+        let closing = app.read_with(cx, |app, _| {
+            panes.each_ref().map(|pane| app.is_closing(pane.iid))
+        });
+        assert_eq!(closing, typed, "Close pane closed a different terminal");
+    });
+}
+
 #[test]
 fn closing_the_palette_or_find_leaves_the_main_windows_pane_active() {
     with_visual_app(|app, cx| {
