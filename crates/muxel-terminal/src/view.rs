@@ -4582,9 +4582,6 @@ impl TerminalView {
     /// The terminal got its window's keyboard, or lost it. More than one thing says so,
     /// and the program is told once.
     fn keyboard_moved(&mut self, here: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !here {
-            self.pressed_key = None;
-        }
         if here == self.has_keyboard() {
             return;
         }
@@ -4604,7 +4601,6 @@ impl TerminalView {
             return;
         }
         let observer = self.focus_window.observer;
-        self.pressed_key = None;
         self.focus_window = FocusWindow::watch(&self.focus_handle, observer, window, cx);
         cx.defer_in(window, |view, window, cx| {
             let here = window.is_window_active() && view.focus_handle.contains_focused(window, cx);
@@ -5498,11 +5494,6 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                if this.pressed_key.as_ref() == Some(&event.keystroke.key) {
-                    this.pressed_key = None;
-                }
-            }))
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
                 crate::element::handle_modifiers_changed(
                     &this.session,
