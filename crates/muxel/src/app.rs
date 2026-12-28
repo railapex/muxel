@@ -11377,9 +11377,6 @@ impl MuxelApp {
             let app = cx.weak_entity();
             cx.defer(move |cx| {
                 Self::update_in_window(&app, main, cx, |this, window, cx| {
-                    if raise {
-                        window.activate_window();
-                    }
                     this.prompt_password(host_id, action, window, cx);
                 });
             });
@@ -27081,9 +27078,7 @@ impl MuxelApp {
     /// Raise the main window and run `open` there, unless `window` is the main
     /// one. Returns whether it did. For something with a text box that only the
     /// main window draws: focused in another window, the box gets no keys, and
-    /// what is typed goes to the main window's pane. Under the SSH password
-    /// prompt it opens nowhere, and this is true: the rest of the password would
-    /// go into its box.
+    /// what is typed goes to the main window's pane.
     fn hand_to_main_window(
         &mut self,
         open: fn(&mut Self, &mut Window, &mut Context<Self>),
@@ -27091,7 +27086,7 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(main) = self.main_window.filter(|_| !self.is_main_window(window)) else {
-            return self.password_prompt.is_some();
+            return false;
         };
         self.give_up_keyboard(window, cx);
         // Deferred: it needs the app there, which this update holds.
