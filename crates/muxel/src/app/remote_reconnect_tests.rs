@@ -1051,6 +1051,47 @@ fn a_successful_run_now_releases_the_missing_clients_hold() {
 }
 
 #[test]
+fn a_terminal_shortage_on_a_host_leaves_the_task_and_next_run_due() {
+    with_app(|cx, window, probes| {
+        let (pid, _) = start_loop(cx, window, true);
+        window
+            .update(cx, |app, window, cx| {
+                let iid = app.workspace.project(pid).unwrap().instances()[0];
+                let ticket = &app.terminal_launching[&iid];
+                let meta = super::TerminalSpawnMeta {
+                    instance_id: iid,
+                    token: ticket.token,
+                    program: "sshpass".into(),
+                    cwd: String::new(),
+                    was_resume: false,
+                    task_launch_hash: None,
+                    started: ticket.since,
+                };
+                app.finish_terminal_spawn(
+                    meta,
+                    Err(anyhow::anyhow!("PTY unavailable")),
+                    window,
+                    cx,
+                );
+                assert!(app.failed_launches.contains_key(&iid));
+                assert!(app.terminals.is_empty());
+                CLIENT.set(Some(Client::Working));
+                app.tick_loops_at(NOON + 60, 43260, window, cx);
+                assert_eq!(probes.count(), 1);
+                app.tick_loops_at(NOON + 300, 43500, window, cx);
+                let armed = app.workspace.instance(iid).unwrap().auto_submit;
+                assert_eq!((armed, probes.count()), (true, 2), "task and 12:05 run");
+                assert!(app.failed_launches[&iid].contains("PTY unavailable"));
+            })
+            .unwrap();
+        host_answers(cx, probes, 1);
+        window
+            .update(cx, |app, _, _| assert_eq!(app.terminals.len(), 1))
+            .unwrap();
+    });
+}
+
+#[test]
 fn a_failed_local_launch_keeps_its_task_and_releases_the_schedule() {
     with_app(|cx, window, _| {
         window
