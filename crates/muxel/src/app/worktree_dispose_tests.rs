@@ -97,13 +97,16 @@ fn a_terminal_started_in_a_subfolder_keeps_the_worktree() {
         fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
         let dir = wt.path.join("src");
         std::fs::create_dir(&dir).unwrap();
-        // As opened by "Open terminal here": a launch directory, no worktree ID.
+        // As opened by "Open in terminal": a launch directory, no worktree ID.
         let mut helper = Instance::shell(fx.pid);
         helper.launch_dir = Some(dir);
         let iid = helper.id;
         main.update(cx, |app, _, _| app.workspace.add_instance(helper));
         last_pane_closed(cx, main, &wt);
         assert_eq!(there(cx, main, fx, &wt), [true; 3], "removed under a shell");
+        assert!(main.update(cx, |app, _, _| {
+            app.workspace.worktree(wt.wid).unwrap().detached
+        }));
         main.update(cx, |app, _, _| app.workspace.remove_instance_meta(iid));
         review(cx, main, &wt);
         assert_eq!(there(cx, main, fx, &wt), [false; 3]);
@@ -124,6 +127,100 @@ fn a_new_terminal_stops_a_confirmed_worktree_removal() {
         });
         cx.run_until_parked();
         assert_eq!(there(cx, main, fx, &wt), [true; 3], "deleted after launch");
+    });
+}
+
+#[test]
+fn resolve_after_a_refused_discard_preserves_the_owners_ignored_file() {
+    with_app(|cx, main, fx| {
+        let (wt, helper) = landed_with_owner_and_helper(cx, main, fx);
+        main.update(cx, |app, window, cx| {
+            app.request_confirm(
+                "Discard worktree?",
+                "Close its panes and delete the worktree and its branch.",
+                "Discard worktree",
+                ConfirmAction::DiscardWorktree(wt.wid),
+                cx,
+            );
+            app.run_confirm(window, cx);
+        });
+        let notice = last_notice(cx, main);
+        assert!(notice.contains("Worktree kept") && notice.contains(wt.path.to_str().unwrap()));
+        let detached = main.update(cx, |app, _, cx| {
+            app.close_instance(helper, cx);
+            assert_eq!(app.workspace.instances_using(wt.wid).len(), 1);
+            app.workspace.worktree(wt.wid).unwrap().detached
+        });
+        std::fs::write(fx.a.path().join(".git/info/exclude"), "draft.txt\n").unwrap();
+        let draft = wt.path.join("draft.txt");
+        std::fs::write(&draft, "saved after refusal").unwrap();
+        git_out(&wt.path, &["check-ignore", "draft.txt"]);
+        review(cx, main, &wt);
+        assert_eq!(
+            std::fs::read_to_string(draft).ok().as_deref(),
+            Some("saved after refusal")
+        );
+        assert!(!detached, "an owner was still open after Discard");
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+    });
+}
+
+fn landed_with_owner_and_helper(
+    cx: &mut TestAppContext,
+    main: &Main,
+    fx: &Fixture,
+) -> (WorktreeOfA, uuid::Uuid) {
+    let wt = worktree_of_a(cx, main, fx, Some("main"));
+    fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+    let helper = main.update(cx, |app, _, _| {
+        let mut owner = Instance::shell(fx.pid);
+        owner.worktree_id = Some(wt.wid);
+        owner.worktree_path = Some(wt.path.clone());
+        app.workspace.add_instance(owner);
+        let mut helper = Instance::shell(fx.pid);
+        helper.launch_dir = Some(wt.path.clone());
+        let iid = helper.id;
+        app.workspace.add_instance(helper);
+        iid
+    });
+    (wt, helper)
+}
+
+#[test]
+fn resolve_checks_for_owners_even_when_saved_as_detached() {
+    with_app(|cx, main, fx| {
+        let (wt, helper) = landed_with_owner_and_helper(cx, main, fx);
+        main.update(cx, |app, _, cx| {
+            app.close_instance(helper, cx);
+            app.workspace.worktree_mut(wt.wid).unwrap().detached = true;
+        });
+        review(cx, main, &wt);
+        assert_eq!(
+            there(cx, main, fx, &wt),
+            [true; 3],
+            "removed under its owner"
+        );
+        assert!(last_notice(cx, main).contains("pane open"));
+    });
+}
+
+#[test]
+fn removing_the_project_names_the_worktree_kept_for_the_last_terminal() {
+    with_app(|cx, main, fx| {
+        let (wt, helper) = landed_with_owner_and_helper(cx, main, fx);
+        main.update(cx, |app, _, cx| {
+            app.delete_project(fx.pid, cx);
+            assert!(app.workspace.project(fx.pid).is_none());
+            assert!(app.workspace.instance(helper).is_none());
+            assert!(app.workspace.instances_using(wt.wid).is_empty());
+        });
+        let notice = last_notice(cx, main);
+        assert!(
+            notice.contains(wt.path.to_str().unwrap()) && notice.contains("git worktree list"),
+            "no directions to the remaining worktree in {notice}"
+        );
+        assert!(wt.path.exists());
+        assert!(fx.a.git(&["worktree", "list"]).contains("muxel/wt"));
     });
 }
 
