@@ -1882,7 +1882,7 @@ fn status_alert_sound(status: AgentStatus) -> Option<AlertSound> {
 }
 
 fn attention_rank(runtime: Option<AgentStatus>, activity: Option<&AgentActivity>) -> Option<u8> {
-    if runtime == Some(AgentStatus::Blocked) {
+    if runtime == Some(AgentStatus::Blocked) || activity.is_some_and(AgentActivity::summoned) {
         Some(0)
     } else if activity.is_some_and(AgentActivity::has_unattended_completion)
         || runtime == Some(AgentStatus::Done)
@@ -3755,6 +3755,17 @@ mod launch_instruction_transport_tests {
 /// An agent's icon (per-program SVG), tinted `color` and sized `size`.
 fn agent_icon(program: Option<&str>, size: Pixels, color: Hsla) -> Svg {
     instance_icon(InstanceKind::Terminal, program, size, color)
+}
+
+/// A steady mark. Only a focus request and a visit change it.
+fn summon_mark(instance: Option<&Instance>, cx: &App) -> Option<Div> {
+    instance.filter(|i| i.activity.summoned()).map(|_| {
+        div()
+            .size(px(6.0))
+            .rounded_full()
+            .flex_none()
+            .bg(cx.theme().primary)
+    })
 }
 
 /// A pane's icon (see [`instance_icon_path`]), tinted `color` and sized `size`.
@@ -17021,14 +17032,14 @@ impl MuxelApp {
             let view = view.read(cx);
             view.status() == AgentStatus::Done && view.status_attributable()
         });
-        let can_attend = self
-            .workspace
-            .instance(iid)
-            .is_some_and(|instance| instance.kind == InstanceKind::Terminal)
-            && self
-                .terminals
-                .get(&iid)
-                .is_some_and(|view| view.read(cx).has_visible_content());
+        let can_attend = self.workspace.instance(iid).is_some_and(|instance| {
+            instance.activity.summoned()
+                || instance.kind == InstanceKind::Terminal
+                    && self
+                        .terminals
+                        .get(&iid)
+                        .is_some_and(|view| view.read(cx).has_visible_content())
+        });
         if can_attend && let Some(instance) = self.workspace.instance_mut(iid) {
             let now = chrono::Utc::now().timestamp_millis();
             if attend_agent_activity(
@@ -36927,22 +36938,15 @@ impl MuxelApp {
                     .enumerate()
                     .map(|(i, &tab)| {
                         let tab_title = self.instance_title(tab, cx);
-                        let tab_program =
-                            self.workspace.instance(tab).and_then(|i| i.program.clone());
-                        let tab_kind = self
-                            .workspace
-                            .instance(tab)
-                            .map_or(InstanceKind::Terminal, |i| i.kind);
+                        let instance = self.workspace.instance(tab);
+                        let tab_program = instance.and_then(|i| i.program.clone());
+                        let tab_kind = instance.map_or(InstanceKind::Terminal, |i| i.kind);
                         let tab_active = tab == iid;
-                        let tab_wt_id = self.workspace.instance(tab).and_then(|i| i.worktree_id);
-                        let tab_is_terminal = self.workspace.instance(tab).map(|i| i.kind)
-                            == Some(InstanceKind::Terminal);
+                        let tab_wt_id = instance.and_then(|i| i.worktree_id);
+                        let tab_is_terminal =
+                            instance.is_some_and(|i| i.kind == InstanceKind::Terminal);
                         let tab_resumable = tab_is_terminal && self.resume_capable(tab);
-                        let tab_pinned = self
-                            .workspace
-                            .instance(tab)
-                            .map(|i| i.pinned)
-                            .unwrap_or(false);
+                        let tab_pinned = instance.is_some_and(|i| i.pinned);
                         let pill_bg = if tab_active {
                             cx.theme().background
                         } else {
@@ -37217,6 +37221,7 @@ impl MuxelApp {
                                         )
                                 }
                             })
+                            .children(summon_mark(instance, cx))
                             .child(instance_icon(
                                 tab_kind,
                                 label.program.as_deref(),
@@ -39849,6 +39854,7 @@ impl MuxelApp {
                         } else {
                             cx.theme().sidebar
                         })
+                        .children(summon_mark(inst, cx))
                         .child(instance_icon(
                             kind,
                             program.as_deref(),

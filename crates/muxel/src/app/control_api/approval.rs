@@ -31,7 +31,75 @@ fn approval_now() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+fn waiting_card(view: &TerminalView) -> Option<&'static str> {
+    use muxel_terminal::{ProgramStatusKind, TerminalStatusReason};
+    if let Some(kind) = view.startup_card_kind() {
+        return Some(match kind {
+            ctl::StartupBlockerKind::FolderTrust => "trust",
+            ctl::StartupBlockerKind::Login => "login",
+            ctl::StartupBlockerKind::CodexUpdate => "update",
+        });
+    }
+    if view.status() != AgentStatus::Blocked || view.asks_out_of_sight() {
+        return None;
+    }
+    match view.runtime_snapshot().reason {
+        TerminalStatusReason::ProgramStatus(Some(ProgramStatusKind::Auth)) => Some("login"),
+        TerminalStatusReason::ProgramStatus(Some(
+            ProgramStatusKind::Permission | ProgramStatusKind::Question,
+        )) => Some("question"),
+        _ => view.pending_question().map(|_| "question"),
+    }
+}
+
 impl MuxelApp {
+    pub(super) fn control_attention(&self, now: i64, cx: &App) -> Value {
+        let mut waiting = Vec::new();
+        for inst in &self.workspace.instances {
+            let Some(view) = self.terminal_view(inst.id) else {
+                continue;
+            };
+            let view = view.read(cx);
+            if view.exited()
+                || !view.status_attributable()
+                || view.reply_out_of_sight()
+                || self.closing_control_error(inst.id).is_some()
+            {
+                continue;
+            }
+            let asks = self.reply_question(inst.id, cx);
+            let (kind, since) = if let Some(kind) = waiting_card(view) {
+                (kind, ctl::status_since(&inst.activity))
+            } else if asks.is_some() {
+                ("asks", inst.activity.completed_at)
+            } else {
+                continue;
+            };
+            let mut row = json!({
+                "kind": kind,
+                "agent": ctl::short_id(inst.id),
+                "uuid": inst.id,
+                "name": inst.display_name(),
+                "age_ms": now.saturating_sub(since.unwrap_or(now)).max(0),
+            });
+            if kind == "asks" {
+                row["asks"] = json!(asks);
+            }
+            waiting.push(row);
+        }
+        let now = approval_now();
+        waiting.extend(self.control_approvals.pending().map(|entry| {
+            json!({
+                "kind": "creation_approval",
+                "request_id": entry.id,
+                "name": entry.payload.preview.display_name(),
+                "age_ms": now.saturating_sub(entry.admitted_at),
+            })
+        }));
+        waiting.sort_by_key(|row| std::cmp::Reverse(row["age_ms"].as_u64()));
+        json!({ "attention": waiting })
+    }
+
     pub(in crate::app) fn sync_control_approvals(&mut self, cx: &mut Context<Self>) {
         let before = self.control_approvals.len();
         let now = approval_now();

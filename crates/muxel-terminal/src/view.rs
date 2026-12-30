@@ -5086,6 +5086,30 @@ impl TerminalView {
         folder_trust_card(self.title_provider, &self.session.startup_screen())
     }
 
+    /// A startup card can be waiting before the agent reports Blocked.
+    pub fn startup_card_kind(&self) -> Option<muxel_core::control::StartupBlockerKind> {
+        use muxel_core::control::StartupBlockerKind;
+        if matches!(
+            self.title_provider,
+            TitleProvider::Other | TitleProvider::Muse
+        ) {
+            return None;
+        }
+        let screen = self.session.startup_screen();
+        if folder_trust_card(self.title_provider, &screen) {
+            return Some(StartupBlockerKind::FolderTrust);
+        }
+        match (self.title_provider, screen.startup_blocker()?.kind) {
+            (TitleProvider::Codex, StartupBlockerKind::CodexUpdate) => {
+                Some(StartupBlockerKind::CodexUpdate)
+            }
+            (TitleProvider::Codex | TitleProvider::Claude, StartupBlockerKind::Login) => {
+                Some(StartupBlockerKind::Login)
+            }
+            _ => None,
+        }
+    }
+
     /// Record that the window behind `epoch` displays this terminal in the
     /// render now running. Every render that displays it must call this.
     pub fn mark_displayed(&self, epoch: &DisplayEpoch) {

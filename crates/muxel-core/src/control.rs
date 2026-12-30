@@ -62,6 +62,8 @@ pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
 /// A send that must stay in one conversation. A host too old to check it
 /// refuses the version, so it can't type into another conversation instead.
 pub const PINNED_SEND_VERSION: u32 = 5;
+/// Outstanding questions and creation approvals.
+pub const ATTENTION_VERSION: u32 = 12;
 /// Set or clear a pane label independently of its current title.
 pub const LABEL_VERSION: u32 = 14;
 
@@ -170,6 +172,10 @@ pub enum Command {
     Capabilities,
     /// Every project, with a count of its agents by status.
     Projects,
+    /// Questions and approvals awaiting a person.
+    Attention,
+    /// Show or mark a pane without taking the keyboard.
+    Focus { agent: String },
     /// The pane layout and every agent, of one project or all of them.
     Panes {
         #[serde(default)]
@@ -1758,6 +1764,8 @@ usage: muxel ctl <command> [args]
 
   capabilities                   which newer commands and options this muxel supports
   projects                       list projects
+  attention                      list questions and pending creation approvals
+  focus AGENT                    show or mark a pane without taking the keyboard
   panes [PROJECT]                pane layout and agents (all projects, or one)
   new PROJECT [--cwd DIR] [--name TEXT | --name-fixed TEXT] [--top-level] [--tab | --split right|down]
               [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait]
@@ -1847,9 +1855,15 @@ script can act on it (see `muxel ctl skill`). Exit status: 0 success,
 pub fn command_help(command: &str) -> Option<&'static str> {
     Some(match command {
         "capabilities" => {
-            "usage: muxel ctl capabilities\nList the commands and options that need a request version above 1, as {\"name\": \"command\" or \"command.option\", \"version\": N}. Commands and options at version 1 are not listed. A request you write yourself carries the highest version among the options it uses. Support says nothing of permission or readiness. Works with no workspace open and looks at no pane. A muxel older than this command fails it: treat its support as unknown."
+            "usage: muxel ctl capabilities\nList newer commands and options as {\"name\": \"command\" or \"command.option\", \"version\": N}. A request you write yourself carries the highest version among the options it uses. Support says nothing of permission or readiness. Works with no workspace open and looks at no pane. A muxel older than this command fails it: treat its support as unknown."
         }
         "projects" => "usage: muxel ctl projects\nList every project and its agent counts.",
+        "attention" => {
+            "usage: muxel ctl attention\nList questions, trust, sign-in and update cards and pending terminal creation approvals, oldest first. Written questions include asks. Requires protocol v12."
+        }
+        "focus" => {
+            "usage: muxel ctl focus AGENT\nShow a pane without taking the keyboard or raising its window. Returns shown, marked and, when hidden, reason (same_group, hidden, other_project)."
+        }
         "panes" => {
             "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
         }
@@ -1904,6 +1918,8 @@ fn unknown_command_error(command: &str) -> String {
         const VERBS: &[&str] = &[
             "capabilities",
             "projects",
+            "attention",
+            "focus",
             "panes",
             "new",
             "new-status",
@@ -1977,6 +1993,12 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     if cmd == "new" {
         return new::parse(rest);
     }
+    if cmd == "attention" {
+        return match rest {
+            [] => Ok(CliCommand::Request(Command::Attention)),
+            _ => Err("usage: muxel ctl attention".into()),
+        };
+    }
     if cmd == "task" {
         return parse_task(rest);
     }
@@ -2008,8 +2030,8 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
                 words.extend(it.by_ref().cloned());
                 break;
             }
-            flag if cmd == "label" && flag.starts_with("--") => {
-                return Err(format!("unknown label option {flag}"));
+            flag if matches!(cmd.as_str(), "label" | "focus") && flag.starts_with("--") => {
+                return Err(format!("unknown {cmd} option {flag}"));
             }
             "--full" => full = true,
             "--turn" => turn = true,
@@ -2067,6 +2089,14 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             Command::Panes {
                 project: words.first().cloned(),
             }
+        }
+        "focus" => {
+            at_most(1)?;
+            let agent = agent(&words)?;
+            if agent.trim().is_empty() {
+                return Err("focus needs an AGENT".into());
+            }
+            Command::Focus { agent }
         }
         "label" => {
             at_most(2)?;
@@ -2416,14 +2446,18 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
 
 - `muxel ctl capabilities` - which of the newer commands and options the running
   muxel supports: `operations`, each a `name` (`new`, or `send.launch_id` for an
-  option of `send`) and the request `version` it needs. It lists only what needs
-  a version above 1; everything else is at version 1 and isn't listed. `muxel ctl`
+  option of `send`) and the request `version` it needs. It lists `focus` at
+  version 1 as well as operations above version 1. `muxel ctl`
   picks the version itself; in a request you write yourself, use the highest
   version among the options you use. The list says nothing of the user's settings
   or of whether an agent is ready. If the command fails, support is unknown: don't
   rely on an option you haven't seen listed.
 - `muxel ctl projects` - every project: id, name, folder, git branch, and how
   many agents are working / blocked / done / idle.
+- `muxel ctl attention` lists cards, written questions and creation approvals
+  by descending `age_ms`. The `asks` text is a written question without options.
+- `muxel ctl focus AGENT` shows the pane if that leaves the user's tab in view.
+  It marks an unseen pane and never takes the keyboard or raises a window.
 - `muxel ctl panes [PROJECT]` - the pane layout and every agent in it: id, name,
   program, model, status, which pane it's in, and which one the user has focused.
 - `muxel ctl new PROJECT [--cwd DIR] [--name TEXT | --name-fixed TEXT] [--top-level] [--tab | --split right|down]
@@ -4497,6 +4531,20 @@ Steps:
     #[test]
     fn cli_parses_commands_flags_and_literal_text() {
         assert_eq!(parse_cli(&[]), Ok(CliCommand::Help(None)));
+        for (args, version) in [(vec!["attention"], 12), (vec!["focus", "review"], 1)] {
+            let CliCommand::Request(command) = parse_cli(&words(&args)).unwrap() else {
+                panic!("expected a request");
+            };
+            assert_eq!(super::request_version(&command), version);
+        }
+        for args in [
+            vec!["attention", "extra"],
+            vec!["focus"],
+            vec!["focus", "one", "two"],
+            vec!["focus", "one", "--force"],
+        ] {
+            assert!(parse_cli(&words(&args)).is_err());
+        }
         assert_eq!(
             parse_cli(&words(&["panes"])),
             Ok(CliCommand::Request(Command::Panes { project: None }))

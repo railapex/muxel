@@ -130,6 +130,9 @@ pub struct AgentActivity {
     pub blocked_at: Option<i64>,
     #[serde(default)]
     pub last_attended_at: Option<i64>,
+    /// A local request to look at this pane. It isn't a new agent reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summoned_at: Option<i64>,
     /// Latest lifecycle state, independent from whether its notification was read.
     /// Older workspaces infer it from their existing transition timestamps.
     #[serde(default)]
@@ -166,7 +169,20 @@ impl AgentActivity {
 
     pub fn is_unread(&self) -> bool {
         self.last_spoke_at()
+            .max(self.summoned_at)
             .is_some_and(|at| self.last_attended_at.is_none_or(|seen| at > seen))
+    }
+
+    pub fn summoned(&self) -> bool {
+        self.summoned_at
+            .is_some_and(|at| self.last_attended_at.is_none_or(|seen| at > seen))
+    }
+
+    pub fn summon(&mut self, now: i64) {
+        self.summoned_at = Some(
+            self.last_attended_at
+                .map_or(now, |seen| now.max(seen.saturating_add(1))),
+        );
     }
 
     fn last_lifecycle_at(&self) -> Option<i64> {
@@ -245,7 +261,7 @@ impl AgentActivity {
     /// Record deliberate attendance. This clears unattended completion by
     /// ordering rather than by maintaining a second persisted boolean.
     pub fn attend(&mut self, now: i64) -> bool {
-        let now = now.max(0);
+        let now = now.max(0).max(self.summoned_at.unwrap_or_default());
         if self.last_attended_at == Some(now) {
             return false;
         }
@@ -1920,12 +1936,14 @@ fn serialize_shared_instances<S: serde::Serializer>(
         if instance.claude_hook_record.is_some()
             || instance.opened_by.is_some()
             || instance.opened_at.is_some()
+            || instance.activity.summoned_at.is_some()
             || antigravity
             || local_page
         {
             let mut shared = instance.clone();
             shared.opened_by = None;
             shared.opened_at = None;
+            shared.activity.summoned_at = None;
             shared.claude_hook_record = None;
             if local_page {
                 shared.browser_url = None;
@@ -2279,6 +2297,7 @@ pub fn merge_peer_instances(
             instance.opened_by = mine.and_then(|i| i.opened_by);
             instance.opened_at = mine.and_then(|i| i.opened_at);
             instance.created_at = mine.and_then(|i| i.created_at).or(instance.created_at);
+            instance.activity.summoned_at = None;
             let antigravity = is_antigravity_program(instance.program.as_deref());
             let local_antigravity =
                 mine.filter(|local| is_antigravity_program(local.program.as_deref()));
@@ -5425,6 +5444,7 @@ mod remote_layout_tests {
         let original = RemoteLayout::capture(&project, &ws, 1);
         ws.instances[0].record_opener(Some(Uuid::new_v4()), 42);
         ws.instances[0].created_at = Some(30);
+        ws.instances[0].activity.summon(43);
         let reopened = RemoteLayout::capture(&project, &ws, 2);
         assert_eq!(original.content_key(), reopened.content_key());
         assert_eq!(original.edit_key(), reopened.edit_key());
@@ -5434,6 +5454,7 @@ mod remote_layout_tests {
         assert!(pane.get("opened_by").is_none());
         assert!(pane.get("opened_at").is_none());
         assert_eq!(pane["created_at"], 30);
+        assert!(pane["activity"].get("summoned_at").is_none());
     }
 
     #[test]
