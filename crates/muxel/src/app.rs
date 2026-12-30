@@ -1201,7 +1201,7 @@ fn observe_terminal_activity(
         .current_state()
         .or_else(|| previous.map(activity_state));
     let mut changed = activity.observe(previous_activity, activity_state(status), now);
-    if attended && status == AgentStatus::Done {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -1217,7 +1217,7 @@ fn observe_popout_activity(
     let mut changed = observe_terminal_activity(activity, previous, status, attended, now);
     // A popout has no main-pane focus callback. Record later attendance once,
     // rather than rewriting the workspace every tick while Done stays visible.
-    if attended && status == AgentStatus::Done && activity.has_unattended_completion() {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -2139,7 +2139,7 @@ fn apply_status_sample(
             effect.activity_changed |=
                 activity.observe(previous_activity, activity_state(status), now);
         }
-        if attended && status == AgentStatus::Done {
+        if attended && activity.is_unread() {
             effect.activity_changed |= activity.attend(now);
         }
     }
