@@ -1926,6 +1926,12 @@ feature is added or changed, update the matching entry here in the same change**
 - **Send storage** — a workspace's delivery journal lives beside its layout.
   The workspace lock covers pending writes, including during a workspace
   switch. An older save cannot bring back a wait that has already ended.
+- **Inspect a send** — `ctl once-status AGENT KEY` looks up an attempt without
+  typing. `ctl sends [AGENT]` lists detached sends without their text, and
+  `ctl once-cancel AGENT KEY` withdraws a queued wait. A detached send needs
+  `--when-idle --once KEY --detach`. This build has no production journal
+  encoding, so it refuses `--detach` with `journal_unavailable` before typing.
+  Attached waits and in-memory keys still work.
 - **Avoid a second paste** — `ctl send AGENT TEXT --once KEY` remembers the
   receipt, including uncertain input, for up to 64 keys per pane until the
   workspace closes. The same key with different text is refused. A refusal

@@ -90,7 +90,26 @@ const COMMANDS: &[CommandSpec] = &[
             ("when_idle", SAFE_SEND_VERSION),
             ("timeout_secs", SAFE_SEND_VERSION),
             ("session_id", PINNED_SEND_VERSION),
+            ("detach", 7),
         ],
+    },
+    CommandSpec {
+        name: "once_status",
+        version: SAFE_SEND_VERSION,
+        fields: &["agent", "key"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "once_cancel",
+        version: 6,
+        fields: &["agent", "key"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "sends",
+        version: 10,
+        fields: &["agent", "states", "this_boot"],
+        versioned: &[],
     },
     plain("answer", &["agent", "option", "force"]),
     plain("keys", &["agent", "keys", "force"]),
@@ -298,10 +317,24 @@ mod tests {
                 launch_id: Some(Uuid::nil()),
                 session_id: text(),
                 options: crate::control::SendOptions {
+                    detach: true,
                     once: text(),
                     when_idle: true,
                     timeout_secs: Some(1),
                 },
+            },
+            Command::OnceStatus {
+                agent: "x".into(),
+                key: "k".into(),
+            },
+            Command::OnceCancel {
+                agent: "x".into(),
+                key: "k".into(),
+            },
+            Command::Sends {
+                agent: text(),
+                states: vec![crate::control::SendState::Queued],
+                this_boot: true,
             },
             Command::Answer {
                 agent: "x".into(),

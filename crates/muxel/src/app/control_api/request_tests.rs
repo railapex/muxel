@@ -122,6 +122,25 @@ fn a_send_whose_caller_has_given_up_types_nothing() {
 }
 
 #[test]
+fn a_detached_send_without_a_store_refuses_before_reserving_or_typing() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        let before = session.input_rev();
+        let send = json!({"cmd":"send","agent":pane,"text":"rem should not type","once":"key","when_idle":true,"detach":true});
+        let refusal = ask(cx, window, 7, send);
+        assert_eq!(refusal["reason"], "journal_unavailable", "{refusal}");
+        assert_eq!(session.input_rev(), before);
+        let status = ask(
+            cx,
+            window,
+            4,
+            json!({"cmd":"once_status","agent":pane,"key":"key"}),
+        );
+        assert_eq!(status["result"]["state"], "unused", "{status}");
+    });
+}
+
+#[test]
 fn a_disconnected_wait_cannot_type_once_the_app_catches_up() {
     with_app_drawing(false, |cx, window| {
         let (pane, session) = add_shell(cx, window);
@@ -170,6 +189,10 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"send.when_idle","version":4},
         {"name":"send.timeout_secs","version":4},
         {"name":"send.session_id","version":5},
+        {"name":"send.detach","version":7},
+        {"name":"once_status","version":4},
+        {"name":"once_cancel","version":6},
+        {"name":"sends","version":10},
     ]}});
     let capabilities = || json!({"cmd":"capabilities"});
     with_app_drawing(false, |cx, window| {
