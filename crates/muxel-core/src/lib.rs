@@ -559,6 +559,9 @@ pub struct Instance {
     /// User-assigned name; when set it fully replaces the agent's own title.
     #[serde(default)]
     pub custom_name: Option<String>,
+    /// Local address for outside control, independent of the current title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Last title reported by the running program. This is kept separate from
     /// `custom_name` so a manual rename remains an explicit, stable override.
     #[serde(default)]
@@ -775,6 +778,7 @@ impl Instance {
                     .as_deref()
                     .filter(|name| is_useful_auto_name_for_program(name, self.program.as_deref()))
             })
+            .or_else(|| self.label.as_deref().filter(|name| !name.trim().is_empty()))
             .unwrap_or(&self.title)
     }
 
@@ -818,6 +822,7 @@ impl Instance {
         self.session_path = None;
         self.claude_hook_record = None;
         self.session_started = false;
+        self.label = None;
         self.auto_name = None;
         // Duplication is a new local UI action, not the outside launch approval.
         self.control_created = false;
@@ -851,6 +856,7 @@ impl Instance {
             browser_url: None,
             project_file: None,
             custom_name: None,
+            label: None,
             auto_name: None,
             program: preset.program.clone(),
             args: preset.compose_args(),
@@ -951,6 +957,7 @@ impl Instance {
             browser_url: None,
             project_file: None,
             custom_name: None,
+            label: None,
             auto_name: None,
             program: None,
             args: Vec::new(),
@@ -1868,8 +1875,13 @@ fn serialize_shared_instances<S: serde::Serializer>(
         let antigravity = is_antigravity_program(instance.program.as_deref());
         // A project file's page is on this machine's copy, a path no peer has.
         let local_page = instance.machine_url() && instance.browser_url.is_some();
-        if instance.claude_hook_record.is_some() || antigravity || local_page {
+        if instance.claude_hook_record.is_some()
+            || instance.label.is_some()
+            || antigravity
+            || local_page
+        {
             let mut shared = instance.clone();
+            shared.label = None;
             shared.claude_hook_record = None;
             if local_page {
                 shared.browser_url = None;
@@ -2001,6 +2013,7 @@ impl RemoteLayout {
             .cloned()
             .map(|mut instance| {
                 instance.project_id = Uuid::nil();
+                instance.label = None;
                 instance.auto_name = None;
                 instance.claude_hook_record = None;
                 instance.grid = None;
@@ -2217,6 +2230,7 @@ pub fn merge_peer_instances(
             // when this is the first time it has seen the pane.
             instance.claude_hook_record = None;
             let mine = local.iter().find(|l| l.id == instance.id);
+            instance.label = mine.and_then(|i| i.label.clone());
             let antigravity = is_antigravity_program(instance.program.as_deref());
             let local_antigravity =
                 mine.filter(|local| is_antigravity_program(local.program.as_deref()));
@@ -3689,6 +3703,7 @@ mod instance_tests {
     fn duplicate_reset_keeps_settings_but_clears_conversation_state() {
         let mut instance = Instance::shell(Uuid::new_v4());
         instance.custom_name = Some("Manual name".into());
+        instance.label = Some("original".into());
         instance.auto_name = Some("Generated title".into());
         instance.session_id = Some(Uuid::new_v4().to_string());
         instance.claude_hook_record = Some("consumed receipt".into());
@@ -3697,6 +3712,7 @@ mod instance_tests {
         instance.reset_conversation_for_duplicate();
 
         assert_eq!(instance.custom_name.as_deref(), Some("Manual name"));
+        assert_eq!(instance.label, None);
         assert_eq!(instance.auto_name, None);
         assert_eq!(instance.session_id, None);
         assert_eq!(instance.claude_hook_record, None);
@@ -5315,7 +5331,13 @@ mod remote_layout_tests {
 
         let original = RemoteLayout::capture(&proj, &ws, 1);
         ws.instances[0].auto_name = Some("Generated title".into());
+        ws.instances[0].label = Some("local".into());
         let retitled = RemoteLayout::capture(&proj, &ws, 1);
+        assert!(
+            serde_json::to_value(&retitled).unwrap()["instances"][0]
+                .get("label")
+                .is_none()
+        );
         assert_eq!(original.content_key(), retitled.content_key());
 
         ws.instances[0].custom_name = Some("My title".into());

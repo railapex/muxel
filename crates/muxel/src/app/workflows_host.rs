@@ -2123,6 +2123,7 @@ mod pane_tests {
             preset: Some(preset.name.clone()),
             prompt: Some(prompt.into()),
             name: Some(spawn.pane_name.clone()),
+            name_fixed: true,
             ..NewOptions::default()
         }
         .instance(&project, &[preset], 0)
