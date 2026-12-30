@@ -324,7 +324,7 @@ impl MuxelApp {
                     .ghost()
                     .xsmall()
                     .label(button)
-                    .disabled(latest.undoing)
+                    .off(latest.undoing, cx)
                     .tooltip(t("Restore the closed terminals (Ctrl+Alt+Z)"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if several {
