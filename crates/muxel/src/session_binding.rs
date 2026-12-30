@@ -1035,8 +1035,10 @@ pub(crate) fn claude_record_switches(
     bound: Option<&str>,
     confirms_launch: bool,
 ) -> bool {
-    seen != Some(current)
-        && (bound != Some(binding.session_id.as_str()) || !(seen.is_none() && confirms_launch))
+    let confirmed_resume = seen.is_none()
+        && confirms_launch
+        && bound.is_some_and(|id| id.eq_ignore_ascii_case(&binding.session_id));
+    seen != Some(current) && !confirmed_resume
 }
 
 pub(crate) fn claude_receipt_confirms_launch(
@@ -1953,7 +1955,7 @@ pub(crate) fn claude_hook_confirms(
     }
     let from_launch = |at: SystemTime| at >= launched_at;
     if let Some(handled) = handled.filter(|h| h.recorded_at.is_some_and(from_launch)) {
-        return Ok(handled.session_id == session_id);
+        return Ok(handled.session_id.eq_ignore_ascii_case(session_id));
     }
     let Some(startup) = read_claude_record(&claude_startup_path(data, pane))? else {
         return Ok(false);
@@ -1961,10 +1963,11 @@ pub(crate) fn claude_hook_confirms(
     let Ok(event) = serde_json::from_slice::<Value>(&startup.bytes) else {
         return Ok(false);
     };
-    Ok(
-        event.get("session_id").and_then(Value::as_str) == Some(session_id)
-            && claude_hook_stamp(&event).is_some_and(|stamp| from_launch(stamp.recorded_at)),
-    )
+    Ok(event
+        .get("session_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.eq_ignore_ascii_case(session_id))
+        && claude_hook_stamp(&event).is_some_and(|stamp| from_launch(stamp.recorded_at)))
 }
 
 /// One directory snapshot, including no file opens for panes without a record.
@@ -2856,6 +2859,31 @@ mod tests {
     }
 
     #[test]
+    fn a_case_only_difference_in_the_first_resume_confirms_the_saved_conversation() {
+        let root = temp_dir();
+        let data = root.join("data");
+        let home = root.join("home");
+        let pane = Uuid::new_v4();
+        let reported = "abcd1234-1234-4567-8901-abcdef123456";
+        let saved = reported.to_ascii_uppercase();
+        let launched_at = SystemTime::now();
+        resume_hook(&data, &home, &root.join("project"), pane, reported);
+        let binding = read_claude_binding(&data, pane, &home).unwrap();
+        let handled = HandledClaudeRecord::new(pending_receipt(&data, pane), &binding);
+        let confirms =
+            claude_receipt_confirms_launch(&binding, handled.recorded_at, launched_at, true, None);
+        assert!(!claude_record_switches(
+            &binding,
+            &handled.identity,
+            None,
+            Some(&saved),
+            confirms,
+        ));
+        assert!(claude_hook_confirms(&data, pane, &saved, launched_at, Some(&handled)).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_to_b_to_a_between_polls_reads_as_a_switch() {
         let root = temp_dir();
         let data = root.join("data");
@@ -3159,6 +3187,7 @@ mod tests {
 
         start_hook(&data, pane, "startup", &a);
         assert!(confirms(&a, launched_at));
+        assert!(confirms(&a.to_ascii_uppercase(), launched_at));
         assert!(!confirms(&b, launched_at));
         let later = SystemTime::now() + Duration::from_secs(1);
         assert!(!confirms(&a, later), "an earlier launch's note");

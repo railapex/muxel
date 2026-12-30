@@ -126,6 +126,7 @@ fn send_on_socket(
         force: true,
         launch_id: None,
         session_id: None,
+        options: Default::default(),
     };
     let before = session.input_rev();
     serde_json::to_writer(
