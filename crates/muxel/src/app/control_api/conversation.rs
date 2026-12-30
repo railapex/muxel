@@ -98,6 +98,15 @@ impl ClaudeHook {
 }
 
 impl Conversation {
+    /// A wait may bind itself to this id, but still needs fresh proof to type.
+    pub(super) fn candidate(&self) -> Option<&str> {
+        match self {
+            Self::Named(id) => Some(id),
+            Self::Hook(hook) => Some(&hook.session_id),
+            Self::Unknown => None,
+        }
+    }
+
     /// What has to be read before this confirms anything.
     fn hook(&self) -> Option<&ClaudeHook> {
         match self {

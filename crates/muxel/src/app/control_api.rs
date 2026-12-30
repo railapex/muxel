@@ -28,8 +28,10 @@ type CtlResult<T> = Result<T, ctl::Error>;
 mod approval;
 mod conversation;
 mod new;
+mod safe_send;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
+pub(super) use safe_send::ControlSends;
 #[cfg(all(test, windows))]
 mod conversation_tests;
 #[cfg(test)]
@@ -357,6 +359,7 @@ pub(super) enum Answer {
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
+    Guarded(Box<safe_send::GuardedSend>),
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
     Held(HeldSend),
@@ -444,6 +447,7 @@ pub(super) struct Typing {
     pending: PendingInput,
     input_epoch: u64,
     admitted_launch: Uuid,
+    send_guard: Option<safe_send::PasteGuard>,
     input: Input,
     /// `None` for keys that start no turn (`esc`, arrows): no claim either.
     turn: Option<Turn>,
@@ -1260,77 +1264,74 @@ impl MuxelApp {
                 })
                 .detach();
             }
-            Answer::Type(mut typing) => {
+            Answer::Guarded(send) => {
+                self.run_guarded_send(*send, reply, written, cx);
+            }
+            Answer::Type(typing) => {
                 let pending = typing.pending.clone();
                 pending.attach_caller(reply, written, ctl::Response::err(departing()));
-                let Some((site, turn)) = typing.site.take().zip(typing.turn.as_ref()) else {
-                    // No tmux session (so nothing to share), or keys that start no turn.
-                    let pressed = self.control_press(*typing, None, None, cx);
-                    cx.spawn(async move |_this: WeakEntity<Self>, _cx| {
-                        pending.answer(respond(pressed.await));
-                    })
+                let pressed = self.press_with_claim(*typing, cx);
+                cx.spawn(async move |_, _| pending.answer(respond(pressed.await)))
                     .detach();
-                    return;
-                };
-                let (grace_ms, lead_ms) = (turn.grace_ms, turn.lead_ms);
-                let site = Arc::new(site);
-                let (state, activity, force) =
-                    (typing.state, typing.activity.clone(), typing.force);
-                let can_force = matches!(typing.input, Input::Prompt(_));
-                cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    let claim_site = site.clone();
-                    let claimed = cx
-                        .background_executor()
-                        .spawn(async move {
-                            if force {
-                                defer_forced_claim(&claim_site, grace_ms, lead_ms)
-                                    .map(|deferred| (deferred.claim.clone(), Some(deferred), None))
-                            } else {
-                                claim_agent(
-                                    &claim_site,
-                                    grace_ms,
-                                    lead_ms,
-                                    can_force,
-                                    state,
-                                    &activity,
-                                )
-                                .map(|start| (start.claim, None, start.previous))
-                            }
-                        })
-                        .await;
-                    let result = match claimed {
-                        Ok((claim, deferred, previous)) => {
-                            let published =
-                                deferred.as_ref().map(|deferred| deferred.published.clone());
-                            let deferred = deferred.map(|deferred| (site.clone(), deferred));
-                            let pressed = this.update(cx, |app, cx| {
-                                app.control_press(*typing, Some(claim.at), deferred, cx)
-                            });
-                            let sent = match pressed {
-                                Ok(pressed) => pressed.await,
-                                Err(_) => Err("muxel is shutting down".into()),
-                            };
-                            if release_claim_after_result(&sent)
-                                && published
-                                    .as_ref()
-                                    .is_none_or(|published| published.load(Ordering::Acquire))
-                            {
-                                pending.on_interrupt(|| respond(sent.clone()));
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        restore_claim(&site, &claim, previous.as_ref())
-                                    })
-                                    .await;
-                            }
-                            sent
-                        }
-                        Err(error) => Err(error),
-                    };
-                    pending.answer(respond(result));
-                })
-                .detach();
             }
         }
+    }
+
+    fn press_with_claim(
+        &mut self,
+        mut typing: Typing,
+        cx: &mut Context<Self>,
+    ) -> Task<CtlResult<Value>> {
+        let pending = typing.pending.clone();
+        let Some((site, turn)) = typing.site.take().zip(typing.turn.as_ref()) else {
+            // No tmux session (so nothing to share), or keys that start no turn.
+            return self.control_press(typing, None, None, cx);
+        };
+        let (grace_ms, lead_ms) = (turn.grace_ms, turn.lead_ms);
+        let site = Arc::new(site);
+        let (state, activity, force) = (typing.state, typing.activity.clone(), typing.force);
+        let can_force = matches!(typing.input, Input::Prompt(_));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let claim_site = site.clone();
+            let claimed = cx
+                .background_executor()
+                .spawn(async move {
+                    if force {
+                        defer_forced_claim(&claim_site, grace_ms, lead_ms)
+                            .map(|deferred| (deferred.claim.clone(), Some(deferred), None))
+                    } else {
+                        claim_agent(&claim_site, grace_ms, lead_ms, can_force, state, &activity)
+                            .map(|start| (start.claim, None, start.previous))
+                    }
+                })
+                .await;
+            match claimed {
+                Ok((claim, deferred, previous)) => {
+                    let published = deferred.as_ref().map(|deferred| deferred.published.clone());
+                    let deferred = deferred.map(|deferred| (site.clone(), deferred));
+                    let pressed = this.update(cx, |app, cx| {
+                        app.control_press(typing, Some(claim.at), deferred, cx)
+                    });
+                    let sent = match pressed {
+                        Ok(pressed) => pressed.await,
+                        Err(_) => Err("muxel is shutting down".into()),
+                    };
+                    if let Err(error) = &sent
+                        && release_claim_after_result(&sent)
+                        && published
+                            .as_ref()
+                            .is_none_or(|published| published.load(Ordering::Acquire))
+                    {
+                        pending.on_interrupt(|| ctl::Response::err(error.clone()));
+                        cx.background_executor()
+                            .spawn(async move { restore_claim(&site, &claim, previous.as_ref()) })
+                            .await;
+                    }
+                    sent
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
 
     pub(super) fn control_command(
@@ -1415,8 +1416,15 @@ impl MuxelApp {
                 force,
                 launch_id,
                 session_id,
+                options,
             } => match self.control_resolve_for_typing(&agent, caller_instance_id, force) {
                 Ok(iid) => {
+                    if options.once.is_some() || options.when_idle {
+                        let send = safe_send::GuardedSend::new(
+                            iid, text, force, launch_id, session_id, options,
+                        );
+                        return self.guard_send(send, cx);
+                    }
                     let pinned = session_id.is_some();
                     let looks = !force
                         && self
@@ -2041,6 +2049,7 @@ impl MuxelApp {
             pending,
             input_epoch: admitted.input_epoch(),
             admitted_launch: admitted.id,
+            send_guard: None,
             input,
             turn,
             site: self.control_claim_site(inst),
@@ -2127,13 +2136,17 @@ impl MuxelApp {
         iid: Uuid,
         prompt: &str,
         force: bool,
+        composer: Option<muxel_terminal::InputBoxAgent>,
         cx: &App,
     ) -> CtlResult<()> {
         let view = self.terminal_view(iid).map(|view| view.read(cx));
-        let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
+        if force || (composer.is_none() && view.is_none_or(|view| !view.checks_sends())) {
             return Ok(());
-        };
-        if !view.takes_enter(prompt) {
+        }
+        if !view.is_some_and(|view| match composer {
+            Some(agent) => view.takes_waiting_enter(agent, prompt),
+            None => view.takes_enter(prompt),
+        }) {
             let agent = ctl::short_id(iid);
             return Err(ctl::Error::new(
                 ErrorCode::Blocked,
@@ -2377,6 +2390,20 @@ impl MuxelApp {
                 if let Err(error) = self.control_trust_guard(iid, force, cx) {
                     return Task::ready(Err(error));
                 }
+                let send_guard = typing.send_guard;
+                let composer = if let Some(guard) = &send_guard {
+                    let checked = guard.check_prompt(self, &session, cx).and_then(|composer| {
+                        check_send_state(admission)?;
+                        self.control_sends.before_paste(guard)?;
+                        Ok(composer)
+                    });
+                    match checked {
+                        Ok(composer) => composer,
+                        Err(error) => return Task::ready(Err(error)),
+                    }
+                } else {
+                    None
+                };
                 let mut attempt = self
                     .terminal_view(iid)
                     .and_then(|view| view.read(cx).begin_prompt_submission(&text));
@@ -2429,9 +2456,12 @@ impl MuxelApp {
                     // hasn't parsed. An agent that never stops drawing isn't asking
                     // anything. `--force` goes into a question, but never into another
                     // conversation.
-                    if pin.is_some() || (!force && attempt.is_some()) {
+                    if composer.is_some() || pin.is_some() || (!force && attempt.is_some()) {
                         let ready = |view: &TerminalView| {
-                            force || !view.checks_sends() || view.takes_enter(&text)
+                            match composer {
+                                Some(agent) => view.takes_waiting_enter(agent, &text),
+                                None => force || !view.checks_sends() || view.takes_enter(&text),
+                            }
                         };
                         catch_up(&this, iid, &session, ready, cx).await;
                     }
@@ -2451,7 +2481,10 @@ impl MuxelApp {
                         });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
                         // So can any other question.
-                        app.control_enter_guard(iid, &text, force, cx)?;
+                        if let Some(guard) = &send_guard {
+                            guard.check_binding(app, &session).map_err(ctl::Error::after_paste)?;
+                        }
+                        app.control_enter_guard(iid, &text, force, composer, cx)?;
                         if let Some(pin) = &pin
                             && app.check_pin(iid, pin, read.as_ref(), cx).is_err()
                         {
@@ -2539,6 +2572,9 @@ impl MuxelApp {
                                     // Recheck all input after the first Enter, including
                                     // pointer reports, before admitting a retry.
                                     if session.input_rev() != revision {
+                                        return Err(Unconfirmed::Interrupted);
+                                    }
+                                    if send_guard.as_ref().is_some_and(|guard| guard.check_binding(app, &session).is_err()) {
                                         return Err(Unconfirmed::Interrupted);
                                     }
                                     // Only Codex gets this retry, so there's

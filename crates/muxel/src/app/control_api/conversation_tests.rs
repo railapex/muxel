@@ -375,6 +375,25 @@ fn start(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, agent: &Agent,
 }
 
 #[test]
+fn a_waiting_send_refuses_a_different_conversation_even_without_an_explicit_pin() {
+    with_agent("codex", |cx, window, agent| {
+        start(cx, window, &agent, "codex");
+        let before = agent.session.input_rev();
+        let send = json!({"cmd":"send","agent":agent.pane,"text":"only for the first thread","when_idle":true,"timeout_secs":2});
+        let reply = ask_during(cx, window, 4, send, |cx| {
+            if window
+                .read_with(cx, |app, _| !app.pending_inputs.pending().is_empty())
+                .unwrap()
+            {
+                agent.title(B);
+            }
+        });
+        assert_eq!(reply["reason"], "conversation_changed", "{reply}");
+        assert_eq!(agent.session.input_rev(), before);
+    });
+}
+
+#[test]
 fn a_remote_control_command_gets_its_enter_without_claiming_a_turn() {
     with_agent("claude", |cx, window, agent| {
         for command in ["/rc", "/remote-control"] {

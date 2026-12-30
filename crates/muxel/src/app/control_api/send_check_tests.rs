@@ -77,6 +77,7 @@ impl Agent {
             force: false,
             launch_id: None,
             session_id: None,
+            options: Default::default(),
         }
     }
 
@@ -300,6 +301,172 @@ fn a_box_is_read_wherever_its_agent_was_started() {
             assert_eq!(takes_enter, codex, "{}", agent.program);
         });
     }
+}
+
+#[test]
+fn a_waiting_send_leaves_the_draft_alone_and_a_repeat_never_types() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("unfinished");
+        let before = agent.session.input_rev();
+        let mut send = json!({"cmd":"send","agent":agent.pane,"text":"/rc","when_idle":true,"once":"cmd","timeout_secs":5});
+        let mut waits = 0;
+        let reply = ask_during(cx, window, 4, send.clone(), |cx| {
+            waits += 1;
+            if waits == 5 {
+                assert_eq!(agent.session.input_rev(), before);
+                window
+                    .update(cx, |app, window, cx| {
+                        let pid = app.workspace.instance(agent.pane).unwrap().project_id;
+                        let project = app.workspace.project(pid).unwrap();
+                        let newer = project.layout_updated_at.unwrap_or(0) + 1;
+                        let mut peer =
+                            muxel_core::RemoteLayout::capture(project, &app.workspace, newer);
+                        peer.instances
+                            .iter_mut()
+                            .find(|i| i.id == agent.pane)
+                            .unwrap()
+                            .custom_name = Some("Renamed".into());
+                        app.adopt_peer_layout(pid, peer, window, cx);
+                    })
+                    .unwrap();
+                agent.draw_box("");
+            } else if agent.session.input_rev() == before + 1 {
+                agent.draw_box("/rc");
+            }
+        });
+        assert_eq!(reply["result"]["outcome"], "no_turn_expected", "{reply}");
+        assert_eq!(
+            ask(cx, window, 4, send.clone())["result"]["duplicate"],
+            true
+        );
+        send["text"] = json!("new message");
+        assert_eq!(ask(cx, window, 4, send)["code"], "key_reused");
+        assert_eq!(agent.session.input_rev(), before + 2);
+    });
+}
+
+#[test]
+fn a_wait_in_a_shell_needs_a_readable_empty_box_and_no_unsent_keys() {
+    with_agent("codex", false, |cx, window, agent| {
+        let wait = json!({"cmd":"send","agent":agent.pane,"text":"hello","when_idle":true,"timeout_secs":1});
+        for reason in ["prompt_hidden", "draft_present"] {
+            if reason == "prompt_hidden" {
+                agent.draw("PS> ", (1, 5));
+            } else {
+                agent.session.write_user_input(b"my draft");
+                agent.draw_box("");
+                assert!(agent.session.unsent_text());
+            }
+            let before = agent.session.input_rev();
+            let reply = ask(cx, window, 4, wait.clone());
+            assert_eq!(agent.session.input_rev(), before, "{reply}");
+            assert_eq!(reply["code"], "timed_out", "{reply}");
+            assert_eq!(reply["reason"], reason);
+        }
+    });
+}
+
+#[test]
+fn a_wait_cannot_follow_a_binding_switch_before_a_conversation_is_known() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent.draw_box("my draft");
+        let before = agent.session.input_rev();
+        let wait = json!({"cmd":"send","agent":agent.pane,"text":"hello","when_idle":true,"timeout_secs":2});
+        let mut changed = false;
+        let reply = ask_during(cx, window, 4, wait, |cx| {
+            if !changed
+                && window
+                    .read_with(cx, |app, _| !app.pending_inputs.pending().is_empty())
+                    .unwrap()
+            {
+                let now = std::time::SystemTime::now();
+                agent.session.provider_switched(now, now);
+                changed = true;
+            }
+        });
+        assert!(changed);
+        assert_eq!(reply["reason"], "conversation_changed", "{reply}");
+        assert_eq!(agent.session.input_rev(), before);
+    });
+}
+
+#[test]
+fn a_wait_stops_when_a_peer_replaces_the_conversation_on_the_same_terminal() {
+    with_agent("claude", false, |cx, window, agent| {
+        agent.draw_box("my draft");
+        let before = agent.session.input_rev();
+        let revision = agent.session.binding_revision();
+        let mut switched = false;
+        let wait = json!({"cmd":"send","agent":agent.pane,"text":"hello","when_idle":true,"timeout_secs":2});
+        let reply = ask_during(cx, window, 4, wait, |cx| {
+            if !switched
+                && window
+                    .read_with(cx, |app, _| !app.pending_inputs.pending().is_empty())
+                    .unwrap()
+            {
+                window
+                    .update(cx, |app, window, cx| {
+                        // Both updates land before the worker can poll again.
+                        for id in [Some(Uuid::new_v4().to_string()), None] {
+                            let pid = app.workspace.instance(agent.pane).unwrap().project_id;
+                            let project = app.workspace.project(pid).unwrap();
+                            let newer = project.layout_updated_at.unwrap_or(0) + 1;
+                            let mut peer =
+                                muxel_core::RemoteLayout::capture(project, &app.workspace, newer);
+                            peer.instances
+                                .iter_mut()
+                                .find(|i| i.id == agent.pane)
+                                .unwrap()
+                                .session_id = id;
+                            app.adopt_peer_layout(pid, peer, window, cx);
+                        }
+                    })
+                    .unwrap();
+                agent.draw_box("");
+                switched = true;
+            }
+        });
+        assert!(switched);
+        assert_eq!(agent.session.binding_revision(), revision);
+        assert_eq!(reply["reason"], "conversation_changed", "{reply}");
+        assert_eq!(agent.session.input_rev(), before);
+    });
+}
+
+#[test]
+fn a_repeat_after_a_withheld_enter_includes_the_original_failure() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        let before = agent.session.input_rev();
+        let send = json!({"cmd":"send","agent":agent.pane,"text":"hello","once":"ticket"});
+        let first = ask_during(cx, window, 4, send.clone(), |_| {
+            if agent.session.input_rev() == before + 1 {
+                agent.session.write_user_input(b"\x1b");
+            }
+        });
+        assert_eq!(first["code"], "input_changed", "{first}");
+        let after = agent.session.input_rev();
+        let repeat = ask(cx, window, 4, send);
+        assert_eq!(repeat["code"], "duplicate");
+        assert_eq!(repeat["original"], first);
+        assert_eq!(agent.session.input_rev(), after);
+    });
+}
+
+#[test]
+fn a_wait_that_expires_with_a_draft_types_nothing_and_releases_its_key() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent.draw_box("my draft");
+        let before = agent.session.input_rev();
+        let mut send = json!({"cmd":"send","agent":agent.pane,"text":"first","when_idle":true,"once":"msg","timeout_secs":1});
+        let expired = ask(cx, window, 4, send.clone());
+        assert_eq!(expired["code"], "timed_out", "{expired}");
+        send["when_idle"] = json!(false);
+        send["timeout_secs"] = Value::Null;
+        send["text"] = json!("second");
+        assert_eq!(ask(cx, window, 4, send)["code"], "draft_present");
+        assert_eq!(agent.session.input_rev(), before);
+    });
 }
 
 /// The next version of an agent can ask something in a way muxel has never seen.
@@ -620,6 +787,24 @@ const PERMISSION_REQUEST: &str = " Bash command\n\n   cargo test --workspace\n  
 /// paste and its Enter, for work it has in the background, say.
 #[test]
 fn a_send_does_not_answer_a_permission_request() {
+    with_agent("claude", false, |cx, window, agent| {
+        // A Claude started in a shell has no provider in its launch metadata.
+        // The wait recognized the box, so it must still check before Enter.
+        agent.draw_box("");
+        let before = agent.session.input_rev();
+        let mut asked = false;
+        let send = json!({"cmd":"send","agent":agent.pane,"text":"a prompt","when_idle":true,"timeout_secs":2});
+        let withheld = ask_during(cx, window, 4, send, |_| {
+            if !asked && agent.session.input_rev() == before + 1 {
+                agent.draw(&format!("{PERMISSION_REQUEST}\x1b[?25l"), (1, 1));
+                asked = true;
+            }
+        });
+        assert!(asked, "{withheld}");
+        assert_eq!(agent.session.input_rev(), before + 1, "{withheld}");
+        assert_eq!(withheld["code"], "blocked", "{withheld}");
+        assert_eq!(withheld["pasted"], true);
+    });
     with_agent("claude", true, |cx, window, agent| {
         let ask = |_: &mut TestAppContext| {
             agent.draw(&format!("{PERMISSION_REQUEST}\x1b[?25l"), (1, 1));
