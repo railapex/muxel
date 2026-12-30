@@ -122,6 +122,43 @@ fn a_send_whose_caller_has_given_up_types_nothing() {
 }
 
 #[test]
+fn a_disconnected_wait_cannot_type_once_the_app_catches_up() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        let before = session.input_rev();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let line = json!({"version":4,"token":"test","command":{
+            "cmd":"send","agent":pane,"text":"rem cancelled","when_idle":true
+        }});
+        writeln!(client, "{line}").unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            crate::control::serve(stream, "test", &tx, || {});
+        });
+        let incoming = rx.recv_blocking().unwrap();
+        drop(client);
+        let start = Instant::now();
+        while !worker.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.join().unwrap();
+        window
+            .update(cx, |app, _, cx| app.answer_control(incoming, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), before);
+        assert!(
+            window
+                .read_with(cx, |app, _| app.pending_inputs.pending().is_empty())
+                .unwrap()
+        );
+    });
+}
+
+#[test]
 fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
     let supported = json!({"ok":true,"result":{"operations":[
         {"name":"new","version":2},
@@ -129,6 +166,9 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new.effort","version":3},
         {"name":"new_status","version":2},
         {"name":"send.launch_id","version":2},
+        {"name":"send.once","version":4},
+        {"name":"send.when_idle","version":4},
+        {"name":"send.timeout_secs","version":4},
         {"name":"send.session_id","version":5},
     ]}});
     let capabilities = || json!({"cmd":"capabilities"});
