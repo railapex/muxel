@@ -310,7 +310,15 @@ pub(crate) fn serve(
                 finished = Some(completion);
                 written
             });
-            dispatch(request, tx, written)
+            if let Some(wait) = attached_wait(&request.command) {
+                // A dropped caller releases the written channel just like an
+                // expired dispatch. The app checks it again before pasting.
+                dispatch_with_wait(request, tx, written, |answer| {
+                    wait_connected(&stream, answer, wait + REPLY_TIMEOUT)
+                })
+            } else {
+                dispatch(request, tx, written)
+            }
         }
         Err(error) => Response::err(error),
     };
@@ -385,6 +393,43 @@ fn read_request(stream: &TcpStream, token: &str) -> Result<Request, control::Err
         .read_line(&mut line)
         .map_err(|e| format!("reading the request: {e}"))?;
     control::read_request(&line, |sent| same_secret(sent.as_bytes(), token.as_bytes()))
+}
+
+fn attached_wait(command: &Command) -> Option<Duration> {
+    match command {
+        Command::Send { options, .. } if options.when_idle => {
+            Some(Duration::from_secs(options.wait_secs()))
+        }
+        _ => None,
+    }
+}
+
+fn wait_connected(
+    mut stream: &TcpStream,
+    answer: mpsc::Receiver<Response>,
+    timeout: Duration,
+) -> Result<Response, mpsc::RecvTimeoutError> {
+    use std::io::ErrorKind;
+    let deadline = Instant::now() + timeout;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match answer.recv_timeout(left.min(Duration::from_millis(100))) {
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            result => return result,
+        }
+        match stream.read(&mut [0; 64]) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Ok(n) if n > 0 => {}
+            _ => return Err(mpsc::RecvTimeoutError::Disconnected),
+        }
+    }
 }
 
 fn dispatch(
@@ -545,6 +590,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             force,
             launch_id,
             session_id,
+            options,
         }) if text == "-" => {
             let mut text = String::new();
             match std::io::stdin().read_to_string(&mut text) {
@@ -554,6 +600,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                     force,
                     launch_id,
                     session_id,
+                    options,
                 }),
                 Ok(_) => {
                     return fail(
@@ -1082,7 +1129,9 @@ fn request_at(path: &Path, command: Command) -> Result<Value, control::Error> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|_| unavailable(NOT_RUNNING))?;
-    let _ = stream.set_read_timeout(Some(REPLY_TIMEOUT + IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(
+        REPLY_TIMEOUT + IO_TIMEOUT + attached_wait(&command).unwrap_or_default(),
+    ));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut line = serde_json::to_string(&Request {
         version: control::request_version(&command),
@@ -1704,6 +1753,7 @@ mod tests {
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             },
         )
         .unwrap_err();
@@ -2235,6 +2285,7 @@ mod tests {
             force: false,
             launch_id: Some(uuid::Uuid::from_u128(42)),
             session_id: None,
+            options: Default::default(),
         };
         let refused = request_at(&path, send()).unwrap_err();
         assert_eq!(refused.code, Some(ErrorCode::Working));
@@ -2335,6 +2386,7 @@ mod tests {
                 force: false,
                 launch_id: Some(uuid::Uuid::from_u128(42)),
                 session_id: None,
+                options: Default::default(),
             },
             Command::New {
                 project: "repo".into(),

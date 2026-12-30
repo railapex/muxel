@@ -1919,6 +1919,14 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
+- **Wait for a free prompt** — `ctl send AGENT TEXT --when-idle` waits up to
+  ten minutes, or `--timeout SECS` (1–3600). One message can wait per pane.
+  It stays with the same launch and, when known, conversation. Disconnecting
+  withdraws a waiting send. A paste that already started may still go through.
+- **Avoid a second paste** — `ctl send AGENT TEXT --once KEY` remembers the
+  receipt, including uncertain input, for up to 64 keys per pane until the
+  workspace closes. The same key with different text is refused. A refusal
+  before typing leaves the key free. Can be combined with `--when-idle`.
 - **Send receipts** — if the screen misses a turn in a known local Codex
   conversation, `ctl send` also checks the latest saved user message and gives
   it up to three more seconds to appear. Claude's `/rc` and `/remote-control`

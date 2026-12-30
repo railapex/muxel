@@ -28,8 +28,10 @@ type CtlResult<T> = Result<T, ctl::Error>;
 mod approval;
 mod conversation;
 mod new;
+mod safe_send;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
+pub(super) use safe_send::ControlSends;
 #[cfg(all(test, windows))]
 mod conversation_tests;
 #[cfg(test)]
@@ -357,6 +359,7 @@ pub(super) enum Answer {
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
+    Guarded(Box<safe_send::GuardedSend>),
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
     Held(HeldSend),
@@ -444,6 +447,7 @@ pub(super) struct Typing {
     pending: PendingInput,
     input_epoch: u64,
     admitted_launch: Uuid,
+    send_guard: Option<safe_send::PasteGuard>,
     input: Input,
     /// `None` for keys that start no turn (`esc`, arrows): no claim either.
     turn: Option<Turn>,
@@ -1260,77 +1264,74 @@ impl MuxelApp {
                 })
                 .detach();
             }
-            Answer::Type(mut typing) => {
+            Answer::Guarded(send) => {
+                self.run_guarded_send(*send, reply, written, cx);
+            }
+            Answer::Type(typing) => {
                 let pending = typing.pending.clone();
                 pending.attach_caller(reply, written, ctl::Response::err(departing()));
-                let Some((site, turn)) = typing.site.take().zip(typing.turn.as_ref()) else {
-                    // No tmux session (so nothing to share), or keys that start no turn.
-                    let pressed = self.control_press(*typing, None, None, cx);
-                    cx.spawn(async move |_this: WeakEntity<Self>, _cx| {
-                        pending.answer(respond(pressed.await));
-                    })
+                let pressed = self.press_with_claim(*typing, cx);
+                cx.spawn(async move |_, _| pending.answer(respond(pressed.await)))
                     .detach();
-                    return;
-                };
-                let (grace_ms, lead_ms) = (turn.grace_ms, turn.lead_ms);
-                let site = Arc::new(site);
-                let (state, activity, force) =
-                    (typing.state, typing.activity.clone(), typing.force);
-                let can_force = matches!(typing.input, Input::Prompt(_));
-                cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    let claim_site = site.clone();
-                    let claimed = cx
-                        .background_executor()
-                        .spawn(async move {
-                            if force {
-                                defer_forced_claim(&claim_site, grace_ms, lead_ms)
-                                    .map(|deferred| (deferred.claim.clone(), Some(deferred), None))
-                            } else {
-                                claim_agent(
-                                    &claim_site,
-                                    grace_ms,
-                                    lead_ms,
-                                    can_force,
-                                    state,
-                                    &activity,
-                                )
-                                .map(|start| (start.claim, None, start.previous))
-                            }
-                        })
-                        .await;
-                    let result = match claimed {
-                        Ok((claim, deferred, previous)) => {
-                            let published =
-                                deferred.as_ref().map(|deferred| deferred.published.clone());
-                            let deferred = deferred.map(|deferred| (site.clone(), deferred));
-                            let pressed = this.update(cx, |app, cx| {
-                                app.control_press(*typing, Some(claim.at), deferred, cx)
-                            });
-                            let sent = match pressed {
-                                Ok(pressed) => pressed.await,
-                                Err(_) => Err("muxel is shutting down".into()),
-                            };
-                            if release_claim_after_result(&sent)
-                                && published
-                                    .as_ref()
-                                    .is_none_or(|published| published.load(Ordering::Acquire))
-                            {
-                                pending.on_interrupt(|| respond(sent.clone()));
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        restore_claim(&site, &claim, previous.as_ref())
-                                    })
-                                    .await;
-                            }
-                            sent
-                        }
-                        Err(error) => Err(error),
-                    };
-                    pending.answer(respond(result));
-                })
-                .detach();
             }
         }
+    }
+
+    fn press_with_claim(
+        &mut self,
+        mut typing: Typing,
+        cx: &mut Context<Self>,
+    ) -> Task<CtlResult<Value>> {
+        let pending = typing.pending.clone();
+        let Some((site, turn)) = typing.site.take().zip(typing.turn.as_ref()) else {
+            // No tmux session (so nothing to share), or keys that start no turn.
+            return self.control_press(typing, None, None, cx);
+        };
+        let (grace_ms, lead_ms) = (turn.grace_ms, turn.lead_ms);
+        let site = Arc::new(site);
+        let (state, activity, force) = (typing.state, typing.activity.clone(), typing.force);
+        let can_force = matches!(typing.input, Input::Prompt(_));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let claim_site = site.clone();
+            let claimed = cx
+                .background_executor()
+                .spawn(async move {
+                    if force {
+                        defer_forced_claim(&claim_site, grace_ms, lead_ms)
+                            .map(|deferred| (deferred.claim.clone(), Some(deferred), None))
+                    } else {
+                        claim_agent(&claim_site, grace_ms, lead_ms, can_force, state, &activity)
+                            .map(|start| (start.claim, None, start.previous))
+                    }
+                })
+                .await;
+            match claimed {
+                Ok((claim, deferred, previous)) => {
+                    let published = deferred.as_ref().map(|deferred| deferred.published.clone());
+                    let deferred = deferred.map(|deferred| (site.clone(), deferred));
+                    let pressed = this.update(cx, |app, cx| {
+                        app.control_press(typing, Some(claim.at), deferred, cx)
+                    });
+                    let sent = match pressed {
+                        Ok(pressed) => pressed.await,
+                        Err(_) => Err("muxel is shutting down".into()),
+                    };
+                    if let Err(error) = &sent
+                        && release_claim_after_result(&sent)
+                        && published
+                            .as_ref()
+                            .is_none_or(|published| published.load(Ordering::Acquire))
+                    {
+                        pending.on_interrupt(|| ctl::Response::err(error.clone()));
+                        cx.background_executor()
+                            .spawn(async move { restore_claim(&site, &claim, previous.as_ref()) })
+                            .await;
+                    }
+                    sent
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
 
     pub(super) fn control_command(
@@ -1415,8 +1416,15 @@ impl MuxelApp {
                 force,
                 launch_id,
                 session_id,
+                options,
             } => match self.control_resolve_for_typing(&agent, caller_instance_id, force) {
                 Ok(iid) => {
+                    if options.once.is_some() || options.when_idle {
+                        let send = safe_send::GuardedSend::new(
+                            iid, text, force, launch_id, session_id, options,
+                        );
+                        return self.guard_send(send, cx);
+                    }
                     let pinned = session_id.is_some();
                     let looks = !force
                         && self
@@ -2041,6 +2049,7 @@ impl MuxelApp {
             pending,
             input_epoch: admitted.input_epoch(),
             admitted_launch: admitted.id,
+            send_guard: None,
             input,
             turn,
             site: self.control_claim_site(inst),
@@ -2375,6 +2384,11 @@ impl MuxelApp {
                 }
                 let admission = self.control_send_admission(iid, force, cx);
                 if let Err(error) = self.control_trust_guard(iid, force, cx) {
+                    return Task::ready(Err(error));
+                }
+                if let Some(guard) = &typing.send_guard
+                    && let Err(error) = self.control_sends.before_paste(guard)
+                {
                     return Task::ready(Err(error));
                 }
                 let mut attempt = self
