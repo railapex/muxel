@@ -113,6 +113,10 @@ pub fn is_agent_program(program: Option<&str>) -> bool {
 /// read, and nor is its thinking. A turn with no text yet — a slash command, a
 /// prompt only just sent — reads the turn before it instead.
 pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Option<String> {
+    claude_reply(jsonl, scope, false)
+}
+
+fn claude_reply(jsonl: &str, scope: ReadAloudScope, current_only: bool) -> Option<String> {
     #[derive(PartialEq)]
     enum Item {
         Text(String),
@@ -151,7 +155,7 @@ pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Optio
                         .as_array()
                         .is_some_and(|blocks| blocks.iter().any(|b| b["type"] != "tool_result"));
                 if prompt {
-                    if has_text(&turn) {
+                    if !current_only && has_text(&turn) {
                         previous = std::mem::take(&mut turn);
                     } else {
                         turn.clear();
@@ -162,11 +166,11 @@ pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Optio
                 for block in content.as_array().into_iter().flatten() {
                     match block["type"].as_str() {
                         Some("text") => {
-                            if let Some(text) = block["text"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
+                            if let Some(text) =
+                                block["text"].as_str().filter(|t| !t.trim().is_empty())
                             {
+                                // Indentation distinguishes a code sample from a question.
+                                let text = if current_only { text } else { text.trim() };
                                 turn.push(Item::Text(text.to_string()));
                             }
                         }
@@ -179,6 +183,9 @@ pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Optio
         }
     }
 
+    if current_only && !matches!(turn.last(), Some(Item::Text(_))) {
+        return None;
+    }
     let turn = if has_text(&turn) { turn } else { previous };
     let texts: Vec<&str> = match scope {
         ReadAloudScope::WholeTurn => turn.iter().filter_map(text).collect(),
@@ -296,6 +303,87 @@ pub fn reply_from_screen(screen: &str, scope: ReadAloudScope) -> Option<String> 
     };
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Only the last assistant message following a sent prompt can ask a question.
+/// Read Aloud can use earlier text during a silent turn or a tool call. Here
+/// that would bring back a question that the user has already answered.
+pub fn question_from_turn(screen: &str, claude: Option<&str>) -> Option<String> {
+    let lines: Vec<_> = screen.lines().map(str::trim_end).collect();
+    let end = composer_start(&lines);
+    // A fresh prompt without an answer also looks like a composer. Only skip
+    // an empty prompt, a framed composer, or one with a status footer.
+    if let Some(at) = lines[end..].iter().position(|line| prompt_line(line)) {
+        let composer = &lines[end + at..];
+        if composer[0].chars().count() > 1 && !composer[1..].iter().any(|line| !line.is_empty()) {
+            return None;
+        }
+    }
+    let prompt = lines[..end].iter().rposition(|line| prompt_line(line))?;
+    let blocks = split_blocks(&lines[prompt + 1..end]);
+    let block = blocks.iter().rev().find(|b| kind(b) != Kind::Chrome)?;
+    if kind(block) != Kind::Message {
+        return None;
+    }
+    // Strip just the two columns of the TUI marker. Dedenting the whole
+    // message can turn an indented code sample into ordinary prose.
+    let head = block.head.strip_prefix(BULLETS)?;
+    let message = std::iter::once(head.strip_prefix(' ').unwrap_or(head))
+        .chain(
+            block
+                .body
+                .iter()
+                .filter(|line| indent(line) < RIGHT_ALIGNED)
+                .map(|line| dedent(line, 2)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    let shown = final_question(&message)?;
+    let Some(jsonl) = claude else {
+        return Some(shown.to_owned());
+    };
+    let reply = claude_reply(jsonl, ReadAloudScope::FinalMessage, true)?;
+    let question = final_question(&reply)?;
+    reply_on_screen(question, shown).then(|| question.to_owned())
+}
+
+/// A written question is the final paragraph, including any wrapped lines.
+/// Earlier questions in a reply that ends with a statement don't count.
+pub fn final_question(reply: &str) -> Option<&str> {
+    let reply = reply.trim_end();
+    if !reply.ends_with('?') {
+        return None;
+    }
+    let mut start = reply.len();
+    for line in reply.rsplit('\n') {
+        if line.trim().is_empty() {
+            break;
+        }
+        start = start.saturating_sub(line.len() + 1);
+    }
+    let paragraph = &reply[start..];
+    if !paragraph.chars().any(char::is_alphabetic)
+        || paragraph.lines().any(|line| {
+            line.starts_with("    ")
+                || line.starts_with('\t')
+                || line.trim_start().starts_with(['>', '│', '┃'])
+                || looks_like_code(line)
+        })
+    {
+        return None;
+    }
+    let mut fence = None;
+    for line in reply.lines().map(str::trim_start) {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = &line[..3];
+            if fence.is_none() {
+                fence = Some(marker);
+            } else if fence == Some(marker) {
+                fence = None;
+            }
+        }
+    }
+    fence.is_none().then(|| paragraph.trim_start())
 }
 
 /// Whether `line` is a prompt line. The glyph only counts at the left edge — or
@@ -1509,6 +1597,53 @@ mod tests {
             final_msg(&screen).as_deref(),
             Some("Get to finished work sooner.")
         );
+    }
+
+    #[test]
+    fn a_silent_turn_cannot_revive_a_question_in_scrollback() {
+        use super::question_from_turn;
+        let screen = "❯ Review\n\n⏺ Keep the file?";
+        let silent = jsonl(&[prompt("Review"), said("Keep the file?"), prompt("Yes")]);
+        assert_eq!(question_from_turn(screen, Some(&silent)), None);
+        let old = jsonl(&[prompt("Review"), said("Keep the file?")]);
+        let current = format!("{screen}\n❯ Yes\n\n⏺ Saved.");
+        assert_eq!(question_from_turn(&current, Some(&old)), None);
+        assert_eq!(question_from_turn(&format!("{screen}\n❯ Yes"), None), None);
+        assert_eq!(
+            question_from_turn(&format!("{screen}\n⏺ Read(file)"), None),
+            None
+        );
+        assert_eq!(
+            question_from_turn("❯ Review\n⏺ Example:\n\n      save()?", None),
+            None
+        );
+        assert_eq!(
+            question_from_turn(screen, Some(&old)).as_deref(),
+            Some("Keep the file?")
+        );
+    }
+
+    #[test]
+    fn a_question_must_be_prose_in_the_last_reply_paragraph() {
+        for text in [
+            "Copied:\n\n> Overwrite?",
+            "Example:\n\n    overwrite()?",
+            "\toverwrite()?",
+            "Example:\n\n```rust\noverwrite()?",
+        ] {
+            assert_eq!(super::final_question(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_last_paragraph_can_be_a_written_question() {
+        assert_eq!(
+            super::final_question("Done.\r\n \r\nKeep the file\r\nor delete it?  \r\n"),
+            Some("Keep the file\r\nor delete it?")
+        );
+        assert_eq!(super::final_question("Ça va?"), Some("Ça va?"));
+        assert_eq!(super::final_question("Keep it?\n\nI kept it."), None);
+        assert_eq!(super::final_question(""), None);
     }
 
     #[test]

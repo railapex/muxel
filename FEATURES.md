@@ -2034,6 +2034,12 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Written questions** — when the last paragraph of a finished agent reply
+  ends in a question mark, `ctl status`, `panes` and the agent in `show`
+  include that paragraph as `asks`. Typing or starting another turn clears it.
+  The background check looks for a sent prompt and a final assistant message.
+  Earlier replies, quotes and code do not count. Only provider cards offer
+  choices through `ctl answer`.
 - **Last reply and unread activity** — `ctl status` and `panes` report
   `last_spoke_at`, the most recent finish or request for input in Unix
   milliseconds, and `is_unread`. A new turn leaves an unseen reply unread
