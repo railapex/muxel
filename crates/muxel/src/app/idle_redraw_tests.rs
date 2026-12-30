@@ -183,6 +183,43 @@ mod live {
     }
 
     #[test]
+    fn a_marked_hidden_tab_can_print_without_redrawing_the_sidebar() {
+        with_app(|cx, main, fx| {
+            let mut agent = Instance::shell(fx.pid);
+            let iid = agent.id;
+            agent.activity.summon(1);
+            show(cx, main, fx.pid, agent);
+            change(cx, main, |app| {
+                let other = Instance::shell(fx.pid);
+                let front = other.id;
+                app.workspace.add_instance(other);
+                let layout = &mut app.workspace.project_mut(fx.pid).unwrap().layout;
+                muxel_core::add_tab(layout, iid, front);
+                muxel_core::set_active_tab(layout, front);
+                app.active_instance = Some(front);
+                app.sidebar_collapsed = false;
+            });
+            let script = "[Console]::WriteLine('ready'); while ($null -ne [Console]::ReadLine()) { [Console]::WriteLine('x' * 100); [Console]::WriteLine('printed') }";
+            let pane = run(cx, main, iid, powershell(script));
+            wait_for(cx, &pane, "the first line", |view| {
+                view.visible_text().contains("ready")
+            });
+            settle(cx, main);
+            let before = frames();
+            pane.session.write_input(b"go\r");
+            wait_for(cx, &pane, "the printed text", |view| {
+                view.visible_text().contains("printed")
+            });
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+            assert_eq!(frames(), before, "printing rebuilt the window and sidebar");
+            main.update(cx, |app, _, _| {
+                assert!(app.workspace.instance(iid).unwrap().activity.summoned());
+            });
+        });
+    }
+
+    #[test]
     fn an_idle_window_with_an_agent_draws_six_frames_a_minute() {
         with_app(|cx, main, fx| {
             let mut agent = Instance::from_preset(fx.pid, &AgentPreset::opencode());
