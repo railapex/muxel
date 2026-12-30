@@ -396,21 +396,93 @@ fn a_detached_wait_is_on_disk_before_ack_and_its_cancellation_survives_reopen() 
                 .with_file_name("sends.json")
         };
         let path = open(cx);
+        // A v1 reader takes the first 64 keys per pane. The new wait must
+        // survive even when all 64 places started out full.
+        let keys: Vec<_> = (0..64)
+            .map(|n| {
+                json!({"pane":agent.pane,"key":format!("old-{n}"),
+                "state":"done","result":{"ok":true,"result":{"sent":true}}})
+            })
+            .collect();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json!({"version":1,"keys":keys}).to_string()).unwrap();
+        open(cx);
         let before = agent.session.input_rev();
         let send = json!({"cmd":"send","agent":agent.pane,"text":"only in this thread","once":"one","when_idle":true,"detach":true});
         let queued = ask(cx, window, 7, send.clone());
         assert_eq!(queued["result"]["queued"], true, "{queued}");
         let saved = || std::fs::read_to_string(&path).unwrap();
-        assert!(saved().contains("only in this thread"));
+        let journal: Value = serde_json::from_str(&saved()).unwrap();
+        assert_eq!(journal["version"], 1);
+        let records = journal["keys"].as_array().unwrap();
+        assert_eq!(records.len(), 64);
+        let wait = records.last().unwrap();
+        assert_eq!(wait["key"], "one");
+        assert_eq!(wait["state"], "queued");
+        assert_eq!(wait["send"]["text"], "only in this thread");
+        assert_eq!(wait["send"]["restart_guard"], A);
+        assert!(wait["send"].get("session_id").is_none());
+        assert!(wait["enqueue_id"].is_string());
+        let unverifiable = ask(
+            cx,
+            window,
+            4,
+            json!({
+                "cmd":"send","agent":agent.pane,"once":"old-63","text":"unknown original"
+            }),
+        );
+        assert_eq!(
+            unverifiable["reason"], "text_unverifiable",
+            "{unverifiable}"
+        );
         assert_eq!(ask(cx, window, 7, send)["result"]["duplicate"], true);
         let list = ask(cx, window, 10, json!({"cmd":"sends","states":["queued"]}));
         assert_eq!(list["result"]["sends"][0]["key"], "one", "{list}");
         assert!(!list.to_string().contains("only in this thread"));
+        // A v1 writer with wake support can leave a wait for this build.
+        // Keep its original enqueue and wake policy through another restart.
+        let enqueue = Uuid::new_v4();
+        let queued_ms = wait["send"]["queued_ms"].as_i64().unwrap();
+        let expires_at = queued["result"]["expires_at"].as_i64().unwrap();
+        // A second wait can arrive during the first one's final checks.
+        // Only the older one resumes, even if it comes last in the file.
+        let v1 = json!({"version":1,"keys":[{
+            "pane":agent.pane,"key":"two","state":"queued","receipt":{"queued":true},
+            "send":{"session_id":A,"text":"later message","queued_ms":queued_ms + 1,
+                "expires_at":expires_at}
+        },{
+            "pane":agent.pane,"key":"one","enqueue_id":enqueue,"state":"queued",
+            "receipt":queued["result"],"send":{"restart_guard":A,"no_wake":true,
+                "text":"only in this thread","queued_ms":queued_ms,"expires_at":expires_at}
+        },{
+            "pane":Uuid::new_v4(),"key":"closed","state":"queued","receipt":{"queued":true},
+            "send":{"session_id":A,"text":"orphaned message","queued_ms":queued_ms,
+                "expires_at":expires_at}
+        }]});
+        std::fs::write(&path, v1.to_string()).unwrap();
         open(cx);
         let status = json!({"cmd":"once_status","agent":agent.pane,"key":"one"});
         let restored = ask(cx, window, 4, status.clone());
         assert_eq!(restored["result"]["state"], "queued", "{restored}");
         assert_eq!(restored["result"]["restored"], true);
+        let rewritten: Value = serde_json::from_str(&saved()).unwrap();
+        assert_eq!(rewritten["keys"].as_array().unwrap().len(), 2);
+        assert!(!saved().contains("orphaned message"));
+        assert_eq!(rewritten["keys"][1]["text_hash"], wait["text_hash"]);
+        let different = ask(
+            cx,
+            window,
+            4,
+            json!({
+                "cmd":"send","agent":agent.pane,"once":"one","text":"a different message"
+            }),
+        );
+        assert_eq!(different["code"], "key_reused", "{different}");
+        assert_eq!(rewritten["keys"][0]["state"], "dropped");
+        assert!(!saved().contains("later message"));
+        assert_eq!(rewritten["keys"][1]["enqueue_id"], json!(enqueue));
+        assert_eq!(rewritten["keys"][1]["send"]["no_wake"], true);
+        assert_eq!(rewritten["keys"][1]["send"]["restart_guard"], A);
         let cancel = json!({"cmd":"once_cancel","agent":agent.pane,"key":"one"});
         // Keep the old journal but make its replacement fail. Nothing may
         // release the key while a restart could still restore the wait.

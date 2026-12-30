@@ -19362,6 +19362,7 @@ impl MuxelApp {
             self.persist();
         }
         let live: HashSet<Uuid> = self.workspace.instances.iter().map(|i| i.id).collect();
+        self.control_sends.prune(&live, cx);
         self.pane_grids.borrow_mut().prune(&live);
         self.prune_tab_strips();
         self.claim_remote_window_sizes(cx);
