@@ -1,4 +1,4 @@
-//! A hidden terminal keeps its launch alive until Undo or explicit finalization.
+//! Undo keeps a terminal's launch alive and reopens a page at its last address.
 
 use super::*;
 use muxel_core::control::AgentState;
@@ -22,6 +22,8 @@ pub(super) enum CloseDeparture {
 pub(super) struct HeldClose {
     pub group: Uuid,
     pub project: Uuid,
+    /// Pages reopen from the saved address and have no launch to check.
+    page: bool,
     pub facts: CloseFacts,
     pub forced: bool,
     pub launch: HeldLaunch,
@@ -195,7 +197,10 @@ impl MuxelApp {
         cx: &App,
     ) -> Option<(integrations::RepoLoc, SessionTarget)> {
         let inst = self.workspace.instance(iid)?;
-        if inst.literal_argv || !self.close_ends_session(iid, cx) {
+        if inst.kind != InstanceKind::Terminal
+            || inst.literal_argv
+            || !self.close_ends_session(iid, cx)
+        {
             return None;
         }
         let name = inst.tmux_session.as_ref()?;
@@ -700,6 +705,7 @@ impl MuxelApp {
                 HeldClose {
                     group: group.id,
                     project: pid,
+                    page: inst.kind == InstanceKind::Browser,
                     facts,
                     forced,
                     launch,
@@ -719,6 +725,18 @@ impl MuxelApp {
         self.close_history.extend(&members);
         for iid in members {
             self.close_requests.remove(&iid);
+            // A native webview belongs to its window. Capture the page even
+            // when a redirect committed since the last sync, then drop the view.
+            if let Some(page) = self.browser_view(iid) {
+                #[cfg(not(target_os = "linux"))]
+                let address = page.read(cx).current_url(cx);
+                #[cfg(target_os = "linux")]
+                let address = page.read(cx).url().to_owned();
+                if let Some(inst) = self.workspace.instance_mut(iid) {
+                    inst.browser_url = Some(address);
+                }
+                self.browsers.remove(&iid);
+            }
             self.terminal_restarts.cancel(iid);
             self.terminal_launching.remove(&iid);
             self.bump_session_binding_generation(iid);
@@ -1002,6 +1020,33 @@ impl MuxelApp {
         }
         let (focus, restored) = self.release_close_group(index, cx);
         self.show_close_list = false;
+        // Recreate pages before focusing one. A batch can span project windows.
+        for (iid, held) in &restored {
+            if !held.page {
+                continue;
+            }
+            let (iid, pid) = (*iid, held.project);
+            if self
+                .project_window(pid)
+                .is_some_and(|owner| owner.window_id() != window.window_handle().window_id())
+            {
+                let app = cx.weak_entity();
+                cx.defer(move |cx| {
+                    Self::in_project_or_main(&app, Some(pid), cx, |app, window, cx| {
+                        if app
+                            .workspace
+                            .instance(iid)
+                            .is_some_and(|inst| inst.kind == InstanceKind::Browser)
+                        {
+                            app.spawn_project_pane(iid, window, cx);
+                            cx.notify();
+                        }
+                    });
+                });
+            } else {
+                self.spawn_project_pane(iid, window, cx);
+            }
+        }
         if let Some(iid) = focus
             && self.asker().is_none()
         {
@@ -1013,6 +1058,9 @@ impl MuxelApp {
             self.focus_instance_with_attendance(iid, true, window, cx);
         }
         for (iid, held) in restored {
+            if held.page {
+                continue;
+            }
             let view = match self.terminal_view(iid) {
                 Some(view) if !view.read(cx).exited() => HeldView::Running,
                 Some(_) => HeldView::Ended,
@@ -1145,18 +1193,22 @@ impl MuxelApp {
                 self.finish_close_group(gid, cx);
                 continue;
             }
-            // A confirmed close is final at its deadline. It must not wait for
-            // unrelated quiet members' remote client-count probes.
-            let forced: Vec<_> = self
+            // Pages have no terminal work to recheck. Like confirmed closes,
+            // they needn't wait for another member's remote probe.
+            let ready: Vec<_> = self
                 .close_groups
                 .iter()
                 .find(|g| g.id == gid)
                 .into_iter()
                 .flat_map(|g| &g.members)
                 .copied()
-                .filter(|iid| self.closing.get(iid).is_some_and(|held| held.forced))
+                .filter(|iid| {
+                    self.closing
+                        .get(iid)
+                        .is_some_and(|held| held.forced || held.page)
+                })
                 .collect();
-            for iid in forced {
+            for iid in ready {
                 self.close_instance_inner(iid, "close (confirmed countdown)", cx);
             }
             let jobs: Vec<_> = self
@@ -1393,7 +1445,7 @@ impl MuxelApp {
     }
 
     pub(super) fn departure_can_finish(&self, iid: Uuid, held: &HeldClose, cx: &App) -> bool {
-        if held.forced {
+        if held.forced || held.page {
             return true;
         }
         let before = held.facts;
