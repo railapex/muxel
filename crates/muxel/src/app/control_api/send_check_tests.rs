@@ -246,6 +246,10 @@ fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
         let done = "\x1b[2J\x1b[H› Review\r\n\r\n• Finished.\r\n\r\n  Keep the file?\x1b]7501;state=done\x07".as_bytes();
         observe(cx, done, AgentStatus::Done);
         assert_eq!(status(cx), "Keep the file?");
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let waiting = &attention["result"]["attention"][0];
+        assert_eq!(waiting["kind"], "asks", "{attention}");
+        assert_eq!(waiting["asks"], "Keep the file?");
         agent
             .session
             .process_probe_output(b"\x1b[2J\x1b[HAnother screen.");
@@ -287,6 +291,59 @@ fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
         );
         agent.session.write_user_input(b"y");
         assert!(status(cx).is_null());
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        assert_eq!(attention["result"]["attention"], json!([]));
+    });
+}
+
+#[test]
+fn attention_includes_a_permission_request_with_no_numbered_choices() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+        agent.read_status(cx);
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let row = &response["result"]["attention"][0];
+        assert_eq!(row["uuid"], agent.pane.to_string(), "{response}");
+        assert_eq!(row["kind"], "question");
+    });
+}
+
+#[test]
+fn a_startup_card_has_its_own_age_and_cannot_cover_live_work() {
+    with_agent("codex", true, |cx, window, agent| {
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(agent.pane)
+                    .unwrap()
+                    .activity
+                    .completed_at = Some(100);
+            })
+            .unwrap();
+        let before = super::now_ms();
+        agent.draw("Update available\n1. Update now\n2. Skip", (3, 1));
+        agent.read_status(cx);
+        let attention = |cx: &mut TestAppContext, at| {
+            window
+                .read_with(cx, |app, cx| {
+                    app.control_attention(at, cx)["attention"].clone()
+                })
+                .unwrap()
+        };
+        let now = super::now_ms();
+        let rows = attention(cx, now);
+        assert_eq!(rows[0]["kind"], "update", "{rows}");
+        let age = rows[0]["age_ms"].as_i64().unwrap();
+        assert!(age <= now - before, "{rows}");
+        assert_eq!(attention(cx, now + 500)[0]["age_ms"], age + 500);
+        // The report can precede the repaint that clears the card.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        assert_eq!(attention(cx, super::now_ms()), json!([]));
     });
 }
 
@@ -323,6 +380,16 @@ fn answering_a_permission_card_does_not_hide_the_next_written_question() {
             json!({"cmd":"answer","agent":pane,"option":"1"}),
         );
         assert_eq!(answer["result"]["answered"], "1", "{answer}");
+        let list = ask(cx, window, 12, json!({"cmd":"attention"}));
+        assert_eq!(list["result"]["attention"], json!([]), "{list}");
+        // If the same card is still waiting after the answer grace period,
+        // it needs a person again.
+        let later = window
+            .read_with(cx, |app, cx| {
+                app.control_attention(super::now_ms() + muxel_core::control::ANSWER_GRACE_MS, cx)
+            })
+            .unwrap();
+        assert_eq!(later["attention"][0]["kind"], "question", "{later}");
         observe(
             cx,
             "\x1b[2J\x1b[H\x1b]7501;state=working\x07",

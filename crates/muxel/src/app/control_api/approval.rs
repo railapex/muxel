@@ -31,7 +31,98 @@ fn approval_now() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+fn waiting_card(view: &TerminalView) -> Option<(&'static str, i64)> {
+    use muxel_terminal::{ProgramStatusKind, TerminalStatusReason};
+    if let Some((kind, since)) = view.startup_card() {
+        let name = match kind {
+            ctl::StartupBlockerKind::FolderTrust => "trust",
+            ctl::StartupBlockerKind::Login => "login",
+            ctl::StartupBlockerKind::CodexUpdate => "update",
+        };
+        return Some((name, since));
+    }
+    let since = view.blocked_since()?;
+    if view.asks_out_of_sight() {
+        return None;
+    }
+    let name = match view.runtime_snapshot().reason {
+        TerminalStatusReason::ProgramStatus(Some(ProgramStatusKind::Auth)) => "login",
+        TerminalStatusReason::ProgramStatus(Some(
+            ProgramStatusKind::Permission | ProgramStatusKind::Question,
+        )) => "question",
+        _ => view.pending_question().map(|_| "question")?,
+    };
+    Some((name, since))
+}
+
+impl ControlTurn {
+    fn just_answered(&self, since: i64, now: i64) -> bool {
+        if let Some(startup) = &self.startup {
+            return startup.card_just_answered(now);
+        }
+        // The previous card can linger until the next repaint. A new
+        // question arriving during that grace period still needs an answer.
+        self.grace_ms == ctl::ANSWER_GRACE_MS
+            && since <= self.sent_at
+            && now < self.sent_at.saturating_add(self.grace_ms)
+    }
+}
+
 impl MuxelApp {
+    pub(super) fn control_attention(&self, now: i64, cx: &App) -> Value {
+        let mut waiting = Vec::new();
+        for inst in &self.workspace.instances {
+            let Some(view) = self.terminal_view(inst.id) else {
+                continue;
+            };
+            let view = view.read(cx);
+            if view.exited()
+                || !view.status_attributable()
+                || view.reply_out_of_sight()
+                || self.closing_control_error(inst.id).is_some()
+            {
+                continue;
+            }
+            let asks = self.reply_question(inst, cx);
+            let (kind, since) = if let Some((kind, since)) = waiting_card(view) {
+                if self
+                    .control_turns
+                    .get(&inst.id)
+                    .is_some_and(|turn| turn.just_answered(since, now))
+                {
+                    continue;
+                }
+                (kind, since)
+            } else if asks.is_some() {
+                ("asks", inst.activity.completed_at.unwrap_or(now))
+            } else {
+                continue;
+            };
+            let mut row = json!({
+                "kind": kind,
+                "agent": ctl::short_id(inst.id),
+                "uuid": inst.id,
+                "name": inst.display_name(),
+                "age_ms": now.saturating_sub(since).max(0),
+            });
+            if kind == "asks" {
+                row["asks"] = json!(asks);
+            }
+            waiting.push(row);
+        }
+        let now = approval_now();
+        waiting.extend(self.control_approvals.pending().map(|entry| {
+            json!({
+                "kind": "creation_approval",
+                "request_id": entry.id,
+                "name": entry.payload.preview.display_name(),
+                "age_ms": now.saturating_sub(entry.admitted_at),
+            })
+        }));
+        waiting.sort_by_key(|row| std::cmp::Reverse(row["age_ms"].as_u64()));
+        json!({ "attention": waiting })
+    }
+
     pub(in crate::app) fn sync_control_approvals(&mut self, cx: &mut Context<Self>) {
         let before = self.control_approvals.len();
         let now = approval_now();

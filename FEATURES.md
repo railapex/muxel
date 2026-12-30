@@ -2034,6 +2034,13 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Waiting for a person** — `muxel ctl attention` lists questions, trust,
+  sign-in and update cards and pending terminal creation approvals, oldest
+  first. A card's age starts when muxel sees it. An answered card has five
+  seconds to disappear before it appears in the list again.
+  `muxel ctl focus AGENT` marks the pane until you visit it and brings its tab
+  forward where that leaves your own tab in view. Read replies stay read.
+  Your keyboard stays where it is and no window is raised.
 - **Written questions** — when the last paragraph of a finished agent reply
   ends in a question mark, `ctl status`, `panes` and the agent in `show`
   include that paragraph as `asks`. Typing or starting another turn clears it.
@@ -2063,11 +2070,11 @@ feature is added or changed, update the matching entry here in the same change**
   `panes` report labels. Shared SSH layouts keep them across desktop and iOS
   edits. Duplicates start without a label. Use a pane ID if a name or label
   matches twice.
-- **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
-  commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new.name_fixed`, `new.top_level`, `new_status`, `send.launch_id`,
-  `send.session_id` and `label` (v14). Those at version 1 aren't listed, so a script should use
-  an option it knows to need a later version only when it is. A request that uses
+- **Ask what the running muxel supports** — `muxel ctl capabilities` lists
+  newer operations and their request versions, including `focus` (v1),
+  `new`, `new.name_fixed`, `new.top_level`, `new_status`, `send.launch_id` (v2),
+  `new.model`, `new.effort` (v3), `send.session_id` (v5), `attention` (v12)
+  and `label` (v14). A script can check the list before using one. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
   but no workspace open, and muxel looks at no pane to answer. A muxel from

@@ -273,6 +273,10 @@ impl TerminalRuntimeSnapshot {
 struct RuntimeStatusState {
     status: AgentStatus,
     reason: TerminalStatusReason,
+    /// Live observations only. A restored pane can still carry the last
+    /// launch's timestamps, and a startup card can arrive while Idle.
+    blocked_since: Option<i64>,
+    startup_card: Option<(muxel_core::control::StartupBlockerKind, i64)>,
     /// See [`status_is_attributable`].
     attributable: bool,
     /// See [`screen_hold_after`].
@@ -348,6 +352,8 @@ impl RuntimeStatusState {
         Self {
             status: AgentStatus::Idle,
             reason: TerminalStatusReason::Quiet,
+            blocked_since: None,
+            startup_card: None,
             attributable: true,
             screen_held: false,
             coverage,
@@ -453,6 +459,8 @@ impl RuntimeStatusState {
             self.done_latch = false;
             self.completion_armed = false;
             self.provider_settled = false;
+            self.startup_card = None;
+            self.blocked_since = None;
             self.grok_blocked_at = None;
             self.grok_screen_working_at = None;
             self.last_screen_capture = None;
@@ -681,6 +689,7 @@ impl RuntimeStatusState {
                 now,
             )
         };
+        let mut card_screen = None;
         match plan {
             StatusScreenCapture::Now => {
                 self.content_generation = content_generation;
@@ -694,10 +703,12 @@ impl RuntimeStatusState {
                 // Codex and Grok report nothing while they ask this, so an
                 // unread question would leave the pane reading Idle. Claude's is
                 // read above by its key hints, unless a narrow pane wraps them.
-                if matches!(
-                    title_provider,
-                    TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
-                ) && folder_trust_card(title_provider, &captured)
+                let trust = folder_trust_card(title_provider, &captured);
+                if trust
+                    && matches!(
+                        title_provider,
+                        TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
+                    )
                 {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
@@ -730,6 +741,13 @@ impl RuntimeStatusState {
                     }
                     self.antigravity_ui |= footer.is_some();
                 }
+                // A recognized composer rules out a login or update card.
+                // Skip the extra parsing while the user types in it.
+                if trust || matches!(screen, Cow::Borrowed(_)) {
+                    card_screen = Some((captured, trust));
+                } else {
+                    self.startup_card = None;
+                }
             }
             StatusScreenCapture::At(deadline) => next_deadline = Some(deadline),
             StatusScreenCapture::None if !has_visible_sources => {
@@ -738,6 +756,7 @@ impl RuntimeStatusState {
                 self.content_generation = content_generation;
                 self.working_marker = false;
                 self.blocked_marker = false;
+                self.startup_card = None;
                 self.provider_screen = None;
                 self.provider_background = None;
             }
@@ -1110,6 +1129,22 @@ impl RuntimeStatusState {
             reason
         };
         let attributable = status_is_attributable(settling, self.screen_held, reason);
+        // Use the status reader's throttled capture. Polling attention must
+        // not take a second snapshot of each terminal.
+        if exited || !attributable || !matches!(status, AgentStatus::Idle | AgentStatus::Blocked) {
+            self.startup_card = None;
+        } else if let Some((screen, trust)) = card_screen {
+            self.startup_card = startup_card_kind(title_provider, &screen, trust).map(|kind| {
+                self.startup_card
+                    .filter(|(old, _)| *old == kind)
+                    .unwrap_or_else(|| (kind, startup_now_ms()))
+            });
+        }
+        if status != AgentStatus::Blocked || !attributable || exited {
+            self.blocked_since = None;
+        } else if self.blocked_since.is_none() || self.reason != reason {
+            self.blocked_since = Some(startup_now_ms());
+        }
         if exited {
             next_deadline = None;
         }
@@ -1523,6 +1558,26 @@ fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -
         }
         TitleProvider::Antigravity => screen.antigravity_trust_card(),
         TitleProvider::Muse | TitleProvider::Other => false,
+    }
+}
+
+fn startup_card_kind(
+    provider: TitleProvider,
+    screen: &crate::startup::Screen,
+    trust: bool,
+) -> Option<muxel_core::control::StartupBlockerKind> {
+    use muxel_core::control::StartupBlockerKind;
+    if trust {
+        return Some(StartupBlockerKind::FolderTrust);
+    }
+    if !matches!(provider, TitleProvider::Claude | TitleProvider::Codex) {
+        return None;
+    }
+    let kind = screen.startup_blocker()?.kind;
+    match kind {
+        StartupBlockerKind::Login => Some(kind),
+        StartupBlockerKind::CodexUpdate if provider == TitleProvider::Codex => Some(kind),
+        _ => None,
     }
 }
 
@@ -5084,6 +5139,16 @@ impl TerminalView {
     /// call: a yes is saved in the provider's own settings.
     pub fn folder_trust_card(&self) -> bool {
         folder_trust_card(self.title_provider, &self.session.startup_screen())
+    }
+
+    /// A startup card can precede Blocked. Its age starts at first sight.
+    pub fn startup_card(&self) -> Option<(muxel_core::control::StartupBlockerKind, i64)> {
+        self.runtime.startup_card
+    }
+
+    /// When this pane first showed its current request for input, in Unix ms.
+    pub fn blocked_since(&self) -> Option<i64> {
+        self.runtime.blocked_since
     }
 
     /// Record that the window behind `epoch` displays this terminal in the
