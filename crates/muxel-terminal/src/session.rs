@@ -4994,7 +4994,15 @@ impl TerminalSession {
     /// Capture input geometry and modes with the same grid generation. In tmux that's the
     /// agent's own pane, and nothing while tmux shows something else there.
     pub(crate) fn startup_screen(&self) -> crate::startup::Screen {
-        self.capture_screen(|_| ())
+        self.capture_screen(|_| (), |_| ())
+    }
+
+    /// Byte offsets of row breaks inserted by the terminal. Keep the grid
+    /// intact for status detection, but let a card rejoin split words.
+    pub(crate) fn status_screen(&self) -> (crate::startup::Screen, Vec<usize>) {
+        let mut wraps = Vec::new();
+        let screen = self.capture_screen(|at| wraps.push(at), |_| ());
+        (screen, wraps)
     }
 
     /// [`Self::startup_screen`], with the text its program drew dim told apart.
@@ -5008,7 +5016,7 @@ impl TerminalSession {
         use alacritty_terminal::vte::ansi::{Color, NamedColor};
         let (mut undimmed, mut row) = (String::new(), 0);
         let mut styled = Vec::new();
-        let mut screen = self.capture_screen(|cell| {
+        let visit = |cell: Option<&Cell>| {
             let Some(cell) = cell else {
                 undimmed.push('\n');
                 row += 1;
@@ -5022,7 +5030,8 @@ impl TerminalSession {
             if !plain && styled.last() != Some(&row) {
                 styled.push(row);
             }
-        });
+        };
+        let mut screen = self.capture_screen(|_| (), visit);
         // A console that hid this mode would have every direct unforced send refused. The
         // box around the cursor has to be proof enough there. Through tmux on Windows, keep
         // the exception as well so a visible draft stays readable if an older tmux drops
@@ -5039,6 +5048,7 @@ impl TerminalSession {
     /// the end of a row.
     fn capture_screen(
         &self,
+        mut wrapped: impl FnMut(usize),
         mut each: impl FnMut(Option<&alacritty_terminal::term::cell::Cell>),
     ) -> crate::startup::Screen {
         use alacritty_terminal::index::{Column, Line, Point as GridPoint};
@@ -5059,6 +5069,14 @@ impl TerminalSession {
                     }];
                     s.push(cell.c);
                     each(Some(cell));
+                }
+                if !cols.is_empty()
+                    && cols.end == grid.columns()
+                    && grid[Line(row as i32)][Column(cols.end - 1)]
+                        .flags
+                        .contains(Flags::WRAPLINE)
+                {
+                    wrapped(s.len());
                 }
                 s.push('\n');
                 each(None);
