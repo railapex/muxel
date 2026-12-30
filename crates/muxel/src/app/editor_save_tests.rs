@@ -341,6 +341,34 @@ fn a_popped_out_pane_saves_under_its_files_new_name() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn typing_braces_and_newlines_only_inserts_the_characters_typed() {
+    super::popout_lifecycle_tests::with_visual_app(|app, cx| {
+        let editor = cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.show_terms = false;
+                app.show_workspace_selector = false;
+                app.current_workspace = Some(Uuid::new_v4());
+                let root = muxel_store::data_dir().unwrap();
+                let pid = app.workspace.add_project(Project::new("project", &root));
+                app.workspace.active_project = Some(pid);
+                let (iid, editor) = open(app, root.join("main.rs"), window, cx);
+                app.focus_instance(iid, window, cx);
+                editor
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_input("{");
+        assert_eq!(editor.read_with(cx, |ed, cx| ed.text(cx)), "{");
+        cx.simulate_input("}");
+        cx.simulate_keystrokes("left enter");
+        assert_eq!(editor.read_with(cx, |ed, cx| ed.text(cx)), "{\n}");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert_eq!(editor.read_with(cx, |ed, cx| ed.text(cx)), "{\n\n}");
+    });
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",

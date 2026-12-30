@@ -2331,7 +2331,10 @@ fn click_changed_file(
     path: &str,
 ) -> WindowHandle<Root> {
     main.update(cx, |app, _, cx| {
-        app.open_file_diff_window(src, path.into(), cx);
+        app.open_file_diff_window(src, path.into(), cx)
+    });
+    cx.run_until_parked();
+    main.update(cx, |app, _, _| {
         app.diff_file_windows[&(src, path.to_string())]
     })
 }
