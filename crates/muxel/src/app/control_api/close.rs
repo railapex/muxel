@@ -118,8 +118,35 @@ impl MuxelApp {
                 "the focused pane is out of sight or changed, name the pane explicitly".into(),
             );
         }
-        if inst.kind != InstanceKind::Terminal {
-            return Err(format!("'{}' isn't a terminal", inst.display_name()).into());
+        match inst.kind {
+            InstanceKind::Browser => {
+                if self
+                    .pending_browser_redock
+                    .iter()
+                    .any(|(id, ..)| *id == iid)
+                {
+                    return Err(ctl::Error::new(
+                        ErrorCode::Busy,
+                        "this page is moving between windows",
+                    ));
+                }
+                return Ok(());
+            }
+            InstanceKind::Editor => {
+                if self.has_unsaved_text(iid, cx) {
+                    return Err(ctl::Error::new(
+                        ErrorCode::Busy,
+                        format!(
+                            "'{}' has unsaved text, save it in muxel first",
+                            inst.display_name()
+                        ),
+                    )
+                    .with_reason("unsaved_text"));
+                }
+                return Ok(());
+            }
+            InstanceKind::Diff => return Err("only the user can close a diff".into()),
+            InstanceKind::Terminal => {}
         }
         let fallback = self
             .terminal_view(iid)
@@ -165,7 +192,17 @@ impl MuxelApp {
         check: &muxel_terminal::ShellCloseCheck,
         cx: &App,
     ) -> CtlResult<AcceptedClose> {
+        let kind = self.workspace.instance(iid).ok_or_else(just_closed)?.kind;
+        if kind == InstanceKind::Editor {
+            return Ok(AcceptedClose::Now);
+        }
         let facts = self.close_facts_in(iid, cx, check);
+        if kind == InstanceKind::Browser {
+            return Ok(AcceptedClose::Hold {
+                forced: false,
+                facts,
+            });
+        }
         if let Some((code, reason)) = close_refusal(facts) {
             if !force {
                 let name = self

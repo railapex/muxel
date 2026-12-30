@@ -13,13 +13,18 @@ impl MuxelApp {
         pane.is_some_and(|pane| pane.only_here.is_some())
     }
 
-    /// Whether pane `iid` is an editor with unsaved text. It can also be one that waits for
-    /// the main window to draw it.
+    /// Include pop-outs and the snapshots of editors moving between windows.
     pub(super) fn has_unsaved_text(&self, iid: Uuid, cx: &App) -> bool {
-        let editor = self.editors.get(&iid);
-        let mut waiting = self.pending_editor_rebuild.iter();
-        editor.is_some_and(|editor| editor.read(cx).is_dirty(cx))
-            || waiting.any(|(pane, editor)| *pane == iid && editor.dirty)
+        self.close_editor(iid)
+            .is_some_and(|editor| editor.read(cx).is_dirty(cx))
+            || self
+                .pending_editor_rebuild
+                .iter()
+                .any(|(pane, editor)| *pane == iid && editor.dirty)
+            || self
+                .pending_editor_redock
+                .iter()
+                .any(|(pane, editor, _)| *pane == iid && editor.dirty)
     }
 
     /// The layout of project `pid` is about to be replaced by `remote`, from another
