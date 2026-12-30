@@ -62,6 +62,8 @@ pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
 /// A send that must stay in one conversation. A host too old to check it
 /// refuses the version, so it can't type into another conversation instead.
 pub const PINNED_SEND_VERSION: u32 = 5;
+/// Close the named panes as one request.
+pub const CLOSE_VERSION: u32 = 9;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -231,6 +233,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
     },
+    /// Close all the named panes or none of them.
+    Close {
+        agents: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        force: bool,
+    },
     /// The Tasks panel's open tasks.
     TaskList,
     /// One task with its progress notes. `task` is its id or an id prefix.
@@ -325,6 +333,26 @@ pub struct Response {
     /// Deadline (unix ms) until which the user can undo this pane's close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_until: Option<i64>,
+    /// Which panes refused a batch close. Nothing in the batch closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refusal>,
+}
+
+/// One name as supplied to `close`, the pane it resolved to if any, and why it stayed open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_code"
+    )]
+    pub code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub error: String,
 }
 
 impl Response {
@@ -337,6 +365,7 @@ impl Response {
             pasted: None,
             error: None,
             undo_until: None,
+            refused: Vec::new(),
         }
     }
 
@@ -350,6 +379,7 @@ impl Response {
             pasted: error.pasted,
             error: Some(error.message),
             undo_until: error.undo_until,
+            refused: error.refused,
         }
     }
 
@@ -366,6 +396,7 @@ impl Response {
                 .error
                 .unwrap_or_else(|| "muxel refused the request".into()),
             undo_until: self.undo_until,
+            refused: self.refused,
         })
     }
 }
@@ -456,7 +487,7 @@ pub enum ErrorCode {
     /// The endpoint's owner process did not pass the liveness check.
     StaleEndpoint,
     /// muxel was already serving as many `muxel ctl` connections as it takes at
-    /// once, and read nothing of this one. Try again shortly.
+    /// once, or `close` couldn't confirm a pane was idle.
     Busy,
     /// This muxel doesn't know the request's command, or a field in or beside it,
     /// or its version isn't the one they need: `reason` is `unknown_command`,
@@ -484,6 +515,7 @@ pub struct Error {
     pub pasted: Option<bool>,
     pub message: String,
     pub undo_until: Option<i64>,
+    pub refused: Vec<Refusal>,
 }
 
 impl Error {
@@ -494,6 +526,7 @@ impl Error {
             pasted: None,
             message: message.into(),
             undo_until: None,
+            refused: Vec::new(),
         }
     }
 
@@ -505,6 +538,7 @@ impl Error {
             message: "the pane is closing: undo the close in muxel before sending more input"
                 .into(),
             undo_until: Some(undo_until),
+            refused: Vec::new(),
         }
     }
 
@@ -554,6 +588,7 @@ impl From<String> for Error {
             pasted: None,
             message,
             undo_until: None,
+            refused: Vec::new(),
         }
     }
 }
@@ -1747,6 +1782,7 @@ usage: muxel ctl <command> [args]
   answer AGENT OPTION [--force]  pick a numbered option of a pending question
   keys AGENT KEY... [--force]    press keys: enter esc tab shift-tab up down
                                  left right backspace space ctrl-c, or a character
+  close AGENT... [--force]       close named terminals together, with Undo
   task list                      open tasks in the Tasks panel
   task show TASK                 one task and its notes
   task take TASK                 assign a task to yourself and start it
@@ -1846,6 +1882,9 @@ pub fn command_help(command: &str) -> Option<&'static str> {
         "keys" => {
             "usage: muxel ctl keys AGENT KEY... [--force]\nPress keys such as enter, esc, tab, arrows, backspace and ctrl-c. --force permits your own pane, and one that hasn't drawn anything yet."
         }
+        "close" => {
+            "usage: muxel ctl close AGENT... [--force]\nClose only the named terminals, all or none. The user has 15 seconds to Undo a running terminal's close. An exited terminal with no session left closes immediately. A busy pane or one muxel can't confirm is idle needs --force, which skips the final work check for that pane. The same permissions as typing apply. Check refused for the panes that kept the batch open."
+        }
         "task" => {
             "usage: muxel ctl task list | show TASK | take TASK | progress TASK TEXT [--percent N] [--status in_progress|blocked|done]\nWork with the Tasks panel. TASK is a task id or the start of one. With outside control off, a local task pane may use these on its own task if its environment reaches the agent's tools. The CLI reads the pane ID and per-launch proof from that environment. Relaunch older task panes to get a proof. progress adds a note; agents should report every meaningful step, and --status done when the task is finished."
         }
@@ -1877,6 +1916,7 @@ fn unknown_command_error(command: &str) -> String {
             "wait",
             "answer",
             "keys",
+            "close",
             "task",
             "workflow",
             "skill",
@@ -2084,6 +2124,18 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
                 return Err(format!("unknown key '{bad}'"));
             }
             Command::Keys { agent, keys, force }
+        }
+        "close" => {
+            agent(&words)?;
+            if full || turn || lines.is_some() || timeout.is_some() {
+                return Err("usage: muxel ctl close AGENT... [--force]".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            let agents = words
+                .into_iter()
+                .filter(|s| seen.insert(s.clone()))
+                .collect();
+            Command::Close { agents, force }
         }
         "wait" => {
             at_most(1)?;
@@ -2602,6 +2654,13 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   the agent is blocked on.
 - `muxel ctl keys AGENT KEY...` - press keys: enter, esc, tab, shift-tab, up, down,
   left, right, backspace, space, ctrl-c, or any single character.
+- `muxel ctl close AGENT... [--force]` - close only the named terminals. If any
+  refuse, all stay open and `refused` lists the reasons. The same permissions as
+  typing apply. An exited terminal with no session left closes immediately.
+  For running panes the user gets 15 seconds to Undo in muxel. The reply gives
+  `undo_until` in Unix milliseconds, or null for an immediate close. Use
+  `--force` only if willing to interrupt work. A busy or uncertain pane then
+  closes without a final work check. Quiet panes are checked again.
 
 For an agent kept in tmux, `send`, `answer`, `keys` and a `new --prompt` task
 go to the agent's own tmux pane through tmux (`paste-buffer`, `send-keys`),
@@ -2735,7 +2794,7 @@ here).
 ## Errors
 
 Creation permission/approval refusals, typing refusals from `send`, `answer` or
-`keys`, and host connection failures have a `code`:
+`keys`, pane close refusals and host connection failures can have a `code`:
 
 - `working`, `blocked`, `starting` - not now: `wait`, answer its question, or try
   again in a moment. `blocked` with `reason: prompt_hidden` means muxel can't see
@@ -2795,7 +2854,9 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
   started, or a creation status poll failed. `stale_endpoint` means the
   recorded host process could not be verified.
 - `busy` - muxel was already serving as many ctl connections as it takes and
-  read nothing of this request; nothing was done. Try again shortly.
+  read nothing of this request. Try again shortly. On a pane in `refused`,
+  check the reason before closing it (`settling`, `awaiting_reply`,
+  `another_client`, `session_may_outlive` or `unconfirmed_idle`).
 - `unsupported_request` - the running muxel doesn't know the command (`reason:
   unknown_command`) or a field in or beside it (`unknown_field`), or the request's
   `version` isn't the one they need (`version`). Nothing was done. Use the muxel
@@ -3274,6 +3335,33 @@ mod tests {
         let line = serde_json::to_string(&caller).unwrap();
         assert!(line.contains("caller_instance_id"), "{line}");
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), caller);
+    }
+
+    #[test]
+    fn close_names_each_pane_once_and_keeps_force_explicit() {
+        for (args, command) in [
+            (
+                words(&["close", "a", "b", "a", "--force"]),
+                serde_json::json!({"cmd":"close","agents":["a","b"],"force":true}),
+            ),
+            (
+                words(&["close", "a"]),
+                serde_json::json!({"cmd":"close","agents":["a"]}),
+            ),
+        ] {
+            let CliCommand::Request(parsed) = parse_cli(&args).unwrap() else {
+                panic!("expected a request");
+            };
+            assert_eq!(super::request_version(&parsed), 9);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), command);
+        }
+        for args in [
+            words(&["close", "--force"]),
+            words(&["close", "a", "--session-id", "s"]),
+            words(&["close", "a", "--lines", "2"]),
+        ] {
+            assert!(parse_cli(&args).is_err());
+        }
     }
 
     #[test]
