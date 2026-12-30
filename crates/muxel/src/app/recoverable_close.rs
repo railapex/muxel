@@ -99,7 +99,7 @@ pub(super) struct ClientCount {
 
 /// What an accepted close does with one pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcceptedClose {
+pub(super) enum AcceptedClose {
     Now,
     Hold {
         forced: bool,
@@ -288,17 +288,10 @@ impl MuxelApp {
         if ids.is_empty() {
             return;
         }
-        let jobs: Vec<_> = ids
-            .iter()
-            .filter_map(|&id| {
-                self.close_tmux_site(id, cx)
-                    .map(|(loc, target)| (id, loc, target))
-            })
-            .collect();
-        if jobs.is_empty() {
+        let Some(probe) = self.close_client_probe(&ids, cx) else {
             self.plan_close_request(ids, cx);
             return;
-        }
+        };
         let token = Uuid::new_v4();
         for &iid in &ids {
             self.close_requests.insert(iid, token);
@@ -306,15 +299,7 @@ impl MuxelApp {
         cx.notify();
         let (workspace, asker) = (self.current_workspace, self.asker());
         cx.spawn(async move |this, cx| {
-            let counts = close_probes::collect(
-                cx.background_executor().clone(),
-                jobs,
-                |(iid, loc, target)| async move {
-                    let count = integrations::attached_tmux_clients(&loc, &target).ok();
-                    (iid, ClientCount { target, count })
-                },
-            )
-            .await;
+            let counts = probe.await;
             let _ = this.update(cx, |this, cx| {
                 // A member closed another way, or taken over by a newer request,
                 // leaves this batch; the others still get their decision. Cancel
@@ -335,6 +320,33 @@ impl MuxelApp {
             });
         })
         .detach();
+    }
+
+    /// A fresh client count for each session this close would end. The caller
+    /// checks that the workspace still owns the request before using the counts.
+    pub(super) fn close_client_probe(
+        &self,
+        ids: &[Uuid],
+        cx: &App,
+    ) -> Option<impl std::future::Future<Output = Vec<(Uuid, ClientCount)>> + use<>> {
+        let jobs: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| {
+                self.close_tmux_site(id, cx)
+                    .map(|(loc, target)| (id, loc, target))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return None;
+        }
+        Some(close_probes::collect(
+            cx.background_executor().clone(),
+            jobs,
+            |(iid, loc, target)| async move {
+                let count = integrations::attached_tmux_clients(&loc, &target).ok();
+                (iid, ClientCount { target, count })
+            },
+        ))
     }
 
     fn plan_close_request(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
@@ -502,6 +514,33 @@ impl MuxelApp {
         let going = steps.iter().filter(|(_, s)| *s != AcceptedClose::Stays);
         let going: Vec<_> = going.map(|(iid, _)| *iid).collect();
         let typing = self.windows_typing_in(&going);
+        self.apply_close_steps(steps, None, cx);
+        self.go_on_in_the_next_pane(typing);
+    }
+
+    /// This is a new close, so a file answer from a different close cannot
+    /// authorize it. Nobody here chose to go on typing in the next pane.
+    pub(super) fn accept_control_close(
+        &mut self,
+        steps: Vec<(Uuid, AcceptedClose)>,
+        caller: String,
+        cx: &mut Context<Self>,
+    ) -> Vec<Uuid> {
+        let ids: Vec<_> = steps.iter().map(|&(iid, _)| iid).collect();
+        self.outdate_unaccepted_worktree_answers(&ids);
+        for &iid in &ids {
+            self.guard_popout_handoff(iid, cx);
+        }
+        self.apply_close_steps(steps, Some(caller), cx);
+        ids
+    }
+
+    fn apply_close_steps(
+        &mut self,
+        steps: Vec<(Uuid, AcceptedClose)>,
+        caller: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let mut holds = Vec::new();
         for (iid, step) in steps {
             match step {
@@ -510,8 +549,9 @@ impl MuxelApp {
                 AcceptedClose::Stays => {}
             }
         }
-        self.hold_closes_with_facts(holds, None, cx);
-        self.go_on_in_the_next_pane(typing);
+        if !holds.is_empty() {
+            self.hold_closes_with_facts(holds, caller, cx);
+        }
     }
 
     /// A file answer covers a close only if that close takes every pane it counted.

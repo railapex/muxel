@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type CtlResult<T> = Result<T, ctl::Error>;
 
 mod approval;
+mod close;
 mod conversation;
 mod new;
 pub(super) use approval::PreparedCreation;
@@ -38,7 +39,7 @@ mod new_tests;
 #[cfg(test)]
 mod pending_input_tests;
 #[cfg(all(test, windows))]
-mod request_tests;
+pub(super) mod request_tests;
 #[cfg(all(test, windows))]
 mod send_check_tests;
 #[cfg(all(test, windows))]
@@ -357,6 +358,7 @@ pub(super) enum Answer {
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
     Type(Box<Typing>),
+    Close(close::CloseRequest),
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
     Held(HeldSend),
@@ -1238,6 +1240,7 @@ impl MuxelApp {
                 })
                 .detach();
             }
+            Answer::Close(request) => self.control_close(request, reply, cx),
             Answer::Open { project, options } => {
                 self.admit_control_new(project, options, reply, cx);
             }
@@ -1376,6 +1379,9 @@ impl MuxelApp {
         let now = now_ms();
         match command {
             Command::New { project, options } => Answer::Open { project, options },
+            Command::Close { agents, force } => {
+                self.control_close_request(agents, force, caller_instance_id, cx)
+            }
             Command::Capabilities | Command::NewStatus { .. } => {
                 unreachable!("handled before workspace lookup")
             }
@@ -1508,6 +1514,11 @@ impl MuxelApp {
     }
 
     pub(super) fn control_resolve(&self, query: &str) -> CtlResult<Uuid> {
+        self.control_resolver()(query)
+    }
+
+    /// Build the list once for a command that names several panes.
+    fn control_resolver(&self) -> impl Fn(&str) -> CtlResult<Uuid> + '_ {
         let mut instances = self.control_instances();
         instances.extend(
             self.workspace
@@ -1516,7 +1527,7 @@ impl MuxelApp {
                 .filter(|inst| self.is_closing(inst.id)),
         );
         let entries: Vec<AgentEntry> = instances
-            .iter()
+            .into_iter()
             .map(|inst| AgentEntry {
                 id: inst.id,
                 name: inst.display_name(),
@@ -1526,15 +1537,17 @@ impl MuxelApp {
                     .map_or("", |p| p.name.as_str()),
             })
             .collect();
-        if let Ok(iid) = Uuid::parse_str(query)
-            && self.workspace.instance(iid).is_none()
-        {
-            return Err(ctl::Error::new(
-                ErrorCode::Exited,
-                "the pane has closed or is no longer in this workspace",
-            ));
+        move |query| {
+            if let Ok(iid) = Uuid::parse_str(query)
+                && self.workspace.instance(iid).is_none()
+            {
+                return Err(ctl::Error::new(
+                    ErrorCode::Exited,
+                    "the pane has closed or is no longer in this workspace",
+                ));
+            }
+            Ok(ctl::resolve_agent(query, &entries, self.active_instance)?)
         }
-        Ok(ctl::resolve_agent(query, &entries, self.active_instance)?)
     }
 
     fn control_resolve_for_typing(

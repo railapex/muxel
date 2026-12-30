@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use super::control_api::request_tests::ask;
 use super::pending_quit_tests::wait_for_enter;
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
 use super::{
@@ -2545,6 +2546,86 @@ fn quiet_departure_terminal(
             && view.status() == AgentStatus::Idle
     });
     (iid, child)
+}
+
+#[test]
+fn ctl_close_holds_the_whole_batch_or_none_and_undo_restores_both() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (quiet, first) = quiet_departure_terminal(cx, window, pid);
+        let (busy, view, second) = title_terminal(cx, window, pid, "busy fixture", "Working");
+        wait_for_view(cx, window, &view, |view| {
+            view.runtime_snapshot().reason == TerminalStatusReason::ProviderTitle
+                && view.status() == AgentStatus::Working
+        });
+        let close =
+            |force| json!({"cmd":"close","agents":[quiet, "busy fixture", busy],"force":force});
+        let refused = ask(cx, window, 9, close(false));
+        assert_eq!(refused["code"], "working", "{refused}");
+        assert_eq!(refused["refused"][0]["uuid"], busy.to_string());
+        assert_eq!(refused["refused"][0]["agent"], "busy fixture");
+        assert_eq!(refused["refused"].as_array().unwrap().len(), 1);
+        window
+            .read_with(cx, |app, _| assert!(app.closing.is_empty()))
+            .unwrap();
+
+        let reply = ask(cx, window, 9, close(true));
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        let again = ask(cx, window, 9, close(true));
+        assert_eq!(again["code"], "closing", "{again}");
+        assert_eq!(again["refused"].as_array().unwrap().len(), 2);
+        window
+            .update(cx, |app, window, cx| {
+                let group = &app.close_groups[0];
+                assert_eq!(group.members, [quiet, busy]);
+                assert_eq!(group.caller.as_deref(), Some("muxel ctl"));
+                assert!(!app.closing[&quiet].forced);
+                assert!(app.closing[&busy].forced);
+                assert_eq!(reply["result"]["undo_until"], group.undo_until);
+                assert_eq!(reply["result"]["panes"][1]["undo_until"], group.undo_until);
+                assert!(app.workspace.project(pid).unwrap().instances().is_empty());
+                app.undo_close(group.id, window, cx);
+                assert_eq!(
+                    app.workspace.project(pid).unwrap().instances(),
+                    [quiet, busy]
+                );
+                assert!(!first.exited() && !second.exited());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn ctl_close_even_forced_needs_permission_and_every_name_before_removing_an_exited_pane() {
+    use serde_json::json;
+
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (gone, view, child) = terminal(cx, window, pid);
+        child.terminate(0);
+        wait_for_exit(cx, &child);
+        wait_for_view(cx, window, &view, |view| view.exited());
+        let close = json!({"cmd":"close","agents":[gone],"force":true});
+        window
+            .update(cx, |app, _, _| app.settings.control_allow_shells = false)
+            .unwrap();
+        let refused = ask(cx, window, 9, close.clone());
+        assert_eq!(refused["code"], "command_permission_required", "{refused}");
+        window
+            .update(cx, |app, _, _| app.settings.control_allow_shells = true)
+            .unwrap();
+        let unknown = json!({"cmd":"close","agents":[gone,"absent"],"force":true});
+        let refused = ask(cx, window, 9, unknown);
+        assert_eq!(refused["refused"][0]["agent"], "absent", "{refused}");
+        let reply = ask(cx, window, 9, close);
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        assert!(reply["result"]["undo_until"].is_null());
+        window
+            .read_with(cx, |app, _| assert!(app.workspace.instance(gone).is_none()))
+            .unwrap();
+    });
 }
 
 fn request_quiet_departure_close(app: &mut MuxelApp, iid: Uuid, cx: &mut gpui::Context<MuxelApp>) {
