@@ -1926,6 +1926,10 @@ feature is added or changed, update the matching entry here in the same change**
   withdraws a waiting send. A paste that already started may still go through.
 - **Check a repeat** — `once_pending` means the first attempt can still type.
   A `duplicate` error includes its original failure in `original`.
+- **Send storage** — a workspace's delivery journal lives beside its layout.
+  The journal and its temporary files use owner-only permissions on Unix and
+  inherit directory permissions on Windows. The workspace lock covers cleanup
+  and pending writes. An older save cannot bring back a wait that has ended.
 - **Avoid a second paste** — `ctl send AGENT TEXT --once KEY` remembers the
   receipt, including uncertain input, for up to 64 keys per pane until the
   workspace closes. The same key with different text is refused. A refusal
