@@ -77,6 +77,7 @@ impl Agent {
             force: false,
             launch_id: None,
             session_id: None,
+            options: Default::default(),
         }
     }
 
@@ -300,6 +301,114 @@ fn a_box_is_read_wherever_its_agent_was_started() {
             assert_eq!(takes_enter, codex, "{}", agent.program);
         });
     }
+}
+
+#[test]
+fn a_waiting_send_leaves_the_draft_alone_and_a_repeat_never_types() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("unfinished");
+        let before = agent.session.input_rev();
+        let mut send = json!({"cmd":"send","agent":agent.pane,"text":"/rc","when_idle":true,"once":"cmd","timeout_secs":5});
+        let mut waits = 0;
+        let reply = ask_during(cx, window, 4, send.clone(), |_| {
+            waits += 1;
+            if waits == 5 {
+                assert_eq!(agent.session.input_rev(), before);
+                agent.draw_box("");
+            } else if agent.session.input_rev() == before + 1 {
+                agent.draw_box("/rc");
+            }
+        });
+        assert_eq!(reply["result"]["outcome"], "no_turn_expected", "{reply}");
+        assert_eq!(
+            ask(cx, window, 4, send.clone())["result"]["duplicate"],
+            true
+        );
+        send["text"] = json!("new message");
+        assert_eq!(ask(cx, window, 4, send)["code"], "key_reused");
+        assert_eq!(agent.session.input_rev(), before + 2);
+    });
+}
+
+#[test]
+fn a_wait_in_a_shell_needs_a_readable_empty_box_and_no_unsent_keys() {
+    with_agent("codex", false, |cx, window, agent| {
+        let wait = json!({"cmd":"send","agent":agent.pane,"text":"hello","when_idle":true,"timeout_secs":1});
+        for reason in ["prompt_hidden", "draft_present"] {
+            if reason == "prompt_hidden" {
+                agent.draw("PS> ", (1, 5));
+            } else {
+                agent.session.write_user_input(b"my draft");
+                agent.draw_box("");
+                assert!(agent.session.unsent_text());
+            }
+            let before = agent.session.input_rev();
+            let reply = ask(cx, window, 4, wait.clone());
+            assert_eq!(agent.session.input_rev(), before, "{reply}");
+            assert_eq!(reply["code"], "timed_out", "{reply}");
+            assert_eq!(reply["reason"], reason);
+        }
+    });
+}
+
+#[test]
+fn a_wait_cannot_follow_a_binding_switch_before_a_conversation_is_known() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent.draw_box("my draft");
+        let before = agent.session.input_rev();
+        let wait = json!({"cmd":"send","agent":agent.pane,"text":"hello","when_idle":true,"timeout_secs":2});
+        let mut changed = false;
+        let reply = ask_during(cx, window, 4, wait, |cx| {
+            if !changed
+                && window
+                    .read_with(cx, |app, _| !app.pending_inputs.pending().is_empty())
+                    .unwrap()
+            {
+                let now = std::time::SystemTime::now();
+                agent.session.provider_switched(now, now);
+                changed = true;
+            }
+        });
+        assert!(changed);
+        assert_eq!(reply["reason"], "conversation_changed", "{reply}");
+        assert_eq!(agent.session.input_rev(), before);
+    });
+}
+
+#[test]
+fn a_repeat_after_a_withheld_enter_includes_the_original_failure() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        let before = agent.session.input_rev();
+        let send = json!({"cmd":"send","agent":agent.pane,"text":"hello","once":"ticket"});
+        let first = ask_during(cx, window, 4, send.clone(), |_| {
+            if agent.session.input_rev() == before + 1 {
+                agent.session.write_user_input(b"\x1b");
+            }
+        });
+        assert_eq!(first["code"], "input_changed", "{first}");
+        let after = agent.session.input_rev();
+        let repeat = ask(cx, window, 4, send);
+        assert_eq!(repeat["code"], "duplicate");
+        assert_eq!(repeat["original"], first);
+        assert_eq!(agent.session.input_rev(), after);
+    });
+}
+
+#[test]
+fn a_wait_that_expires_with_a_draft_types_nothing_and_releases_its_key() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent.draw_box("my draft");
+        let before = agent.session.input_rev();
+        let mut send = json!({"cmd":"send","agent":agent.pane,"text":"first","when_idle":true,"once":"msg","timeout_secs":1});
+        let expired = ask(cx, window, 4, send.clone());
+        assert_eq!(expired["code"], "timed_out", "{expired}");
+        send["when_idle"] = json!(false);
+        send["timeout_secs"] = Value::Null;
+        send["text"] = json!("second");
+        assert_eq!(ask(cx, window, 4, send)["code"], "draft_present");
+        assert_eq!(agent.session.input_rev(), before);
+    });
 }
 
 /// The next version of an agent can ask something in a way muxel has never seen.

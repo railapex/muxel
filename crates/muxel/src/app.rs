@@ -8503,6 +8503,7 @@ pub struct MuxelApp {
     control_failed: bool,
     /// Prompts typed through `muxel ctl`, per pane, for `show` and `wait`.
     control_turns: HashMap<Uuid, control_api::ControlTurn>,
+    control_sends: control_api::ControlSends,
     /// Runtime-only click approvals; no connection waits for the human.
     control_approvals: muxel_core::control::ApprovalQueue<control_api::PreparedCreation>,
     control_approval_notified: Option<Uuid>,
@@ -11762,6 +11763,7 @@ impl MuxelApp {
             web: web::Web::default(),
             control_failed: false,
             control_turns: HashMap::new(),
+            control_sends: Default::default(),
             control_approvals: Default::default(),
             control_approval_notified: None,
             issue_repos: HashMap::new(),
@@ -16172,6 +16174,7 @@ impl MuxelApp {
 
         self.failed_launches.clear();
         self.control_turns.clear();
+        self.control_sends = Default::default();
         // Invalidate background launches from the old workspace before ids from
         // the new document can be admitted.
         self.terminal_launching.clear();

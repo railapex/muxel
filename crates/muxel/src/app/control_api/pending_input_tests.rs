@@ -122,6 +122,7 @@ fn send_command(pane: Uuid) -> Command {
         force: true,
         launch_id: None,
         session_id: None,
+        options: Default::default(),
     }
 }
 
@@ -245,6 +246,7 @@ fn a_pane_reads_starting_until_its_program_draws() {
             force,
             launch_id: None,
             session_id: None,
+            options: Default::default(),
         };
         let keys = |force| Command::Keys {
             agent: pane.to_string(),
@@ -723,6 +725,7 @@ fn send_at_dispatch_timeout(
         force: false,
         launch_id: None,
         session_id: None,
+        options: Default::default(),
     };
     let request = Request {
         version: ctl::request_version(&command),
@@ -941,6 +944,7 @@ fn send_almost_due(
         force: false,
         launch_id: None,
         session_id: None,
+        options: Default::default(),
     };
     let before = session.input_rev();
     let reply = ask(cx, window, command);
@@ -1012,6 +1016,7 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
             force,
             launch_id: None,
             session_id: None,
+            options: Default::default(),
         };
         let answer = |force| Command::Answer {
             agent: pane.to_string(),
