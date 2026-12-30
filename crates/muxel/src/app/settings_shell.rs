@@ -417,7 +417,7 @@ impl MuxelApp {
                 }
             }
             TextSetting::ChatSystemPrompt => {
-                let prompt = typed(&ui.chat_system_prompt);
+                let prompt = ui.chat_system_prompt.read(cx).value().trim().to_string();
                 if prompt != self.settings.chat_system_prompt {
                     self.settings.chat_system_prompt = prompt;
                     self.persist_settings();
@@ -1154,7 +1154,7 @@ impl MuxelApp {
                 .tooltip(t(
                     "Put settings back to how they were when you opened this window",
                 ))
-                .disabled(!self.settings_dirty)
+                .off(!self.settings_dirty, cx)
                 .on_click(cx.listener(|this, _e, window, cx| this.revert_settings(window, cx))),
         )
         .child(
@@ -1525,7 +1525,6 @@ pub(super) fn settings_input_subscriptions(
         (&ui.stt_language, TextSetting::SttProvider),
         (&ui.stt_wake_phrase, TextSetting::SttWakePhrase),
         (&ui.tts_system_voice, TextSetting::TtsSystemVoice),
-        (&ui.chat_system_prompt, TextSetting::ChatSystemPrompt),
         (&ui.tts_provider_voice, TextSetting::TtsProvider),
         (&ui.tts_provider_model, TextSetting::TtsProvider),
         (&ui.passthrough_keys, TextSetting::Passthrough),
@@ -1549,6 +1548,15 @@ pub(super) fn settings_input_subscriptions(
             },
         ));
     }
+    subs.push(cx.subscribe_in(
+        &ui.chat_system_prompt,
+        window,
+        |this, _input, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.apply_text_setting(TextSetting::ChatSystemPrompt, window, cx);
+            }
+        },
+    ));
     subs.push(cx.subscribe_in(
         &ui.proj_color,
         window,

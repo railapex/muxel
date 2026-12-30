@@ -1166,7 +1166,7 @@ fn bound_keys(cx: &mut TestAppContext) -> BoundKeys {
             let typed = binding
                 .keystrokes()
                 .iter()
-                .map(|keystroke| keystroke.inner().unparse())
+                .map(|keystroke| keystroke.inner().unparse(cx.platform_info().os))
                 .collect::<Vec<_>>()
                 .join(" ");
             let (actions, left) = keys.entry(typed).or_default();
@@ -1312,7 +1312,9 @@ fn walk_the_keymap(
                 let held = cx
                     .update_window(window, |_, window, cx| {
                         let event = gpui::KeystrokeEvent {
-                            keystroke: gpui::Keystroke::parse(&keys).unwrap(),
+                            keystroke: gpui::Keystroke::parse_with_os(&keys, cx.platform_info().os)
+                                .unwrap(),
+                            input_preference: gpui::InputPreference::KeyBindings,
                             action: None,
                             context_stack: window.context_stack(),
                         };
@@ -1527,7 +1529,7 @@ fn no_key_binding_acts_under_a_dialog() {
                         let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
                         window.focus(&focus, cx);
                     } else {
-                        window.blur();
+                        window.blur(cx);
                     }
                 })
                 .unwrap();
