@@ -2034,6 +2034,14 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Pane origins** — a workspace remembers when a pane opened and which
+  session last opened its file, diff or page. Opening it again from the sidebar
+  leaves that session in place. A `ctl new` request from a live pane in this
+  project records the caller unless you pass `--top-level`. A duplicate starts
+  without a parent. These links stay on this computer. `status` and `panes`
+  include `opened_by` (UUID), `opened_at` and `created_at` (Unix milliseconds)
+  when known. Shared layouts carry the creation time. A computer that already
+  knows when a pane was created keeps its own time.
 - **Pane labels** — `muxel ctl new --name TEXT` gives a pane a label that
   stays usable as an address when the agent changes its title. Use
   `--name-fixed TEXT` for a fixed display name. `muxel ctl label AGENT TEXT`
@@ -2042,7 +2050,7 @@ feature is added or changed, update the matching entry here in the same change**
   edits. Use a pane ID if a name or label matches twice.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new.name_fixed`, `new_status`, `send.launch_id`,
+  version: `new`, `new.model`, `new.effort`, `new.name_fixed`, `new.top_level`, `new_status`, `send.launch_id`,
   `send.session_id` and `label` (v14). Those at version 1 aren't listed, so a script should use
   an option it knows to need a later version only when it is. A request that uses
   several carries the highest of their versions. The list says nothing of what

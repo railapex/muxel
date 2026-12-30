@@ -76,6 +76,10 @@ struct MuxelApp {
 }
 
 impl MuxelApp {
+    fn caller_running(&self, pane: Uuid, _: &Context<Self>) -> bool {
+        self.terminals.contains_key(&pane)
+    }
+
     fn fixture() -> Self {
         let mut project = Project::new("repo", std::env::current_dir().unwrap());
         let pid = project.id;
@@ -450,6 +454,34 @@ fn control_new_opens_in_the_calling_panes_group_else_the_focused_group() {
         [focused, from_elsewhere, from_closed, from_outside]
     );
     assert_eq!(app.active_instance, Some(focused));
+}
+
+#[test]
+fn control_new_records_only_a_live_caller_in_this_project() {
+    let mut app = MuxelApp::fixture();
+    let pid = app.workspace.projects[0].id;
+    let (_, caller) = focused_beside(&mut app, Instance::shell(pid), true);
+    let child = open_from(&mut app, Some(caller));
+    let child = app.workspace.instance(child).unwrap();
+    assert_eq!(child.opened_by, Some(caller));
+    assert!(child.opened_at.is_some());
+    let args = ["new", "repo", "--top-level", "--preset", "Codex"].map(String::from);
+    let ctl::CliCommand::Request(ctl::Command::New { mut options, .. }) =
+        ctl::parse_cli(&args).unwrap()
+    else {
+        panic!("expected a new pane");
+    };
+    options.requesting_pane = Some(caller);
+    let response = app.open(options, &mut Window::default()).unwrap();
+    let top = serde_json::from_value(response["uuid"].clone()).unwrap();
+    assert_eq!(app.workspace.instance(top).unwrap().opened_by, None);
+    assert_eq!(group(&app, top), group(&app, caller));
+    let (_, other) = target_project(&mut app, false);
+    let unrelated = open_from(&mut app, other);
+    assert_eq!(app.workspace.instance(unrelated).unwrap().opened_by, None);
+    app.terminals.remove(&caller);
+    let stale = open_from(&mut app, Some(caller));
+    assert_eq!(app.workspace.instance(stale).unwrap().opened_by, None);
 }
 
 #[test]

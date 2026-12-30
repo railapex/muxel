@@ -27,6 +27,9 @@ pub struct NewOptions {
     /// Keep a manual display name instead of a routing label.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub name_fixed: bool,
+    /// Leave the new session independent of the requesting pane.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub top_level: bool,
     pub placement: NewPlacement,
     /// Legacy wire field. The host uses `focus`; CLI serialization mirrors the
     /// requested behavior here so older hosts also preserve focus by default.
@@ -288,6 +291,7 @@ pub(super) fn parse(args: &[String]) -> Result<CliCommand, String> {
             "--no-wait" => options.no_wait = true,
             "--wait-delivery" => options.wait_delivery = true,
             "--focus" => options.focus = true,
+            "--top-level" => options.top_level = true,
             "--background" => {} // accepted for existing callers; background is the default
             "--tab" | "--split" => {
                 if placement_seen {
