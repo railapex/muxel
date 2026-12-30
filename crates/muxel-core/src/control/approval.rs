@@ -163,6 +163,9 @@ impl<T> ApprovalQueue<T> {
     pub fn front(&self) -> Option<&PendingApproval<T>> {
         self.pending.front()
     }
+    pub fn pending(&self) -> impl Iterator<Item = &PendingApproval<T>> {
+        self.pending.iter()
+    }
     pub fn len(&self) -> usize {
         self.pending.len()
     }
