@@ -1170,7 +1170,10 @@ impl MuxelApp {
             return Err(failed);
         }
         // A question that came up since would take the Enter.
-        if self.control_enter_guard(pane, text, false, cx).is_err() {
+        if self
+            .control_enter_guard(pane, text, false, None, cx)
+            .is_err()
+        {
             return Err(DeliveryFailure::Busy);
         }
         session.mark_prompt_submitted();

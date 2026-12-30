@@ -59,9 +59,56 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const GUARDED_SEND_VERSION: u32 = 2;
 /// Model/effort fields must never be silently ignored by older creation hosts.
 pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
+pub const SAFE_SEND_VERSION: u32 = 4;
+pub const WHEN_IDLE_TIMEOUT_SECS: u64 = 600;
+const MAX_WAIT_SECS: u64 = 3600;
 /// A send that must stay in one conversation. A host too old to check it
 /// refuses the version, so it can't type into another conversation instead.
 pub const PINNED_SEND_VERSION: u32 = 5;
+
+/// Extra guards on a send. Validate on the host as well as in the CLI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub when_idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+pub fn valid_once_key(key: &str) -> bool {
+    !key.trim().is_empty() && key.len() <= 128 && !key.chars().any(char::is_control)
+}
+
+impl SendOptions {
+    pub fn validate(&self, force: bool) -> Result<(), String> {
+        if self.once.as_deref().is_some_and(|key| !valid_once_key(key)) {
+            return Err(
+                "--once needs a nonblank key of up to 128 bytes without control characters".into(),
+            );
+        }
+        if self.when_idle && force {
+            return Err(
+                "--when-idle waits for the checks --force skips. Pass one or the other".into(),
+            );
+        }
+        if self.timeout_secs.is_some() && !self.when_idle {
+            return Err("send --timeout requires --when-idle".into());
+        }
+        if self
+            .timeout_secs
+            .is_some_and(|n| !(1..=MAX_WAIT_SECS).contains(&n))
+        {
+            return Err(format!("send --timeout must be 1-{MAX_WAIT_SECS} seconds"));
+        }
+        Ok(())
+    }
+
+    pub fn wait_secs(&self) -> u64 {
+        self.timeout_secs.unwrap_or(WHEN_IDLE_TIMEOUT_SECS)
+    }
+}
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -214,6 +261,8 @@ pub enum Command {
         /// conversation (see [`check_session_id`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(flatten)]
+        options: SendOptions,
     },
     /// Pick a numbered option of the question the agent is blocked on.
     Answer {
@@ -325,6 +374,9 @@ pub struct Response {
     /// Deadline (unix ms) until which the user can undo this pane's close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_until: Option<i64>,
+    /// With `duplicate`, the first attempt's failure as its own reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<Box<Value>>,
 }
 
 impl Response {
@@ -337,6 +389,7 @@ impl Response {
             pasted: None,
             error: None,
             undo_until: None,
+            original: None,
         }
     }
 
@@ -350,6 +403,7 @@ impl Response {
             pasted: error.pasted,
             error: Some(error.message),
             undo_until: error.undo_until,
+            original: error.original,
         }
     }
 
@@ -366,6 +420,7 @@ impl Response {
                 .error
                 .unwrap_or_else(|| "muxel refused the request".into()),
             undo_until: self.undo_until,
+            original: self.original,
         })
     }
 }
@@ -458,6 +513,14 @@ pub enum ErrorCode {
     /// muxel was already serving as many `muxel ctl` connections as it takes at
     /// once, and read nothing of this one. Try again shortly.
     Busy,
+    /// The first attempt using this key may have typed and failed.
+    Duplicate,
+    /// This key already names different text in this pane.
+    KeyReused,
+    /// A waiting send reached its deadline before pasting.
+    TimedOut,
+    /// A waiting send was withdrawn before pasting.
+    Cancelled,
     /// This muxel doesn't know the request's command, or a field in or beside it,
     /// or its version isn't the one they need: `reason` is `unknown_command`,
     /// `unknown_field` or `version`. Refused before the app saw it.
@@ -484,6 +547,7 @@ pub struct Error {
     pub pasted: Option<bool>,
     pub message: String,
     pub undo_until: Option<i64>,
+    pub original: Option<Box<Value>>,
 }
 
 impl Error {
@@ -494,6 +558,7 @@ impl Error {
             pasted: None,
             message: message.into(),
             undo_until: None,
+            original: None,
         }
     }
 
@@ -505,6 +570,7 @@ impl Error {
             message: "the pane is closing: undo the close in muxel before sending more input"
                 .into(),
             undo_until: Some(undo_until),
+            original: None,
         }
     }
 
@@ -554,6 +620,7 @@ impl From<String> for Error {
             pasted: None,
             message,
             undo_until: None,
+            original: None,
         }
     }
 }
@@ -1736,6 +1803,7 @@ usage: muxel ctl <command> [args]
   show AGENT [--full]            last prompt, last reply, pending question
   screen AGENT [--lines N]       raw terminal text (default 60 lines)
   send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]
+                  [--once KEY] [--when-idle [--timeout SECS]]
                                  type TEXT and press Enter ('-' reads stdin);
                                  --launch-id refuses a replaced terminal,
                                  --session-id another conversation
@@ -1835,7 +1903,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
         }
         "send" => {
-            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. For Claude and Codex, blocked with the reason prompt_hidden means muxel can't see the agent's input box: it isn't ready or is asking something, and Enter would pick an answer, so look at `screen` and try again shortly. With pasted: true the text is in the agent but wasn't sent: don't send it again, and press `keys AGENT enter` once `screen` shows it in the input box. draft_present means your prompt would be added to text in its input box: with the reason typed_text, text is there; with leftover_paste, a prompt muxel pasted earlier never got its Enter and may still be there; with recent_input, a key or paste went in and may not show yet, so try again in a few seconds. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked, draft_present and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
+            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID] [--once KEY] [--when-idle [--timeout SECS]]\n--when-idle waits for a ready prompt for 600 seconds by default (1-3600), and cannot be forced. --once returns a previous receipt for the same key and text in this pane. Keep the connection open while waiting. Paste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. For Claude and Codex, blocked with the reason prompt_hidden means muxel can't see the agent's input box: it isn't ready or is asking something, and Enter would pick an answer, so look at `screen` and try again shortly. With pasted: true the text is in the agent but wasn't sent: don't send it again, and press `keys AGENT enter` once `screen` shows it in the input box. draft_present means your prompt would be added to text in its input box: with the reason typed_text, text is there; with leftover_paste, a prompt muxel pasted earlier never got its Enter and may still be there; with recent_input, a key or paste went in and may not show yet, so try again in a few seconds. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked, draft_present and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
         }
         "wait" => {
             "usage: muxel ctl wait AGENT [--timeout SECS] [--full] [--turn]\nWait for the turn and any subagent hold to finish, or for the agent to block, exit or time out, then show its result. Shell and monitor listings do not delay completion. Subagent holds last at most three hours. --turn stops at an observable turn end even during a subagent hold; it cannot override a provider still reporting Working."
@@ -1961,6 +2029,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     let mut force = false;
     let mut launch_id: Option<Uuid> = None;
     let mut session_id: Option<String> = None;
+    let mut send_options = SendOptions::default();
     let mut lines: Option<usize> = None;
     let mut timeout: Option<u64> = None;
     let mut it = rest.iter();
@@ -1973,6 +2042,14 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             "--full" => full = true,
             "--turn" => turn = true,
             "--force" => force = true,
+            "--once" if cmd == "send" && send_options.once.is_none() => {
+                let key = it
+                    .next()
+                    .filter(|s| !s.starts_with("--"))
+                    .ok_or("--once needs a key")?;
+                send_options.once = Some(key.clone());
+            }
+            "--when-idle" if cmd == "send" => send_options.when_idle = true,
             "--launch-id" => {
                 let value = it.next().ok_or("--launch-id needs an ID")?;
                 launch_id = Some(Uuid::parse_str(value).map_err(|_| "--launch-id needs a UUID")?);
@@ -2053,12 +2130,15 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             if text.is_empty() {
                 return Err("`send` needs the TEXT to type ('-' reads it from stdin)".into());
             }
+            send_options.timeout_secs = timeout;
+            send_options.validate(force)?;
             Command::Send {
                 agent,
                 text,
                 force,
                 launch_id,
                 session_id,
+                options: send_options,
             }
         }
         "answer" => {
@@ -2495,6 +2575,14 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   or multi-line text, pass `-` and pipe the text on stdin. Use `--` before
   literal prompt text that starts with `-`; `-h` and `--help` before `--` refuse
   with exit 2 and are never typed. Use `muxel ctl help COMMAND` for help.
+  Add `--when-idle` to wait up to 600 seconds for an empty, ready prompt
+  (`--timeout SECS` sets 1 to 3600). Keep the connection open. A second
+  wait for the pane gets `busy`. A `timed_out` wait typed nothing. A wait
+  stays with the first launch it sees and the conversation when known.
+  Add `--once KEY` to return the first receipt on a repeat in this pane.
+  A `key_reused` error means different text. A `duplicate` error means
+  the first paste may have gone in. Check the screen before more input.
+  Only the most recent 64 keys per pane are held in this workspace session.
   The reply waits for Enter. If muxel observes another input attempt for the
   pane after the paste, `send` withholds Enter. Of forwarded pointer events,
   only motion with no button held lets Enter proceed. Focus reports, terminal
@@ -3258,6 +3346,7 @@ mod tests {
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }
         );
         // No guard: older requests retain their original shape.
@@ -3405,6 +3494,7 @@ mod tests {
             force: false,
             launch_id: None,
             session_id: None,
+            options: Default::default(),
         };
         assert_eq!(super::request_version(&send), 1);
         if let Command::Send { launch_id, .. } = &mut send {
@@ -3477,6 +3567,7 @@ mod tests {
                 force: true,
                 launch_id: Some(id(42)),
                 session_id: None,
+                options: Default::default(),
             }))
         );
         assert_eq!(
@@ -3495,6 +3586,7 @@ mod tests {
                 force: false,
                 launch_id: Some(id(42)),
                 session_id: Some("019b-aa".into()),
+                options: Default::default(),
             }))
         );
         for args in [
@@ -3505,7 +3597,10 @@ mod tests {
             words(&["send", "a", "hi", "--session-id", ""]),
             words(&["send", "a", "hi", "--session-id", "--force"]),
             words(&["status", "a", "--session-id", "019b-aa"]),
-            words(&["send", "a", "hi", "--once", "key"]),
+            words(&["send", "a", "hi", "--once", ""]),
+            words(&["send", "a", "hi", "--once", "--when-idle"]),
+            words(&["send", "a", "hi", "--when-idle", "--force"]),
+            words(&["send", "a", "hi", "--timeout", "30"]),
         ] {
             assert!(parse_cli(&args).is_err(), "{args:?}");
         }
@@ -3518,6 +3613,7 @@ mod tests {
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }))
         );
     }
@@ -3661,7 +3757,7 @@ mod tests {
             assert!(text.contains(&format!("`{reason}`")), "{reason}");
         }
         assert!(text.contains("\"pasted\": true"));
-        assert!(!text.contains("--once"));
+        assert!(text.contains("--once"));
         assert!(text.contains("launch_id"));
     }
 
@@ -4413,6 +4509,7 @@ Steps:
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }))
         );
         assert_eq!(
@@ -4423,6 +4520,7 @@ Steps:
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }))
         );
         assert_eq!(
