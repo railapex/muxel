@@ -1066,6 +1066,46 @@ fn only_a_forced_send_or_answer_goes_into_a_trust_question() {
     });
 }
 
+/// How many of the app's notifications have `what` in their title.
+fn told(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, what: &str) -> usize {
+    window
+        .update(cx, |app, window, cx| {
+            app.tick(window, cx);
+            app.tick(window, cx);
+            let titles = app.notifications.iter().map(|n| &n.title);
+            titles.filter(|title| title.contains(what)).count()
+        })
+        .unwrap()
+}
+
+/// Its Enter would send the draft. A click and an arrow key leave nothing to send.
+#[test]
+fn a_startup_task_stays_out_of_a_persons_draft() {
+    for draft in [true, false] {
+        with_app_drawing(true, |cx, window| {
+            let args = ["/D", "/Q", "/K"].map(String::from).to_vec();
+            let spec = CommandSpec::program("cmd.exe", args).with_startup_input("echo submitted");
+            let (pane, session) = add_terminal(cx, window, spec);
+            poll_drawn(cx, window, pane, ">");
+            if draft {
+                session.write_input(b"half a prompt");
+            } else {
+                session.report_mouse_button(0, 0, 0, true, false, false, false);
+                session.report_mouse_button(0, 0, 0, false, false, false, false);
+                session.write_input(b"\x1b[B");
+            }
+            // Longer than startup waits for quiet, and all its pauses after that.
+            for _ in 0..160 {
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            assert_eq!(session.has_submitted_turn(), !draft, "draft: {draft}");
+            let told = told(cx, window, "startup input wasn't sent");
+            assert_eq!(told, usize::from(draft), "draft: {draft}");
+        });
+    }
+}
+
 #[test]
 fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out() {
     for popped_out in [false, true] {
@@ -1088,16 +1128,7 @@ fn a_startup_task_given_up_at_a_trust_question_is_reported_docked_or_popped_out(
             }
             assert_eq!(session.prompt_input_rev(), before, "startup answered it");
             assert!(!session.has_submitted_turn());
-            let told = window
-                .update(cx, |app, window, cx| {
-                    app.tick(window, cx);
-                    app.tick(window, cx);
-                    let titles = app.notifications.iter().map(|n| &n.title);
-                    titles
-                        .filter(|title| title.contains("wasn't started"))
-                        .count()
-                })
-                .unwrap();
+            let told = told(cx, window, "task wasn't started");
             assert_eq!(told, 1, "popped out: {popped_out}");
         });
     }
@@ -1170,10 +1201,13 @@ fn add_agent_in_tmux(
     add_terminal(cx, window, agent_in_tmux(program, titles_of, blocked))
 }
 
-fn agent_in_tmux(program: &str, titles_of: Option<&str>, blocked: &[&str]) -> CommandSpec {
-    let route = TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
+fn tmux_route() -> TmuxInputRoute {
+    TmuxInputRoute::new("muxel_fixture", true, |_: &[String], _: Option<&[u8]>| {
         Err(std::io::Error::other("nothing is typed here"))
-    });
+    })
+}
+
+fn agent_in_tmux(program: &str, titles_of: Option<&str>, blocked: &[&str]) -> CommandSpec {
     CommandSpec::program(
         "cmd.exe",
         ["/D", "/Q", "/C", "more"].map(String::from).to_vec(),
@@ -1181,7 +1215,7 @@ fn agent_in_tmux(program: &str, titles_of: Option<&str>, blocked: &[&str]) -> Co
     .with_status_program(Some(program.into()))
     .with_markers(Vec::new(), blocked.iter().map(|m| m.to_string()).collect())
     .with_titles_of(titles_of.map(String::from))
-    .with_tmux_input(route)
+    .with_tmux_input(tmux_route())
 }
 
 /// The titles of its own session start with `$1:own:`.
@@ -1615,11 +1649,19 @@ fn auto_tells_once_what_it_waits_for_while_the_keyboard_moves_in_tmux() {
 fn a_startup_task_in_tmux_is_given_up_while_a_split_has_the_keyboard() {
     let [agent, split, ..] = claude_in_tmux();
     with_app_drawing(true, |cx, window| {
-        let spec = agent_in_tmux("claude", Some("own"), &[])
+        // Have the child print the marker after the resize. Typing it into
+        // the console would leave a draft and stop startup for another reason.
+        let (spec, folder) = agent_that_writes("claude", "", "ready\r\n");
+        let spec = spec
+            .with_titles_of(Some("own".into()))
+            .with_tmux_input(tmux_route())
             .with_startup_input("echo submitted")
             .with_submit(true);
         let (pane, session) = add_terminal(cx, window, spec);
-        pass_console_start(cx, window, pane, &session);
+        settle_size(cx, window, &session);
+        std::fs::write(folder.join("ask"), "").unwrap();
+        poll_drawn(cx, window, pane, "ready");
+        assert!(!session.unsent_text());
         let before = session.prompt_input_rev();
         // Each longer than startup waits for quiet, and all its pauses after that.
         for title in [&split, &agent] {
@@ -1628,16 +1670,10 @@ fn a_startup_task_in_tmux_is_given_up_while_a_split_has_the_keyboard() {
                 cx.executor().advance_clock(Duration::from_millis(250));
                 cx.run_until_parked();
             }
-            window
-                .update(cx, |app, window, cx| {
-                    app.tick(window, cx);
-                    let titles = app.notifications.iter().map(|n| &n.title);
-                    let given_up = titles.filter(|title| title.contains("its task wasn't started"));
-                    assert_eq!(given_up.count(), 1);
-                })
-                .unwrap();
+            assert_eq!(told(cx, window, "its task wasn't started"), 1, "{title}");
+            assert_eq!(session.prompt_input_rev(), before);
+            assert!(!session.has_submitted_turn());
         }
-        assert_eq!(session.prompt_input_rev(), before);
     });
 }
 
