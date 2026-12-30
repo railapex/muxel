@@ -64,6 +64,8 @@ pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
 pub const PINNED_SEND_VERSION: u32 = 5;
 /// Close the named panes as one request.
 pub const CLOSE_VERSION: u32 = 9;
+/// Open a web page in a project.
+pub const OPEN_VERSION: u32 = 17;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -184,6 +186,8 @@ pub enum Command {
     },
     /// Poll a creation approval without keeping a connection open.
     NewStatus { request_id: Uuid },
+    /// Open a web page without selecting its pane.
+    Open { project: String, url: String },
     /// One agent's state, or every agent's.
     Status {
         #[serde(default)]
@@ -421,6 +425,10 @@ pub enum ErrorCode {
     UnknownAgent,
     /// More than one pane matches the supplied name or ID prefix.
     AmbiguousAgent,
+    /// No project matches the supplied name or there is no active project.
+    UnknownProject,
+    /// More than one project matches the supplied name or ID prefix.
+    AmbiguousProject,
     /// Outside control was revoked before the mutation.
     ControlDisabled,
     /// Outside terminal creation is Off.
@@ -965,12 +973,12 @@ pub fn resolve_project(
     query: &str,
     projects: &[(Uuid, &str)],
     active: Option<Uuid>,
-) -> Result<Uuid, String> {
+) -> Result<Uuid, Error> {
     let query = query.trim();
     if matches!(query, "active" | "focused" | ".") {
-        return active.ok_or_else(|| "no project is active".into());
+        return active.ok_or_else(|| Error::new(ErrorCode::UnknownProject, "no project is active"));
     }
-    if id_like(query) {
+    let ambiguous_id = if id_like(query) {
         let hits: Vec<Uuid> = projects
             .iter()
             .filter(|(id, _)| id_matches(*id, query))
@@ -979,7 +987,10 @@ pub fn resolve_project(
         if let [one] = hits.as_slice() {
             return Ok(*one);
         }
-    }
+        !hits.is_empty()
+    } else {
+        false
+    };
     let name = normalize(query);
     let hits: Vec<Uuid> = projects
         .iter()
@@ -988,11 +999,13 @@ pub fn resolve_project(
         .collect();
     match hits.as_slice() {
         [one] => Ok(*one),
-        [] => Err(format!(
-            "no project matches '{query}' — run `muxel ctl projects` to list them"
+        [] if !ambiguous_id => Err(Error::new(
+            ErrorCode::UnknownProject,
+            format!("no project matches '{query}' — run `muxel ctl projects` to list them"),
         )),
-        _ => Err(format!(
-            "'{query}' matches more than one project — use its id"
+        _ => Err(Error::new(
+            ErrorCode::AmbiguousProject,
+            format!("'{query}' matches more than one project — use its id"),
         )),
     }
 }
@@ -1783,6 +1796,7 @@ usage: muxel ctl <command> [args]
                                  open in background; --focus selects and raises;
                                  --background is a compatibility no-op; --prompt - reads stdin
   new-status REQUEST_ID          poll a pending creation's final reply
+  open PROJECT URL               open an http or https page in the background
   status [AGENT]                 an agent's status (or every agent's)
   show AGENT [--full]            last prompt, last reply, pending question
   screen AGENT [--lines N]       raw terminal text (default 60 lines)
@@ -1898,6 +1912,9 @@ pub fn command_help(command: &str) -> Option<&'static str> {
         "keys" => {
             "usage: muxel ctl keys AGENT KEY... [--force]\nPress keys such as enter, esc, tab, arrows, backspace and ctrl-c. --force permits your own pane, and one that hasn't drawn anything yet."
         }
+        "open" => {
+            "usage: muxel ctl open PROJECT URL\nOpen an http or https page in the background. Requires outside control and the built-in browser. A pane in PROJECT opens the page beside itself. Reuses a page at the same address. Returns agent and uuid, both null for a separate browser window on Linux."
+        }
         "close" => {
             "usage: muxel ctl close AGENT... [--force]\nClose named terminals, pages and editors, all or none. The user has 15 seconds to Undo a running terminal or page close. Undo restores only the page address. An exited terminal with no session left and a saved file close immediately. Unsaved text refuses even with --force. Terminals need the same permissions as typing. A busy or uncertain terminal needs --force, which skips its final work check. Check refused for the panes that kept the batch open."
         }
@@ -1925,6 +1942,7 @@ fn unknown_command_error(command: &str) -> String {
             "panes",
             "new",
             "new-status",
+            "open",
             "status",
             "show",
             "screen",
@@ -1994,6 +2012,15 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     }
     if cmd == "new" {
         return new::parse(rest);
+    }
+    if cmd == "open" {
+        return match rest {
+            [project, url] if !url.starts_with("--") => Ok(CliCommand::Request(Command::Open {
+                project: project.clone(),
+                url: url.clone(),
+            })),
+            _ => Err("usage: muxel ctl open PROJECT URL".into()),
+        };
     }
     if cmd == "task" {
         return parse_task(rest);
@@ -2670,6 +2697,12 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   the agent is blocked on.
 - `muxel ctl keys AGENT KEY...` - press keys: enter, esc, tab, shift-tab, up, down,
   left, right, backspace, space, ctrl-c, or any single character.
+- `muxel ctl open PROJECT URL` - open an http or https page in the background.
+  Requires outside control and the built-in browser. When run from a pane in
+  PROJECT it opens beside that pane. An open page at the same address is
+  returned without reloading it. Addresses must omit user names and passwords.
+  The reply gives `agent` and `uuid` for `close`. Both are null on Linux, where
+  the browser opens in a separate window (`window` is `helper` or `system`).
 - `muxel ctl close AGENT... [--force]` - close named terminals, pages and editors.
   If any refuse, all stay open and `refused` lists the reasons. A saved file
   closes immediately. Unsaved text refuses even with `--force` (`unsaved_text`).
@@ -3353,6 +3386,26 @@ mod tests {
         let line = serde_json::to_string(&caller).unwrap();
         assert!(line.contains("caller_instance_id"), "{line}");
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), caller);
+    }
+
+    #[test]
+    fn open_takes_one_project_and_one_address() {
+        let args = words(&["open", "my project", "https://example.test/?a=b#c"]);
+        let CliCommand::Request(parsed) = parse_cli(&args).unwrap() else {
+            panic!("expected a request");
+        };
+        assert_eq!(super::request_version(&parsed), 17);
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::json!({"cmd":"open","project":"my project","url":"https://example.test/?a=b#c"})
+        );
+        for args in [
+            words(&["open", "active"]),
+            words(&["open", "active", "https://example.test/", "--focus"]),
+            words(&["open", "active", "https://example.test/", "--force"]),
+        ] {
+            assert!(parse_cli(&args).is_err());
+        }
     }
 
     #[test]
