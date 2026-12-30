@@ -7519,17 +7519,7 @@ impl ReplySource {
         opts: &muxel_core::readaloud::SpeakOptions,
     ) -> Option<String> {
         use muxel_core::readaloud;
-        let screen = self.screen;
-        // The transcript is exact — the model's own markdown, with every tool call
-        // a separate entry — but only while it is the conversation on screen: a
-        // stale session binding must never read out some other conversation.
-        let reply = self
-            .transcript
-            .as_deref()
-            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
-            .and_then(|jsonl| readaloud::reply_from_claude_transcript(&jsonl, scope))
-            .filter(|reply| readaloud::reply_on_screen(reply, &screen))
-            .or_else(|| readaloud::reply_from_screen(&screen, scope))?;
+        let reply = self.last_reply(scope)?;
         let spoken = readaloud::speakable(&reply, opts);
         if spoken.is_empty() {
             return None;
@@ -7545,23 +7535,25 @@ impl ReplySource {
     /// The pane's last reply as written, not as it would be spoken: the way
     /// `ctl show` finds it. The transcript's, while it is the conversation on
     /// screen; otherwise the screen's. Blocking — call it off the UI thread.
-    fn last_reply(self, scope: muxel_core::ReadAloudScope) -> Option<String> {
+    fn last_reply(&self, scope: muxel_core::ReadAloudScope) -> Option<String> {
         use muxel_core::readaloud;
-        let screen = self.screen;
-        let transcript = self
-            .transcript
+        self.transcript
             .as_deref()
             .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
-            .filter(|jsonl| {
-                // A stale session binding must never answer for another conversation.
-                readaloud::reply_from_claude_transcript(jsonl, scope)
-                    .is_some_and(|reply| readaloud::reply_on_screen(&reply, &screen))
-            });
-        transcript
-            .as_deref()
-            .and_then(|jsonl| readaloud::reply_from_claude_transcript(jsonl, scope))
-            .or_else(|| readaloud::reply_from_screen(&screen, scope))
+            .and_then(|jsonl| readaloud::reply_from_claude_transcript(&jsonl, scope))
+            .filter(|reply| readaloud::reply_on_screen(reply, &self.screen))
+            .or_else(|| readaloud::reply_from_screen(&self.screen, scope))
     }
+}
+
+/// One slot per finished turn. A slow transcript read can only fill its own
+/// slot, even if another turn has already replaced it.
+struct ReplyQuestion {
+    launch: Uuid,
+    binding: u64,
+    completion: u64,
+    keys: u64,
+    text: Arc<std::sync::OnceLock<String>>,
 }
 
 /// The last `max` bytes of a file, lossily decoded (a torn first line is the
@@ -8011,6 +8003,7 @@ pub struct MuxelApp {
     /// Last attributable status per instance and the provider binding it was
     /// seen in, to fire notifications on transitions.
     last_status: HashMap<Uuid, SeenStatus>,
+    reply_questions: HashMap<Uuid, ReplyQuestion>,
     /// Last rendered lifecycle copy per instance. Age labels change at coarse
     /// minute/hour/day boundaries without changing the underlying status.
     last_activity_labels: HashMap<Uuid, String>,
@@ -11684,6 +11677,7 @@ impl MuxelApp {
             dev_log: Vec::new(),
             dev_console_window: None,
             last_status: HashMap::new(),
+            reply_questions: HashMap::new(),
             last_activity_labels: HashMap::new(),
             quiet_ticks: 0,
             feed_changed: false,
@@ -16236,6 +16230,7 @@ impl MuxelApp {
             }
         }
         self.last_status.clear();
+        self.reply_questions.clear();
         // An agent's entry leads to its pane, and that one is gone. What muxel
         // reported stays: some of it is about leaving.
         self.notifications.retain(|n| n.instance.is_none());
@@ -19771,6 +19766,7 @@ impl MuxelApp {
             // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
             // is said below.
             let failed = self.program_failed(iid, cx);
+            self.update_reply_question(iid, effect, runtime, failed, cx);
             if effect.completed && !failed {
                 if self.auto_read_wanted(iid, pane_active, cx) {
                     to_read_aloud.push(iid);
@@ -20227,6 +20223,7 @@ impl MuxelApp {
         dirty |= self.settle_new_clients(cx);
         let live: HashSet<Uuid> = self.terminal_views().map(|(iid, _)| *iid).collect();
         self.last_status.retain(|iid, _| live.contains(iid));
+        self.reply_questions.retain(|iid, _| live.contains(iid));
         self.last_activity_labels
             .retain(|iid, _| live.contains(iid));
         self.exit_logged.retain(|iid| live.contains(iid));
@@ -33648,6 +33645,7 @@ impl MuxelApp {
             // Any exit reads as Done. A crash or a lost connection is no finish,
             // and the tick has said what it was.
             let news = effect.news.filter(|_| !failed);
+            self.update_reply_question(iid, effect, sample.runtime, failed, cx);
             if effect.completed && !failed {
                 self.tell_browsers_of_reply(iid, cx);
             }
@@ -33900,6 +33898,76 @@ impl MuxelApp {
             muxel_core::ReadAloudAuto::All => true,
         };
         wanted && self.can_auto_read(iid, cx)
+    }
+
+    fn update_reply_question(
+        &mut self,
+        iid: Uuid,
+        effect: SampleEffect,
+        runtime: muxel_terminal::TerminalRuntimeSnapshot,
+        failed: bool,
+        cx: &App,
+    ) {
+        if !effect.completed {
+            if effect.changed
+                && matches!(runtime.status, AgentStatus::Working | AgentStatus::Blocked)
+            {
+                self.reply_questions.remove(&iid);
+            }
+            return;
+        }
+        self.reply_questions.remove(&iid);
+        if failed
+            || runtime.draft_latched
+            || !matches!(runtime.status, AgentStatus::Done | AgentStatus::Idle)
+            || !self.can_auto_read(iid, cx)
+        {
+            return;
+        }
+        let Some(view) = self.terminal_view(iid) else {
+            return;
+        };
+        let keys = view.read(cx).session().key_input_rev();
+        let Some(source) = self.reply_source(iid, cx) else {
+            return;
+        };
+        let text = Arc::new(std::sync::OnceLock::new());
+        self.reply_questions.insert(
+            iid,
+            ReplyQuestion {
+                launch: runtime.launch_id,
+                binding: runtime.binding_rev,
+                completion: runtime.completion_revision,
+                keys,
+                text: text.clone(),
+            },
+        );
+        cx.background_executor()
+            .spawn(async move {
+                if let Some(reply) = source.last_reply(muxel_core::ReadAloudScope::FinalMessage)
+                    && let Some(question) = muxel_core::readaloud::final_question(&reply)
+                {
+                    let _ = text.set(question.to_owned());
+                }
+            })
+            .detach();
+    }
+
+    fn reply_question(&self, iid: Uuid, cx: &App) -> Option<&str> {
+        let question = self.reply_questions.get(&iid)?;
+        let view = self.terminal_view(iid)?.read(cx);
+        let runtime = view.runtime_snapshot();
+        if !runtime.attributable
+            || !matches!(runtime.status, AgentStatus::Done | AgentStatus::Idle)
+            || runtime.launch_id != question.launch
+            || runtime.binding_rev != question.binding
+            || runtime.completion_revision != question.completion
+            || view.session().key_input_rev() != question.keys
+            || view.reply_out_of_sight()
+        {
+            return None;
+        }
+        question.text.get().map(String::as_str)
     }
 
     /// Whether what `iid` said last can be read out without anybody asking for it.

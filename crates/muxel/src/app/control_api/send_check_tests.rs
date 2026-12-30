@@ -219,6 +219,52 @@ impl Agent {
     }
 }
 
+#[test]
+fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":pane}))["result"]["asks"].clone()
+        };
+        let observe = |cx: &mut TestAppContext, output: &[u8], expected| {
+            agent.session.process_probe_output(output);
+            agent.read_status(cx);
+            poll_app(cx, |cx| {
+                window
+                    .read_with(cx, |app, cx| {
+                        app.terminals[&pane].read(cx).status() == expected
+                    })
+                    .unwrap()
+            });
+            window
+                .update(cx, |app, window, cx| app.tick(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        agent.session.mark_turn_submitted();
+        observe(cx, b"\x1b]7501;state=working\x07", AgentStatus::Working);
+        let done = b"\x1b[2J\x1b[HFinished.\r\n\r\nKeep the file?\x1b]7501;state=done\x07";
+        observe(cx, done, AgentStatus::Done);
+        assert_eq!(status(cx), "Keep the file?");
+        agent
+            .session
+            .process_probe_output(b"\x1b[2J\x1b[HAnother screen.");
+        let show = ask(cx, window, 1, json!({"cmd":"show","agent":pane}));
+        assert_eq!(show["result"]["agent"]["asks"], "Keep the file?", "{show}");
+        assert!(show["result"]["question"].is_null());
+        observe(cx, b"\x1b]7501;state=working\x07", AgentStatus::Working);
+        assert!(status(cx).is_null());
+        observe(cx, done, AgentStatus::Done);
+        let panes = ask(cx, window, 1, json!({"cmd":"panes"}));
+        assert_eq!(
+            panes["result"]["projects"][0]["agents"][0]["asks"],
+            "Keep the file?"
+        );
+        agent.session.write_user_input(b"y");
+        assert!(status(cx).is_null());
+    });
+}
+
 /// What the run is told of the fix.
 fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
     poll_app(cx, |cx| {
