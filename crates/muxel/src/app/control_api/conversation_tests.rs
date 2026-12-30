@@ -375,6 +375,63 @@ fn start(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, agent: &Agent,
 }
 
 #[test]
+fn a_remote_control_command_gets_its_enter_without_claiming_a_turn() {
+    with_agent("claude", |cx, window, agent| {
+        for command in ["/rc", "/remote-control"] {
+            let before = agent.session.input_rev();
+            let reply = ask(
+                cx,
+                window,
+                1,
+                json!({
+                    "cmd":"send","agent":agent.pane,"text":command,"force":true
+                }),
+            );
+            assert_eq!(agent.session.input_rev(), before + 2);
+            assert_eq!(reply["result"]["outcome"], "no_turn_expected", "{reply}");
+            assert!(reply["result"]["submission_confirmed"].is_null());
+            assert!(
+                window
+                    .read_with(cx, |app, _| !app.control_turns.contains_key(&agent.pane))
+                    .unwrap()
+            );
+        }
+    });
+}
+
+#[test]
+fn a_codex_turn_missing_from_the_screen_can_be_confirmed_by_its_rollout() {
+    with_agent("codex", |cx, window, agent| {
+        start(cx, window, &agent, "codex");
+        let store = agent.data.join("home/.codex/sessions");
+        std::fs::create_dir_all(&store).unwrap();
+        let path = store.join(format!("rollout-{A}.jsonl"));
+        window
+            .update(cx, |app, _, _| {
+                app.workspace.instance_mut(agent.pane).unwrap().session_path = Some(path.clone());
+            })
+            .unwrap();
+        let before = agent.session.input_rev();
+        let mut command = agent.send(A);
+        command["text"] = json!("first paragraph\n\nlast paragraph");
+        let mut wrote = false;
+        let reply = ask_during(cx, window, 5, command.clone(), |_| {
+            if !wrote && agent.session.input_rev() == before + 2 {
+                let event = json!({
+                    "type":"event_msg", "timestamp":chrono::Utc::now().to_rfc3339(),
+                    "payload":{"type":"user_message","message":command["text"]}
+                });
+                std::fs::write(&path, format!("{event}\n")).unwrap();
+                wrote = true;
+            }
+        });
+        assert!(wrote);
+        assert_eq!(reply["result"]["submission_confirmed"], true, "{reply}");
+        assert_eq!(agent.session.input_rev(), before + 2);
+    });
+}
+
+#[test]
 fn an_agent_is_in_the_conversation_it_names_not_the_one_muxel_stored() {
     for program in ["codex", "claude"] {
         with_agent(program, |cx, window, agent| {

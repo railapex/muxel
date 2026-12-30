@@ -1919,6 +1919,12 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
+- **Send receipts** — if the screen misses a turn in a known local Codex
+  conversation, `ctl send` also checks the latest saved user message and gives
+  it up to three more seconds to appear. A complete draft still visible after
+  timeout gets `pending_in_composer`. Seeing the draft alone never triggers
+  another Enter. Claude's `/rc` and `/remote-control`
+  return `no_turn_expected` after Enter. Check `screen` for the command's result.
 - **A send looks first** — before an unforced `ctl send` types into Claude or
   Codex, muxel lets the pane catch up with its output and looks at what is where
   the prompt would go. It types nothing while something is in the way:

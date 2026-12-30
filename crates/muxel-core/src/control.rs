@@ -2547,7 +2547,11 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   permission) or `retry_unanswered` (tmux didn't answer whether it pressed the
   retry Enter, so it may have arrived). Once Enter is in, the app produces this
   receipt even if the connection worker has already timed out.
-  `submission_confirmed` is null, without waiting, when the pane can't show a receipt: an
+  In a known local Codex conversation, a matching user message saved since
+  Enter can also confirm the send, even without a readable screen receipt.
+  Claude's exact `/remote-control` and `/rc` return `outcome: no_turn_expected`
+  after Enter, with `submission_confirmed` null. Inspect `screen` for the result.
+  Otherwise `submission_confirmed` is null, without waiting, when the pane can't show a receipt: an
   unsupported provider, or neither a readable idle status title nor OSC 7501
   status reports (tmux hides both) with a Grok, multi-paragraph or repeated
   prompt.

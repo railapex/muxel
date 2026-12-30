@@ -238,6 +238,19 @@ fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Deli
 
 /// Its Enter would submit the user's half sentence with the script's prompt.
 #[test]
+fn a_codex_draft_still_on_the_text_row_is_reported_without_a_second_enter() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent.draw_box("");
+        let before = agent.session.input_rev();
+        let reply = agent.send(cx, window, false, |_| agent.draw_box("a prompt"));
+        assert_eq!(reply["result"]["outcome"], "pending_in_composer", "{reply}");
+        assert_eq!(reply["result"]["submission_confirmed"], false);
+        assert_eq!(reply["result"]["enter_retries"], 0);
+        assert_eq!(agent.session.input_rev(), before + 2);
+    });
+}
+
+#[test]
 fn a_prompt_is_not_added_to_a_half_typed_message() {
     with_agents(|cx, window, agent| {
         agent.session.write_user_input(b"half a message");
