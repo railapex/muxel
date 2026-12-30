@@ -993,8 +993,8 @@ fn status_hsla(status: AgentStatus, cx: &App) -> Hsla {
 /// enough that unread finishes stand out.
 const READ_DONE_OPACITY: f32 = 0.45;
 
-/// Whether a shown Done is one the user has already seen. It mirrors attention
-/// navigation: a Done that `attention_rank` would still visit is unread.
+/// Whether a shown Done is one the user has already seen. A separate
+/// request to visit the pane doesn't change the finish.
 fn done_is_read(status: AgentStatus, activity: Option<&AgentActivity>) -> bool {
     status == AgentStatus::Done && attention_rank(Some(status), activity).is_none()
 }
@@ -1201,7 +1201,7 @@ fn observe_terminal_activity(
         .current_state()
         .or_else(|| previous.map(activity_state));
     let mut changed = activity.observe(previous_activity, activity_state(status), now);
-    if attended && activity.is_unread() {
+    if attended && (activity.is_unread() || activity.summoned()) {
         changed |= activity.attend(now);
     }
     changed
@@ -1217,7 +1217,7 @@ fn observe_popout_activity(
     let mut changed = observe_terminal_activity(activity, previous, status, attended, now);
     // A popout has no main-pane focus callback. Record later attendance once,
     // rather than rewriting the workspace every tick while Done stays visible.
-    if attended && activity.is_unread() {
+    if attended && (activity.is_unread() || activity.summoned()) {
         changed |= activity.attend(now);
     }
     changed
@@ -1736,7 +1736,9 @@ mod restored_activity_tests {
 
     #[test]
     fn only_an_attended_done_reads_as_read() {
-        let read = attended_completion();
+        let mut read = attended_completion();
+        assert!(done_is_read(AgentStatus::Done, Some(&read.activity)));
+        read.activity.summon(400);
         assert!(done_is_read(AgentStatus::Done, Some(&read.activity)));
 
         // A finish after the last focus is unread again.
@@ -2139,7 +2141,7 @@ fn apply_status_sample(
             effect.activity_changed |=
                 activity.observe(previous_activity, activity_state(status), now);
         }
-        if attended && activity.is_unread() {
+        if attended && (activity.is_unread() || activity.summoned()) {
             effect.activity_changed |= activity.attend(now);
         }
     }
@@ -3755,6 +3757,17 @@ mod launch_instruction_transport_tests {
 /// An agent's icon (per-program SVG), tinted `color` and sized `size`.
 fn agent_icon(program: Option<&str>, size: Pixels, color: Hsla) -> Svg {
     instance_icon(InstanceKind::Terminal, program, size, color)
+}
+
+/// A steady mark. Only a focus request and a visit change it.
+fn summon_mark(instance: Option<&Instance>, cx: &App) -> Option<Div> {
+    instance.filter(|i| i.activity.summoned()).map(|_| {
+        div()
+            .size(px(6.0))
+            .rounded_full()
+            .flex_none()
+            .bg(cx.theme().primary)
+    })
 }
 
 /// A pane's icon (see [`instance_icon_path`]), tinted `color` and sized `size`.
@@ -17022,14 +17035,14 @@ impl MuxelApp {
             let view = view.read(cx);
             view.status() == AgentStatus::Done && view.status_attributable()
         });
-        let can_attend = self
-            .workspace
-            .instance(iid)
-            .is_some_and(|instance| instance.kind == InstanceKind::Terminal)
-            && self
-                .terminals
-                .get(&iid)
-                .is_some_and(|view| view.read(cx).has_visible_content());
+        let can_attend = self.workspace.instance(iid).is_some_and(|instance| {
+            instance.activity.summoned()
+                || instance.kind == InstanceKind::Terminal
+                    && self
+                        .terminals
+                        .get(&iid)
+                        .is_some_and(|view| view.read(cx).has_visible_content())
+        });
         if can_attend && let Some(instance) = self.workspace.instance_mut(iid) {
             let now = chrono::Utc::now().timestamp_millis();
             if attend_agent_activity(
@@ -34484,11 +34497,16 @@ impl MuxelApp {
             .flat_map(|p| p.instances())
             .collect();
         let rank = |iid: &Uuid| -> Option<u8> {
+            let activity = self
+                .workspace
+                .instance(*iid)
+                .map(|instance| &instance.activity);
+            if activity.is_some_and(AgentActivity::summoned) {
+                return Some(0);
+            }
             attention_rank(
                 self.terminals.get(iid).map(|v| v.read(cx).status()),
-                self.workspace
-                    .instance(*iid)
-                    .map(|instance| &instance.activity),
+                activity,
             )
         };
         // Rotate the list so the search starts just after the active instance,
@@ -36939,22 +36957,15 @@ impl MuxelApp {
                     .enumerate()
                     .map(|(i, &tab)| {
                         let tab_title = self.instance_title(tab, cx);
-                        let tab_program =
-                            self.workspace.instance(tab).and_then(|i| i.program.clone());
-                        let tab_kind = self
-                            .workspace
-                            .instance(tab)
-                            .map_or(InstanceKind::Terminal, |i| i.kind);
+                        let instance = self.workspace.instance(tab);
+                        let tab_program = instance.and_then(|i| i.program.clone());
+                        let tab_kind = instance.map_or(InstanceKind::Terminal, |i| i.kind);
                         let tab_active = tab == iid;
-                        let tab_wt_id = self.workspace.instance(tab).and_then(|i| i.worktree_id);
-                        let tab_is_terminal = self.workspace.instance(tab).map(|i| i.kind)
-                            == Some(InstanceKind::Terminal);
+                        let tab_wt_id = instance.and_then(|i| i.worktree_id);
+                        let tab_is_terminal =
+                            instance.is_some_and(|i| i.kind == InstanceKind::Terminal);
                         let tab_resumable = tab_is_terminal && self.resume_capable(tab);
-                        let tab_pinned = self
-                            .workspace
-                            .instance(tab)
-                            .map(|i| i.pinned)
-                            .unwrap_or(false);
+                        let tab_pinned = instance.is_some_and(|i| i.pinned);
                         let pill_bg = if tab_active {
                             cx.theme().background
                         } else {
@@ -37229,6 +37240,7 @@ impl MuxelApp {
                                         )
                                 }
                             })
+                            .children(summon_mark(instance, cx))
                             .child(instance_icon(
                                 tab_kind,
                                 label.program.as_deref(),
@@ -39861,6 +39873,7 @@ impl MuxelApp {
                         } else {
                             cx.theme().sidebar
                         })
+                        .children(summon_mark(inst, cx))
                         .child(instance_icon(
                             kind,
                             program.as_deref(),
