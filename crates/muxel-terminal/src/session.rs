@@ -2044,6 +2044,10 @@ fn next_input_state(state: u64, submitted: Option<bool>) -> u64 {
 /// See [`crate::send_check::SinceEnter`].
 #[derive(Clone, Copy, Default)]
 struct InputSinceEnter {
+    /// Input revision at the last key or paste. Pointer reports leave it alone.
+    key_rev: u64,
+    /// An image pasted into the agent also needs protection from startup's Enter.
+    image: bool,
     typed: Option<Instant>,
     pasted: Option<Instant>,
     /// See [`TerminalSession::unsent_text`].
@@ -3657,15 +3661,23 @@ impl TerminalSession {
     /// PTY. An error means the terminal's writer is gone (its program exited and
     /// a write has already failed); `Ok` only means the bytes were queued.
     pub fn try_write_input(&self, data: &[u8]) -> std::io::Result<()> {
+        self.try_write_typed(data, puts_in_text(data))
+    }
+
+    /// A paste can be encoded as key records beginning with Esc. Recognize its
+    /// text before encoding so it still counts as a draft.
+    fn try_write_typed(&self, data: &[u8], text: bool) -> std::io::Result<()> {
         let mut writer = self.writer.lock();
         self.check_input_gate()?;
         // A local edit withholds ctl's delayed Enter even if the PTY refuses
         // it. The departure fence separately tracks bytes the writer accepted.
-        let text = puts_in_text(data) && !self.submission_pending.load(Ordering::Acquire);
-        self.admit_input(!data.is_empty(), data != b"\x1b");
-        if text {
-            self.since_enter.lock().text = true;
-        }
+        self.admit_input(!data.is_empty(), |since| {
+            if data != b"\x1b" {
+                since.typed = Some(Instant::now());
+            }
+            since.text |= text;
+            since.image |= matches!(data, b"\x16" | b"\x1bv");
+        });
         self.shell_prompt.write(data, || {
             writer.write_all(data)?;
             writer.flush()
@@ -3684,9 +3696,8 @@ impl TerminalSession {
         }
     }
 
-    /// `typed` unless it puts nothing in the program's input box, as a bare Esc, or
-    /// hasn't yet, as input tmux still has to take.
-    fn admit_input(&self, nonempty: bool, typed: bool) {
+    /// Record every key. For tmux the worker records what landed later.
+    fn admit_input(&self, nonempty: bool, edit: impl FnOnce(&mut InputSinceEnter)) {
         self.scroll_input_to_bottom();
         if nonempty {
             let submitted_enter = self.submission_pending.swap(false, Ordering::AcqRel);
@@ -3694,8 +3705,10 @@ impl TerminalSession {
             if submitted_enter {
                 *self.since_enter.lock() = InputSinceEnter::default();
                 self.trigger_runtime();
-            } else if typed {
-                self.since_enter.lock().typed = Some(Instant::now());
+            } else {
+                let mut since = self.since_enter.lock();
+                since.key_rev = self.input_rev();
+                edit(&mut since);
             }
             self.mark_interactive();
         }
@@ -3781,7 +3794,7 @@ impl TerminalSession {
         let Some(tmux) = &self.tmux_input else {
             let written = match &input {
                 ControlInput::Paste(text) => match self.control_paste.encode(text) {
-                    Ok(Some(encoded)) => self.try_write_input(encoded.as_bytes()),
+                    Ok(Some(encoded)) => self.try_write_typed(encoded.as_bytes(), !text.is_empty()),
                     Ok(None) => self.try_paste(text),
                     Err(why) => {
                         return ControlWrite::done(Err(ControlWriteError::InvalidInput(why)));
@@ -3828,7 +3841,7 @@ impl TerminalSession {
                 self.scroll_input_to_bottom();
                 self.submission_pending.store(false, Ordering::Release);
             } else {
-                self.admit_input(nonempty, false);
+                self.admit_input(nonempty, |_| {});
             }
         }) {
             Ok(write) => write,
@@ -3839,11 +3852,18 @@ impl TerminalSession {
     /// A prompt ctl pasted is in the input box, or may be.
     pub(crate) fn paste_landed(&self) {
         let now = Some(Instant::now());
-        *self.since_enter.lock() = InputSinceEnter {
-            typed: now,
-            pasted: now,
-            text: true,
-        };
+        let mut since = self.since_enter.lock();
+        since.typed = now;
+        since.pasted = now;
+        since.text = true;
+    }
+
+    /// Before startup pastes, protect unsent content. Afterward, even a
+    /// navigation key may have changed the task. A submission resets both.
+    pub(crate) fn startup_draft(&self) -> (u64, bool) {
+        let pending = self.pending_tmux_input();
+        let since = self.since_enter.lock();
+        (since.key_rev, since.text || since.image || pending)
     }
 
     /// Whether text went in since the last Enter, for an agent whose input box muxel can't
@@ -4342,14 +4362,14 @@ impl TerminalSession {
             .clipboard(text)
             .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?
         {
-            return self.try_write_input(encoded.as_bytes());
+            return self.try_write_typed(encoded.as_bytes(), !text.is_empty());
         }
         let payload = if self.is_bracketed_paste() {
             format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
-        self.try_write_input(payload.as_bytes())
+        self.try_write_typed(payload.as_bytes(), !text.is_empty())
     }
 
     /// Paste filesystem paths into the PTY (drag-drop / clipboard files).
@@ -9246,6 +9266,36 @@ mod runtime_fact_tests {
         assert!(session.try_write_input(b"y").is_err());
         session.report_mouse_button(1, 0, 0, false, false, false, false);
         assert_eq!(revisions(), (3, 2), "Restart holds both input routes");
+        session.kill();
+    }
+
+    #[test]
+    fn a_paste_encoded_as_windows_codex_keys_is_still_a_draft() {
+        let mut session = fixture();
+        let inner = std::sync::Arc::get_mut(&mut session).expect("fresh session");
+        inner.control_paste = crate::control_paste::ControlPaste::WindowsCodex;
+        session.try_paste("half a prompt").unwrap();
+        assert!(session.unsent_text());
+        session.kill();
+    }
+
+    #[test]
+    fn startup_ignores_pointer_reports_but_protects_attachments_and_edits() {
+        let session = fixture();
+        session.process_probe_output(b"\x1b[?1000h\x1b[?1006h");
+        for image in [b"\x16".as_slice(), b"\x1bv"] {
+            session.write_input(image);
+            let pasted = session.startup_draft();
+            assert!(pasted.1);
+            session.report_mouse_button(0, 0, 0, true, false, false, false);
+            session.report_mouse_button(0, 0, 0, false, false, false, false);
+            assert_eq!(session.startup_draft(), pasted);
+            session.write_input(b"\x1b[D");
+            assert_ne!(session.startup_draft().0, pasted.0);
+            session.mark_turn_submitted();
+            session.write_input(b"\r");
+            assert!(!session.startup_draft().1);
+        }
         session.kill();
     }
 

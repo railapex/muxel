@@ -21059,7 +21059,21 @@ impl MuxelApp {
                 if let Some(run) = self.running_loops.get_mut(iid) {
                     run.give_up();
                 }
+                let headline = if matches!(why, TaskNotStarted::Draft { .. }) {
+                    tf(
+                        "{title}: its startup input wasn't sent",
+                        &[("title", &title)],
+                    )
+                } else {
+                    tf("{title}: its task wasn't started", &[("title", &title)])
+                };
                 let why = match why {
+                    TaskNotStarted::Draft { pasted: false } => t(
+                        "You were writing in this pane, so muxel left your draft alone. Finish it before starting the task again.",
+                    ),
+                    TaskNotStarted::Draft { pasted: true } => t(
+                        "You pressed a key after muxel pasted the startup input. Check the text in the pane before sending it.",
+                    ),
                     TaskNotStarted::Asked(StartupQuestion::FolderTrust) => t(
                         "The agent asked whether to trust the folder. Answer it, close this pane, then run the task again.",
                     ),
@@ -21076,11 +21090,7 @@ impl MuxelApp {
                         "The agent ended, or its pane was moved out of its tmux session, so the task was typed but not sent.",
                     ),
                 };
-                self.add_event(
-                    NotifKind::Error,
-                    tf("{title}: its task wasn't started", &[("title", &title)]),
-                    why,
-                );
+                self.add_event(NotifKind::Error, headline, why);
             }
         }
         !notices.is_empty()

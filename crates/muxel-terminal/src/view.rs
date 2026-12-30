@@ -3327,6 +3327,8 @@ trait QuietStartupTarget {
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
     fn output_unparsed(&self) -> bool;
+    /// See [`TerminalSession::startup_draft`].
+    fn startup_draft(&self) -> (u64, bool);
     /// The question `provider` has up, for a person to answer.
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
     fn keys_reach_agent(&self) -> bool;
@@ -3356,6 +3358,9 @@ impl QuietStartupTarget for TerminalSession {
     }
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
+    }
+    fn startup_draft(&self) -> (u64, bool) {
+        TerminalSession::startup_draft(self)
     }
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
         startup_question(provider, &self.startup_screen())
@@ -3387,7 +3392,8 @@ enum Typed {
     /// Shift+Tab, which can open Claude's question about auto mode. The Enter that follows is
     /// there to answer that one, so only the folder-trust question counts.
     ModeKey,
-    Task,
+    /// The keyboard revision just after our paste.
+    Task(u64),
 }
 
 /// Whether startup automation may send its next key. If not, the task is given up: while the
@@ -3410,9 +3416,21 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     if !can_write() {
         return false;
     }
-    let why = if !target.keys_reach_agent() {
+    // Before pasting, a click or arrow is harmless. After the paste, even
+    // Backspace or an arrow can edit the task. A person's Enter sent it already.
+    let (revision, unsent) = target.startup_draft();
+    let intervened = match typed {
+        Typed::Task(pasted) => revision != pasted,
+        Typed::Nothing | Typed::ModeKey => unsent,
+    };
+    let pasted = matches!(typed, Typed::Task(_));
+    // If the keyboard also moved in tmux, don't suggest pressing Enter
+    // on a task the person has changed or already sent.
+    let why = if intervened {
+        unsent.then_some(TaskNotStarted::Draft { pasted })
+    } else if !target.keys_reach_agent() {
         Some(TaskNotStarted::NoKeyboard {
-            typed: typed == Typed::Task,
+            typed: pasted,
             gone: target.agent_is_gone(),
         })
     } else if known {
@@ -3429,7 +3447,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     {
         target.task_not_started(why);
     }
-    why.is_none()
+    why.is_none() && !intervened
 }
 
 /// Whether a pane's program started with this launch. Not if its tmux session ran
@@ -3561,11 +3579,12 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
             event("automation-paste-refused", 0);
             return;
         }
+        let pasted = Typed::Task(target.startup_draft().0);
         event("automation-pasted", input.len());
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !may_type(target, &plan, Typed::Task, &mut timer, &can_write).await {
+            if !may_type(target, &plan, pasted, &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -7277,6 +7296,8 @@ mod startup_readiness_tests {
         away_from: Option<u64>,
         /// Whether the agent has ended by then.
         gone: bool,
+        /// A person's input and when it happens.
+        person: Option<(u64, &'static [u8])>,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
         given_up: std::cell::RefCell<Vec<TaskNotStarted>>,
@@ -7313,6 +7334,20 @@ mod startup_readiness_tests {
         }
         fn output_unparsed(&self) -> bool {
             false
+        }
+        fn startup_draft(&self) -> (u64, bool) {
+            let writes = self.writes.borrow();
+            let pasted = writes
+                .iter()
+                .any(|(_, keys)| keys.as_slice() == TASK.as_bytes());
+            match self.person {
+                Some((at, keys)) if self.clock.get() >= at => {
+                    let writing = keys.first().is_some_and(u8::is_ascii_graphic);
+                    let unsent = keys != b"\r" && (pasted || writing);
+                    (writes.len() as u64 + 1, unsent)
+                }
+                _ => (writes.len() as u64, pasted),
+            }
         }
         fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
             let (question, at) = self.asked?;
@@ -7592,6 +7627,9 @@ mod startup_readiness_tests {
             fn output_unparsed(&self) -> bool {
                 false
             }
+            fn startup_draft(&self) -> (u64, bool) {
+                (0, false)
+            }
             fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
                 None
             }
@@ -7694,6 +7732,46 @@ mod startup_readiness_tests {
         };
         assert!(startup_asked(&reopened, None).is_empty());
         assert!(reopened.given_up.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_startup_task_is_given_up_at_a_persons_draft() {
+        const DRAFT: &[u8] = b"half a prompt";
+        const ALL: [&str; 4] = ["\x1b[Z", "\r", TASK, "\r"];
+        // When they press keys, how much goes in, and whether that's reported.
+        let cases: [(u64, &'static [u8], usize, bool); 11] = [
+            (0, DRAFT, 0, true),
+            (2_050, DRAFT, 1, true),
+            (2_200, DRAFT, 2, true),
+            (2_650, DRAFT, 3, true),
+            // Before the task is in, other keys and a prompt they sent are fine.
+            (0, b"\r", 4, false),
+            (0, b"\x1b[B", 4, false),
+            (2_050, b"\t", 4, false),
+            (2_200, b"\x7f", 4, false),
+            // After that, any key may have changed it. Their Enter sent it.
+            (2_650, b"\x1b[B", 3, true),
+            (2_650, b"\x7f", 3, true),
+            (2_650, b"\r", 3, false),
+        ];
+        for (at, keys, goes_in, told) in cases {
+            let ui = FakeUi {
+                output_at: Some(0),
+                person: Some((at, keys)),
+                ..Default::default()
+            };
+            let case = format!("{:?} at {at}", String::from_utf8_lossy(keys));
+            assert_eq!(startup_asked(&ui, Some(TASK)), ALL[..goes_in], "{case}");
+            assert_eq!(ui.submitted.get(), goes_in == 4, "{case}");
+            let given_up = if told {
+                vec![TaskNotStarted::Draft {
+                    pasted: goes_in == 3,
+                }]
+            } else {
+                vec![]
+            };
+            assert_eq!(*ui.given_up.borrow(), given_up, "{case}");
+        }
     }
 
     /// In tmux the keys go to the pane with the focus, and that can be a split.

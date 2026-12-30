@@ -1123,8 +1123,10 @@ feature is added or changed, update the matching entry here in the same change**
   wasn't started. Answer it, close that pane, then run the task again. A loop
   starts no new run by itself until that pane is closed or 30 minutes have
   passed, but **Run now** works, and that pane stays open even if the loop
-  closes panes after a run. Any
-  other question Claude has up stops the task the same way, told by the hints
+  closes panes after a run. If you start writing first, muxel leaves your draft
+  alone and tells you it skipped the startup input. If you press a key after
+  muxel pastes the task, it leaves Enter to you.
+  Any other question Claude has up stops the task the same way, told by the hints
   under it (`Enter to confirm · Esc to cancel`). The exception is a question
   that muxel's own Shift+Tab opened, which its next Enter answers.
   For an agent that muxel started in tmux, the task is also given up when a split, another

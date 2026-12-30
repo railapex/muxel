@@ -41,6 +41,8 @@ impl InputState {
 pub enum TaskNotStarted {
     /// The agent asks this.
     Asked(StartupQuestion),
+    /// The person has a draft, or edited the task after the startup paste.
+    Draft { pasted: bool },
     /// In tmux the agent's pane doesn't have the keyboard. When the task is `typed`, only its
     /// Enter is missing. The agent is `gone` when it ended or its pane went to another session.
     NoKeyboard { typed: bool, gone: bool },
