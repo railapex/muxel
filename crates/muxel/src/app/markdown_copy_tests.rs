@@ -199,7 +199,6 @@ impl MdPane {
     /// means the focused handle isn't drawn, and the keys reach no binding.
     fn route(&mut self) -> String {
         self.visual.update(|window, cx| {
-            use gpui_component::WindowExt as _;
             let contexts = window
                 .context_stack()
                 .iter()
@@ -208,7 +207,7 @@ impl MdPane {
                 .join(" > ");
             format!(
                 "key contexts: [{contexts}]; window selection: {:?}",
-                window.selected_text(cx)
+                gpui_base::TextSelection::selected_text(window, cx)
             )
         })
     }

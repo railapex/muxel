@@ -534,6 +534,10 @@ fn check_popout_field_after_workflow(editor: bool) {
         to_front(cx, main);
         to_front(cx, other);
         assert!(in_field(cx), "field lost the keyboard on return");
+        if let PaneView::Editor(file) = &view {
+            cx.simulate_input(other, "needle");
+            assert_eq!(file.read_with(cx, |file, cx| file.text(cx)), "notes\n");
+        }
     });
 }
 
@@ -1078,7 +1082,7 @@ fn press_enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
 
 fn press_key(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
     let mut visual = VisualTestContext::from_window(window, cx);
-    let keystroke = Keystroke::parse(key).unwrap();
+    let keystroke = Keystroke::parse_with_os(key, cx.read(|cx| cx.platform_info().os)).unwrap();
     visual.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
@@ -1108,7 +1112,7 @@ fn restart_button(
     panes: &Panes,
     file: Uuid,
     agent: Uuid,
-) -> FocusHandle {
+) -> gpui::WeakFocusHandle {
     let app = &panes.app;
     let pick = |cx: &mut TestAppContext, iid: Uuid| {
         cx.update_window(main, |_, window, cx| {
@@ -1119,14 +1123,17 @@ fn restart_button(
         click_beside_the_panes(cx, main, panes);
     };
     pick(cx, agent);
-    let stops = stops(cx, main, "tab");
+    let buttons = stops(cx, main, "tab");
     pick(cx, file);
     let root = app.read_with(cx, |app, _| app.focus_handle.clone());
     let off = cx.update_window(main, |_, window, _| {
-        stops.into_iter().find(|stop| !root.contains(stop, window))
+        buttons.iter().position(|stop| !root.contains(stop, window))
     });
+    let index = off.unwrap().expect("every button works on a file");
+    // Restart has a fresh focus handle when it comes back. The test mustn't
+    // keep it alive when the button goes away again.
     pick(cx, agent);
-    off.unwrap().expect("every button works on a file")
+    stops(cx, main, "tab")[index].downgrade()
 }
 
 /// You go to Restart agent with Tab, and then close that agent with the mouse. A file comes
@@ -1145,9 +1152,17 @@ fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
                 assert!(add_tab(layout, two.iid, file) && add_tab(layout, two.iid, one.iid));
             });
             let button = restart_button(cx, main, panes, file, two.iid);
-            cx.update_window(main, |_, window, cx| window.focus(&button, cx))
-                .unwrap();
+            cx.update_window(main, |_, window, cx| {
+                window.focus(&button.upgrade().unwrap(), cx)
+            })
+            .unwrap();
             cx.run_until_parked();
+            let on_restart = |cx: &mut TestAppContext| {
+                button
+                    .upgrade()
+                    .is_some_and(|b| focused(cx, main) == Some(b))
+            };
+            assert!(on_restart(cx));
             if closed {
                 for next in [file, one.iid] {
                     let close = drawn_in(cx, main, "toolbar-close".into()).center();
@@ -1155,6 +1170,7 @@ fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
                     assert_eq!(active(cx), Some(next));
                 }
             }
+            assert_eq!(on_restart(cx), !closed);
             press_enter(cx, main);
             let still_runs = |on: &OnTerminal| {
                 app.read_with(cx, |app, cx| {
@@ -1273,17 +1289,41 @@ fn show_the_list_of_shortcuts(cx: &mut TestAppContext, app: &Entity<MuxelApp>) {
 }
 
 /// Go to a text field that is drawn in `window`.
-fn go_to(
+fn go_to<M: gpui_component::input::InputModeKind>(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     app: &Entity<MuxelApp>,
-    field: fn(&MuxelApp) -> &Entity<InputState>,
+    field: fn(&MuxelApp) -> &Entity<gpui_base::input::InputBaseState<M>>,
 ) {
     let field = app.read_with(cx, |app, cx| field(app).read(cx).focus_handle(cx));
     cx.update_window(window, |_, window, cx| window.focus(&field, cx))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(focused(cx, window), Some(field));
+}
+
+#[test]
+fn ctrl_enter_adds_a_line_to_a_snippet() {
+    in_the_main_window(&[&["one"]], |cx, main, panes| {
+        let app = &panes.app;
+        open_docked_settings(cx, main, app, SettingsSection::Snippets);
+        cx.update_window(main, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_snippet_editor(app.snippets[0].id, window, cx);
+                app.settings_ui
+                    .sn_text
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        go_to(cx, main, app, |app| &app.settings_ui.sn_text);
+        cx.simulate_input(main, "one");
+        cx.simulate_keystrokes(main, "ctrl-enter");
+        cx.simulate_input(main, "two");
+        let text = app.read_with(cx, |app, cx| app.settings_ui.sn_text.read(cx).value());
+        assert_eq!(text, "one\ntwo");
+    });
 }
 
 /// The reminder leaves the keyboard on Commit & close. Discard is underneath as well, and
@@ -1599,7 +1639,7 @@ fn tab_and_space_in_the_palette_dont_restart_the_agent_behind_it() {
         pick(cx, panes, "two");
         cx.simulate_keystrokes(main, PALETTE);
         for _ in 0..=all {
-            if focused(cx, main).as_ref() == Some(&restart) {
+            if focused(cx, main) == Some(restart.upgrade().expect("Restart disappeared")) {
                 break;
             }
             cx.simulate_keystrokes(main, "tab");

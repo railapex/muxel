@@ -1,4 +1,4 @@
-//! A code-editor pane backed by gpui-component's `InputState` code editor
+//! A code-editor pane backed by gpui-component's code editor
 //! (syntax highlighting, line numbers, indent guides, folding, Ctrl+F find,
 //! tab indent, undo — all provided by the widget). This module adds file
 //! load/save plumbing, language detection, and a dirty flag on top.
@@ -7,7 +7,9 @@ use crate::app::markdown_links::markdown;
 use crate::i18n::{t, tf};
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize};
+use gpui_component::input::{
+    Editor, EditorState, InputEvent, Position, Rope, RopeExt as _, TabSize,
+};
 use gpui_component::{ActiveTheme, Sizable};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{ErrorKind, Read as _};
@@ -106,7 +108,7 @@ impl Default for EditorConfig {
 /// One editor pane: an open file (or an unsaved "Untitled" buffer), or — when
 /// `diff_dir` is set — a read-only git-diff view of that directory.
 pub struct EditorView {
-    input: Entity<InputState>,
+    input: Entity<EditorState>,
     path: Option<PathBuf>,
     dirty: bool,
     /// Last clean buffer, for detecting edits accepted without InputEvent::Change.
@@ -402,8 +404,10 @@ impl EditorView {
     ) -> Self {
         let cfg = config.clone();
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor(language)
+            EditorState::new(window, cx)
+                .language(language)
+                .auto_close(false)
+                .smart_indent(false)
                 .line_number(cfg.line_numbers)
                 .indent_guides(cfg.indent_guides)
                 .soft_wrap(cfg.soft_wrap)
@@ -481,8 +485,8 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("diff")
+            EditorState::new(window, cx)
+                .language("diff")
                 .line_number(false)
                 .indent_guides(false)
                 .soft_wrap(config.soft_wrap)
@@ -906,7 +910,7 @@ impl EditorView {
             .then(|| self.input.read(cx).text().clone())
     }
     #[cfg(test)]
-    pub(crate) fn input_for_test(&self) -> Entity<InputState> {
+    pub(crate) fn input_for_test(&self) -> Entity<EditorState> {
         self.input.clone()
     }
     #[cfg(all(test, windows))]
@@ -1242,8 +1246,12 @@ impl EditorView {
 impl EditorView {
     /// Whether the keyboard is in the bar that finds and replaces in the text.
     pub fn find_bar_focused(&self, window: &Window, cx: &App) -> bool {
-        let text = self.input.read(cx).focus_handle(cx);
-        text.contains_focused(window, cx) && !text.is_focused(window)
+        // Search and the text are siblings in the editor frame.
+        let text = self.input.read(cx);
+        text.search_session().open
+            && self.view_focus.contains_focused(window, cx)
+            && !self.view_focus.is_focused(window)
+            && !text.focus_handle(cx).is_focused(window)
     }
 }
 
@@ -1327,7 +1335,6 @@ impl Render for EditorView {
             };
             div()
                 .id("img-view")
-                .track_focus(&self.view_focus)
                 .size_full()
                 .overflow_scroll()
                 .flex()
@@ -1342,7 +1349,6 @@ impl Render for EditorView {
             div()
                 .id("unreadable-view")
                 .debug_selector(|| "unreadable-view".into())
-                .track_focus(&self.view_focus)
                 .size_full()
                 .flex()
                 .items_center()
@@ -1354,14 +1360,13 @@ impl Render for EditorView {
                 .child(self.unreadable_message(reason))
                 .into_any_element()
         // Rendered markdown view: a fixed-size scrollable container holding the
-        // formatted markdown (the InputState text stays the source of truth, so
+        // formatted markdown (the editor text stays the source of truth, so
         // edits made in raw mode show here when toggled back).
         } else if self.is_markdown && self.show_rendered {
             let src = self.input.read(cx).value().to_string();
             div()
                 .id("md-view")
                 .debug_selector(|| "md-view".into())
-                .track_focus(&self.view_focus)
                 .size_full()
                 .bg(cx.theme().background)
                 .child(markdown(src, Some(cx.entity_id())).scrollable(true).p_4())
@@ -1372,10 +1377,9 @@ impl Render for EditorView {
             } else {
                 self.config.font_family.clone().into()
             };
-            Input::new(&self.input)
-                .h_full()
+            Editor::new(&self.input)
+                .h(relative(1.))
                 .bordered(false)
-                .focus_bordered(false)
                 .font_family(family)
                 .text_size(px(self.config.font_size))
                 .into_any_element()
@@ -1385,7 +1389,14 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .children(notice)
-            .child(div().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .track_focus(&self.view_focus)
+                    .key_context("Multiline")
+                    .flex_1()
+                    .min_h_0()
+                    .child(content),
+            )
             .into_any_element()
     }
 }

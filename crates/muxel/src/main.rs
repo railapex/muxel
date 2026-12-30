@@ -104,11 +104,11 @@ impl AssetSource for AppAssets {
         if let Some(file) = MuxelIcons::get(path) {
             return Ok(Some(file.data));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut out = gpui_component_assets::Assets.list(path)?;
+        let mut out = gpui_kit_assets::Assets.list(path)?;
         out.extend(MuxelIcons::iter().filter_map(|p| p.starts_with(path).then(|| p.into())));
         Ok(out)
     }

@@ -3709,14 +3709,20 @@ fn preset_icon_obj(preset: &AgentPreset) -> Icon {
     Icon::empty().path(preset_icon_path(preset))
 }
 
+/// Keep badges at the row's text height so they don't stretch the sidebar.
+pub(crate) fn compact_tag(tag: Tag) -> Tag {
+    tag.small().text_xs().line_height(relative(1.))
+}
+
 /// A small status pill for an agent.
 fn status_tag(status: AgentStatus, label: String) -> Tag {
-    match status {
-        AgentStatus::Working => Tag::primary().small().child(label),
-        AgentStatus::Idle => Tag::new().small().child(label),
-        AgentStatus::Blocked => Tag::warning().small().child(label),
-        AgentStatus::Done => Tag::success().small().child(label),
-    }
+    compact_tag(match status {
+        AgentStatus::Working => Tag::primary(),
+        AgentStatus::Idle => Tag::new(),
+        AgentStatus::Blocked => Tag::warning(),
+        AgentStatus::Done => Tag::success(),
+    })
+    .child(label)
 }
 
 /// Fixed worktree color palette (Tailwind 400s). Deliberately avoids blue/green/
@@ -4092,6 +4098,23 @@ fn ago_label(secs: i64) -> String {
         d if d < 86_400 => tf("{n}h ago", &[("n", &(d / 3600).to_string())]),
         d => tf("{n}d ago", &[("n", &(d / 86_400).to_string())]),
     }
+}
+
+/// Tab into the hex field without visiting every swatch first.
+fn project_color_button(picker: &Entity<ColorPickerState>) -> Div {
+    let state = picker.clone();
+    div()
+        .key_context("ProjectColor")
+        .on_action(move |_: &FocusColorHex, window, cx| {
+            let picker = state.read(cx);
+            let hex = picker.hex_input().focus_handle(cx);
+            if picker.is_open() && !hex.is_focused(window) {
+                window.focus(&hex, cx);
+            } else {
+                cx.propagate();
+            }
+        })
+        .child(ColorPicker::new(picker).small())
 }
 
 /// The key context of whatever is drawn on [`modal_backdrop`] or [`palette_backdrop`].
@@ -4890,6 +4913,7 @@ actions!(
         // Tab / Shift+Tab in a dialog: go round inside the one in front.
         DialogNext,
         DialogPrev,
+        FocusColorHex,
         // Copy selected rendered text or delegate to the focused input.
         CopySelection,
     ]
@@ -4911,76 +4935,75 @@ struct JumpToProject(usize);
 #[action(namespace = muxel, no_json)]
 struct NewAgent(usize);
 
-fn keybinding_for(action: &str, keystroke: &str, context: Option<&str>) -> Option<KeyBinding> {
-    Some(match action {
-        "NewPane" => KeyBinding::new(keystroke, NewPane, context),
-        "NewTab" => KeyBinding::new(keystroke, NewTab, context),
-        "TabNext" => KeyBinding::new(keystroke, TabNext, context),
-        "TabPrev" => KeyBinding::new(keystroke, TabPrev, context),
-        "SplitRight" => KeyBinding::new(keystroke, SplitRight, context),
-        "SplitDown" => KeyBinding::new(keystroke, SplitDown, context),
-        "ClosePane" => KeyBinding::new(keystroke, ClosePane, context),
-        "UndoClose" => KeyBinding::new(keystroke, UndoClose, context),
-        "FocusNext" => KeyBinding::new(keystroke, FocusNext, context),
-        "FocusPrev" => KeyBinding::new(keystroke, FocusPrev, context),
-        "ZoomIn" => KeyBinding::new(keystroke, ZoomIn, context),
-        "ZoomOut" => KeyBinding::new(keystroke, ZoomOut, context),
-        "ToggleSidebar" => KeyBinding::new(keystroke, ToggleSidebar, context),
-        "ToggleDashboard" => KeyBinding::new(keystroke, ToggleDashboard, context),
-        "ToggleSettings" => KeyBinding::new(keystroke, ToggleSettings, context),
-        "GlobalSearch" => KeyBinding::new(keystroke, GlobalSearch, context),
-        "FindInProject" => KeyBinding::new(keystroke, FindInProject, context),
-        "SearchTerminal" => KeyBinding::new(keystroke, SearchTerminal, context),
-        "SaveFile" => KeyBinding::new(keystroke, SaveFile, context),
-        "SaveFileAs" => KeyBinding::new(keystroke, SaveFileAs, context),
-        "ClearTerminal" => KeyBinding::new(keystroke, ClearTerminal, context),
-        "FocusAttention" => KeyBinding::new(keystroke, FocusAttention, context),
-        "FocusLeft" => KeyBinding::new(keystroke, FocusLeft, context),
-        "FocusRight" => KeyBinding::new(keystroke, FocusRight, context),
-        "FocusUp" => KeyBinding::new(keystroke, FocusUp, context),
-        "FocusDown" => KeyBinding::new(keystroke, FocusDown, context),
-        "ShowKeys" => KeyBinding::new(keystroke, ShowKeys, context),
-        "ToggleBroadcast" => KeyBinding::new(keystroke, ToggleBroadcast, context),
-        "ToggleSpeechToText" => KeyBinding::new(keystroke, ToggleSpeechToText, context),
-        "HoldSpeechToText" => KeyBinding::new(keystroke, HoldSpeechToText, context),
-        "ReadAloud" => KeyBinding::new(keystroke, ReadAloud, context),
-        "ReadAloudRestart" => KeyBinding::new(keystroke, ReadAloudRestart, context),
-        "ReadAloudStop" => KeyBinding::new(keystroke, ReadAloudStop, context),
-        "ToggleWorktree" => KeyBinding::new(keystroke, ToggleWorktree, context),
-        "ToggleFullScreen" => KeyBinding::new(keystroke, ToggleFullScreen, context),
-        "ToggleDevConsole" => KeyBinding::new(keystroke, ToggleDevConsole, context),
-        "NewWindow" => KeyBinding::new(keystroke, NewWindow, context),
-        // NewAgent1..9 — the trailing digit is the 1-based preset index.
-        a if a.starts_with("NewAgent") => {
-            match a
-                .strip_prefix("NewAgent")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, NewAgent(n), context),
-                None => return None,
+/// Load user shortcuts and resolve the platform-specific `secondary` modifier.
+fn load_binding(
+    keystroke: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    if keystroke.trim().is_empty() {
+        return None;
+    }
+    let context = context
+        .map(KeyBindingContextPredicate::parse)
+        .transpose()
+        .ok()?
+        .map(Into::into);
+    KeyBinding::load(keystroke, action, context, false, None, cx).ok()
+}
+
+fn shortcut_action(name: &str) -> Option<Box<dyn Action>> {
+    Some(match name {
+        "NewPane" => Box::new(NewPane),
+        "NewTab" => Box::new(NewTab),
+        "TabNext" => Box::new(TabNext),
+        "TabPrev" => Box::new(TabPrev),
+        "SplitRight" => Box::new(SplitRight),
+        "SplitDown" => Box::new(SplitDown),
+        "ClosePane" => Box::new(ClosePane),
+        "UndoClose" => Box::new(UndoClose),
+        "FocusNext" => Box::new(FocusNext),
+        "FocusPrev" => Box::new(FocusPrev),
+        "ZoomIn" => Box::new(ZoomIn),
+        "ZoomOut" => Box::new(ZoomOut),
+        "ToggleSidebar" => Box::new(ToggleSidebar),
+        "ToggleDashboard" => Box::new(ToggleDashboard),
+        "ToggleSettings" => Box::new(ToggleSettings),
+        "GlobalSearch" => Box::new(GlobalSearch),
+        "FindInProject" => Box::new(FindInProject),
+        "SearchTerminal" => Box::new(SearchTerminal),
+        "SaveFile" => Box::new(SaveFile),
+        "SaveFileAs" => Box::new(SaveFileAs),
+        "ClearTerminal" => Box::new(ClearTerminal),
+        "FocusAttention" => Box::new(FocusAttention),
+        "FocusLeft" => Box::new(FocusLeft),
+        "FocusRight" => Box::new(FocusRight),
+        "FocusUp" => Box::new(FocusUp),
+        "FocusDown" => Box::new(FocusDown),
+        "ShowKeys" => Box::new(ShowKeys),
+        "ToggleBroadcast" => Box::new(ToggleBroadcast),
+        "ToggleSpeechToText" => Box::new(ToggleSpeechToText),
+        "HoldSpeechToText" => Box::new(HoldSpeechToText),
+        "ReadAloud" => Box::new(ReadAloud),
+        "ReadAloudRestart" => Box::new(ReadAloudRestart),
+        "ReadAloudStop" => Box::new(ReadAloudStop),
+        "ToggleWorktree" => Box::new(ToggleWorktree),
+        "ToggleFullScreen" => Box::new(ToggleFullScreen),
+        "ToggleDevConsole" => Box::new(ToggleDevConsole),
+        "NewWindow" => Box::new(NewWindow),
+        // The trailing digit is the preset, tab or project index.
+        _ => {
+            if let Some(n) = name.strip_prefix("NewAgent") {
+                Box::new(NewAgent(n.parse().ok()?))
+            } else if let Some(n) = name.strip_prefix("JumpToTab") {
+                Box::new(JumpToTab(n.parse().ok()?))
+            } else {
+                Box::new(JumpToProject(
+                    name.strip_prefix("JumpToProject")?.parse().ok()?,
+                ))
             }
         }
-        // JumpToTab1..9 — the trailing digit is the tab index.
-        a if a.starts_with("JumpToTab") => {
-            match a
-                .strip_prefix("JumpToTab")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToTab(n), context),
-                None => return None,
-            }
-        }
-        // JumpToProject1..9 — the trailing digit is the project index.
-        a if a.starts_with("JumpToProject") => {
-            match a
-                .strip_prefix("JumpToProject")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToProject(n), context),
-                None => return None,
-            }
-        }
-        _ => return None,
     })
 }
 
@@ -5011,7 +5034,7 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
         .filter_map(|(name, default, context)| {
             let ks = overrides.get(name).copied().unwrap_or(default);
             let ctx = resolve_binding_context(name, ks, *context, &passthrough);
-            keybinding_for(name, ks, ctx)
+            load_binding(ks, shortcut_action(name)?, ctx, cx)
         })
         .collect();
     // Tab / Shift+Tab go to the focused terminal (the "Terminal" key context is
@@ -5024,6 +5047,7 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
     }
     // In a dialog Root's would go on to the buttons it covers.
     bindings.push(KeyBinding::new("tab", DialogNext, Some(DIALOG_CONTEXT)));
+    bindings.push(KeyBinding::new("tab", FocusColorHex, Some("ProjectColor")));
     bindings.push(KeyBinding::new(
         "shift-tab",
         DialogPrev,
@@ -5043,7 +5067,18 @@ pub fn install_keybindings(settings: &muxel_core::Settings, cx: &mut App) {
     }
     // Cmd+Q (macOS) / Ctrl+Q (elsewhere) quits from any focus, including a
     // focused terminal — `secondary` resolves to the platform's quit modifier.
-    bindings.push(KeyBinding::new("secondary-q", Quit, None));
+    bindings.extend(load_binding("secondary-q", Box::new(Quit), None, cx));
+    // Keep Cmd/Ctrl+Enter as a newline in editors and multiline forms.
+    // Chat handles submission separately.
+    bindings.extend(load_binding(
+        "secondary-enter",
+        Box::new(gpui_component::input::Enter {
+            secondary: false,
+            shift: false,
+        }),
+        Some("Multiline > Input"),
+        cx,
+    ));
     // macOS's standard app-menu chords, shown beside their items in the menu.
     #[cfg(target_os = "macos")]
     {
@@ -5094,11 +5129,14 @@ pub fn rebind_keys(prev: &muxel_core::Settings, next: &muxel_core::Settings, cx:
     let stale = crate::settings_model::stale_bindings(&bound_actions(prev), &bound_actions(next));
     let unbind: Vec<KeyBinding> = stale
         .iter()
-        .filter(|binding| {
-            let mut chords = binding.keystroke.split_whitespace().peekable();
-            chords.peek().is_some() && chords.all(|chord| Keystroke::parse(chord).is_ok())
+        .filter_map(|binding| {
+            load_binding(
+                &binding.keystroke,
+                Box::new(NoAction),
+                binding.context.as_deref(),
+                cx,
+            )
         })
-        .map(|binding| KeyBinding::new(&binding.keystroke, NoAction, binding.context.as_deref()))
         .collect();
     cx.bind_keys(unbind);
     install_keybindings(next, cx);
@@ -6902,8 +6940,7 @@ fn selected_copy_text(text: String) -> Option<String> {
 /// Ctrl+C / Ctrl+Insert outside a terminal: the window's text selection, or
 /// else whatever the focused input has selected.
 fn copy_selection(window: &mut Window, cx: &mut App) {
-    use gpui_component::WindowExt as _;
-    if let Some(text) = selected_copy_text(window.selected_text(cx)) {
+    if let Some(text) = selected_copy_text(gpui_base::TextSelection::selected_text(window, cx)) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     } else {
         window.dispatch_action(Box::new(gpui_component::input::Copy), cx);
@@ -9865,10 +9902,28 @@ struct SidebarDrawn {
     scroll: ScrollHandle,
     /// `None` when every row had to be built.
     rows: Option<std::rc::Rc<SidebarRows>>,
-    /// The pane whose menu was opened last. The menu is part of the pane's row
-    /// and would close if that weren't built.
-    menu: Option<Uuid>,
 }
+
+// The component only paints a menu while its trigger covers the original
+// press. A notification can move even a visible row. Let the stationary
+// sidebar own the menu and the pressed row supply its contents.
+type RowMenu = std::rc::Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+type SidebarPress = std::rc::Rc<std::cell::RefCell<Option<RowMenu>>>;
+
+trait SidebarRow: InteractiveElement {
+    fn row_menu(
+        self,
+        press: &SidebarPress,
+        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        let press = press.clone();
+        let build: RowMenu = std::rc::Rc::new(build);
+        self.on_mouse_down(MouseButton::Right, move |_, _, _| {
+            press.replace(Some(build.clone()));
+        })
+    }
+}
+impl<E: InteractiveElement> SidebarRow for E {}
 
 /// Look, once the sidebar is laid out, whether a row left empty came into view.
 /// Then something moved the rows that [`SidebarRows`] doesn't hold, and the next
@@ -10168,9 +10223,7 @@ impl Render for DevConsoleView {
         let vp = window.viewport_size();
         if self.last_size.is_some_and(|s| s != vp) {
             cx.defer_in(window, |_this, window, cx| {
-                gpui_component::Root::update(window, cx, |root, _w, cx| {
-                    root.clear_text_selection(cx);
-                });
+                gpui_base::TextSelection::clear(window, cx);
             });
         }
         self.last_size = Some(vp);
@@ -10427,9 +10480,7 @@ impl Render for FileDiffView {
         let size = window.viewport_size();
         if self.last_size.is_some_and(|s| s != size) {
             cx.defer_in(window, |_this, window, cx| {
-                gpui_component::Root::update(window, cx, |root, _w, cx| {
-                    root.clear_text_selection(cx);
-                });
+                gpui_base::TextSelection::clear(window, cx);
             });
         }
         self.last_size = Some(size);
@@ -16841,7 +16892,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !press.modifiers.secondary() || self.talk_keys.are_held() {
+        if !press.modifiers.secondary(cx) || self.talk_keys.are_held() {
             self.speak_to(iid, cx);
         }
         self.focus_instance_with_reason(
@@ -23717,7 +23768,7 @@ impl MuxelApp {
                 if window.focused(cx) != *focus {
                     match focus {
                         Some(focus) => window.focus(focus, cx),
-                        None => window.blur(),
+                        None => window.blur(cx),
                     }
                 }
                 focus
@@ -26161,7 +26212,7 @@ impl MuxelApp {
         }
         // Editors just drop (their buffer is in memory); nothing to kill.
         self.editors.remove(&iid);
-        // Dropping a BrowserView hides its native webview (gpui-wry Drop impl).
+        // Dropping a BrowserView hides its native webview (gpui-webview Drop impl).
         self.browsers.remove(&iid);
 
         // Tear down tmux (local or remote) + worktree (capture info before drop).
@@ -32929,7 +32980,7 @@ impl MuxelApp {
             .borrow()
             .bindings_for_action(&HoldSpeechToText)
             .filter_map(|binding| binding.keystrokes().last())
-            .any(|keys| keys.modifiers().secondary());
+            .any(|keys| keys.modifiers().secondary(cx));
         if self.stt_hold && link_key {
             self.talk_keys.set_held(true);
             for view in self.terminals.values() {
@@ -35666,12 +35717,12 @@ impl MuxelApp {
                         .items_center()
                         .gap_1()
                         .rounded(radius)
-                        .text_sm()
-                        // The blank space behind has a menu too: open only the row's.
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                        .text_sm();
                     // Inline rename for this row, or a new item's name.
                     if row.is_draft() || renaming.as_deref() == Some(abs.as_path()) {
                         return base
+                            // Rows with a context menu stop the press themselves.
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .w_full()
                             .on_key_down(window.listener_for(
                                 &entity,
@@ -37957,7 +38008,7 @@ impl MuxelApp {
                         &[("changes", &changes.to_string())],
                     ))
             }))
-            .children(detached.then(|| Tag::new().small().child(t("kept"))))
+            .children(detached.then(|| compact_tag(Tag::new()).child(t("kept"))))
             .context_menu(move |menu, window, _cx| {
                 let mut menu = menu
                     .item(
@@ -38830,10 +38881,11 @@ impl MuxelApp {
         // A screen reader is told every row, and a name being edited has to stay
         // in the window, or what is typed goes nowhere.
         let usual = !window.is_a11y_active() && self.rename.is_none();
-        let (unmoved, menu_row) = drawn.update(cx, |drawn, _| {
+        let press = SidebarPress::default();
+        let unmoved = drawn.update(cx, |drawn, _| {
             let unmoved = usual && drawn.rows.as_ref() == Some(&rows);
             drawn.rows = usual.then(|| rows.clone());
-            (unmoved, drawn.menu)
+            unmoved
         });
         // Scrolling past an end is only taken back while drawing.
         let offset = scroll.offset().y.clamp(-scroll.max_offset().y, px(0.0));
@@ -39095,7 +39147,7 @@ impl MuxelApp {
                         this.reorder_projects(p.from, ix, cx)
                     }))
                     .drag_over::<DragProject>(move |s, _, _, _| s.bg(drop_hl))
-                    .context_menu({
+                    .row_menu(&press, {
                         let entity = entity.clone();
                         move |menu, window, cx| {
                             let mut menu = menu
@@ -39529,7 +39581,6 @@ impl MuxelApp {
                         list.push(self.sidebar_worktree_subheader(wid, &entity, window, cx));
                     }
                     if unmoved
-                        && menu_row != Some(iid)
                         && let Some(place) = scroll.bounds_for_item(list.len())
                         && (place.bottom() < built_from || place.top() > built_to)
                     {
@@ -39714,11 +39765,9 @@ impl MuxelApp {
                                 },
                             ))
                             .drag_over::<DragInstance>(move |s, _, _, _| s.bg(drop_hl))
-                            .context_menu({
+                            .row_menu(&press, {
                                 let entity = entity.clone();
-                                let drawn = drawn.clone();
-                                move |menu, window, cx| {
-                                    drawn.update(cx, |drawn, _| drawn.menu = Some(iid));
+                                move |menu, window, _cx| {
                                     menu.item(
                                         PopupMenuItem::new(t("Rename"))
                                             .icon(Icon::empty().path("icons/pencil.svg"))
@@ -39771,6 +39820,8 @@ impl MuxelApp {
 
         let gaps = (!empty.is_empty())
             .then(|| fill_sidebar_gaps(empty, drawn.clone(), entity.entity_id(), cx));
+        let clear = press.clone();
+        let target = press.clone();
         let sidebar = div()
             .id("sidebar-scroll")
             .debug_selector(|| "sidebar".into())
@@ -39781,7 +39832,19 @@ impl MuxelApp {
             .flex_col()
             .bg(cx.theme().sidebar)
             .children(list)
-            .children(gaps);
+            .children(gaps)
+            .capture_any_mouse_down(move |_, _, _| {
+                clear.take();
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                if target.borrow().is_none() {
+                    cx.stop_propagation();
+                }
+            })
+            .context_menu(move |menu, window, cx| match press.take() {
+                Some(build) => build(menu, window, cx),
+                None => menu,
+            });
         sidebar.child(div().flex_1()).child(
             div()
                 .p_2()
@@ -39841,8 +39904,10 @@ impl MuxelApp {
         let windows_host = pid
             .and_then(|pid| self.remote_host_for_project(pid))
             .is_some_and(|host| host.os.is_windows());
-        let current_name = current.name.clone();
         let current_icon = preset_icon_obj(&current);
+        // A disabled button keeps keyboard focus in 0.11. Don't carry an
+        // Enter over to a different agent when Restart comes back.
+        let restart = self.active_is_terminal();
         let current_id = current.id;
         let default_id = self.active_default_preset_id();
         let preset_items: Vec<(Uuid, String, bool, SharedString)> = self
@@ -39862,10 +39927,15 @@ impl MuxelApp {
             DropdownButton::new("preset-run")
                 .button(
                     Button::new("preset-run-btn")
-                        .ghost()
-                        .small()
                         .icon(current_icon)
-                        .label(current_name.clone())
+                        .accessibility_label(current.name.clone())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_base()
+                                .text_ellipsis()
+                                .child(current.name.clone()),
+                        )
                         .tooltip(if self.settings.new_agents_open_as_panes() {
                             t("New pane with the current preset")
                         } else {
@@ -39964,10 +40034,10 @@ impl MuxelApp {
                     .on_click(cx.listener(|this, _ev, _window, cx| this.toggle_worktree(cx))),
             )
             .child(
-                Button::new("restart")
+                Button::new(if restart { "restart" } else { "restart-off" })
                     .ghost()
                     .icon(IconName::Play)
-                    .disabled(!self.active_is_terminal())
+                    .disabled(!restart)
                     .tooltip(t("Restart agent"))
                     .on_click(cx.listener(|this, _ev, window, cx| this.restart_active(window, cx))),
             )
@@ -41479,12 +41549,9 @@ impl MuxelApp {
             cx,
             window,
         );
-        set(
-            &self.settings_ui.s_extra,
-            h.extra_options.join("\n"),
-            cx,
-            window,
-        );
+        self.settings_ui.s_extra.update(cx, |s, cx| {
+            s.set_value(h.extra_options.join("\n"), window, cx)
+        });
         cx.notify();
     }
 
@@ -42356,7 +42423,7 @@ impl MuxelApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(ColorPicker::new(&self.project_color_state).small())
+                                    .child(project_color_button(&self.project_color_state))
                                     .child(
                                         div()
                                             .flex_1()
@@ -43082,7 +43149,8 @@ impl MuxelApp {
                                             )
                                             .child(div().text_xs().text_color(tint).child(what))
                                             .children((!c.in_tree).then(|| {
-                                                Tag::new().small().child(t("outside this project"))
+                                                compact_tag(Tag::new())
+                                                    .child(t("outside this project"))
                                             })),
                                     )
                                     .children(c.summary.clone().map(|summary| {

@@ -1,7 +1,7 @@
 //! The built-in browser pane.
 //!
 //! macOS/Windows: an embedded system webview (WKWebView / WebView2) hosted as a
-//! native child of the gpui window via `gpui-wry`, with a small address-bar
+//! native child of the gpui window via `gpui-webview`, with a small address-bar
 //! toolbar rendered above it. **The native webview always draws on top of gpui
 //! content inside its bounds** — the app is responsible for calling
 //! [`BrowserView::set_native_visible`] so it hides whenever an overlay/modal
@@ -361,7 +361,7 @@ mod imp {
         #[cfg(target_os = "windows")]
         project_id: uuid::Uuid,
         focus_handle: FocusHandle,
-        webview: Option<Entity<gpui_wry::WebView>>,
+        webview: Option<Entity<gpui_webview::WebView>>,
         /// Set once the deferred build finished *and* failed, so `render` can
         /// tell "still starting" apart from "gave up".
         webview_failed: bool,
@@ -700,7 +700,7 @@ mod imp {
                         cx.notify();
                         return;
                     };
-                    let wv = cx.new(|cx2| gpui_wry::WebView::new(wv, window, cx2));
+                    let wv = cx.new(|cx2| gpui_webview::WebView::new(wv, window, cx2));
                     // Re-apply whatever the pane changed while the build ran.
                     let visible = this.native_visible;
                     if !visible {
@@ -1192,9 +1192,8 @@ mod imp {
                         .on_click(cx.listener(|this, _e, _w, cx| this.open_external(cx))),
                 )
                 .child(
-                    // gpui-wry returns focus to the native page for clicks outside
-                    // its bounds. Claim this press after Input handles it so the
-                    // window-level webview handler cannot steal focus back.
+                    // gpui-webview handles clicks outside its bounds at window level.
+                    // Let the address field handle this press and keep focus.
                     div()
                         .flex_1()
                         .debug_selector(|| "address-bar".into())

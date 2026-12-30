@@ -1540,7 +1540,7 @@ impl MuxelApp {
             .flex()
             .items_center()
             .gap_2()
-            .child(ColorPicker::new(&self.settings_ui.proj_color).small())
+            .child(project_color_button(&self.settings_ui.proj_color))
             .child(
                 div()
                     .text_xs()

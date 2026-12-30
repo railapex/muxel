@@ -1369,7 +1369,7 @@ fn a_pane_that_comes_back_has_the_keyboard_only_if_it_had_it() {
                 .read_with(cx, |app, _| app.popouts[&iid].window)
                 .unwrap();
             if !had_it {
-                own.update(cx, |_, window, _| window.blur()).unwrap();
+                own.update(cx, |_, window, cx| window.blur(cx)).unwrap();
             }
             tick(cx, window);
             land(cx, window, iid, Ok("more"));

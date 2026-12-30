@@ -947,6 +947,11 @@ impl MuxelApp {
         if let Some(counts) = status.counts {
             rows.push(Row::new(t("Contents"), value(counts)));
         }
+        let remove_id = if actions.remove {
+            "remove-library"
+        } else {
+            "remove-off"
+        };
         let title_actions = vec![
             Button::new("pull-library")
                 .primary()
@@ -960,7 +965,7 @@ impl MuxelApp {
                 .disabled(!actions.resync)
                 .on_click(cx.listener(move |this, _e, _w, cx| this.request_library_resync(id, cx)))
                 .into_any_element(),
-            delete_button("remove-library", t("Remove"))
+            delete_button(remove_id, t("Remove"))
                 .disabled(!actions.remove)
                 .on_click(cx.listener(move |this, _e, _w, cx| this.remove_library(id, cx)))
                 .into_any_element(),

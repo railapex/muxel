@@ -1165,6 +1165,12 @@ impl MuxelApp {
         }
         let busy = f.skills.iter().any(|c| page.busy.contains(&c.name));
         let n = page.picks.len();
+        let install = !busy && n > 0 && !targets.is_empty();
+        let install_id = if install {
+            "skills-install"
+        } else {
+            "install-off"
+        };
         v_flex()
             .w(form.w)
             .gap_2()
@@ -1186,7 +1192,7 @@ impl MuxelApp {
             .child(card)
             .child(
                 div().w(form.w).flex().justify_end().gap_2().child(
-                    Button::new("skills-install")
+                    Button::new(install_id)
                         .primary()
                         .small()
                         .label(if busy {
@@ -1199,7 +1205,7 @@ impl MuxelApp {
                                 &[("n", &n.to_string())],
                             )
                         })
-                        .disabled(busy || n == 0 || targets.is_empty())
+                        .disabled(!install)
                         .on_click(cx.listener(|this, _e, _w, cx| this.skills_install_picks(cx))),
                 ),
             )

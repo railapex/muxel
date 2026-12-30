@@ -16,7 +16,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::clipboard::Clipboard;
-use gpui_component::input::{self, Input, InputEvent, InputState};
+use gpui_component::input::{self, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::searchable_list::{SearchableListItem, SearchableVec};
@@ -277,7 +277,7 @@ pub(crate) struct ChatView {
     /// The picks are the person's, or the open chat's, and not a guess made
     /// before the chats were listed.
     picks_settled: bool,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     drafts: Vec<Draft>,
     /// Why something the person asked for didn't happen.
     notice: Option<String>,
@@ -306,7 +306,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
                 .placeholder(t("Message"))
@@ -1376,7 +1376,7 @@ impl ChatView {
                                     cx.stop_propagation();
                                 }
                             }))
-                            .child(Input::new(&self.input).appearance(false)),
+                            .child(Textarea::new(&self.input).appearance(false)),
                     )
                     .child(
                         div()

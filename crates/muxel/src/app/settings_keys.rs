@@ -139,7 +139,7 @@ impl MuxelApp {
             self.stop_key_recording(cx);
             return true;
         }
-        let typed = keystroke.unparse();
+        let typed = keystroke.unparse(cx.platform_info().os);
         let before = self.settings.clone();
         let is_range = KEY_ROWS.iter().any(|row| row.range && row.id == id);
         if is_range {

@@ -37,6 +37,7 @@ fn ui_font_size(cx: &App) -> f32 {
 fn apply_scale(cx: &mut App) {
     let size = ui_font_size(cx) * ui_scale(cx);
     Theme::global_mut(cx).font_size = px(size);
+    Theme::sync_base(cx);
 }
 
 /// Set the whole-app UI scale (zoom) and refresh.
