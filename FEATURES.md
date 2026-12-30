@@ -1945,6 +1945,9 @@ feature is added or changed, update the matching entry here in the same change**
   or when the wait ends. Each record retains the caller's key, pane and boot IDs,
   times, result and an unsalted SHA-256 fingerprint of the message. Identical
   messages have the same fingerprint. Short, predictable messages can be guessed.
+  Muxel removes records for permanently closed panes during cleanup and on
+  reopen. Older waits get a fingerprint while the prompt is available. If
+  neither survives, a repeat returns `text_unverifiable` without typing.
 - **Inspect a send** — `ctl once-status AGENT KEY` looks up an attempt without
   typing. `ctl sends [AGENT]` lists detached sends without their text, and
   `ctl once-cancel AGENT KEY` withdraws a queued wait. An unconfirmed withdrawal
