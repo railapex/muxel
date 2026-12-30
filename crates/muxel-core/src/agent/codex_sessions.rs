@@ -274,6 +274,56 @@ impl CodexLaunchRollout {
     }
 }
 
+/// Check a send in a known local thread. Only complete user events written
+/// since Enter count. An earlier copy of the prompt (or a tool echo) does not.
+/// A background worker reads at most the last few MiB of the exact rollout.
+pub fn codex_received_prompt(
+    home: &Path,
+    thread: &str,
+    saved: Option<&Path>,
+    entered_ms: i64,
+    prompt: &str,
+) -> bool {
+    let Ok(CodexResumePath::Found(path)) = codex_resume_path(home, thread, saved) else {
+        return false;
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let start = len.saturating_sub(LAUNCH_READ_MAX);
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file.take(LAUNCH_READ_MAX).read_to_end(&mut tail).is_err()
+    {
+        return false;
+    }
+    let now = Utc::now().timestamp_millis();
+    let mut lines = tail.split(|byte| *byte == b'\n');
+    if start != 0 {
+        lines.next();
+    }
+    lines.next_back(); // empty or still being written
+    for line in lines.rev() {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(message) = user_message(&event) {
+            return event["payload"]["thread_id"]
+                .as_str()
+                .is_none_or(|id| id == thread)
+                && event["timestamp"]
+                    .as_str()
+                    .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
+                    .is_some_and(|stamp| (entered_ms..=now).contains(&stamp.timestamp_millis()))
+                && message == prompt.replace("\r\n", "\n");
+        }
+    }
+    false
+}
+
 fn rollout_in(day: &Path, thread: &str) -> Option<PathBuf> {
     let id = thread.strip_suffix("...").unwrap_or(thread);
     list(day).ok()?.flatten().find_map(|entry| {

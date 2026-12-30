@@ -124,6 +124,11 @@ fn a_launch_task_is_taken_once_codex_has_saved_the_users_message() {
     std::fs::write(&path, &rollout[..message]).unwrap();
     assert_eq!(codex.first_message(&hint), None, "half a line");
     std::fs::write(&path, rollout).unwrap();
+    let receipt =
+        |entered, text| super::codex_received_prompt(&root, thread, Some(&path), entered, text);
+    assert!(receipt(0, "Reply with READY."));
+    assert!(!receipt(0, "Reply with READY"));
+    assert!(!receipt(i64::MAX, "Reply with READY."), "old copy");
     assert_eq!(
         codex.first_message(&hint).as_deref(),
         Some("Reply with READY.")

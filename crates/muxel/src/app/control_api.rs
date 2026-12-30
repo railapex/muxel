@@ -2380,6 +2380,20 @@ impl MuxelApp {
                 let mut attempt = self
                     .terminal_view(iid)
                     .and_then(|view| view.read(cx).begin_prompt_submission(&text));
+                let no_turn = matches!(text.as_str(), "/rc" | "/remote-control")
+                    && self.workspace.instance(iid).is_some_and(|inst| {
+                        !inst.literal_argv && is_claude_program(inst.program.as_deref())
+                    });
+                let rollout = match self.control_conversation(iid, cx) {
+                    conversation::Conversation::Named(thread) => home_dir().map(|home| {
+                        let path = self
+                            .workspace
+                            .instance(iid)
+                            .and_then(|i| i.session_path.clone());
+                        (home, thread, path)
+                    }),
+                    _ => None,
+                };
                 let (mut reply, paste) =
                     match paste_prompt(&session, iid, &text, launch_id, admission) {
                         Ok(pasted) => pasted,
@@ -2426,7 +2440,7 @@ impl MuxelApp {
                         Some(_) => read_hook(&this, iid, cx).await,
                         None => None,
                     };
-                    let enter = this.update(cx, |app, cx| -> CtlResult<ControlWrite> {
+                    let (enter, entered_ms) = this.update(cx, |app, cx| -> CtlResult<_> {
                         if pending.interrupted() {
                             return Err(departure_cancelled("this queued Enter").after_paste());
                         }
@@ -2461,6 +2475,7 @@ impl MuxelApp {
                         if let Some(attempt) = attempt.as_mut() {
                             attempt.enter_pressed();
                         }
+                        let entered_ms = now_ms();
                         let enter = press_prompt_enter(&session, pasted)?;
                         if let Some(progress) = enter.queued_progress() {
                             let receipt = reply.clone();
@@ -2472,14 +2487,21 @@ impl MuxelApp {
                         } else {
                             pending.on_interrupt(|| interrupted_receipt(&reply, 0));
                         }
-                        Ok(enter)
+                        Ok((enter, entered_ms))
                     })
                     .unwrap_or_else(|_| Err(ctl::Error::from("muxel is shutting down").after_paste()))?;
                     // Note a turn whose Enter was admitted or may have landed
                     // before releasing the pane, even if tmux never answered.
                     finish_prompt_enter(enter, in_flight, || {
-                        let _ = this.update(cx, |app, _| app.note_control_turn(iid, turn, now_ms()));
+                        if !no_turn {
+                            let _ = this.update(cx, |app, _| app.note_control_turn(iid, turn, now_ms()));
+                        }
                     }).await?;
+                    if no_turn {
+                        ctl::PromptDelivery::new(&iid.to_string(), ctl::PromptOutcome::NoTurnExpected).apply(&mut reply);
+                        reply["enter_retries"] = json!(0);
+                        return Ok(reply);
+                    }
                     pending.on_interrupt(|| interrupted_receipt(&reply, 0));
                     // Claim timestamps predict settlement. Local wait starts
                     // at the actual Enter admission, never at the prediction.
@@ -2489,7 +2511,7 @@ impl MuxelApp {
                     // Enter is in. Whatever happens next, the reply is this
                     // receipt: an error would read as "Enter withheld".
                     let (Ok(mut revision), Some(attempt)) =
-                        (revision, attempt.filter(|attempt| attempt.observable()))
+                        (revision, attempt.filter(|attempt| attempt.observable() || rollout.is_some()))
                     else {
                         submission_receipt(&mut reply, None, 0);
                         return Ok(reply);
@@ -2553,7 +2575,33 @@ impl MuxelApp {
                         };
                         let outcome = match action {
                             Ok(PromptConfirmationAction::Confirmed) => Ok(()),
-                            Ok(PromptConfirmationAction::Unconfirmed) => Err(Unconfirmed::TimedOut),
+                            Ok(PromptConfirmationAction::Unconfirmed) => {
+                                if let Some((home, thread, path)) = rollout.as_ref() {
+                                    let (root, id, saved, prompt) = (home.clone(), thread.clone(), path.clone(), text.clone());
+                                    let received = cx.background_executor().spawn(async move {
+                                        muxel_core::codex_received_prompt(&root, &id, saved.as_deref(), entered_ms, &prompt)
+                                    }).await;
+                                    let current = this.read_with(cx, |app, cx| {
+                                        !pending.interrupted() && session.accepts_input_epoch(input_epoch)
+                                            && confirmation_verdict(app.control_writable(iid, cx), &session, revision, session.input_rev()).is_ok()
+                                            && app.control_conversation(iid, cx).confirmed(None) == Some(thread.as_str())
+                                            && app.terminal_view(iid).is_some_and(|view| {
+                                                view.read(cx).observe_prompt_submission(&attempt) != muxel_terminal::PromptSubmissionState::Interrupted
+                                            })
+                                    }).unwrap_or(false);
+                                    if !current {
+                                        Err(Unconfirmed::Interrupted)
+                                    } else if received {
+                                        Ok(())
+                                    } else if confirmation.extend_for_rollout() {
+                                        continue;
+                                    } else {
+                                        Err(Unconfirmed::TimedOut)
+                                    }
+                                } else {
+                                    Err(Unconfirmed::TimedOut)
+                                }
+                            }
                             Ok(PromptConfirmationAction::Observe | PromptConfirmationAction::RetryEnter) => {
                                 cx.background_executor()
                                     .timer(Duration::from_millis(SUBMISSION_POLL_MS))
@@ -2813,6 +2861,7 @@ enum PromptConfirmationAction {
 struct PromptConfirmation {
     confirm: Duration,
     retried_at: Option<Duration>,
+    extended: bool,
 }
 
 impl PromptConfirmation {
@@ -2825,7 +2874,18 @@ impl PromptConfirmation {
                 (SUBMISSION_CONFIRM_MS + extra).min(SUBMISSION_CONFIRM_MAX_MS),
             ),
             retried_at: None,
+            extended: false,
         }
+    }
+
+    /// Let a slow first turn reach disk once. No new retry is admitted here.
+    fn extend_for_rollout(&mut self) -> bool {
+        if self.extended || self.retried_at.is_some() {
+            return false;
+        }
+        self.extended = true;
+        self.confirm += Duration::from_millis(SUBMISSION_RETRY_GRACE_MS);
+        true
     }
 
     fn observe(
@@ -2847,6 +2907,7 @@ impl PromptConfirmation {
         }
         if elapsed >= Duration::from_millis(SUBMISSION_RETRY_MS)
             && self.retried_at.is_none()
+            && !self.extended
             && observation == PromptSubmissionState::Retryable
         {
             self.retried_at = Some(elapsed);
