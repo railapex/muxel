@@ -113,6 +113,16 @@ pub fn is_agent_program(program: Option<&str>) -> bool {
 /// read, and nor is its thinking. A turn with no text yet — a slash command, a
 /// prompt only just sent — reads the turn before it instead.
 pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Option<String> {
+    transcript_reply(jsonl, scope, None)
+}
+
+/// Only use a transcript whose final message is on this pane's screen.
+/// Earlier messages in the turn can be separated from it by tool output.
+pub fn visible_claude_reply(jsonl: &str, screen: &str, scope: ReadAloudScope) -> Option<String> {
+    transcript_reply(jsonl, scope, Some(screen))
+}
+
+fn transcript_reply(jsonl: &str, scope: ReadAloudScope, screen: Option<&str>) -> Option<String> {
     #[derive(PartialEq)]
     enum Item {
         Text(String),
@@ -180,23 +190,30 @@ pub fn reply_from_claude_transcript(jsonl: &str, scope: ReadAloudScope) -> Optio
     }
 
     let turn = if has_text(&turn) { turn } else { previous };
-    let texts: Vec<&str> = match scope {
-        ReadAloudScope::WholeTurn => turn.iter().filter_map(text).collect(),
-        ReadAloudScope::FinalMessage => {
-            // Back from the last text to the tool call before it: a turn that ends
-            // on a tool call (still working) reads what it said before that call.
-            let last = turn
-                .iter()
-                .rposition(|item| matches!(item, Item::Text(_)))?;
-            let first = turn[..=last]
-                .iter()
-                .rposition(|item| *item == Item::Tool)
-                .map_or(0, |tool| tool + 1);
-            turn[first..=last].iter().filter_map(text).collect()
-        }
+    // Ignore trailing tool calls while the turn is still running.
+    let last = turn
+        .iter()
+        .rposition(|item| matches!(item, Item::Text(_)))?;
+    let first = turn[..last]
+        .iter()
+        .rposition(|item| *item == Item::Tool)
+        .map_or(0, |tool| tool + 1);
+    let words = |from: usize| {
+        turn[from..=last]
+            .iter()
+            .filter_map(text)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     };
-    let reply = texts.join("\n\n");
-    (!reply.is_empty()).then_some(reply)
+    let message = words(first);
+    if screen.is_some_and(|screen| !reply_on_screen(&message, screen)) {
+        return None;
+    }
+    Some(if scope == ReadAloudScope::WholeTurn && first > 0 {
+        words(0)
+    } else {
+        message
+    })
 }
 
 /// Whether the end of `reply` can be seen in `screen` — the check that a transcript

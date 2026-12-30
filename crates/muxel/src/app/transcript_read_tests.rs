@@ -94,6 +94,48 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn whole_turn_keeps_the_words_before_a_tool_when_the_final_message_is_short() {
+    use muxel_core::ReadAloudScope::{FinalMessage, WholeTurn};
+
+    let fixture = Fixture::new();
+    let log = concat!(
+        r#"{"type":"user","message":{"content":"Fix the pager"}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the pager first."},{"type":"tool_use","name":"Read"}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"tool output"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The pager works now."}]}}"#,
+    );
+    std::fs::write(&fixture.path, log).unwrap();
+    let source = |screen: &str| super::ReplySource {
+        screen: screen.to_owned(),
+        transcript: Some(fixture.path.clone()),
+        announce: None,
+    };
+    let screen = "⏺ The pager works now.\n";
+    assert_eq!(
+        source(screen).last_reply(FinalMessage).as_deref(),
+        Some("The pager works now.")
+    );
+    assert_eq!(
+        source(screen).last_reply(WholeTurn).as_deref(),
+        Some("Reading the pager first.\n\nThe pager works now.")
+    );
+    let spoken = source(screen)
+        .utterance(WholeTurn, &Default::default())
+        .unwrap();
+    assert!(spoken.starts_with("Reading the pager first."));
+    assert!(spoken.ends_with("The pager works now."));
+    assert!(!spoken.contains("tool output"));
+    let other = source("⏺ A different conversation.\n");
+    assert_eq!(
+        other.last_reply(WholeTurn).as_deref(),
+        Some("A different conversation.")
+    );
+}
+
+#[test]
 fn pr108_outside_and_wrong_session_paths_are_rejected_before_any_io() {
     let fixture = Fixture::new();
     let outside = fixture.home.join(format!("{}.jsonl", fixture.id));
