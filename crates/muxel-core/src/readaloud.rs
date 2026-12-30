@@ -298,6 +298,23 @@ pub fn reply_from_screen(screen: &str, scope: ReadAloudScope) -> Option<String> 
     (!text.is_empty()).then(|| text.to_string())
 }
 
+/// A written question is the final paragraph, including any wrapped lines.
+/// Earlier questions in a reply that ends with a statement don't count.
+pub fn final_question(reply: &str) -> Option<&str> {
+    let reply = reply.trim_end();
+    if !reply.ends_with('?') {
+        return None;
+    }
+    let mut start = reply.len();
+    for line in reply.rsplit('\n') {
+        if line.trim().is_empty() {
+            break;
+        }
+        start = start.saturating_sub(line.len() + 1);
+    }
+    Some(reply[start..].trim_start())
+}
+
 /// Whether `line` is a prompt line. The glyph only counts at the left edge — or
 /// just inside a box edge, where Gemini draws its composer — so a `>` quoted inside
 /// an indented message never does.
@@ -1509,6 +1526,17 @@ mod tests {
             final_msg(&screen).as_deref(),
             Some("Get to finished work sooner.")
         );
+    }
+
+    #[test]
+    fn only_the_last_paragraph_can_be_a_written_question() {
+        assert_eq!(
+            super::final_question("Done.\r\n \r\nKeep the file\r\nor delete it?  \r\n"),
+            Some("Keep the file\r\nor delete it?")
+        );
+        assert_eq!(super::final_question("Ça va?"), Some("Ça va?"));
+        assert_eq!(super::final_question("Keep it?\n\nI kept it."), None);
+        assert_eq!(super::final_question(""), None);
     }
 
     #[test]
