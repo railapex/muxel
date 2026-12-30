@@ -246,6 +246,10 @@ fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
         let done = b"\x1b[2J\x1b[HFinished.\r\n\r\nKeep the file?\x1b]7501;state=done\x07";
         observe(cx, done, AgentStatus::Done);
         assert_eq!(status(cx), "Keep the file?");
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let waiting = &attention["result"]["attention"][0];
+        assert_eq!(waiting["kind"], "asks", "{attention}");
+        assert_eq!(waiting["asks"], "Keep the file?");
         agent
             .session
             .process_probe_output(b"\x1b[2J\x1b[HAnother screen.");
@@ -262,6 +266,22 @@ fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
         );
         agent.session.write_user_input(b"y");
         assert!(status(cx).is_null());
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        assert_eq!(attention["result"]["attention"], json!([]));
+    });
+}
+
+#[test]
+fn attention_includes_a_permission_request_with_no_numbered_choices() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+        agent.read_status(cx);
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let row = &response["result"]["attention"][0];
+        assert_eq!(row["uuid"], agent.pane.to_string(), "{response}");
+        assert_eq!(row["kind"], "question");
     });
 }
 

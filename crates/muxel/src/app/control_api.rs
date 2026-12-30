@@ -27,6 +27,7 @@ type CtlResult<T> = Result<T, ctl::Error>;
 
 mod approval;
 mod conversation;
+mod focus;
 mod new;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
@@ -356,6 +357,7 @@ pub(super) enum Answer {
     /// Like `Later`, then back on the UI thread to see which conversation each
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
+    Focus(Uuid),
     Type(Box<Typing>),
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
@@ -1241,6 +1243,38 @@ impl MuxelApp {
             Answer::Open { project, options } => {
                 self.admit_control_new(project, options, reply, cx);
             }
+            Answer::Focus(iid) => {
+                let app = cx.weak_entity();
+                let workspace = self.current_workspace;
+                let handle = self.focus_window(iid);
+                cx.defer(move |cx| {
+                    let result = handle
+                        .and_then(|handle| {
+                            Self::update_in_window(&app, handle, cx, |this, window, cx| {
+                                if this.current_workspace != workspace
+                                    || this.focus_window(iid).map(|w| w.window_id())
+                                        != Some(handle.window_id())
+                                {
+                                    return Err(
+                                        "the pane moved to another window or workspace".into()
+                                    );
+                                }
+                                if !this.settings.control_enabled {
+                                    return Err(ctl::creation_refusal(ErrorCode::ControlDisabled));
+                                }
+                                if this.pending_inputs.departing() || this.restart_in_progress() {
+                                    return Err(departing());
+                                }
+                                if let Some(error) = this.closing_control_error(iid) {
+                                    return Err(error);
+                                }
+                                this.summon(iid, window, cx)
+                            })
+                        })
+                        .unwrap_or_else(|| Err("the pane's window is gone".into()));
+                    let _ = reply.send(respond(result));
+                });
+            }
             Answer::Now(result) => {
                 let _ = reply.send(respond(result));
             }
@@ -1380,6 +1414,14 @@ impl MuxelApp {
                 unreachable!("handled before workspace lookup")
             }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
+            Command::Attention => Answer::Now(Ok(self.control_attention(now, cx))),
+            Command::Focus { agent } => match self.control_resolve(&agent) {
+                Ok(iid) => match self.closing_control_error(iid) {
+                    Some(error) => Answer::Now(Err(error)),
+                    None => Answer::Focus(iid),
+                },
+                Err(error) => Answer::Now(Err(error)),
+            },
             Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
             Command::Label { agent, text } => Answer::Now(self.control_label(&agent, &text, cx)),
             Command::Status { agent: None } => {
