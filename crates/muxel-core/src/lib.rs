@@ -130,6 +130,9 @@ pub struct AgentActivity {
     pub blocked_at: Option<i64>,
     #[serde(default)]
     pub last_attended_at: Option<i64>,
+    /// A local request to look at this pane. It isn't a new agent reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summoned_at: Option<i64>,
     /// Latest lifecycle state, independent from whether its notification was read.
     /// Older workspaces infer it from their existing transition timestamps.
     #[serde(default)]
@@ -159,11 +162,30 @@ pub enum AgentActivityState {
 }
 
 impl AgentActivity {
+    /// The last finish or request for input, even during a subsequent turn.
+    pub fn last_spoke_at(&self) -> Option<i64> {
+        self.completed_at.max(self.blocked_at)
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.last_spoke_at()
+            .is_some_and(|at| self.last_attended_at.is_none_or(|seen| at > seen))
+    }
+
+    pub fn summoned(&self) -> bool {
+        self.summoned_at
+            .is_some_and(|at| self.last_attended_at.is_none_or(|seen| at > seen))
+    }
+
+    pub fn summon(&mut self, now: i64) {
+        self.summoned_at = Some(
+            self.last_attended_at
+                .map_or(now, |seen| now.max(seen.saturating_add(1))),
+        );
+    }
+
     fn last_lifecycle_at(&self) -> Option<i64> {
-        [self.work_started_at, self.completed_at, self.blocked_at]
-            .into_iter()
-            .flatten()
-            .max()
+        self.work_started_at.max(self.last_spoke_at())
     }
 
     pub fn current_state(&self) -> Option<AgentActivityState> {
@@ -208,11 +230,11 @@ impl AgentActivity {
                 if previous != Some(AgentActivityState::Working) {
                     self.work_started_at = Some(now);
                 }
-                self.blocked_at = None;
             }
             AgentActivityState::Blocked => {
                 if previous != Some(AgentActivityState::Blocked)
-                    && !(previous.is_none() && self.blocked_at.is_some())
+                    && !(previous.is_none()
+                        && previous_persisted == Some(AgentActivityState::Blocked))
                 {
                     self.blocked_at = Some(now);
                 }
@@ -226,13 +248,8 @@ impl AgentActivity {
                 {
                     self.completed_at = Some(now);
                 }
-                self.blocked_at = None;
             }
-            AgentActivityState::Idle => {
-                if previous == Some(AgentActivityState::Blocked) {
-                    self.blocked_at = None;
-                }
-            }
+            AgentActivityState::Idle => {}
         }
         if self.last_state.is_some() || previous_persisted != Some(status) {
             self.last_state = Some(status);
@@ -243,7 +260,7 @@ impl AgentActivity {
     /// Record deliberate attendance. This clears unattended completion by
     /// ordering rather than by maintaining a second persisted boolean.
     pub fn attend(&mut self, now: i64) -> bool {
-        let now = now.max(0);
+        let now = now.max(0).max(self.summoned_at.unwrap_or_default());
         if self.last_attended_at == Some(now) {
             return false;
         }
@@ -559,6 +576,17 @@ pub struct Instance {
     /// User-assigned name; when set it fully replaces the agent's own title.
     #[serde(default)]
     pub custom_name: Option<String>,
+    /// Stable address for outside control, independent of the current title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Session that most recently opened this pane on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<Uuid>,
+    /// Time of that open and the original creation, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     /// Last title reported by the running program. This is kept separate from
     /// `custom_name` so a manual rename remains an explicit, stable override.
     #[serde(default)]
@@ -775,6 +803,7 @@ impl Instance {
                     .as_deref()
                     .filter(|name| is_useful_auto_name_for_program(name, self.program.as_deref()))
             })
+            .or_else(|| self.label.as_deref().filter(|name| !name.trim().is_empty()))
             .unwrap_or(&self.title)
     }
 
@@ -818,6 +847,11 @@ impl Instance {
         self.session_path = None;
         self.claude_hook_record = None;
         self.session_started = false;
+        self.label = None;
+        self.opened_by = None;
+        self.opened_at = None;
+        self.created_at = None;
+        self.activity = AgentActivity::default();
         self.auto_name = None;
         // Duplication is a new local UI action, not the outside launch approval.
         self.control_created = false;
@@ -825,6 +859,14 @@ impl Instance {
         // approved, never to a copy of its pane.
         if self.control_prompt {
             self.system_prompt = None;
+        }
+    }
+
+    /// A sidebar open has no session and leaves the last opener intact.
+    pub fn record_opener(&mut self, session: Option<Uuid>, now: i64) {
+        if let Some(session) = session {
+            self.opened_by = Some(session);
+            self.opened_at = Some(now);
         }
     }
 
@@ -851,6 +893,10 @@ impl Instance {
             browser_url: None,
             project_file: None,
             custom_name: None,
+            label: None,
+            opened_by: None,
+            opened_at: None,
+            created_at: None,
             auto_name: None,
             program: preset.program.clone(),
             args: preset.compose_args(),
@@ -951,6 +997,10 @@ impl Instance {
             browser_url: None,
             project_file: None,
             custom_name: None,
+            label: None,
+            opened_by: None,
+            opened_at: None,
+            created_at: None,
             auto_name: None,
             program: None,
             args: Vec::new(),
@@ -1584,6 +1634,20 @@ impl Workspace {
         self.instances.iter().find(|i| i.id == id)
     }
 
+    /// Links followed from a file or page still belong to the terminal that opened it.
+    pub fn opener_session(&self, pane: Uuid, project: Uuid) -> Option<Uuid> {
+        let source = self.instance(pane)?;
+        if source.project_id != project {
+            return None;
+        }
+        if source.kind == InstanceKind::Terminal {
+            return Some(pane);
+        }
+        let owner = self.instance(source.opened_by?)?;
+        (owner.kind == InstanceKind::Terminal && owner.project_id == source.project_id)
+            .then_some(owner.id)
+    }
+
     pub fn instance_mut(&mut self, id: Uuid) -> Option<&mut Instance> {
         self.instances.iter_mut().find(|i| i.id == id)
     }
@@ -1868,8 +1932,17 @@ fn serialize_shared_instances<S: serde::Serializer>(
         let antigravity = is_antigravity_program(instance.program.as_deref());
         // A project file's page is on this machine's copy, a path no peer has.
         let local_page = instance.machine_url() && instance.browser_url.is_some();
-        if instance.claude_hook_record.is_some() || antigravity || local_page {
+        if instance.claude_hook_record.is_some()
+            || instance.opened_by.is_some()
+            || instance.opened_at.is_some()
+            || instance.activity.summoned_at.is_some()
+            || antigravity
+            || local_page
+        {
             let mut shared = instance.clone();
+            shared.opened_by = None;
+            shared.opened_at = None;
+            shared.activity.summoned_at = None;
             shared.claude_hook_record = None;
             if local_page {
                 shared.browser_url = None;
@@ -2001,6 +2074,9 @@ impl RemoteLayout {
             .cloned()
             .map(|mut instance| {
                 instance.project_id = Uuid::nil();
+                instance.opened_by = None;
+                instance.opened_at = None;
+                instance.created_at = None;
                 instance.auto_name = None;
                 instance.claude_hook_record = None;
                 instance.grid = None;
@@ -2217,6 +2293,10 @@ pub fn merge_peer_instances(
             // when this is the first time it has seen the pane.
             instance.claude_hook_record = None;
             let mine = local.iter().find(|l| l.id == instance.id);
+            instance.opened_by = mine.and_then(|i| i.opened_by);
+            instance.opened_at = mine.and_then(|i| i.opened_at);
+            instance.created_at = mine.and_then(|i| i.created_at).or(instance.created_at);
+            instance.activity.summoned_at = None;
             let antigravity = is_antigravity_program(instance.program.as_deref());
             let local_antigravity =
                 mine.filter(|local| is_antigravity_program(local.program.as_deref()));
@@ -3689,14 +3769,24 @@ mod instance_tests {
     fn duplicate_reset_keeps_settings_but_clears_conversation_state() {
         let mut instance = Instance::shell(Uuid::new_v4());
         instance.custom_name = Some("Manual name".into());
+        instance.label = Some("original".into());
         instance.auto_name = Some("Generated title".into());
         instance.session_id = Some(Uuid::new_v4().to_string());
         instance.claude_hook_record = Some("consumed receipt".into());
         instance.session_started = true;
+        instance.opened_by = Some(Uuid::new_v4());
+        instance.opened_at = Some(42);
+        instance.created_at = Some(37);
+        instance.activity.completed_at = Some(40);
 
         instance.reset_conversation_for_duplicate();
 
         assert_eq!(instance.custom_name.as_deref(), Some("Manual name"));
+        assert_eq!(instance.label, None);
+        assert_eq!(instance.opened_by, None);
+        assert_eq!(instance.opened_at, None);
+        assert_eq!(instance.created_at, None);
+        assert!(!instance.activity.is_unread());
         assert_eq!(instance.auto_name, None);
         assert_eq!(instance.session_id, None);
         assert_eq!(instance.claude_hook_record, None);
@@ -5324,6 +5414,49 @@ mod remote_layout_tests {
     }
 
     #[test]
+    fn the_shared_layout_tracks_a_label_change_and_an_explicit_clear() {
+        let mut project = remote_project("/srv/app");
+        let mut ws = Workspace::default();
+        let pane = Instance::shell(project.id);
+        project.layout = Some(PaneNode::leaf(pane.id));
+        ws.add_instance(pane);
+        let original = RemoteLayout::capture(&project, &ws, 1);
+        ws.instances[0].label = Some("review".into());
+        let changed = RemoteLayout::capture(&project, &ws, 2);
+        assert_ne!(original.content_key(), changed.content_key());
+        assert_ne!(original.edit_key(), changed.edit_key());
+        let shared = serde_json::to_value(&changed).unwrap();
+        assert_eq!(shared["instances"][0]["label"], "review");
+        let adopted = merge_peer_instances(&original.instances, changed.instances, project.id);
+        assert_eq!(adopted[0].label.as_deref(), Some("review"));
+        let cleared = merge_peer_instances(&adopted, original.instances, project.id);
+        assert_eq!(cleared[0].label, None);
+    }
+
+    #[test]
+    fn a_files_opener_stays_out_of_the_shared_layout() {
+        let mut project = remote_project("/srv/app");
+        let mut ws = Workspace::default();
+        let file = Instance::editor(project.id, Some("notes.txt".into()));
+        project.layout = Some(PaneNode::leaf(file.id));
+        ws.add_instance(file);
+        let original = RemoteLayout::capture(&project, &ws, 1);
+        ws.instances[0].record_opener(Some(Uuid::new_v4()), 42);
+        ws.instances[0].created_at = Some(30);
+        ws.instances[0].activity.summon(43);
+        let reopened = RemoteLayout::capture(&project, &ws, 2);
+        assert_eq!(original.content_key(), reopened.content_key());
+        assert_eq!(original.edit_key(), reopened.edit_key());
+        let shared = serde_json::to_value(&reopened).unwrap();
+        let pane = &shared["instances"][0];
+        assert_eq!(pane["id"], ws.instances[0].id.to_string());
+        assert!(pane.get("opened_by").is_none());
+        assert!(pane.get("opened_at").is_none());
+        assert_eq!(pane["created_at"], 30);
+        assert!(pane["activity"].get("summoned_at").is_none());
+    }
+
+    #[test]
     fn pr108_claude_hook_record_does_not_change_shared_content_keys() {
         let mut ws = Workspace::default();
         let mut project = remote_project("/srv/app");
@@ -5811,6 +5944,9 @@ mod remote_layout_tests {
         kept.grid = Some((100, 30));
         kept.auto_name = Some("Fixing tests".into());
         kept.activity.last_state = Some(AgentActivityState::Working);
+        kept.opened_by = Some(Uuid::new_v4());
+        kept.opened_at = Some(51);
+        kept.created_at = Some(33);
         let closed = Instance::shell(local_pid);
 
         let peer_pid = Uuid::new_v4();
@@ -5820,7 +5956,11 @@ mod remote_layout_tests {
         peer_kept.auto_name = None;
         peer_kept.activity = AgentActivity::default();
         peer_kept.custom_name = Some("Reviewer".into());
+        peer_kept.opened_by = Some(Uuid::new_v4());
+        peer_kept.opened_at = Some(75);
+        peer_kept.created_at = Some(70);
         let mut added = Instance::shell(peer_pid);
+        added.created_at = Some(76);
         added.tmux_session = Some("muxel_proj_12345678".into());
 
         let merged = merge_peer_instances(
@@ -5835,12 +5975,21 @@ mod remote_layout_tests {
 
         let k = merged.iter().find(|i| i.id == kept.id).unwrap();
         assert_eq!(k.custom_name.as_deref(), Some("Reviewer")); // shared: the peer's
+        assert_eq!(k.opened_by, kept.opened_by);
+        assert_eq!(k.opened_at, kept.opened_at);
+        assert_eq!(k.created_at, kept.created_at);
         assert_eq!(k.grid, Some((100, 30))); // per-machine: ours
         assert_eq!(k.auto_name.as_deref(), Some("Fixing tests"));
         assert_eq!(k.activity.last_state, Some(AgentActivityState::Working));
 
         let a = merged.iter().find(|i| i.id == added.id).unwrap();
         assert_eq!(a.tmux_session, added.tmux_session);
+        assert_eq!(a.created_at, Some(76));
+
+        // A saved pane from an older build can learn its creation time too.
+        kept.created_at = None;
+        let adopted = merge_peer_instances(&[kept], vec![k.clone()], local_pid);
+        assert_eq!(adopted[0].created_at, Some(33));
     }
 
     /// A project file's page shows each machine's own copy: the shared doc and its

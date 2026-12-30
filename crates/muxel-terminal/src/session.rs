@@ -2378,6 +2378,8 @@ pub struct TerminalSession {
     input_state: AtomicU64,
     /// Revision of local input attempts that withhold a control send's first Enter.
     prompt_input_rev: AtomicU64,
+    /// Keys and pastes only. Looking through the reply with a mouse isn't an answer.
+    key_input_rev: AtomicU64,
     /// Input since the last Enter, for ctl's check before a send.
     since_enter: Mutex<InputSinceEnter>,
     /// Coalesced wakeup for the view's runtime reducer. Capacity one makes a
@@ -3053,6 +3055,7 @@ impl TerminalSession {
             submission_pending: AtomicBool::new(false),
             input_state: AtomicU64::new(0),
             prompt_input_rev: AtomicU64::new(0),
+            key_input_rev: AtomicU64::new(0),
             since_enter: Mutex::default(),
             runtime_trigger,
             runtime_events,
@@ -4024,6 +4027,10 @@ impl TerminalSession {
         self.prompt_input_rev.load(Ordering::Relaxed)
     }
 
+    pub fn key_input_rev(&self) -> u64 {
+        self.key_input_rev.load(Ordering::Relaxed)
+    }
+
     /// Hide-time cancellation: old queued input stays invalid after Undo.
     pub fn hold_input(&self) {
         self.input_gate.hold();
@@ -4233,6 +4240,9 @@ impl TerminalSession {
     }
 
     fn advance_input(&self, submitted: Option<bool>, affects_prompt: bool) {
+        if submitted.is_some() {
+            self.key_input_rev.fetch_add(1, Ordering::Relaxed);
+        }
         if affects_prompt {
             self.prompt_input_rev.fetch_add(1, Ordering::Relaxed);
         }
@@ -5075,7 +5085,7 @@ impl TerminalSession {
     /// text, with soft-wrapped rows rejoined into the lines they were written as.
     /// Used by read-aloud, whose reply has often scrolled off the top of the screen.
     /// In tmux, which keeps the scrollback to itself, those of the agent's own pane.
-    pub(crate) fn recent_text(&self, max_lines: usize) -> String {
+    pub fn recent_text(&self, max_lines: usize) -> String {
         self.with_term(|term| {
             let grid = term.grid();
             match self.agent_place() {
@@ -9271,11 +9281,13 @@ mod runtime_fact_tests {
     #[test]
     fn pointer_reports_advance_the_input_revision_but_not_the_draft() {
         let session = fixture();
+        let before = session.key_input_rev();
         session.write_input(b"x");
         let (typed, draft) = session.input_snapshot();
         assert!(draft);
         session.report_mouse_button(0, 0, 0, true, false, false, false);
         session.report_mouse_button(0, 0, 0, false, false, false, false);
+        assert_eq!(session.key_input_rev(), before + 1);
         assert_eq!(session.input_snapshot(), (typed + 2, true));
         // A wheel turn that only scrolls muxel's own scrollback never reaches
         // the program.

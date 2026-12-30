@@ -27,6 +27,7 @@ type CtlResult<T> = Result<T, ctl::Error>;
 
 mod approval;
 mod conversation;
+mod focus;
 mod new;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
@@ -356,6 +357,7 @@ pub(super) enum Answer {
     /// Like `Later`, then back on the UI thread to see which conversation each
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
+    Focus(Uuid),
     Type(Box<Typing>),
     /// A send that must first see what its agent shows, or know which conversation
     /// it is in.
@@ -1241,6 +1243,38 @@ impl MuxelApp {
             Answer::Open { project, options } => {
                 self.admit_control_new(project, options, reply, cx);
             }
+            Answer::Focus(iid) => {
+                let app = cx.weak_entity();
+                let workspace = self.current_workspace;
+                let handle = self.focus_window(iid);
+                cx.defer(move |cx| {
+                    let result = handle
+                        .and_then(|handle| {
+                            Self::update_in_window(&app, handle, cx, |this, window, cx| {
+                                if this.current_workspace != workspace
+                                    || this.focus_window(iid).map(|w| w.window_id())
+                                        != Some(handle.window_id())
+                                {
+                                    return Err(
+                                        "the pane moved to another window or workspace".into()
+                                    );
+                                }
+                                if !this.settings.control_enabled {
+                                    return Err(ctl::creation_refusal(ErrorCode::ControlDisabled));
+                                }
+                                if this.pending_inputs.departing() || this.restart_in_progress() {
+                                    return Err(departing());
+                                }
+                                if let Some(error) = this.closing_control_error(iid) {
+                                    return Err(error);
+                                }
+                                this.summon(iid, window, cx)
+                            })
+                        })
+                        .unwrap_or_else(|| Err("the pane's window is gone".into()));
+                    let _ = reply.send(respond(result));
+                });
+            }
             Answer::Now(result) => {
                 let _ = reply.send(respond(result));
             }
@@ -1380,7 +1414,16 @@ impl MuxelApp {
                 unreachable!("handled before workspace lookup")
             }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
+            Command::Attention => Answer::Now(Ok(self.control_attention(now, cx))),
+            Command::Focus { agent } => match self.control_resolve(&agent) {
+                Ok(iid) => match self.closing_control_error(iid) {
+                    Some(error) => Answer::Now(Err(error)),
+                    None => Answer::Focus(iid),
+                },
+                Err(error) => Answer::Now(Err(error)),
+            },
             Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
+            Command::Label { agent, text } => Answer::Now(self.control_label(&agent, &text, cx)),
             Command::Status { agent: None } => {
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
@@ -1507,6 +1550,49 @@ impl MuxelApp {
         out
     }
 
+    // An ended terminal can still have a view in the layout while its last
+    // screen is on display. It cannot have just requested a new session.
+    fn caller_running(&self, pane: Uuid, cx: &App) -> bool {
+        !self.is_closing(pane)
+            && self
+                .terminal_view(pane)
+                .is_some_and(|view| !view.read(cx).exited())
+    }
+
+    fn control_label(
+        &mut self,
+        agent: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> CtlResult<Value> {
+        if self.pending_inputs.departing() || self.restart_in_progress() {
+            return Err(departing());
+        }
+        let text = ctl::pane_label(text)?;
+        let label = (!text.is_empty()).then_some(text);
+        let iid = self.control_resolve(agent)?;
+        if let Some(error) = self.closing_control_error(iid) {
+            return Err(error);
+        }
+        let inst = self.workspace.instance_mut(iid).expect("resolved pane");
+        if inst.label.as_deref() != label {
+            let previous = std::mem::replace(&mut inst.label, label.map(str::to_owned));
+            if !self.try_persist() {
+                self.workspace
+                    .instance_mut(iid)
+                    .expect("resolved pane")
+                    .label = previous;
+                cx.notify();
+                return Err("could not save the pane label to the workspace".into());
+            }
+            cx.notify();
+        }
+        let inst = self.workspace.instance(iid).expect("resolved pane");
+        Ok(json!({
+            "id": ctl::short_id(iid), "uuid": iid, "name": inst.display_name(), "label": inst.label
+        }))
+    }
+
     pub(super) fn control_resolve(&self, query: &str) -> CtlResult<Uuid> {
         let mut instances = self.control_instances();
         instances.extend(
@@ -1520,6 +1606,7 @@ impl MuxelApp {
             .map(|inst| AgentEntry {
                 id: inst.id,
                 name: inst.display_name(),
+                label: inst.label.as_deref(),
                 project: self
                     .workspace
                     .project(inst.project_id)
@@ -1664,6 +1751,10 @@ impl MuxelApp {
             id: ctl::short_id(inst.id),
             uuid: inst.id,
             name: inst.display_name().to_string(),
+            label: inst.label.clone(),
+            opened_by: inst.opened_by,
+            opened_at: inst.opened_at,
+            created_at: inst.created_at,
             project: project.map(|p| p.name.clone()).unwrap_or_default(),
             project_id: ctl::short_id(inst.project_id),
             kind: kind_name(inst.kind).to_string(),
@@ -1679,6 +1770,9 @@ impl MuxelApp {
                     .is_some_and(|view| view.read(cx).folder_trust_card()))
             .then_some(ctl::StartupBlockerKind::FolderTrust),
             status_since: ctl::status_since(&inst.activity),
+            last_spoke_at: inst.activity.last_spoke_at(),
+            is_unread: inst.activity.is_unread(),
+            asks: self.reply_question(inst, cx).map(str::to_owned),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)
@@ -2598,6 +2692,7 @@ impl MuxelApp {
                         }
                         // Recheck each key after its delay. A restarted pane
                         // must not receive input meant for its previous session.
+                        let mut decision = None;
                         let write = this
                             .update(cx, |app, cx| -> CtlResult<ControlWrite> {
                                 if pending.interrupted() {
@@ -2629,6 +2724,14 @@ impl MuxelApp {
                                 } else {
                                     ControlInput::Keys { keys, app_cursor }
                                 };
+                                // Capture the decision at the submitting press. It
+                                // can change between Down and Enter, or while tmux
+                                // acknowledges a write. Navigation alone answers none.
+                                if answers || submit {
+                                    decision = app
+                                        .terminal_view(iid)
+                                        .and_then(|view| view.read(cx).decision_card().cloned());
+                                }
                                 let write = session.control_write_tracked(input);
                                 if let Some(progress) = write.queued_progress() {
                                     let receipt = receipt.clone();
@@ -2667,6 +2770,9 @@ impl MuxelApp {
                         };
                         if let Err(error) = written {
                             return Err(keys_stopped(error, i, total));
+                        }
+                        if let Some(card) = decision {
+                            card.answered(now_ms());
                         }
                         pending.on_interrupt(|| after_key_press(&receipt, i + 1, total));
                     }

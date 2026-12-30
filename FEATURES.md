@@ -2034,11 +2034,50 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
-- **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
-  commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
-  and `send.session_id`. Those at version 1 aren't listed, so a script should use
-  an option it knows to need a later version only when it is. A request that uses
+- **Waiting for a person** — `muxel ctl attention` lists questions, trust,
+  sign-in and update cards and pending terminal creation approvals, oldest
+  first. A card's age starts when muxel sees it. After `ctl answer` or Enter
+  in `ctl keys`, that card has five seconds to clear. Muxel compares the
+  entire card, including commands and choices, ignoring the highlight and
+  all whitespace. A changed request appears immediately. Once muxel sees
+  work resume or the card disappear, even an identical request counts as new.
+  `muxel ctl focus AGENT` marks the pane until you visit it and brings its tab
+  forward where that leaves your own tab in view. Read replies stay read.
+  Your keyboard stays where it is and no window is raised.
+- **Written questions** — when the last paragraph of a finished agent reply
+  ends in a question mark, `ctl status`, `panes` and the agent in `show`
+  include that paragraph as `asks`. Typing or starting another turn clears it.
+  A current Claude transcript can identify a visible reply after its prompt
+  scrolls away. With only screen text, the background check needs a sent
+  prompt and an assistant marker. Earlier replies, quotes and code do not
+  count. Only provider cards offer choices through `ctl answer`. Picking a
+  numbered option leaves the next written question visible. Closing the
+  terminal or switching conversations clears it.
+- **Last reply and unread activity** — `ctl status` and `panes` report
+  `last_spoke_at`, the most recent finish or request for input in Unix
+  milliseconds, and `is_unread`. A new turn leaves an unseen reply unread
+  until you look at the pane.
+- **Pane origins** — a workspace remembers when a pane opened and which
+  session last opened its file, diff or page. Opening it again from the sidebar
+  leaves that session in place. A `ctl new` request from a live pane in this
+  project records the caller even in a pop-out, unless you pass `--top-level`.
+  A duplicate starts without a parent. These links stay on this computer.
+  `status` and `panes`
+  include `opened_by` (UUID), `opened_at` and `created_at` (Unix milliseconds)
+  when known. Shared layouts carry the creation time. A computer that already
+  knows when a pane was created keeps its own time.
+- **Pane labels** — `muxel ctl new --name TEXT` gives a pane a label that
+  stays usable as an address when the agent changes its title. Use
+  `--name-fixed TEXT` for a fixed display name. `muxel ctl label AGENT TEXT`
+  changes a saved label, and omitting TEXT clears it. Both `status` and
+  `panes` report labels. Shared SSH layouts keep them across desktop and iOS
+  edits. Duplicates start without a label. Use a pane ID if a name or label
+  matches twice.
+- **Ask what the running muxel supports** — `muxel ctl capabilities` lists
+  newer operations and their request versions, including `focus` (v1),
+  `new`, `new.name_fixed`, `new.top_level`, `new_status`, `send.launch_id` (v2),
+  `new.model`, `new.effort` (v3), `send.session_id` (v5), `attention` (v12)
+  and `label` (v14). A script can check the list before using one. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
   but no workspace open, and muxel looks at no pane to answer. A muxel from

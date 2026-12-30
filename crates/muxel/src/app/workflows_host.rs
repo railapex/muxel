@@ -1022,7 +1022,7 @@ impl Host for AppHost<'_, '_> {
         }
         // The pending task is in place before the terminal can claim it, in this
         // one UI turn, as `ctl new --prompt` does.
-        self.app.workspace.add_instance(instance);
+        self.app.record_opened_instance(instance);
         self.app
             .control_turns
             .insert(iid, ControlTurn::step(spawn.prompt.trim_end().to_string()));
@@ -2123,6 +2123,7 @@ mod pane_tests {
             preset: Some(preset.name.clone()),
             prompt: Some(prompt.into()),
             name: Some(spawn.pane_name.clone()),
+            name_fixed: true,
             ..NewOptions::default()
         }
         .instance(&project, &[preset], 0)
