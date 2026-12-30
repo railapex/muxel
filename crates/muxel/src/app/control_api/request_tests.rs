@@ -180,6 +180,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new.model","version":3},
         {"name":"new.effort","version":3},
         {"name":"new.name_fixed","version":2},
+        {"name":"new.top_level","version":2},
         {"name":"new_status","version":2},
         {"name":"label","version":14},
         {"name":"send.launch_id","version":2},

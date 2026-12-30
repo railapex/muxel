@@ -141,9 +141,10 @@ impl MuxelApp {
                 .as_ref()
                 .is_some_and(|l| l.leaf_containing(*iid).is_some())
         };
-        let target = options
+        let caller = options
             .requesting_pane
-            .filter(|iid| self.terminals.contains_key(iid) && in_project(iid))
+            .filter(|iid| self.terminals.contains_key(iid) && in_project(iid));
+        let target = caller
             .or_else(|| self.active_instance.filter(in_project))
             .or_else(|| project.preferred_instance());
         let iid = instance.id;
@@ -159,6 +160,10 @@ impl MuxelApp {
             "program": instance.program.clone().unwrap_or_else(|| CommandSpec::shell().program),
             "args": instance.args,
         });
+        instance.record_opener(
+            caller.filter(|&id| !options.top_level && self.caller_running(id, cx)),
+            chrono::Utc::now().timestamp_millis(),
+        );
         if options.prompt.is_some() {
             ctl::PromptDelivery::pending(&iid.to_string()).apply(&mut result);
         }

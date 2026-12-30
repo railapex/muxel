@@ -70,6 +70,7 @@ const COMMANDS: &[CommandSpec] = &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
             ("name_fixed", GUARDED_SEND_VERSION),
+            ("top_level", GUARDED_SEND_VERSION),
         ],
     },
     CommandSpec {
@@ -267,6 +268,7 @@ mod tests {
                     cwd: Some("x".into()),
                     name: text(),
                     name_fixed: true,
+                    top_level: true,
                     placement: NewPlacement::Right,
                     background: true,
                     focus: true,
