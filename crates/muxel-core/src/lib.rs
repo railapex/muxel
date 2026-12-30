@@ -159,11 +159,18 @@ pub enum AgentActivityState {
 }
 
 impl AgentActivity {
+    /// The last finish or request for input, even during a subsequent turn.
+    pub fn last_spoke_at(&self) -> Option<i64> {
+        self.completed_at.max(self.blocked_at)
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.last_spoke_at()
+            .is_some_and(|at| self.last_attended_at.is_none_or(|seen| at > seen))
+    }
+
     fn last_lifecycle_at(&self) -> Option<i64> {
-        [self.work_started_at, self.completed_at, self.blocked_at]
-            .into_iter()
-            .flatten()
-            .max()
+        self.work_started_at.max(self.last_spoke_at())
     }
 
     pub fn current_state(&self) -> Option<AgentActivityState> {
@@ -208,11 +215,11 @@ impl AgentActivity {
                 if previous != Some(AgentActivityState::Working) {
                     self.work_started_at = Some(now);
                 }
-                self.blocked_at = None;
             }
             AgentActivityState::Blocked => {
                 if previous != Some(AgentActivityState::Blocked)
-                    && !(previous.is_none() && self.blocked_at.is_some())
+                    && !(previous.is_none()
+                        && previous_persisted == Some(AgentActivityState::Blocked))
                 {
                     self.blocked_at = Some(now);
                 }
@@ -226,13 +233,8 @@ impl AgentActivity {
                 {
                     self.completed_at = Some(now);
                 }
-                self.blocked_at = None;
             }
-            AgentActivityState::Idle => {
-                if previous == Some(AgentActivityState::Blocked) {
-                    self.blocked_at = None;
-                }
-            }
+            AgentActivityState::Idle => {}
         }
         if self.last_state.is_some() || previous_persisted != Some(status) {
             self.last_state = Some(status);
@@ -834,6 +836,7 @@ impl Instance {
         self.opened_by = None;
         self.opened_at = None;
         self.created_at = None;
+        self.activity = AgentActivity::default();
         self.auto_name = None;
         // Duplication is a new local UI action, not the outside launch approval.
         self.control_created = false;
@@ -3762,6 +3765,7 @@ mod instance_tests {
         instance.opened_by = Some(Uuid::new_v4());
         instance.opened_at = Some(42);
         instance.created_at = Some(37);
+        instance.activity.completed_at = Some(40);
 
         instance.reset_conversation_for_duplicate();
 
@@ -3770,6 +3774,7 @@ mod instance_tests {
         assert_eq!(instance.opened_by, None);
         assert_eq!(instance.opened_at, None);
         assert_eq!(instance.created_at, None);
+        assert!(!instance.activity.is_unread());
         assert_eq!(instance.auto_name, None);
         assert_eq!(instance.session_id, None);
         assert_eq!(instance.claude_hook_record, None);

@@ -174,6 +174,39 @@ fn saved_label_routes_after_a_title_change_and_a_failed_edit() {
 }
 
 #[test]
+fn status_remembers_an_unread_question_during_the_next_turn() {
+    use muxel_core::AgentActivityState::{Blocked, Done, Working};
+
+    with_app_drawing(false, |cx, window| {
+        let (pane, _session) = add_shell(cx, window);
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status", "agent":pane}))["result"].clone()
+        };
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+                activity.observe(None, Done, 100);
+                activity.attend(110);
+                activity.observe(Some(Done), Blocked, 120);
+                activity.observe(Some(Blocked), Working, 130);
+            })
+            .unwrap();
+        let before = status(cx);
+        assert_eq!(before["last_spoke_at"], 120, "{before}");
+        assert_eq!(before["is_unread"], true);
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(pane).unwrap().activity;
+                activity.attend(140);
+            })
+            .unwrap();
+        let after = status(cx);
+        assert_eq!(after["last_spoke_at"], 120);
+        assert_eq!(after["is_unread"], false);
+    });
+}
+
+#[test]
 fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
     let supported = json!({"ok":true,"result":{"operations":[
         {"name":"new","version":2},
