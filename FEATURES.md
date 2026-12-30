@@ -1923,17 +1923,30 @@ feature is added or changed, update the matching entry here in the same change**
   ten minutes, or `--timeout SECS` (1–3600). One message can wait per pane.
   It waits for a visibly empty input box with no unsent keystrokes, even in
   a shell or tmux. It stops if the launch or conversation changes. Disconnecting
-  withdraws a waiting send. A paste that already started may still go through.
+  withdraws an attached wait. A paste that already started may still go through.
 - **Check a repeat** — `once_pending` means the first attempt can still type.
   A `duplicate` error includes its original failure in `original`.
 - **Send storage** — a workspace's delivery journal lives beside its layout.
   The journal and its temporary files use owner-only permissions on Unix and
   inherit directory permissions on Windows. The workspace lock covers cleanup
   and pending writes. An older save cannot bring back a wait that has ended.
+- **Leave a send waiting** — `ctl send AGENT TEXT --when-idle --once KEY --detach`
+  returns `queued` once saved, with a default and maximum wait of one day.
+  Only unexpired waits for a known local conversation can resume on restart.
+  An interrupted paste is uncertain and never replayed.
+- **What stays on disk** — muxel atomically replaces the readable `sends.json`
+  beside `workspace.json`. It removes a resumable prompt before the first paste
+  or when the wait ends. Each record retains the caller's key, pane and boot IDs,
+  times, result and an unsalted SHA-256 fingerprint of the message. Identical
+  messages have the same fingerprint. Short, predictable messages can be guessed.
+- **Inspect a send** — `ctl once-status AGENT KEY` looks up an attempt without
+  typing. `ctl sends [AGENT]` lists detached sends without their text, and
+  `ctl once-cancel AGENT KEY` withdraws a queued wait. An unconfirmed withdrawal
+  stays `uncertain` and holds the key. Retry the cancellation before resending.
 - **Avoid a second paste** — `ctl send AGENT TEXT --once KEY` remembers the
-  receipt, including uncertain input, for up to 64 keys per pane until the
-  workspace closes. The same key with different text is refused. A refusal
-  before typing leaves the key free. Can be combined with `--when-idle`.
+  receipt, including uncertain input, for up to 64 keys per pane. Detached keys
+  survive a restart. Attached keys last until the workspace closes. The same key
+  with different text is refused. A confirmed refusal before typing frees the key.
 - **Send receipts** — if the screen misses a turn in a known local Codex
   conversation, `ctl send` also checks the latest saved user message and gives
   it up to three more seconds to appear. A complete draft still visible after
