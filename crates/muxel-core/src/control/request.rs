@@ -4,7 +4,7 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION,
+    Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, PARAMETERIZED_NEW_VERSION,
     PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
 };
 use serde::Deserialize;
@@ -69,12 +69,19 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
+            ("name_fixed", GUARDED_SEND_VERSION),
         ],
     },
     CommandSpec {
         name: "new_status",
         version: GUARDED_SEND_VERSION,
         fields: &["request_id"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "label",
+        version: LABEL_VERSION,
+        fields: &["agent", "text"],
         versioned: &[],
     },
     plain("status", &["agent"]),
@@ -259,6 +266,7 @@ mod tests {
                 options: NewOptions {
                     cwd: Some("x".into()),
                     name: text(),
+                    name_fixed: true,
                     placement: NewPlacement::Right,
                     background: true,
                     focus: true,
@@ -275,6 +283,10 @@ mod tests {
             },
             Command::NewStatus {
                 request_id: Uuid::nil(),
+            },
+            Command::Label {
+                agent: "x".into(),
+                text: "example".into(),
             },
             Command::Status { agent: text() },
             Command::Show {

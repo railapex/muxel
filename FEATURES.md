@@ -2034,10 +2034,16 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Pane labels** — `muxel ctl new --name TEXT` gives a pane a label that
+  stays usable as an address when the agent changes its title. Use
+  `--name-fixed TEXT` for a fixed display name. `muxel ctl label AGENT TEXT`
+  changes a saved label, and omitting TEXT clears it. Both `status` and
+  `panes` report labels. Shared SSH layouts keep them across desktop and iOS
+  edits. Use a pane ID if a name or label matches twice.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
-  and `send.session_id`. Those at version 1 aren't listed, so a script should use
+  version: `new`, `new.model`, `new.effort`, `new.name_fixed`, `new_status`, `send.launch_id`,
+  `send.session_id` and `label` (v14). Those at version 1 aren't listed, so a script should use
   an option it knows to need a later version only when it is. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
