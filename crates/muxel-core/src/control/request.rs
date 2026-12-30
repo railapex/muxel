@@ -4,8 +4,8 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, PARAMETERIZED_NEW_VERSION,
-    PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
+    ATTENTION_VERSION, Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION,
+    PARAMETERIZED_NEW_VERSION, PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -22,8 +22,7 @@ struct CommandSpec {
     versioned: &'static [(&'static str, u32)],
 }
 
-/// A command and fields at version 1, which `capabilities` never lists. Give a new
-/// command a version above 1 if scripts should find it there.
+/// A command and fields using the original request format.
 const fn plain(name: &'static str, fields: &'static [&'static str]) -> CommandSpec {
     CommandSpec {
         name,
@@ -49,6 +48,13 @@ const REQUEST_FIELDS: &[&str] = &[
 const COMMANDS: &[CommandSpec] = &[
     plain("capabilities", &[]),
     plain("projects", &[]),
+    CommandSpec {
+        name: "attention",
+        version: ATTENTION_VERSION,
+        fields: &[],
+        versioned: &[],
+    },
+    plain("focus", &["agent"]),
     plain("panes", &["project"]),
     CommandSpec {
         name: "new",
@@ -128,13 +134,13 @@ pub fn request_version(command: &Command) -> u32 {
         .fold(spec.version, |highest, (_, version)| highest.max(*version))
 }
 
-/// The reply to `capabilities`: each command, and each field as `command.field`,
-/// that needs a request version above [`PROTOCOL_VERSION`]. It says what this
+/// The reply to `capabilities`: newer commands and options. It says what this
 /// muxel can be asked for, not what its settings allow or an agent is ready for.
 pub fn capabilities() -> Value {
     let mut operations = Vec::new();
     for command in COMMANDS {
-        if command.version > PROTOCOL_VERSION {
+        // Existing clients send focus at v1, but still need to discover it.
+        if command.version > PROTOCOL_VERSION || command.name == "focus" {
             operations.push(json!({ "name": command.name, "version": command.version }));
         }
         for (field, version) in command.versioned {
@@ -261,6 +267,8 @@ mod tests {
         let every = [
             Command::Capabilities,
             Command::Projects,
+            Command::Attention,
+            Command::Focus { agent: "x".into() },
             Command::Panes { project: text() },
             Command::New {
                 project: "x".into(),

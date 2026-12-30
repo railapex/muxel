@@ -32,6 +32,64 @@ fn approval_now() -> u64 {
 }
 
 impl MuxelApp {
+    pub(super) fn control_attention(&self, now: i64, cx: &App) -> Value {
+        let mut waiting = Vec::new();
+        for inst in &self.workspace.instances {
+            let Some(view) = self.terminal_view(inst.id) else {
+                continue;
+            };
+            let view = view.read(cx);
+            if view.exited()
+                || !view.status_attributable()
+                || view.reply_out_of_sight()
+                || self.closing_control_error(inst.id).is_some()
+            {
+                continue;
+            }
+            let asks = self.reply_question(inst, cx);
+            let (kind, since) = if let Some(card) = view.decision_card() {
+                use muxel_terminal::{DecisionKind, ProgramStatusKind};
+                if card.just_answered(now) {
+                    continue;
+                }
+                let kind = match card.kind {
+                    DecisionKind::Startup(ctl::StartupBlockerKind::FolderTrust) => "trust",
+                    DecisionKind::Startup(ctl::StartupBlockerKind::Login)
+                    | DecisionKind::Blocked(ProgramStatusKind::Auth) => "login",
+                    DecisionKind::Startup(ctl::StartupBlockerKind::CodexUpdate) => "update",
+                    DecisionKind::Blocked(_) => "question",
+                };
+                (kind, card.since)
+            } else if asks.is_some() {
+                ("asks", inst.activity.completed_at.unwrap_or(now))
+            } else {
+                continue;
+            };
+            let mut row = json!({
+                "kind": kind,
+                "agent": ctl::short_id(inst.id),
+                "uuid": inst.id,
+                "name": inst.display_name(),
+                "age_ms": now.saturating_sub(since).max(0),
+            });
+            if kind == "asks" {
+                row["asks"] = json!(asks);
+            }
+            waiting.push(row);
+        }
+        let now = approval_now();
+        waiting.extend(self.control_approvals.pending().map(|entry| {
+            json!({
+                "kind": "creation_approval",
+                "request_id": entry.id,
+                "name": entry.payload.preview.display_name(),
+                "age_ms": now.saturating_sub(entry.admitted_at),
+            })
+        }));
+        waiting.sort_by_key(|row| std::cmp::Reverse(row["age_ms"].as_u64()));
+        json!({ "attention": waiting })
+    }
+
     pub(in crate::app) fn sync_control_approvals(&mut self, cx: &mut Context<Self>) {
         let before = self.control_approvals.len();
         let now = approval_now();

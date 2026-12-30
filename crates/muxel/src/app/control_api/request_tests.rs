@@ -207,8 +207,115 @@ fn status_remembers_an_unread_question_during_the_next_turn() {
 }
 
 #[test]
+fn focus_keeps_the_users_tab_and_only_reveals_a_tab_in_another_group() {
+    use muxel_core::{Instance, SplitDirection, add_tab, set_active_tab, split};
+
+    with_app_drawing(false, |cx, window| {
+        let (here, _session) = add_shell(cx, window);
+        let (behind, beside) = window
+            .update(cx, |app, _, _| {
+                app.main_window = Some(window.into());
+                app.active_instance = Some(here);
+                let pid = app.workspace.active_project.unwrap();
+                let [behind, beside, front] = std::array::from_fn(|_| {
+                    let instance = Instance::shell(pid);
+                    let id = instance.id;
+                    app.workspace.add_instance(instance);
+                    id
+                });
+                let seen = &mut app.workspace.instance_mut(behind).unwrap().activity;
+                seen.completed_at = Some(100);
+                seen.attend(110);
+                let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+                add_tab(layout, here, behind);
+                set_active_tab(layout, here);
+                split(layout, here, SplitDirection::Horizontal, beside);
+                add_tab(layout, beside, front);
+                set_active_tab(layout, front);
+                (behind, beside)
+            })
+            .unwrap();
+        let focus = |cx: &mut TestAppContext, pane: Uuid| {
+            ask(cx, window, 1, json!({"cmd":"focus","agent":pane}))["result"].clone()
+        };
+        let same = focus(cx, behind);
+        assert_eq!(same["reason"], "same_group", "{same}");
+        assert_eq!(same["shown"], false);
+        assert_eq!(same["marked"], true);
+        let other = focus(cx, beside);
+        assert_eq!(other["shown"], true, "{other}");
+        assert_eq!(other["focused"], false);
+        window
+            .update(cx, |app, window, cx| {
+                let layout = app.workspace.projects[0].layout.as_ref().unwrap();
+                assert_eq!(app.active_instance, Some(here));
+                for id in [here, beside] {
+                    let muxel_core::PaneNode::Leaf(group) = layout.leaf_containing(id).unwrap()
+                    else {
+                        panic!("missing tab group");
+                    };
+                    assert_eq!(group.tabs[group.active], id);
+                }
+                // A read reply and a pane that never spoke both get a visit
+                // mark. Neither has an unread reply.
+                for id in [behind, beside] {
+                    let activity = &app.workspace.instance(id).unwrap().activity;
+                    assert!(activity.summoned());
+                    assert!(!activity.is_unread());
+                }
+                app.focus_instance(behind, window, cx);
+                assert!(!app.workspace.instance(behind).unwrap().activity.summoned());
+                assert!(!app.workspace.instance(behind).unwrap().activity.is_unread());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn attention_lists_each_pending_creation_without_deciding_it() {
+    with_app_drawing(false, |cx, window| {
+        let (_pane, _session) = add_shell(cx, window);
+        window
+            .update(cx, |app, _, _| {
+                app.settings.control_allow_new = muxel_core::control::CreationPolicy::Ask;
+                app.presets = vec![muxel_core::AgentPreset::codex()];
+            })
+            .unwrap();
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let reply = ask(
+                cx,
+                window,
+                2,
+                json!({
+                    "cmd":"new","project":"control","preset":"Codex","name":name
+                }),
+            );
+            let id = reply["result"]["request_id"].clone();
+            assert!(id.is_string(), "{reply}");
+            ids.push(id);
+        }
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let waiting = response["result"]["attention"].as_array().unwrap();
+        assert_eq!(waiting.len(), 2, "{response}");
+        for (entry, id) in waiting.iter().zip(ids) {
+            assert_eq!(entry["kind"], "creation_approval");
+            assert_eq!(entry["request_id"], id);
+        }
+        assert_eq!(
+            window
+                .read_with(cx, |app, _| app.control_approvals.len())
+                .unwrap(),
+            2
+        );
+    });
+}
+
+#[test]
 fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
     let supported = json!({"ok":true,"result":{"operations":[
+        {"name":"attention","version":12},
+        {"name":"focus","version":1},
         {"name":"new","version":2},
         {"name":"new.model","version":3},
         {"name":"new.effort","version":3},

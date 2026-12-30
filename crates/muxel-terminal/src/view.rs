@@ -15,7 +15,7 @@ use crate::startup::{AntigravityFooter, StartupQuestion, TaskNotStarted};
 use alacritty_terminal::term::ClipboardType;
 use anyhow::Context as _;
 use gpui::*;
-use muxel_core::control::BackgroundWork;
+use muxel_core::control::{BackgroundWork, Question, StartupBlockerKind};
 use muxel_core::tmux::PanePlace;
 use std::borrow::Cow;
 use std::rc::{Rc, Weak};
@@ -270,9 +270,37 @@ impl TerminalRuntimeSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionKind {
+    Startup(StartupBlockerKind),
+    Blocked(ProgramStatusKind),
+}
+
+/// One uninterrupted appearance of a decision. A queued write can finish
+/// after the provider has already replaced the card it answered.
+pub struct DecisionCard {
+    pub kind: DecisionKind,
+    pub since: i64,
+    question: Option<Question>,
+    answered_at: std::cell::Cell<Option<i64>>,
+}
+
+impl DecisionCard {
+    pub fn answered(&self, at: i64) {
+        self.answered_at.set(Some(at));
+    }
+
+    pub fn just_answered(&self, now: i64) -> bool {
+        self.answered_at
+            .get()
+            .is_some_and(|at| now < at.saturating_add(muxel_core::control::ANSWER_GRACE_MS))
+    }
+}
+
 struct RuntimeStatusState {
     status: AgentStatus,
     reason: TerminalStatusReason,
+    decision: Option<Rc<DecisionCard>>,
     /// See [`status_is_attributable`].
     attributable: bool,
     /// See [`screen_hold_after`].
@@ -348,6 +376,7 @@ impl RuntimeStatusState {
         Self {
             status: AgentStatus::Idle,
             reason: TerminalStatusReason::Quiet,
+            decision: None,
             attributable: true,
             screen_held: false,
             coverage,
@@ -453,6 +482,7 @@ impl RuntimeStatusState {
             self.done_latch = false;
             self.completion_armed = false;
             self.provider_settled = false;
+            self.decision = None;
             self.grok_blocked_at = None;
             self.grok_screen_working_at = None;
             self.last_screen_capture = None;
@@ -658,6 +688,10 @@ impl RuntimeStatusState {
         let content_generation = session.content_generation();
         let has_visible_sources = !working_markers.is_empty()
             || !blocked_markers.is_empty()
+            // Reports and hooks can stay Blocked across different questions.
+            || program_root.map_or(self.status == AgentStatus::Blocked, |root| {
+                root.state == ProgramState::Blocked
+            })
             || needs_provider_screen_scan;
         let mut next_deadline = session.program_status_sync_deadline();
         let away = session.agent_place() == PanePlace::Away;
@@ -681,6 +715,7 @@ impl RuntimeStatusState {
                 now,
             )
         };
+        let mut card_screen = None;
         match plan {
             StatusScreenCapture::Now => {
                 self.content_generation = content_generation;
@@ -694,10 +729,12 @@ impl RuntimeStatusState {
                 // Codex and Grok report nothing while they ask this, so an
                 // unread question would leave the pane reading Idle. Claude's is
                 // read above by its key hints, unless a narrow pane wraps them.
-                if matches!(
-                    title_provider,
-                    TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
-                ) && folder_trust_card(title_provider, &captured)
+                let trust = folder_trust_card(title_provider, &captured);
+                if trust
+                    && matches!(
+                        title_provider,
+                        TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
+                    )
                 {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
@@ -730,6 +767,10 @@ impl RuntimeStatusState {
                     }
                     self.antigravity_ui |= footer.is_some();
                 }
+                // A recognized composer rules out a login or update card.
+                // Skip the extra parsing while the user types in it.
+                let composer = matches!(screen, Cow::Owned(_));
+                card_screen = Some((captured, trust, composer));
             }
             StatusScreenCapture::At(deadline) => next_deadline = Some(deadline),
             StatusScreenCapture::None if !has_visible_sources => {
@@ -1110,6 +1151,10 @@ impl RuntimeStatusState {
             reason
         };
         let attributable = status_is_attributable(settling, self.screen_held, reason);
+        // A hook or report can arrive after the screen it refers to. Only
+        // that edge needs a capture if the status reader didn't take one.
+        let new_block = status == AgentStatus::Blocked
+            && (self.status != status || self.reason != reason || !self.attributable);
         if exited {
             next_deadline = None;
         }
@@ -1168,6 +1213,41 @@ impl RuntimeStatusState {
         let own_card = self.choice_card && matches!(session.agent_place(), PanePlace::Here(_));
         self.asks_out_of_sight =
             status == AgentStatus::Blocked && (away || ((by_title || by_card) && !own_card));
+        if exited
+            || !attributable
+            || away
+            || gone
+            || self.asks_out_of_sight
+            || !matches!(status, AgentStatus::Idle | AgentStatus::Blocked)
+        {
+            self.decision = None;
+        } else if let Some((screen, trust, composer)) = card_screen.or_else(|| {
+            new_block.then(|| {
+                let screen = session.startup_screen();
+                let trust = folder_trust_card(title_provider, &screen);
+                let composer = matches!(
+                    status_screen_context(title_provider, &screen),
+                    Cow::Owned(_)
+                );
+                (screen, trust, composer)
+            })
+        }) {
+            let startup = if trust {
+                Some(StartupBlockerKind::FolderTrust)
+            } else if composer {
+                None
+            } else {
+                startup_card_kind(title_provider, &screen)
+            };
+            self.observe_decision(session, &screen, startup);
+        } else if status == AgentStatus::Idle
+            && self
+                .decision
+                .as_ref()
+                .is_some_and(|card| matches!(card.kind, DecisionKind::Blocked(_)))
+        {
+            self.decision = None;
+        }
         self.coverage = coverage;
         self.attributable = attributable;
         self.binding_rev = binding_rev;
@@ -1182,6 +1262,48 @@ impl RuntimeStatusState {
             );
         }
         (public_changed, next_deadline)
+    }
+
+    fn observe_decision(
+        &mut self,
+        session: &TerminalSession,
+        screen: &crate::startup::Screen,
+        startup: Option<StartupBlockerKind>,
+    ) {
+        if startup.is_none() && self.status != AgentStatus::Blocked {
+            self.decision = None;
+            return;
+        }
+        let mut question =
+            muxel_core::control::question_on(&screen.text, session.shows_only_the_agent());
+        if let Some(question) = &mut question {
+            // Moving the highlight changes neither the question nor its choices.
+            for option in &mut question.options {
+                option.selected = false;
+            }
+        }
+        let kind = match (startup, self.reason) {
+            (Some(kind), _) => DecisionKind::Startup(kind),
+            (_, TerminalStatusReason::ProgramStatus(Some(kind))) => DecisionKind::Blocked(kind),
+            _ if question.is_some() => DecisionKind::Blocked(ProgramStatusKind::Question),
+            _ => {
+                self.decision = None;
+                return;
+            }
+        };
+        if self
+            .decision
+            .as_ref()
+            .is_some_and(|card| card.kind == kind && card.question == question)
+        {
+            return;
+        }
+        self.decision = Some(Rc::new(DecisionCard {
+            kind,
+            since: startup_now_ms(),
+            question,
+            answered_at: std::cell::Cell::new(None),
+        }));
     }
 }
 
@@ -1523,6 +1645,21 @@ fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -
         }
         TitleProvider::Antigravity => screen.antigravity_trust_card(),
         TitleProvider::Muse | TitleProvider::Other => false,
+    }
+}
+
+fn startup_card_kind(
+    provider: TitleProvider,
+    screen: &crate::startup::Screen,
+) -> Option<StartupBlockerKind> {
+    if !matches!(provider, TitleProvider::Claude | TitleProvider::Codex) {
+        return None;
+    }
+    let kind = screen.startup_blocker()?.kind;
+    match kind {
+        StartupBlockerKind::Login => Some(kind),
+        StartupBlockerKind::CodexUpdate if provider == TitleProvider::Codex => Some(kind),
+        _ => None,
     }
 }
 
@@ -5084,6 +5221,11 @@ impl TerminalView {
     /// call: a yes is saved in the provider's own settings.
     pub fn folder_trust_card(&self) -> bool {
         folder_trust_card(self.title_provider, &self.session.startup_screen())
+    }
+
+    /// Hold this particular card across a key write, even if another appears.
+    pub fn decision_card(&self) -> Option<&Rc<DecisionCard>> {
+        self.runtime.decision.as_ref()
     }
 
     /// Record that the window behind `epoch` displays this terminal in the
