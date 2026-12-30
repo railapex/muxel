@@ -1923,6 +1923,9 @@ feature is added or changed, update the matching entry here in the same change**
   ten minutes, or `--timeout SECS` (1–3600). One message can wait per pane.
   It stays with the same launch and, when known, conversation. Disconnecting
   withdraws a waiting send. A paste that already started may still go through.
+- **Send storage** — a workspace's delivery journal lives beside its layout.
+  The workspace lock covers pending writes, including during a workspace
+  switch. An older save cannot bring back a wait that has already ended.
 - **Avoid a second paste** — `ctl send AGENT TEXT --once KEY` remembers the
   receipt, including uncertain input, for up to 64 keys per pane until the
   workspace closes. The same key with different text is refused. A refusal
