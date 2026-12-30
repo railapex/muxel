@@ -5,6 +5,7 @@ use super::{
     PendingKind, Pin, SendInFlight, TerminalSession, Uuid, Value, WeakEntity, catch_up,
     check_admitted, check_send_state, ctl, departing, json, read_hook, settle,
 };
+use muxel_store::send_store::SendStore;
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, mpsc};
@@ -20,7 +21,7 @@ const MAX_WAITS: usize = 8;
 pub(in crate::app) struct ControlSends {
     keys: HashMap<Uuid, VecDeque<Entry>>,
     waiting: HashMap<Uuid, (Uuid, bool)>,
-    store: Option<Arc<dyn journal::JournalFile>>,
+    store: Option<Arc<SendStore>>,
     loading: bool,
     failed: bool,
     revision: u64,
@@ -56,6 +57,7 @@ pub(super) struct GuardedSend {
     conversation: Option<String>,
     options: ctl::SendOptions,
     explicit_launch: bool,
+    explicit_session: bool,
     restored: bool,
 }
 
@@ -257,6 +259,7 @@ impl GuardedSend {
             force,
             launch,
             epoch: None,
+            explicit_session: conversation.is_some(),
             conversation,
             options,
             explicit_launch: launch.is_some(),

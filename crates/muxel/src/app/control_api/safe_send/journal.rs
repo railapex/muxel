@@ -3,47 +3,14 @@
 use super::super::{ClaimSite, DeferredClaim, Typing, now_ms};
 use super::{
     Answer, App, Context, ControlSends, CtlResult, Duration, Entry, ErrorCode, GuardedSend,
-    Instant, MuxelApp, PasteGuard, PendingInput, Uuid, Value, WeakEntity, busy, cancelled, ctl,
-    departing, expired, json, read_hook,
+    Instant, KEYS_PER_PANE, MuxelApp, PasteGuard, PendingInput, SendStore, Uuid, Value, WeakEntity,
+    busy, cancelled, ctl, departing, expired, json, read_hook,
 };
 use gpui::Task;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, mpsc};
-
-/// The only boundary at which a serialized journal may leave memory.
-pub(super) trait JournalFile: Send + Sync {
-    fn load(&self) -> std::io::Result<Option<Vec<u8>>>;
-    fn save(&self, revision: u64, bytes: &[u8]) -> std::io::Result<()>;
-    fn remove(&self) -> std::io::Result<()>;
-}
-
-#[cfg(not(test))]
-fn open(_id: Uuid, _lease: Arc<muxel_store::FileLock>) -> Option<Arc<dyn JournalFile>> {
-    // No production encoding configured. Never fall back to a readable file.
-    None
-}
-
-#[cfg(test)]
-fn open(id: Uuid, lease: Arc<muxel_store::FileLock>) -> Option<Arc<dyn JournalFile>> {
-    Some(Arc::new(muxel_store::send_store::SendStore::new(
-        id, lease,
-    )?))
-}
-
-#[cfg(test)]
-impl JournalFile for muxel_store::send_store::SendStore {
-    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
-        self.load()
-    }
-    fn save(&self, revision: u64, bytes: &[u8]) -> std::io::Result<()> {
-        self.save(revision, bytes)
-    }
-    fn remove(&self) -> std::io::Result<()> {
-        self.remove()
-    }
-}
 
 fn boot_id() -> Uuid {
     static BOOT: OnceLock<Uuid> = OnceLock::new();
@@ -59,15 +26,17 @@ fn journal_error() -> ctl::Error {
 pub(super) struct JournalKey {
     pane: Uuid,
     key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enqueue_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     text_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     queued_ms: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_ms: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     boot_id: Option<Uuid>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_boot_id: Option<Uuid>,
     #[serde(flatten)]
     stage: Stage,
@@ -86,12 +55,15 @@ enum Stage {
 struct Wait {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
-    #[serde(default)]
-    restart_guard: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart_guard: Option<String>,
+    // Preserve a v1 caller's choice for builds that can wake panes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_wake: bool,
     queued_ms: i64,
     expires_at: i64,
 }
@@ -104,33 +76,35 @@ fn response(result: &CtlResult<Value>) -> ctl::Response {
 }
 
 impl JournalKey {
-    fn queued(send: &GuardedSend, restartable: bool) -> Self {
+    fn queued(send: &GuardedSend, entry: &Entry, restartable: bool) -> Self {
         let pane = send.guard.pane;
-        let key = send
-            .options
-            .once
-            .clone()
-            .expect("detached send needs a key");
+        let key = entry.key.clone();
         let queued_ms = now_ms();
         let expires_at = queued_ms + (send.options.wait_secs() * 1000) as i64;
         let receipt = json!({"queued":true,"agent":ctl::short_id(pane),"uuid":pane,
             "once":key,"expires_at":expires_at,"boot_id":boot_id()});
         let wait = Wait {
             text: restartable.then(|| send.text.clone()),
-            session_id: send.conversation.clone(),
-            restart_guard: None,
-            launch_id: if send.explicit_launch {
-                send.launch
-            } else {
-                None
-            },
+            session_id: send
+                .conversation
+                .as_ref()
+                .filter(|_| send.explicit_session)
+                .cloned(),
+            launch_id: send.launch.filter(|_| send.explicit_launch),
+            restart_guard: send
+                .conversation
+                .as_ref()
+                .filter(|_| restartable && !send.explicit_session)
+                .cloned(),
+            no_wake: false,
             queued_ms,
             expires_at,
         };
         Self {
             pane,
             key,
-            text_hash: Some(hex::encode(Sha256::digest(send.text.as_bytes()))),
+            enqueue_id: Some(send.guard.attempt),
+            text_hash: entry.digest.map(hex::encode),
             queued_ms: Some(queued_ms),
             ended_ms: None,
             boot_id: Some(boot_id()),
@@ -295,11 +269,12 @@ impl Entry {
 #[derive(Deserialize)]
 struct Journal {
     version: u32,
+    #[serde(default)]
     keys: Vec<JournalKey>,
 }
 
 struct Snapshot {
-    file: Arc<dyn JournalFile>,
+    file: Arc<SendStore>,
     revision: u64,
     keys: Vec<Arc<JournalKey>>,
 }
@@ -323,7 +298,7 @@ impl Snapshot {
 }
 
 impl ControlSends {
-    fn load(file: Arc<dyn JournalFile>) -> CtlResult<(Self, Vec<GuardedSend>)> {
+    fn load(file: Arc<SendStore>) -> CtlResult<(Self, Vec<GuardedSend>)> {
         let bytes = file.load().map_err(|_| journal_error())?;
         let mut restored = Self {
             store: Some(file),
@@ -337,6 +312,7 @@ impl ControlSends {
             }
             let now = now_ms();
             let mut seen = HashSet::new();
+            let mut queued = Vec::new();
             for record in journal.keys {
                 let pane = record.pane;
                 if !seen.insert((pane, record.key.clone())) {
@@ -344,16 +320,24 @@ impl ControlSends {
                 }
                 let (entry, resume) = record.restore(now)?;
                 if let Some(send) = resume {
-                    if restored
-                        .waiting
-                        .insert(pane, (entry.attempt, true))
-                        .is_some()
-                    {
-                        return Err(journal_error());
-                    }
-                    waits.push(send);
+                    queued.push((entry.kept.as_ref().and_then(|key| key.queued_ms), send));
                 }
                 restored.keys.entry(pane).or_default().push_back(entry);
+            }
+            // A v1 writer can admit a second wait during the first one's
+            // final checks. Only the oldest may resume in each pane.
+            queued.sort_by_key(|(at, _)| *at);
+            for (_, send) in queued {
+                let guard = &send.guard;
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    restored.waiting.entry(guard.pane)
+                {
+                    slot.insert((guard.attempt, true));
+                    waits.push(send);
+                } else {
+                    let error = busy("queued", "another send is waiting for this pane");
+                    restored.finish(guard, &Err(error));
+                }
             }
             // Drop expired text and turn uncertain typing into a final receipt
             // before making any restored wait eligible.
@@ -376,6 +360,27 @@ impl ControlSends {
             revision: self.revision,
             keys,
         })
+    }
+
+    fn queue_snapshot(&mut self, send: &GuardedSend, restartable: bool) -> CtlResult<Snapshot> {
+        let guard = &send.guard;
+        let entries = self.keys.get_mut(&guard.pane).ok_or_else(cancelled)?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.attempt == guard.attempt)
+            .ok_or_else(cancelled)?;
+        entry.kept = Some(Arc::new(JournalKey::queued(send, entry, restartable)));
+        // Other v1 readers stop at 64 keys, including waits and pastes.
+        // Make room before saving so they cannot miss this newest key.
+        if entries.len() > KEYS_PER_PANE
+            && entries.iter().filter(|e| e.kept.is_some()).count() > KEYS_PER_PANE
+            && let Some(oldest) = entries
+                .iter()
+                .position(|e| e.kept.is_some() && e.result.is_some())
+        {
+            entries.remove(oldest);
+        }
+        self.snapshot()
     }
 
     pub(super) fn available(&self) -> CtlResult<()> {
@@ -462,7 +467,12 @@ impl MuxelApp {
     /// Hold the same workspace lock on background saves, and never install
     /// another workspace's receipts if a load finishes late.
     pub(in crate::app) fn restore_control_sends(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(file) = self.workspace_lock.clone().and_then(|lock| open(id, lock)) else {
+        let Some(file) = self
+            .workspace_lock
+            .clone()
+            .and_then(|lock| SendStore::new(id, lock))
+            .map(Arc::new)
+        else {
             return;
         };
         self.control_sends = ControlSends {
@@ -514,7 +524,7 @@ impl MuxelApp {
         } else {
             None
         };
-        if let Some(file) = current.or_else(|| open(id, lease?)) {
+        if let Some(file) = current.or_else(|| SendStore::new(id, lease?).map(Arc::new)) {
             cx.background_executor()
                 .spawn(async move {
                     if file.remove().is_err() {
@@ -547,14 +557,7 @@ impl MuxelApp {
                 self.check_pin_supported(guard.pane, view.read(cx).session())
                     .is_ok()
             });
-        let record = JournalKey::queued(&send, restartable);
-        let sends = &mut self.control_sends;
-        let Some(entry) = sends.entry_mut(guard) else {
-            let _ = reply.send(ctl::Response::err(cancelled()));
-            return;
-        };
-        entry.kept = Some(Arc::new(record));
-        let snapshot = sends.snapshot();
+        let snapshot = self.control_sends.queue_snapshot(&send, restartable);
         // A late save may have committed even when the caller never gets a reply.
         pending.attach_caller(reply, written, ctl::Response::err(journal_error()));
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
