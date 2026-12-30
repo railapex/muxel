@@ -4952,33 +4952,18 @@ fn keybinding_for(action: &str, keystroke: &str, context: Option<&str>) -> Optio
         "NewWindow" => KeyBinding::new(keystroke, NewWindow, context),
         // NewAgent1..9 — the trailing digit is the 1-based preset index.
         a if a.starts_with("NewAgent") => {
-            match a
-                .strip_prefix("NewAgent")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, NewAgent(n), context),
-                None => return None,
-            }
+            let n = a.strip_prefix("NewAgent")?.parse().ok()?;
+            KeyBinding::new(keystroke, NewAgent(n), context)
         }
         // JumpToTab1..9 — the trailing digit is the tab index.
         a if a.starts_with("JumpToTab") => {
-            match a
-                .strip_prefix("JumpToTab")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToTab(n), context),
-                None => return None,
-            }
+            let n = a.strip_prefix("JumpToTab")?.parse().ok()?;
+            KeyBinding::new(keystroke, JumpToTab(n), context)
         }
         // JumpToProject1..9 — the trailing digit is the project index.
         a if a.starts_with("JumpToProject") => {
-            match a
-                .strip_prefix("JumpToProject")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(n) => KeyBinding::new(keystroke, JumpToProject(n), context),
-                None => return None,
-            }
+            let n = a.strip_prefix("JumpToProject")?.parse().ok()?;
+            KeyBinding::new(keystroke, JumpToProject(n), context)
         }
         _ => return None,
     })
