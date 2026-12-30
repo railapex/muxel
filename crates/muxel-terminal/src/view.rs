@@ -5006,16 +5006,31 @@ impl TerminalView {
     /// or it's an agent muxel has no reader for. In a shell or over ssh it looks for
     /// either agent, which somebody can have started there.
     pub fn input_box(&self) -> Option<crate::InputBox> {
+        self.input_box_with_agent().map(|(_, contents)| contents)
+    }
+
+    /// Keep the reader that identified the box, including inside a shell.
+    pub fn input_box_with_agent(&self) -> Option<(crate::InputBoxAgent, crate::InputBox)> {
         use crate::send_check::Agent::{Claude, Codex};
         let (screen, since) = (self.session.send_screen(), self.session.since_enter());
         if self.title_provider == TitleProvider::Other {
-            let mut read = [Claude, Codex]
-                .into_iter()
-                .filter_map(|agent| screen.framed_input_box(agent, since));
+            let mut read = [Claude, Codex].into_iter().filter_map(|agent| {
+                screen
+                    .framed_input_box(agent, since)
+                    .map(|contents| (agent, contents))
+            });
             // One that reads as both is neither for sure.
             return read.next().filter(|_| read.next().is_none());
         }
-        screen.input_box(self.send_agent()?, since)
+        let agent = self.send_agent()?;
+        Some((agent, screen.input_box(agent, since)?))
+    }
+
+    /// A waiting send needs the same visible composer after its paste.
+    /// Even in tmux there is no permission to press Enter out of sight.
+    pub fn takes_waiting_enter(&self, agent: crate::InputBoxAgent, prompt: &str) -> bool {
+        !self.session.output_unparsed()
+            && self.session.send_screen().takes_enter(agent, false, prompt)
     }
 
     /// [`Self::input_box`], and the screen's text without what's in that box. All of it as
