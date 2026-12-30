@@ -13276,6 +13276,17 @@ impl MuxelApp {
     /// (Not `last_status`: that's re-derived from the live terminal every tick and
     /// only feeds transition notifications, so a stale previous value is harmless.)
     fn reset_terminal_runtime(&mut self, iid: Uuid) {
+        // A saved title came from the previous run. Let the label show until
+        // this launch publishes a useful title of its own.
+        if let Some(instance) = self.workspace.instance_mut(iid)
+            && instance
+                .label
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && instance.auto_name.take().is_some()
+        {
+            self.auto_name_save_due = Some(Instant::now() + Duration::from_secs(3));
+        }
         // A fresh attach is a fresh `ignore-size` client, waiting to claim again.
         self.size_claimed.remove(&iid);
         self.size_claim_failures.remove(&iid);
