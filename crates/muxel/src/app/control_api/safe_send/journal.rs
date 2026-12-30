@@ -1,0 +1,757 @@
+//! Only detached keys go to disk. Each state replaces the previous one.
+//! In particular the record authorizing a paste no longer holds the text.
+use super::super::{ClaimSite, DeferredClaim, Typing, now_ms};
+use super::{
+    Answer, App, Context, ControlSends, CtlResult, Duration, Entry, ErrorCode, GuardedSend,
+    Instant, MuxelApp, PasteGuard, PendingInput, Uuid, Value, WeakEntity, busy, cancelled, ctl,
+    expired, json, read_hook,
+};
+use gpui::Task;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock, mpsc};
+
+/// The only boundary at which a serialized journal may leave memory.
+pub(super) trait JournalFile: Send + Sync {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>>;
+    fn save(&self, revision: u64, bytes: &[u8]) -> std::io::Result<()>;
+    fn remove(&self) -> std::io::Result<()>;
+}
+
+#[cfg(not(test))]
+fn open(_id: Uuid, _lease: Arc<muxel_store::FileLock>) -> Option<Arc<dyn JournalFile>> {
+    // No production encoding configured. Never fall back to a readable file.
+    None
+}
+
+#[cfg(test)]
+fn open(id: Uuid, lease: Arc<muxel_store::FileLock>) -> Option<Arc<dyn JournalFile>> {
+    Some(Arc::new(muxel_store::send_store::SendStore::new(
+        id, lease,
+    )?))
+}
+
+#[cfg(test)]
+impl JournalFile for muxel_store::send_store::SendStore {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        self.load()
+    }
+    fn save(&self, revision: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.save(revision, bytes)
+    }
+    fn remove(&self) -> std::io::Result<()> {
+        self.remove()
+    }
+}
+
+fn boot_id() -> Uuid {
+    static BOOT: OnceLock<Uuid> = OnceLock::new();
+    *BOOT.get_or_init(Uuid::new_v4)
+}
+
+fn journal_error() -> ctl::Error {
+    ctl::Error::from("could not verify the send journal. Check once-status before resending")
+        .with_reason("journal_unavailable")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct JournalKey {
+    pane: Uuid,
+    key: String,
+    #[serde(default)]
+    text_hash: Option<String>,
+    #[serde(default)]
+    queued_ms: Option<i64>,
+    #[serde(default)]
+    ended_ms: Option<i64>,
+    #[serde(default)]
+    boot_id: Option<Uuid>,
+    #[serde(default)]
+    ended_boot_id: Option<Uuid>,
+    #[serde(flatten)]
+    stage: Stage,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Stage {
+    Queued { receipt: Value, send: Wait },
+    Typing,
+    Done { result: ctl::Response },
+    Dropped { result: ctl::Response },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Wait {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    restart_guard: Option<String>,
+    #[serde(default)]
+    launch_id: Option<Uuid>,
+    queued_ms: i64,
+    expires_at: i64,
+}
+
+fn response(result: &CtlResult<Value>) -> ctl::Response {
+    match result {
+        Ok(value) => ctl::Response::ok(value.clone()),
+        Err(error) => ctl::Response::err(error.clone()),
+    }
+}
+
+impl JournalKey {
+    fn queued(send: &GuardedSend, restartable: bool) -> Self {
+        let pane = send.guard.pane;
+        let key = send
+            .options
+            .once
+            .clone()
+            .expect("detached send needs a key");
+        let queued_ms = now_ms();
+        let expires_at = queued_ms + (send.options.wait_secs() * 1000) as i64;
+        let receipt = json!({"queued":true,"agent":ctl::short_id(pane),"uuid":pane,
+            "once":key,"expires_at":expires_at,"boot_id":boot_id()});
+        let wait = Wait {
+            text: restartable.then(|| send.text.clone()),
+            session_id: send.conversation.clone(),
+            restart_guard: None,
+            launch_id: if send.explicit_launch {
+                send.launch
+            } else {
+                None
+            },
+            queued_ms,
+            expires_at,
+        };
+        Self {
+            pane,
+            key,
+            text_hash: Some(hex::encode(Sha256::digest(send.text.as_bytes()))),
+            queued_ms: Some(queued_ms),
+            ended_ms: None,
+            boot_id: Some(boot_id()),
+            ended_boot_id: None,
+            stage: Stage::Queued {
+                receipt,
+                send: wait,
+            },
+        }
+    }
+
+    pub(super) fn end(&mut self, result: &CtlResult<Value>) {
+        self.ended_ms = Some(now_ms());
+        self.ended_boot_id = Some(boot_id());
+        self.stage = if super::super::release_claim_after_result(result) {
+            Stage::Dropped {
+                result: response(result),
+            }
+        } else {
+            Stage::Done {
+                result: response(result),
+            }
+        };
+    }
+
+    /// A restart gets no second chance at an uncertain paste. A wait without
+    /// a conversation, or for an old launch, can only be reported as dropped.
+    fn restore(mut self, now: i64) -> CtlResult<(Entry, Option<GuardedSend>)> {
+        if !ctl::valid_once_key(&self.key) {
+            return Err(journal_error());
+        }
+        let digest = self
+            .text_hash
+            .as_deref()
+            .map(|hash| {
+                let mut digest = [0; 32];
+                hex::decode_to_slice(hash, &mut digest).map_err(|_| journal_error())?;
+                Ok::<_, ctl::Error>(digest)
+            })
+            .transpose()?;
+        let mut resume = None;
+        let mut attempt = Uuid::new_v4();
+        let result = match &self.stage {
+            Stage::Done { result } | Stage::Dropped { result } => {
+                Some(result.clone().into_result())
+            }
+            Stage::Typing => Some(Ok(json!({
+                "uuid":self.pane, "agent":ctl::short_id(self.pane), "sent":true,
+                "pasted":null,"outcome":"interrupted","submission_confirmed":null,
+                "next":format!("muxel ctl screen {}", self.pane),
+            }))),
+            Stage::Queued { send, .. } => {
+                self.queued_ms = Some(send.queued_ms);
+                let conversation = send.session_id.as_ref().or(send.restart_guard.as_ref());
+                let remaining = send.expires_at.saturating_sub(now);
+                if remaining <= 0 {
+                    Some(Err(expired("restarted")))
+                } else if let (Some(id), Some(text), None) =
+                    (conversation, &send.text, send.launch_id)
+                    && !id.trim().is_empty()
+                    && !text.trim().is_empty()
+                    && remaining <= (ctl::DETACHED_TIMEOUT_SECS * 1000) as i64
+                {
+                    if digest.is_some_and(|hash| {
+                        hash != <[u8; 32]>::from(Sha256::digest(text.as_bytes()))
+                    }) {
+                        return Err(journal_error());
+                    }
+                    let mut request = GuardedSend::new(
+                        self.pane,
+                        text.clone(),
+                        false,
+                        None,
+                        Some(id.clone()),
+                        ctl::SendOptions {
+                            once: Some(self.key.clone()),
+                            when_idle: true,
+                            detach: true,
+                            timeout_secs: None,
+                        },
+                    );
+                    request.restored = true;
+                    request.guard.deadline =
+                        Some(Instant::now() + Duration::from_millis(remaining as u64));
+                    attempt = request.guard.attempt;
+                    resume = Some(request);
+                    None
+                } else {
+                    Some(Err(ctl::Error::new(
+                        ErrorCode::Cancelled,
+                        "the send could not follow the original conversation through restart",
+                    )
+                    .with_reason("restarted")))
+                }
+            }
+        };
+        if let Some(result) = &result
+            && matches!(self.stage, Stage::Queued { .. } | Stage::Typing)
+        {
+            self.end(result);
+        }
+        Ok((
+            Entry {
+                attempt,
+                key: self.key.clone(),
+                digest,
+                typing: false,
+                result,
+                kept: Some(Arc::new(self)),
+                recorded: true,
+                restored: true,
+                waiting_on: "starting",
+            },
+            resume,
+        ))
+    }
+}
+
+impl Entry {
+    pub(super) fn dropped(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_some_and(super::super::release_claim_after_result)
+    }
+
+    pub(super) fn receipt(&self, pane: Uuid) -> Value {
+        let expires = self.kept.as_deref().and_then(|key| match &key.stage {
+            Stage::Queued { send, .. } => Some(send.expires_at),
+            _ => None,
+        });
+        json!({"queued":true,"agent":ctl::short_id(pane),"uuid":pane,
+            "once":self.key,"expires_at":expires,"boot_id":boot_id()})
+    }
+
+    fn state(&self) -> ctl::SendState {
+        use ctl::SendState::*;
+        if self.dropped() {
+            Dropped
+        } else if self.result.is_some() {
+            Done
+        } else if self.typing {
+            Typing
+        } else if self.recorded {
+            Queued
+        } else {
+            Pending
+        }
+    }
+
+    fn summary(&self, pane: Uuid) -> Value {
+        let state = self.state();
+        let mut row = json!({"agent":ctl::short_id(pane),"uuid":pane,"key":self.key,"state":state,
+            "restored":self.restored});
+        if state == ctl::SendState::Queued {
+            row["waiting_on"] = json!(self.waiting_on);
+            row["expires_at"] = self.receipt(pane)["expires_at"].clone();
+        }
+        row
+    }
+}
+
+#[derive(Deserialize)]
+struct Journal {
+    version: u32,
+    keys: Vec<JournalKey>,
+}
+
+struct Snapshot {
+    file: Arc<dyn JournalFile>,
+    revision: u64,
+    keys: Vec<Arc<JournalKey>>,
+}
+
+impl Snapshot {
+    fn save(self) -> CtlResult<()> {
+        #[derive(Serialize)]
+        struct Document<'a> {
+            version: u32,
+            keys: Vec<&'a JournalKey>,
+        }
+        let bytes = serde_json::to_vec(&Document {
+            version: 1,
+            keys: self.keys.iter().map(Arc::as_ref).collect(),
+        })
+        .map_err(|_| journal_error())?;
+        self.file
+            .save(self.revision, &bytes)
+            .map_err(|_| journal_error())
+    }
+}
+
+impl ControlSends {
+    fn load(file: Arc<dyn JournalFile>) -> CtlResult<(Self, Vec<GuardedSend>)> {
+        let bytes = file.load().map_err(|_| journal_error())?;
+        let mut restored = Self {
+            store: Some(file),
+            ..Self::default()
+        };
+        let mut waits = Vec::new();
+        if let Some(bytes) = bytes {
+            let journal: Journal = serde_json::from_slice(&bytes).map_err(|_| journal_error())?;
+            if journal.version != 1 {
+                return Err(journal_error());
+            }
+            let now = now_ms();
+            let mut seen = HashSet::new();
+            for record in journal.keys {
+                let pane = record.pane;
+                if !seen.insert((pane, record.key.clone())) {
+                    return Err(journal_error());
+                }
+                let (entry, resume) = record.restore(now)?;
+                if let Some(send) = resume {
+                    if restored
+                        .waiting
+                        .insert(pane, (entry.attempt, true))
+                        .is_some()
+                    {
+                        return Err(journal_error());
+                    }
+                    waits.push(send);
+                }
+                restored.keys.entry(pane).or_default().push_back(entry);
+            }
+            // Drop expired text and turn uncertain typing into a final receipt
+            // before making any restored wait eligible.
+            restored.snapshot()?.save()?;
+        }
+        Ok((restored, waits))
+    }
+
+    fn snapshot(&mut self) -> CtlResult<Snapshot> {
+        let file = self.store.clone().ok_or_else(journal_error)?;
+        self.revision += 1;
+        let keys = self
+            .keys
+            .values()
+            .flatten()
+            .filter_map(|entry| entry.kept.clone())
+            .collect();
+        Ok(Snapshot {
+            file,
+            revision: self.revision,
+            keys,
+        })
+    }
+
+    pub(super) fn available(&self) -> CtlResult<()> {
+        if self.loading {
+            Err(busy(
+                "restoring",
+                "the workspace is loading its send receipts",
+            ))
+        } else if self.failed {
+            Err(journal_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn entry_mut(&mut self, guard: &PasteGuard) -> Option<&mut Entry> {
+        self.keys
+            .get_mut(&guard.pane)?
+            .iter_mut()
+            .find(|entry| entry.attempt == guard.attempt)
+    }
+
+    pub(in crate::app::control_api) fn status(&self, pane: Uuid, key: &str) -> CtlResult<Value> {
+        self.available()?;
+        let Some(entry) = self
+            .keys
+            .get(&pane)
+            .and_then(|entries| entries.iter().find(|e| e.key == key))
+        else {
+            return Ok(
+                json!({"agent":ctl::short_id(pane),"uuid":pane,"key":key,"state":"unused","boot_id":boot_id()}),
+            );
+        };
+        let mut row = entry.summary(pane);
+        row["boot_id"] = json!(boot_id());
+        if let Some(result) = &entry.result {
+            row["result"] = json!(response(result));
+        }
+        Ok(row)
+    }
+
+    pub(in crate::app::control_api) fn list(
+        &self,
+        pane: Option<Uuid>,
+        states: &[ctl::SendState],
+        this_boot: bool,
+    ) -> CtlResult<Value> {
+        self.available()?;
+        let mut rows = Vec::new();
+        for (&id, entries) in &self.keys {
+            if pane.is_some_and(|pane| pane != id) {
+                continue;
+            }
+            for entry in entries {
+                let Some(key) = &entry.kept else { continue };
+                if this_boot && ![key.boot_id, key.ended_boot_id].contains(&Some(boot_id())) {
+                    continue;
+                }
+                if !states.is_empty() && !states.contains(&entry.state()) {
+                    continue;
+                }
+                let mut row = entry.summary(id);
+                row["boot_id"] = json!(key.boot_id);
+                row["queued_at"] = json!(key.queued_ms);
+                row["ended_at"] = json!(key.ended_ms);
+                match &entry.result {
+                    Some(Ok(value)) => row["outcome"] = value["outcome"].clone(),
+                    Some(Err(error)) => {
+                        row["code"] = json!(error.code);
+                        row["reason"] = json!(error.reason);
+                    }
+                    None => {}
+                }
+                rows.push((key.queued_ms, &entry.key, row));
+            }
+        }
+        rows.sort_by_key(|(at, key, _)| (*at, *key));
+        let sends: Vec<_> = rows.into_iter().map(|(_, _, row)| row).collect();
+        Ok(json!({"sends":sends,"boot_id":boot_id()}))
+    }
+}
+
+impl MuxelApp {
+    /// Hold the same workspace lock on background saves, and never install
+    /// another workspace's receipts if a load finishes late.
+    pub(in crate::app) fn restore_control_sends(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(file) = self.workspace_lock.clone().and_then(|lock| open(id, lock)) else {
+            return;
+        };
+        self.control_sends = ControlSends {
+            store: Some(file.clone()),
+            loading: true,
+            ..Default::default()
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let store = file.clone();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { ControlSends::load(store) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !app
+                    .control_sends
+                    .store
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &file))
+                {
+                    return;
+                }
+                match loaded {
+                    Ok((state, waits)) => {
+                        app.control_sends = state;
+                        for send in waits {
+                            app.run_detached(send, cx);
+                        }
+                    }
+                    Err(_) => {
+                        app.control_sends.loading = false;
+                        app.control_sends.failed = true;
+                        log::warn!("could not load saved sends. Keyed sends are unavailable");
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app) fn remove_control_sends(
+        &mut self,
+        id: Uuid,
+        lease: Option<Arc<muxel_store::FileLock>>,
+        cx: &App,
+    ) {
+        let current = if self.current_workspace == Some(id) {
+            std::mem::take(&mut self.control_sends).store
+        } else {
+            None
+        };
+        if let Some(file) = current.or_else(|| open(id, lease?)) {
+            cx.background_executor()
+                .spawn(async move {
+                    if file.remove().is_err() {
+                        log::warn!("could not remove a workspace's send journal");
+                    }
+                })
+                .detach();
+        }
+    }
+
+    pub(super) fn enqueue_detached(
+        &mut self,
+        send: GuardedSend,
+        pending: PendingInput,
+        reply: mpsc::Sender<ctl::Response>,
+        written: Option<async_channel::Receiver<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        let guard = &send.guard;
+        let restartable = !send.explicit_launch
+            && send.conversation.is_some()
+            && self.workspace.instance(guard.pane).is_some_and(|instance| {
+                instance.tmux_session.is_none()
+                    && self
+                        .workspace
+                        .project(instance.project_id)
+                        .is_some_and(|project| project.remote.is_none())
+            })
+            && self.terminal_view(guard.pane).is_none_or(|view| {
+                self.check_pin_supported(guard.pane, view.read(cx).session())
+                    .is_ok()
+            });
+        let record = JournalKey::queued(&send, restartable);
+        let sends = &mut self.control_sends;
+        let Some(entry) = sends.entry_mut(guard) else {
+            let _ = reply.send(ctl::Response::err(cancelled()));
+            return;
+        };
+        entry.kept = Some(Arc::new(record));
+        let snapshot = sends.snapshot();
+        // A late save may have committed even when the caller never gets a reply.
+        pending.attach_caller(reply, written, ctl::Response::err(journal_error()));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move { snapshot?.save() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(entry) = app.control_sends.entry_mut(&send.guard) else {
+                    pending.answer(ctl::Response::err(journal_error()));
+                    return;
+                };
+                if let Err(error) = saved {
+                    // Never include a refused wait in a later snapshot.
+                    entry.kept = None;
+                    app.control_sends.finish(&send.guard, &Err(error.clone()));
+                    app.control_sends.failed = true;
+                    pending.answer(ctl::Response::err(error));
+                    return;
+                }
+                entry.recorded = true;
+                pending.answer(ctl::Response::ok(entry.receipt(send.guard.pane)));
+                app.run_detached(send, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn run_detached(&mut self, mut send: GuardedSend, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let result = send.send(&this, None, cx).await;
+            let snapshot = this
+                .update(cx, |app, _| {
+                    // A workspace switch, a cancellation, or quitting before typing:
+                    // no late write may replace the new owner's record.
+                    let departing = app.pending_inputs.departing();
+                    let entry = app.control_sends.entry_mut(&send.guard)?;
+                    if entry.result.is_some() || (departing && !entry.typing) {
+                        return None;
+                    }
+                    app.control_sends.finish(&send.guard, &result);
+                    app.control_sends.snapshot().ok()
+                })
+                .ok()
+                .flatten();
+            if let Some(snapshot) = snapshot
+                && cx
+                    .background_executor()
+                    .spawn(async move { snapshot.save() })
+                    .await
+                    .is_err()
+            {
+                log::warn!("could not save a detached send result");
+            }
+        })
+        .detach();
+    }
+
+    /// Commit the transition after settling any tmux claim. The slow write
+    /// can outlast a permission, prompt or pin, so run the usual checks again.
+    pub(in crate::app::control_api) fn record_then_press(
+        &mut self,
+        mut typing: Typing,
+        at: Option<i64>,
+        deferred: Option<(Arc<ClaimSite>, DeferredClaim)>,
+        cx: &mut Context<Self>,
+    ) -> Task<CtlResult<Value>> {
+        let Some(guard) = typing.send_guard.as_ref().filter(|guard| guard.detached) else {
+            return self.control_press(typing, at, deferred, cx);
+        };
+        let sends = &mut self.control_sends;
+        let mut prepare = || -> CtlResult<Snapshot> {
+            sends.available()?;
+            sends.check(guard, "admission")?;
+            let entry = sends.entry_mut(guard).ok_or_else(cancelled)?;
+            if !entry.recorded || entry.typing || entry.result.is_some() {
+                return Err(cancelled());
+            }
+            entry.typing = true;
+            Arc::make_mut(entry.kept.as_mut().ok_or_else(cancelled)?).stage = Stage::Typing;
+            sends.snapshot()
+        };
+        let snapshot = match prepare() {
+            Ok(snapshot) => snapshot,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .spawn(async move { snapshot.save() })
+                .await?;
+            if let Some(pin) = &mut typing.pin {
+                pin.read = read_hook(&this, typing.iid, cx).await;
+            }
+            let pressed = this
+                .update(cx, |app, cx| app.control_press(typing, at, deferred, cx))
+                .map_err(|_| departing())?;
+            pressed.await
+        })
+    }
+
+    pub(in crate::app::control_api) fn cancel_detached(&mut self, pane: Uuid, key: &str) -> Answer {
+        let sends = &mut self.control_sends;
+        let mut status = match sends.status(pane, key) {
+            Ok(row) => row,
+            Err(error) => return Answer::Now(Err(error)),
+        };
+        let Some(&(attempt, true)) = sends
+            .waiting
+            .get(&pane)
+            .filter(|_| status["state"] == "queued")
+        else {
+            status["cancelled"] = json!(false);
+            return Answer::Now(Ok(status));
+        };
+        let guard = PasteGuard {
+            pane,
+            attempt,
+            detached: true,
+            keyed: true,
+            deadline: None,
+        };
+        sends.finish(&guard, &Err(cancelled()));
+        let status = sends.status(pane, key);
+        let snapshot = sends.snapshot();
+        Answer::Later(Box::new(move || {
+            snapshot?.save()?;
+            let mut status = status?;
+            status["cancelled"] = json!(true);
+            Ok(status)
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GuardedSend, JournalKey, Uuid, ctl, json};
+
+    #[test]
+    fn only_unexpired_conversation_waits_can_restart() {
+        let pane = Uuid::new_v4();
+        let mut record = json!({
+            "pane":pane,"key":"mail","state":"queued","receipt":{},
+            "send":{"queued_ms":1000,"expires_at":4000,"text":"message","restart_guard":"first"}
+        });
+        let read = |value, now| {
+            serde_json::from_value::<JournalKey>(value)
+                .unwrap()
+                .restore(now)
+                .unwrap()
+        };
+        let (_, restored) = read(record.clone(), 2000);
+        assert_eq!(restored.unwrap().conversation.as_deref(), Some("first"));
+        let (expired, request) = read(record.clone(), 4000);
+        assert!(request.is_none());
+        assert_eq!(expired.state(), ctl::SendState::Dropped);
+        assert!(
+            !serde_json::to_string(expired.kept.as_deref().unwrap())
+                .unwrap()
+                .contains("message")
+        );
+        record["send"]["launch_id"] = json!(Uuid::new_v4());
+        assert!(read(record.clone(), 2000).1.is_none());
+        record["send"]["launch_id"] = json!(null);
+        record["send"]["restart_guard"] = json!(null);
+        assert!(read(record, 2000).1.is_none());
+    }
+
+    #[test]
+    fn an_interrupted_paste_stays_used_through_a_second_restart() {
+        let pane = Uuid::new_v4();
+        let record: JournalKey =
+            serde_json::from_value(json!({"pane":pane,"key":"mail","state":"typing"})).unwrap();
+        let (first, send) = record.restore(100).unwrap();
+        assert!(send.is_none());
+        let second = serde_json::to_value(first.kept.as_deref().unwrap()).unwrap();
+        assert_eq!(second["state"], "done");
+        let (entry, retry) = serde_json::from_value::<JournalKey>(second)
+            .unwrap()
+            .restore(200)
+            .unwrap();
+        assert!(retry.is_none());
+        let mut ledger = super::ControlSends::default();
+        ledger.keys.entry(pane).or_default().push_back(entry);
+        let request = GuardedSend::new(
+            pane,
+            "again".into(),
+            false,
+            None,
+            None,
+            ctl::SendOptions {
+                once: Some("mail".into()),
+                ..Default::default()
+            },
+        );
+        let receipt = ledger.reserve(&request).expect("key still held").unwrap();
+        assert_eq!(receipt["duplicate"], true);
+        assert_eq!(receipt["outcome"], "interrupted");
+        assert!(receipt["pasted"].is_null());
+    }
+}

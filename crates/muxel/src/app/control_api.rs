@@ -1285,7 +1285,7 @@ impl MuxelApp {
         let pending = typing.pending.clone();
         let Some((site, turn)) = typing.site.take().zip(typing.turn.as_ref()) else {
             // No tmux session (so nothing to share), or keys that start no turn.
-            return self.control_press(typing, None, None, cx);
+            return self.record_then_press(typing, None, None, cx);
         };
         let (grace_ms, lead_ms) = (turn.grace_ms, turn.lead_ms);
         let site = Arc::new(site);
@@ -1310,7 +1310,7 @@ impl MuxelApp {
                     let published = deferred.as_ref().map(|deferred| deferred.published.clone());
                     let deferred = deferred.map(|deferred| (site.clone(), deferred));
                     let pressed = this.update(cx, |app, cx| {
-                        app.control_press(typing, Some(claim.at), deferred, cx)
+                        app.record_then_press(typing, Some(claim.at), deferred, cx)
                     });
                     let sent = match pressed {
                         Ok(pressed) => pressed.await,
@@ -1419,7 +1419,7 @@ impl MuxelApp {
                 options,
             } => match self.control_resolve_for_typing(&agent, caller_instance_id, force) {
                 Ok(iid) => {
-                    if options.once.is_some() || options.when_idle {
+                    if options.once.is_some() || options.when_idle || options.detach {
                         let send = safe_send::GuardedSend::new(
                             iid, text, force, launch_id, session_id, options,
                         );
@@ -1445,6 +1445,25 @@ impl MuxelApp {
                 }
                 Err(error) => Answer::Now(Err(error)),
             },
+            Command::OnceStatus { agent, key } => Answer::Now(
+                self.control_resolve(&agent)
+                    .and_then(|id| self.control_sends.status(id, &key)),
+            ),
+            Command::OnceCancel { agent, key } => match self.control_resolve(&agent) {
+                Ok(id) => self.cancel_detached(id, &key),
+                Err(error) => Answer::Now(Err(error)),
+            },
+            Command::Sends {
+                agent,
+                states,
+                this_boot,
+            } => {
+                let pane = agent
+                    .as_deref()
+                    .map(|agent| self.control_resolve(agent))
+                    .transpose();
+                Answer::Now(pane.and_then(|pane| self.control_sends.list(pane, &states, this_boot)))
+            }
             Command::Answer {
                 agent,
                 option,

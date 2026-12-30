@@ -397,7 +397,7 @@ fn read_request(stream: &TcpStream, token: &str) -> Result<Request, control::Err
 
 fn attached_wait(command: &Command) -> Option<Duration> {
     match command {
-        Command::Send { options, .. } if options.when_idle => {
+        Command::Send { options, .. } if options.when_idle && !options.detach => {
             Some(Duration::from_secs(options.wait_secs()))
         }
         _ => None,
