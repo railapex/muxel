@@ -1730,6 +1730,7 @@ impl MuxelApp {
             status_since: ctl::status_since(&inst.activity),
             last_spoke_at: inst.activity.last_spoke_at(),
             is_unread: inst.activity.is_unread(),
+            asks: self.reply_question(inst, cx).map(str::to_owned),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)

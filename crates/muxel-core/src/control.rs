@@ -729,6 +729,9 @@ pub struct AgentInfo {
     pub last_spoke_at: Option<i64>,
     #[serde(default)]
     pub is_unread: bool,
+    /// Last reply's closing question. Separate from a provider's option card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
     /// This run of the pane's terminal: a new id each time muxel opens a terminal
     /// for the pane (starting or restarting its program, reconnecting or
     /// recovering its session, reopening its workspace), so a caller can tell
@@ -3592,6 +3595,7 @@ mod tests {
             status_since: None,
             last_spoke_at: None,
             is_unread: false,
+            asks: None,
             launch_id: None,
             session_id: None,
             send: None,
