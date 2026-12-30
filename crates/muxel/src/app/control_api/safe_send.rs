@@ -163,7 +163,11 @@ impl ControlSends {
         {
             return Some(if first.withdrawing() {
                 Err(journal::journal_error())
-            } else if first.digest.is_some_and(|hash| hash != digest) {
+            } else if first.digest.is_none() {
+                Err(ctl::Error::from(
+                    "this older key has no message fingerprint. Check once-status and the pane before sending again",
+                ).with_reason("text_unverifiable"))
+            } else if first.digest != Some(digest) {
                 Err(ctl::Error::new(
                     ErrorCode::KeyReused,
                     "this key already names different text in this pane",

@@ -137,7 +137,7 @@ impl JournalKey {
         if !ctl::valid_once_key(&self.key) {
             return Err(journal_error());
         }
-        let digest = self
+        let mut digest = self
             .text_hash
             .as_deref()
             .map(|hash| {
@@ -159,6 +159,19 @@ impl JournalKey {
             }))),
             Stage::Queued { send, .. } => {
                 self.queued_ms = Some(send.queued_ms);
+                // Early v1 records lack a digest. Recover it while the
+                // original text is still present, before any transition.
+                if let Some(text) = &send.text {
+                    let actual: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                    if let Some(saved) = digest {
+                        if saved != actual {
+                            return Err(journal_error());
+                        }
+                    } else {
+                        digest = Some(actual);
+                        self.text_hash = Some(hex::encode(actual));
+                    }
+                }
                 let conversation = send.session_id.as_ref().or(send.restart_guard.as_ref());
                 let remaining = send.expires_at.saturating_sub(now);
                 if remaining <= 0 {
@@ -169,11 +182,6 @@ impl JournalKey {
                     && !text.trim().is_empty()
                     && remaining <= (ctl::DETACHED_TIMEOUT_SECS * 1000) as i64
                 {
-                    if digest.is_some_and(|hash| {
-                        hash != <[u8; 32]>::from(Sha256::digest(text.as_bytes()))
-                    }) {
-                        return Err(journal_error());
-                    }
                     let mut request = GuardedSend::new(
                         self.pane,
                         text.clone(),
@@ -331,7 +339,7 @@ impl Snapshot {
 }
 
 impl ControlSends {
-    fn load(file: Arc<SendStore>) -> CtlResult<(Self, Vec<GuardedSend>)> {
+    fn load(file: Arc<SendStore>, live: &HashSet<Uuid>) -> CtlResult<(Self, Vec<GuardedSend>)> {
         let bytes = file.load().map_err(|_| journal_error())?;
         let mut restored = Self {
             store: Some(file),
@@ -348,6 +356,9 @@ impl ControlSends {
             let mut queued = Vec::new();
             for record in journal.keys {
                 let pane = record.pane;
+                if !live.contains(&pane) {
+                    continue;
+                }
                 if !seen.insert((pane, record.key.clone())) {
                     return Err(journal_error());
                 }
@@ -377,6 +388,29 @@ impl ControlSends {
             restored.snapshot()?.save()?;
         }
         Ok((restored, waits))
+    }
+
+    /// The existing workspace sweep includes panes still held for Undo.
+    /// Only a permanent removal needs a new journal snapshot.
+    pub(in crate::app) fn prune(&mut self, live: &HashSet<Uuid>, cx: &App) {
+        let mut changed = false;
+        self.waiting.retain(|pane, _| live.contains(pane));
+        self.keys.retain(|pane, entries| {
+            if live.contains(pane) {
+                return true;
+            }
+            changed |= entries.iter().any(|entry| entry.kept.is_some());
+            false
+        });
+        if changed && let Ok(snapshot) = self.snapshot() {
+            cx.background_executor()
+                .spawn(async move {
+                    if snapshot.save().is_err() {
+                        log::warn!("could not remove closed panes from the send journal");
+                    }
+                })
+                .detach();
+        }
     }
 
     fn snapshot(&mut self) -> CtlResult<Snapshot> {
@@ -563,11 +597,17 @@ impl MuxelApp {
             loading: true,
             ..Default::default()
         };
+        let live = self
+            .workspace
+            .instances
+            .iter()
+            .map(|instance| instance.id)
+            .collect();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let store = file.clone();
             let loaded = cx
                 .background_executor()
-                .spawn(async move { ControlSends::load(store) })
+                .spawn(async move { ControlSends::load(store, &live) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if !app
@@ -906,8 +946,12 @@ mod tests {
     #[test]
     fn an_interrupted_paste_stays_used_through_a_second_restart() {
         let pane = Uuid::new_v4();
-        let record: JournalKey =
-            serde_json::from_value(json!({"pane":pane,"key":"mail","state":"typing"})).unwrap();
+        // The fingerprint of "again" remains after the text is gone.
+        let record: JournalKey = serde_json::from_value(json!({
+            "pane":pane,"key":"mail","state":"typing",
+            "text_hash":"b4c9e14061c2fd453b36700e3b0da008db2189c711ac629f0f583089164e267d"
+        }))
+        .unwrap();
         let (first, send) = record.restore(100).unwrap();
         assert!(send.is_none());
         let second = serde_json::to_value(first.kept.as_deref().unwrap()).unwrap();
