@@ -21497,9 +21497,14 @@ impl MuxelApp {
         &mut self,
         request: crate::browser::LinuxBrowserRequest<'_>,
         cx: &mut Context<Self>,
-    ) {
-        let report_fallback = matches!(&request, crate::browser::LinuxBrowserRequest::Link(_));
-        match crate::browser::launch_linux_browser(request, cx) {
+    ) -> crate::browser::LinuxBrowserDispatch {
+        use crate::browser::LinuxBrowserRequest;
+        let report_fallback = matches!(
+            &request,
+            LinuxBrowserRequest::Link(_) | LinuxBrowserRequest::BackgroundLink(_)
+        );
+        let dispatch = crate::browser::launch_linux_browser(request, cx);
+        match dispatch {
             crate::browser::LinuxBrowserDispatch::SystemBrowser if report_fallback => self
                 .add_event(
                     NotifKind::Error,
@@ -21515,6 +21520,7 @@ impl MuxelApp {
             crate::browser::LinuxBrowserDispatch::Helper
             | crate::browser::LinuxBrowserDispatch::SystemBrowser => {}
         }
+        dispatch
     }
 
     /// Create a new agent from the current preset as a tab in the active pane.
@@ -22610,36 +22616,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
-        // Web resources require an exact URL match. Local files reuse by decoded
-        // path so raw/file URI spellings and source fragments share one pane.
-        // A popped-out page has left the layout but is still open. A page is
-        // matched by the page it's on now, as its webview reports it, which a
-        // link clicked in it or a redirect changes before the tick syncs the
-        // instance's URL; an address-bar navigation that hasn't committed
-        // counts as where it is going.
-        if let Some(iid) = self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(self.popouts.keys().copied())
-            .find(|iid| {
-                self.workspace.instance(*iid).is_some_and(|instance| {
-                    instance.kind == InstanceKind::Browser
-                        && instance.project_id == pid
-                        && match self.browser_view(*iid) {
-                            Some(view) => {
-                                same_browser_resource(&view.read(cx).current_url(cx), &url)
-                            }
-                            None => instance
-                                .browser_url
-                                .as_deref()
-                                .is_some_and(|existing| same_browser_resource(existing, &url)),
-                        }
-                })
-            })
-        {
+        if let Some(iid) = self.browser_showing(pid, &url, cx) {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
@@ -22657,6 +22634,53 @@ impl MuxelApp {
             cx.notify();
             return Some(iid);
         }
+        self.create_browser_in_project(pid, url, origin, placement, focus, window, cx)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn browser_showing(&self, pid: Uuid, url: &str, cx: &App) -> Option<Uuid> {
+        // Web resources require an exact URL match. Local files reuse by decoded
+        // path so raw/file URI spellings and source fragments share one pane.
+        // A popped-out page has left the layout but is still open. A page is
+        // matched by the page it's on now, as its webview reports it, which a
+        // link clicked in it or a redirect changes before the tick syncs the
+        // instance's URL; an address-bar navigation that hasn't committed
+        // counts as where it is going.
+        self.workspace
+            .project(pid)
+            .map(|p| p.instances())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.popouts.keys().copied())
+            .find(|iid| {
+                self.workspace.instance(*iid).is_some_and(|instance| {
+                    instance.kind == InstanceKind::Browser
+                        && instance.project_id == pid
+                        && match self.browser_view(*iid) {
+                            Some(view) => {
+                                same_browser_resource(&view.read(cx).current_url(cx), url)
+                            }
+                            None => instance
+                                .browser_url
+                                .as_deref()
+                                .is_some_and(|existing| same_browser_resource(existing, url)),
+                        }
+                })
+            })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_browser_in_project(
+        &mut self,
+        pid: Uuid,
+        url: String,
+        origin: ResourceOrigin,
+        placement: Option<PlacementMode>,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
         let instance = Instance::browser(pid, url.clone());
         let iid = instance.id;
         if !self.place_resource_instance(pid, instance, origin, placement) {
