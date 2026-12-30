@@ -1679,6 +1679,12 @@ feature is added or changed, update the matching entry here in the same change**
   `answer` refuse until then, because an agent can drop an Enter that arrives
   while it initializes. `send --force` and `keys --force` type as soon as the
   pane has a terminal.
+- **Open a web page from another tool** — `muxel ctl open PROJECT URL` accepts
+  http and https addresses when outside control and the built-in browser are
+  enabled. On Windows and macOS it opens a page in the background, beside the
+  caller when it belongs to that project. A matching page is reused. The reply
+  gives the pane's `agent` and `uuid`. Linux opens a separate browser window as
+  it does for a link, so both IDs are null.
 - **Close panes from another tool** — `muxel ctl close AGENT... [--force]`
   closes only the named terminals, pages and editors. If one refuses, all
   stay open. A file closes immediately unless it has unsaved text, which
