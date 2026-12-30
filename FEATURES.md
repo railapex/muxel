@@ -2034,6 +2034,10 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Last reply and unread activity** — `ctl status` and `panes` report
+  `last_spoke_at`, the most recent finish or request for input in Unix
+  milliseconds, and `is_unread`. A new turn leaves an unseen reply unread
+  until you look at the pane.
 - **Pane origins** — a workspace remembers when a pane opened and which
   session last opened its file, diff or page. Opening it again from the sidebar
   leaves that session in place. A `ctl new` request from a live pane in this

@@ -724,6 +724,11 @@ pub struct AgentInfo {
     /// When the agent last started working, finished or blocked (unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_since: Option<i64>,
+    /// Last finish or request for input, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_spoke_at: Option<i64>,
+    #[serde(default)]
+    pub is_unread: bool,
     /// This run of the pane's terminal: a new id each time muxel opens a terminal
     /// for the pane (starting or restarting its program, reconnecting or
     /// recovering its session, reopening its workspace), so a caller can tell
@@ -780,14 +785,7 @@ pub fn short_id(id: Uuid) -> String {
 
 /// The latest lifecycle transition an agent has recorded (unix ms).
 pub fn status_since(activity: &AgentActivity) -> Option<i64> {
-    [
-        activity.work_started_at,
-        activity.completed_at,
-        activity.blocked_at,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
+    activity.last_lifecycle_at()
 }
 
 /// The [`AgentInfo::launch_id`] of an agent in `state` whose pane's terminal has
@@ -3592,6 +3590,8 @@ mod tests {
             status: Some(AgentState::NotRunning),
             blocked_by: None,
             status_since: None,
+            last_spoke_at: None,
+            is_unread: false,
             launch_id: None,
             session_id: None,
             send: None,

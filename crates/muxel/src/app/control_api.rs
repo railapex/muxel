@@ -1728,6 +1728,8 @@ impl MuxelApp {
                     .is_some_and(|view| view.read(cx).folder_trust_card()))
             .then_some(ctl::StartupBlockerKind::FolderTrust),
             status_since: ctl::status_since(&inst.activity),
+            last_spoke_at: inst.activity.last_spoke_at(),
+            is_unread: inst.activity.is_unread(),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)
