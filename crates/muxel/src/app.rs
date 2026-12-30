@@ -16563,7 +16563,7 @@ impl MuxelApp {
         let iid = instance.id;
         project.layout = Some(PaneNode::leaf(iid));
 
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         self.workspace.add_project(project);
         self.show_new_project(pid);
         self.start_new_project_logs(pid, cx);
@@ -20947,7 +20947,7 @@ impl MuxelApp {
                 None => p.layout = Some(PaneNode::leaf(iid)),
             }
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // This does NOT focus (focus is a separate step we skip here).
         self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
@@ -21754,7 +21754,7 @@ impl MuxelApp {
         }) {
             return;
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -22409,6 +22409,9 @@ impl MuxelApp {
                 .open_editor_view(iid)
                 .is_some_and(|editor| editor.read(cx).is_dirty(cx))
         {
+            if self.record_reopen(iid, link.origin) {
+                self.persist();
+            }
             self.focus_resource(iid, link.focus, window, cx);
             self.goto_editor_source_position(iid, link.line, link.column, window, cx);
             if link.focus == OpenFocus::Focus {
@@ -22654,6 +22657,7 @@ impl MuxelApp {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
+            self.record_reopen(iid, origin);
             if let Some(view) = self.browser_view(iid).cloned() {
                 view.update(cx, |v, cx| {
                     if v.url() == url {
@@ -22759,6 +22763,7 @@ impl MuxelApp {
                 {
                     self.navigate_browser(page, url, cx);
                 }
+                self.record_reopen(page, origin);
                 self.focus_resource(page, focus, window, cx);
                 Some(page)
             }
@@ -23298,6 +23303,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         if let Some(iid) = self.find_open_editor(pid, &path, cx) {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             return Some(iid);
         }
@@ -23354,6 +23362,9 @@ impl MuxelApp {
                         editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
                     });
                 }
+            }
+            if self.record_reopen(iid, origin) {
+                self.persist();
             }
             self.focus_resource(iid, focus, window, cx);
             // A remote file is being read again, and says so once it has been.
@@ -23711,6 +23722,9 @@ impl MuxelApp {
                 .then_some(iid)
         });
         if let Some(iid) = open {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             self.request_diff(iid, cx);
             return open;
@@ -23881,7 +23895,7 @@ impl MuxelApp {
     fn place_resource_instance(
         &mut self,
         pid: Uuid,
-        instance: Instance,
+        mut instance: Instance,
         origin: ResourceOrigin,
         placement: Option<PlacementMode>,
     ) -> bool {
@@ -23916,9 +23930,42 @@ impl MuxelApp {
             }
         });
         if placed {
-            self.workspace.add_instance(instance);
+            instance.record_opener(
+                self.resource_opener(pid, origin),
+                chrono::Utc::now().timestamp_millis(),
+            );
+            self.record_opened_instance(instance);
         }
         placed
+    }
+
+    fn record_opened_instance(&mut self, mut instance: Instance) {
+        instance.created_at.get_or_insert_with(|| {
+            instance
+                .opened_at
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+        });
+        self.workspace.add_instance(instance);
+    }
+
+    fn resource_opener(&self, pid: Uuid, origin: ResourceOrigin) -> Option<Uuid> {
+        self.workspace
+            .opener_session(origin.opener()?, pid)
+            .filter(|&session| !self.is_closing(session))
+    }
+
+    fn record_reopen(&mut self, iid: Uuid, origin: ResourceOrigin) -> bool {
+        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+            return false;
+        };
+        let Some(session) = self.resource_opener(pid, origin) else {
+            return false;
+        };
+        let Some(instance) = self.workspace.instance_mut(iid) else {
+            return false;
+        };
+        instance.record_opener(Some(session), chrono::Utc::now().timestamp_millis());
+        true
     }
 
     /// Editor `iid`'s view, docked or popped out.
@@ -32484,7 +32531,7 @@ impl MuxelApp {
         if !ok {
             return;
         }
-        self.workspace.add_instance(inst);
+        self.record_opened_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
