@@ -21497,9 +21497,14 @@ impl MuxelApp {
         &mut self,
         request: crate::browser::LinuxBrowserRequest<'_>,
         cx: &mut Context<Self>,
-    ) {
-        let report_fallback = matches!(&request, crate::browser::LinuxBrowserRequest::Link(_));
-        match crate::browser::launch_linux_browser(request, cx) {
+    ) -> crate::browser::LinuxBrowserDispatch {
+        use crate::browser::LinuxBrowserRequest;
+        let report_fallback = matches!(
+            &request,
+            LinuxBrowserRequest::Link(_) | LinuxBrowserRequest::BackgroundLink(_)
+        );
+        let dispatch = crate::browser::launch_linux_browser(request, cx);
+        match dispatch {
             crate::browser::LinuxBrowserDispatch::SystemBrowser if report_fallback => self
                 .add_event(
                     NotifKind::Error,
@@ -21515,6 +21520,7 @@ impl MuxelApp {
             crate::browser::LinuxBrowserDispatch::Helper
             | crate::browser::LinuxBrowserDispatch::SystemBrowser => {}
         }
+        dispatch
     }
 
     /// Create a new agent from the current preset as a tab in the active pane.
