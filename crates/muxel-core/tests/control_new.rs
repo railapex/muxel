@@ -11,6 +11,34 @@ fn words(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn starting_label_yields_to_the_program_but_a_fixed_name_stays() {
+    let project = Project::new("repo", "/repo");
+    for (flag, expected) in [("--name", "Reviewing changes"), ("--name-fixed", "Builder")] {
+        let CliCommand::Request(muxel_core::control::Command::New { options, .. }) =
+            parse_cli(&words(&["new", "repo", flag, "Builder"])).unwrap()
+        else {
+            panic!("expected new");
+        };
+        let mut pane = options
+            .instance(&project, &[AgentPreset::codex()], 0)
+            .unwrap();
+        assert_eq!(pane.display_name(), "Builder");
+        assert!(pane.update_auto_name("Reviewing changes".into()));
+        assert_eq!(pane.display_name(), expected);
+        let with_prompt = NewOptions {
+            prompt: Some("Review the change".into()),
+            ..options
+        };
+        let mut prompted = with_prompt
+            .instance(&project, &[AgentPreset::codex()], 0)
+            .unwrap();
+        assert!(prompted.update_auto_name("Reviewing changes".into()));
+        assert_eq!(prompted.display_name(), expected);
+    }
+    assert!(parse_cli(&words(&["new", "repo", "--name", "a", "--name-fixed", "b"])).is_err());
+}
+
+#[test]
 fn outside_creation_origin_survives_restore_and_local_duplicates_get_ui_policy() {
     let project = Project::new("repo", std::env::current_dir().unwrap());
     let preset = AgentPreset::codex();
