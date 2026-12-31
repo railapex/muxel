@@ -138,8 +138,7 @@ impl MuxelApp {
         let inst = self.workspace.instance(iid)?;
         let view = self.terminal_view(iid)?.read(cx);
         let session = view.session();
-        if inst.kind != InstanceKind::Terminal
-            || self.never_confirmed(inst, session).is_some()
+        if self.never_confirmed(inst, Some(session)).is_some()
             || view.exited()
             || view.launch_error().is_some()
         {
@@ -224,7 +223,7 @@ impl MuxelApp {
         let never = self
             .workspace
             .instance(iid)
-            .and_then(|inst| self.never_confirmed(inst, session));
+            .and_then(|inst| self.never_confirmed(inst, Some(session)));
         let Some((reason, why)) = never else {
             return Ok(());
         };
@@ -237,12 +236,12 @@ impl MuxelApp {
         .with_reason(reason))
     }
 
-    /// Why muxel can never confirm the conversation of a pane launched as this one
-    /// was: a `reason`, and the same in words.
-    fn never_confirmed(
+    /// Why muxel can never confirm this pane's conversation. A saved pane
+    /// may be waiting for its project to open, with no live terminal yet.
+    pub(super) fn never_confirmed(
         &self,
         inst: &Instance,
-        session: &TerminalSession,
+        session: Option<&TerminalSession>,
     ) -> Option<(&'static str, &'static str)> {
         let program = inst.program.as_deref();
         let claude = is_claude_program(program);
@@ -255,12 +254,17 @@ impl MuxelApp {
                 "remote_project",
                 "muxel can't see an agent on another host change conversation",
             ))
-        } else if inst.tmux_session.is_some() || session.delivers_through_tmux() {
+        } else if inst.tmux_session.is_some()
+            || session.is_some_and(TerminalSession::delivers_through_tmux)
+        {
             Some((
                 "tmux_delivery",
                 "it's kept in tmux, which takes the text after muxel's last check",
             ))
-        } else if inst.literal_argv || !(claude || is_codex_program(program)) {
+        } else if inst.kind != InstanceKind::Terminal
+            || inst.literal_argv
+            || !(claude || is_codex_program(program))
+        {
             Some((
                 "unsupported_agent",
                 "only a Claude or Codex started from a preset tells muxel which conversation it's in",

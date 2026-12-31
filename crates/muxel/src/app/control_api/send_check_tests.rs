@@ -304,6 +304,148 @@ fn a_box_is_read_wherever_its_agent_was_started() {
 }
 
 #[test]
+fn a_restored_wait_types_once_when_its_project_launches_the_same_conversation() {
+    enqueue_before_launch_and_reopen(false);
+}
+
+#[test]
+fn a_restored_wait_accepts_an_explicit_session_id_in_another_case() {
+    enqueue_before_launch_and_reopen(true);
+}
+
+fn enqueue_before_launch_and_reopen(explicit: bool) {
+    use super::super::session_discovery::inject_codex_resume_lookup;
+    use muxel_core::{AgentPreset, CodexResumePath};
+
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        let thread = Uuid::new_v4().to_string();
+        let before = agent.session.input_rev();
+        let (id, view) = window
+            .update(cx, |app, _, _| {
+                // The workspace has the pane, but its project hasn't opened yet.
+                let preset = AgentPreset::codex();
+                let inst = app.workspace.instance_mut(pane).unwrap();
+                inst.preset_id = Some(preset.id);
+                inst.session_id = Some(thread.clone());
+                inst.session_started = true;
+                app.presets.push(preset);
+                (
+                    app.current_workspace.unwrap(),
+                    app.terminals.remove(&pane).unwrap(),
+                )
+            })
+            .unwrap();
+        let path = super::request_tests::open_journal(cx, window);
+        let mut send = json!({"cmd":"send","agent":pane,"text":"a prompt",
+            "once":"later","when_idle":true,"detach":true});
+        if explicit {
+            send["session_id"] = json!(thread.to_ascii_uppercase());
+        }
+        let queued = ask(cx, window, 7, send.clone());
+        assert_eq!(queued["result"]["queued"], true, "{queued}");
+        let journal: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let wait = &journal["keys"][0]["send"];
+        assert_eq!(wait["text"], "a prompt");
+        if explicit {
+            assert_eq!(wait["session_id"], thread.to_ascii_uppercase());
+        } else {
+            assert_eq!(wait["restart_guard"], thread);
+            assert!(wait.get("session_id").is_none());
+        }
+
+        // Discard the in-memory wait and reload only what the caller was promised.
+        window
+            .update(cx, |app, _, cx| app.restore_control_sends(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let status = json!({"cmd":"once_status","agent":pane,"key":"later"});
+        let waiting = ask(cx, window, 4, status.clone());
+        assert_eq!(waiting["result"]["restored"], true, "{waiting}");
+        assert_eq!(waiting["result"]["state"], "queued", "{waiting}");
+        assert_eq!(agent.session.input_rev(), before);
+        let _lookup = inject_codex_resume_lookup(Arc::new(|_, _, _| Ok(CodexResumePath::Unknown)));
+        window
+            .update(cx, |app, _, _| {
+                let (args, _) = app.session_resume_for(pane).unwrap().unwrap();
+                assert_eq!(args, vec!["resume", thread.as_str()]);
+                app.terminals.insert(pane, view);
+            })
+            .unwrap();
+        agent.draw_box("");
+        agent
+            .session
+            .process_probe_output(format!("\x1b]0;{thread} | Ready\x07").as_bytes());
+        agent.read_status(cx);
+        poll_app(cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            window
+                .read_with(cx, |app, _| {
+                    let row = app.control_sends.status(pane, "later").unwrap();
+                    matches!(row["state"].as_str(), Some("done" | "dropped"))
+                })
+                .unwrap()
+        });
+        let reply = ask(cx, window, 4, status);
+        assert_eq!(reply["result"]["state"], "done", "{reply}");
+        let repeat = ask(cx, window, 7, send);
+        assert_eq!(repeat["result"]["duplicate"], true, "{repeat}");
+        assert_eq!(
+            agent.session.input_rev(),
+            before + 2,
+            "one paste and Enter: {reply}"
+        );
+        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(saved["keys"][0]["send"].is_null(), "{saved}");
+    });
+}
+
+#[test]
+fn a_detached_paste_is_recorded_before_input_and_cannot_be_repeated_after_a_withheld_enter() {
+    with_agent("claude", true, |cx, window, agent| {
+        let path = window
+            .update(cx, |app, _, cx| {
+                let id = app.current_workspace.unwrap();
+                app.workspace_lock = Some(Arc::new(muxel_store::try_lock_workspace(id).unwrap()));
+                app.restore_control_sends(id, cx);
+                muxel_store::workspace_doc_path(id)
+                    .unwrap()
+                    .with_file_name("sends.json")
+            })
+            .unwrap();
+        cx.run_until_parked();
+        agent.draw_box("draft");
+        let before = agent.session.input_rev();
+        let command = json!({"cmd":"send","agent":agent.pane,"text":"a private message","once":"first","when_idle":true,"detach":true});
+        let queued = ask(cx, window, 7, command.clone());
+        assert_eq!(queued["result"]["queued"], true, "{queued}");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("a private message"),
+            "there was no conversation to resume"
+        );
+        agent.draw_box("");
+        poll_app(cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(25));
+            agent.session.input_rev() != before
+        });
+        assert_eq!(agent.session.input_rev(), before + 1);
+        let journal: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(journal["keys"][0]["state"], "typing");
+        agent.session.write_user_input(b"\x1b");
+        let after = agent.session.input_rev();
+        cx.executor()
+            .advance_clock(Duration::from_millis(SUBMIT_DELAY_MS));
+        cx.run_until_parked();
+        let duplicate = ask(cx, window, 7, command);
+        assert_eq!(duplicate["code"], "duplicate", "{duplicate}");
+        assert_eq!(duplicate["pasted"], true);
+        assert_eq!(agent.session.input_rev(), after);
+    });
+}
+
+#[test]
 fn a_waiting_send_leaves_the_draft_alone_and_a_repeat_never_types() {
     with_agent("claude", true, |cx, window, agent| {
         agent.draw_box("unfinished");
