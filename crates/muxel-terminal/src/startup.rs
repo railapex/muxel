@@ -1232,6 +1232,21 @@ impl Screen {
         self.composer_rows_marked(Some(at_start), &['❯', SHELL_MARK])
     }
 
+    /// A send can race the next status scan. Read the live footer even if
+    /// tmux has the cursor elsewhere. Quoted hints above the box don't count.
+    pub(crate) fn claude_interrupt_hint(&self) -> bool {
+        const HINT: &str = "esc to interrupt";
+        self.text.contains(HINT)
+            && self
+                .composer_rows_marked(None, &['❯', SHELL_MARK])
+                .is_some_and(|rows| {
+                    self.text
+                        .lines()
+                        .skip(rows.end + 1)
+                        .any(|line| line.contains(HINT))
+                })
+    }
+
     /// `empty` is the startup-input test, which needs the visible cursor inside
     /// the box. `None` finds the box for status alone and never grants input.
     fn composer_rows_marked(

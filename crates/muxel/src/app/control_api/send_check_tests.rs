@@ -576,6 +576,54 @@ fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
     });
 }
 
+#[test]
+fn claude_shell_review_live_interrupt_hint_stops_the_paste() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        let rule = "─".repeat(40);
+        agent.draw(
+            &format!("{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on · esc to interrupt"),
+            (2, 3),
+        );
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "it typed: {refused}");
+        assert_eq!(refused["code"], "working", "{refused}");
+        assert!(refused.get("pasted").is_none(), "{refused}");
+    });
+}
+
+#[test]
+fn claude_shell_review_live_interrupt_hint_after_paste_stops_enter() {
+    with_agent("claude", true, |cx, window, agent| {
+        let rule = "─".repeat(40);
+        // The same words above the box have no bearing on the send.
+        agent.draw(
+            &format!("● Try esc to interrupt\n{rule}\n❯ \n{rule}\n  ? for shortcuts"),
+            (3, 3),
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.draw(
+                &format!("{rule}\n❯ a prompt\n{rule}\n  ⏵⏵ auto mode on · esc to interrupt"),
+                (2, 11),
+            );
+        });
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(withheld["code"], "working", "{withheld}");
+    });
+}
+
 /// A person can open a menu between a send's paste and its Enter.
 #[test]
 fn a_menu_that_opens_after_the_paste_gets_no_enter() {

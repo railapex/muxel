@@ -643,32 +643,29 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
             )
             .with_reason("just_submitted"));
         }
-        match admission.state {
-            Some(AgentState::Working) => {
-                return Err(ctl::Error::new(
-                    ErrorCode::Working,
-                    "the agent is working: `wait` for it to finish (or pass --force to \
-                     type the prompt anyway)",
-                ));
-            }
-            Some(AgentState::Blocked) => {
+        match (admission.state, admission.refusal) {
+            (Some(AgentState::Blocked), _) => {
                 return Err(ctl::Error::new(
                     ErrorCode::Blocked,
                     "the agent is waiting on a question: see `show`, then `answer` it or \
                      press `keys`",
                 ));
             }
-            Some(AgentState::Starting) => {
+            (Some(AgentState::Starting), _) => {
                 return Err(ctl::Error::new(
                     ErrorCode::Starting,
                     "the agent hasn't drawn anything yet, and an Enter sent now can be lost: \
                      `wait` for it, then send (--force types anyway)",
                 ));
             }
-            _ => {}
-        }
-        match admission.refusal {
-            Some(SendRefusal::PromptHidden) => {
+            (Some(AgentState::Working), _) | (_, Some(SendRefusal::Working)) => {
+                return Err(ctl::Error::new(
+                    ErrorCode::Working,
+                    "the agent is working: `wait` for it to finish (or pass --force to \
+                     type the prompt anyway)",
+                ));
+            }
+            (_, Some(SendRefusal::PromptHidden)) => {
                 return Err(ctl::Error::new(
                     ErrorCode::Blocked,
                     "the agent isn't ready or is asking something: its input box isn't on the \
@@ -677,7 +674,7 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
                 )
                 .with_reason(ctl::PROMPT_HIDDEN));
             }
-            Some(SendRefusal::LeftoverPaste) => {
+            (_, Some(SendRefusal::LeftoverPaste)) => {
                 return Err(ctl::Error::new(
                     ErrorCode::DraftPresent,
                     "a prompt muxel pasted earlier never got its Enter, and this one could be \
@@ -686,7 +683,7 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
                 )
                 .with_reason(ctl::LEFTOVER_PASTE));
             }
-            Some(SendRefusal::TypedText) => {
+            (_, Some(SendRefusal::TypedText)) => {
                 return Err(ctl::Error::new(
                     ErrorCode::DraftPresent,
                     "the agent's input box already holds text, and this prompt would be added to \
@@ -694,7 +691,7 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
                 )
                 .with_reason(ctl::TYPED_TEXT));
             }
-            Some(SendRefusal::RecentInput) => {
+            (_, Some(SendRefusal::RecentInput)) => {
                 return Err(ctl::Error::new(
                     ErrorCode::DraftPresent,
                     "a key or paste went into the agent moments ago or is still on its way, and its \
@@ -702,7 +699,7 @@ fn check_send_state(admission: SendAdmission) -> CtlResult<()> {
                 )
                 .with_reason(ctl::RECENT_INPUT));
             }
-            None => {}
+            (_, None) => {}
         }
     }
     Ok(())
@@ -2133,7 +2130,15 @@ impl MuxelApp {
         let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
             return Ok(());
         };
-        if !view.takes_enter(prompt) {
+        if let Some(refusal) = view.enter_refusal(prompt) {
+            if refusal == SendRefusal::Working {
+                return Err(ctl::Error::new(
+                    ErrorCode::Working,
+                    "Claude resumed work after the paste, so Enter was withheld. Don't send it \
+                     again. Check `screen` once Claude finishes.",
+                )
+                .after_paste());
+            }
             let agent = ctl::short_id(iid);
             return Err(ctl::Error::new(
                 ErrorCode::Blocked,
@@ -5743,13 +5748,14 @@ mod runtime_control_tests {
         };
         // Another send to the pane that hasn't pressed Enter yet.
         let _in_flight = SendInFlight::begin(pane, false).unwrap();
-        let refusals: [&dyn Fn(bool) -> Result<(), ctl::Error>; 10] = [
+        let refusals: [&dyn Fn(bool) -> Result<(), ctl::Error>; 11] = [
             &|force| state(Some(AgentState::Working), false, force),
             &|force| state(Some(AgentState::Blocked), false, force),
             &|force| state(Some(AgentState::Starting), false, force),
             &|force| state(None, true, force),
             &|force| ctl::check_self_target(Some(pane), pane, force),
             &|force| SendInFlight::begin(pane, force).map(drop),
+            &|force| screen(SendRefusal::Working, force),
             &|force| screen(SendRefusal::PromptHidden, force),
             &|force| screen(SendRefusal::LeftoverPaste, force),
             &|force| screen(SendRefusal::TypedText, force),
