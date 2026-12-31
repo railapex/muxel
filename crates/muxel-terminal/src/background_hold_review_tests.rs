@@ -1,5 +1,5 @@
 use super::{
-    AgentStatus, BACKGROUND_WAKE_GRACE, BackgroundHold, RuntimeStatusState,
+    AgentStatus, BACKGROUND_WAKE_GRACE, BackgroundHold, CodexChildren, RuntimeStatusState,
     TerminalRuntimeSnapshot, TerminalStatusCoverage, TitleProvider,
 };
 use crate::session::{CommandSpec, LaunchBinding, PtyReceiver, TerminalSession};
@@ -183,6 +183,65 @@ impl Drop for Probe {
 const AGENT_FOOTER: &str = "⏵⏵ auto mode on · /tasks to see subagents · ← 4 agents";
 const WORKING: &[u8] = b"\x1b]7501;state=working\x07";
 const DONE: &[u8] = b"\x1b]7501;state=done\x07";
+
+fn codex_with_running_child() -> Probe {
+    let mut probe = Probe::new();
+    let parent = (uuid::Uuid::new_v4(), 0);
+    probe.runtime.codex_parent = Some(parent);
+    probe.runtime.codex_children = Some(CodexChildren {
+        parent,
+        binding: probe.session.binding_revision(),
+        running: true,
+        hold: BackgroundHold::default(),
+    });
+    probe
+}
+
+#[test]
+fn codex_background_only_a_confirmed_child_gets_wake_grace() {
+    let mut probe = codex_with_running_child();
+    let mut sample = |second, running: bool, report: &[u8]| {
+        probe.runtime.codex_children.as_mut().unwrap().running = running;
+        probe.sample_provider_screen(
+            Duration::from_secs(second),
+            "",
+            report,
+            TitleProvider::Codex,
+            "project | Ready",
+        )
+    };
+    sample(0, true, WORKING);
+    let held = sample(1, true, DONE);
+    assert_eq!(held.status, AgentStatus::Working);
+    assert!(held.attributable);
+    assert_eq!(held.background, Some(SUBAGENTS));
+    assert_eq!(sample(2, false, b"").status, AgentStatus::Working);
+    assert_eq!(sample(6, false, b"").status, AgentStatus::Working);
+    let done = sample(7, false, b"");
+    assert_eq!(done.status, AgentStatus::Done);
+    assert_eq!(done.background, None);
+    let late = sample(8, true, b"");
+    assert_eq!(late.status, AgentStatus::Done);
+    assert_eq!(late.completion_revision, done.completion_revision);
+}
+
+#[test]
+fn codex_background_switch_drops_old_children() {
+    let mut probe = codex_with_running_child();
+    let draw = |probe: &mut Probe, seconds, report: &[u8]| {
+        probe.sample_provider_screen(
+            Duration::from_secs(seconds),
+            "",
+            report,
+            TitleProvider::Codex,
+            "project | Ready",
+        )
+    };
+    assert_eq!(draw(&mut probe, 0, WORKING).background, Some(SUBAGENTS));
+    let now = std::time::SystemTime::now();
+    probe.session.provider_switched(now, now);
+    assert_eq!(draw(&mut probe, 1, b"").background, None);
+}
 
 #[test]
 fn pr136_shared_policy_shell_monitor_turns_finish_with_unchanged_listing() {

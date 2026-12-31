@@ -298,6 +298,9 @@ struct RuntimeStatusState {
     /// Only its choices tell that `provider_screen` is Blocked.
     choice_card: bool,
     provider_background: Option<BackgroundWork>,
+    /// A tmux /resume can change the validated thread without a new PTY binding.
+    codex_parent: Option<(Uuid, u64)>,
+    codex_children: Option<CodexChildren>,
     background_hold: BackgroundHold,
     background: Option<BackgroundWork>,
     prev_raw: Option<AgentStatus>,
@@ -368,6 +371,8 @@ impl RuntimeStatusState {
             provider_screen: None,
             choice_card: false,
             provider_background: None,
+            codex_parent: None,
+            codex_children: None,
             background_hold: BackgroundHold::default(),
             background: None,
             prev_raw: None,
@@ -779,6 +784,21 @@ impl RuntimeStatusState {
                     && !self.blocked_marker
             }
         };
+        let mut background = self.provider_background;
+        // Keep wake grace with the same conversation as the child. Another
+        // thread has its own turn, even if its first poll has no child records.
+        let hold = if let Some(children) = self.codex_children.as_mut().filter(|children| {
+            title_provider == TitleProvider::Codex
+                && children.binding == binding_rev
+                && Some(children.parent) == self.codex_parent
+        }) {
+            if !gone && children.running {
+                background.get_or_insert_default().subagents = true;
+            }
+            &mut children.hold
+        } else {
+            &mut self.background_hold
+        };
         // A switch doesn't change this. Until a new turn says otherwise the pane has
         // nothing running in its foreground. Only a title reading Working would end the
         // screen hold, and between turns Claude's title reads Idle, or has no glyph at all
@@ -786,7 +806,7 @@ impl RuntimeStatusState {
         // life. The screen hold still keeps it from alerting, and work that ends under it
         // gets no wake grace: this conversation has run no turn.
         let ended_before_a_turn =
-            self.provider_background.is_none() && self.screen_held && program_root.is_none();
+            background.is_none() && self.screen_held && program_root.is_none();
         // Ordered parser facts retain a Working turn that ended in one batch.
         // A repeated Done or a Blocked-only menu cannot reopen a released turn.
         let turn_ran = if program_root.is_some() {
@@ -795,7 +815,7 @@ impl RuntimeStatusState {
             working_to_nonworking
         };
         if turn_ran {
-            self.background_hold = BackgroundHold::default();
+            *hold = BackgroundHold::default();
         }
         let foreground_running = program_root.map_or_else(
             || {
@@ -810,24 +830,23 @@ impl RuntimeStatusState {
             || ended_before_a_turn
             || program_root.is_some_and(|root| root.state == ProgramState::Error)
         {
-            self.background_hold.release(now);
+            hold.release(now);
             (false, None)
         } else if !turn_over {
             if foreground_running {
-                self.background_hold.observe(None, true, now);
+                hold.observe(None, true, now);
             }
             (false, None)
         } else {
-            self.background_hold
-                .observe(self.provider_background, false, now)
+            hold.observe(background, false, now)
         };
         if let Some(deadline) = background_deadline {
             next_deadline = Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
         }
         // Returning metadata cannot reopen a released turn. Foreground evidence
         // still reports Working independently of the background hold.
-        let background_reads_working = background_holds
-            || (self.provider_background.is_some_and(|work| work.subagents) && !turn_over);
+        let background_reads_working =
+            background_holds || (background.is_some_and(|work| work.subagents) && !turn_over);
         let provider_screen = self
             .provider_screen
             .or(background_reads_working.then_some(AgentStatus::Working));
@@ -1129,7 +1148,7 @@ impl RuntimeStatusState {
         } else {
             self.fallback_coverage
         };
-        let background = self.provider_background.filter(|_| !exited);
+        let background = background.filter(|_| !exited);
         let public_changed = status != self.status
             || background != self.background
             || reason != self.reason
@@ -1591,6 +1610,15 @@ fn paint_antigravity_card(session: &TerminalSession, screen: &str) {
     session
         .process_probe_output(format!("\x1b[2J\x1b[H{}", screen.replace('\n', "\r\n")).as_bytes());
     session.set_idle_for_test(Duration::from_secs(5));
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CodexChildren {
+    /// Validated thread UUID and discovery generation, including a return to it.
+    parent: (Uuid, u64),
+    binding: u64,
+    running: bool,
+    hold: BackgroundHold,
 }
 
 /// A finished turn beside listed subagents reads Working. Shells and monitors
@@ -5229,6 +5257,63 @@ impl TerminalView {
 
     pub fn runtime_snapshot(&self) -> TerminalRuntimeSnapshot {
         self.runtime.snapshot(&self.session)
+    }
+
+    /// Only a persisted discovery names the conversation, never a forwarded title.
+    pub fn set_codex_parent(&mut self, parent: (Uuid, u64), cx: &mut Context<Self>) {
+        if self.title_provider == TitleProvider::Codex && self.runtime.codex_parent != Some(parent)
+        {
+            self.runtime.codex_parent = Some(parent);
+            if self.runtime.codex_children.is_some() {
+                self.refresh_runtime(cx);
+            }
+        }
+    }
+
+    /// The app has matched this observation to the pane's validated conversation.
+    pub fn set_codex_subagents(
+        &mut self,
+        launch: Uuid,
+        binding: u64,
+        parent: (Uuid, u64),
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exited
+            || self.title_provider != TitleProvider::Codex
+            || self.session.id != launch
+            || self.session.binding_revision() != binding
+        {
+            return;
+        }
+        let runtime = &mut self.runtime;
+        // A failed save advances the discovery generation but leaves the same
+        // conversation open. Its next confirmed end still belongs to that turn.
+        let parent = runtime
+            .codex_parent
+            .filter(|(id, _)| *id == parent.0)
+            .unwrap_or(parent);
+        if let Some(previous) = runtime
+            .codex_children
+            .as_mut()
+            .filter(|work| work.parent == parent && work.binding == binding)
+        {
+            if previous.running == running {
+                return;
+            }
+            previous.running = running;
+        } else if running {
+            runtime.codex_children = Some(CodexChildren {
+                parent,
+                binding,
+                running,
+                hold: runtime.background_hold,
+            });
+        } else {
+            return;
+        }
+        runtime.codex_parent = Some(parent);
+        self.refresh_runtime(cx);
     }
 
     /// Current-binding background metadata, without capturing the input state.

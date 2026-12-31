@@ -1452,6 +1452,18 @@ impl MuxelApp {
         }
         if self.try_persist() {
             for update in updates {
+                if let Some(pane) = self.workspace.instance(update.pane)
+                    && is_codex_program(pane.program.as_deref())
+                    && pane.session_id != update.previous_id
+                    && let Some(id) = pane.session_id.as_deref()
+                    && let Ok(thread) = Uuid::parse_str(id)
+                    && let Some(view) = self.discovery_terminal(update.pane)
+                {
+                    let generation = self.session_discoveries.binding_generation(update.pane);
+                    view.update(cx, |view, cx| {
+                        view.set_codex_parent((thread, generation), cx)
+                    });
+                }
                 if let Some(claude) = update.claude {
                     self.remember_claude_hook(update.pane, Some(claude.launch), claude.handled);
                     session_binding::acknowledge_claude_binding(claude.record);
