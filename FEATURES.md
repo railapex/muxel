@@ -1588,7 +1588,10 @@ feature is added or changed, update the matching entry here in the same change**
   it the keyboard; muxel's own shortcuts keep working until you click into a page.
   The toolbar can open the current page in the system browser. Native page context
   menus remain usable, and WebView2 stores its profile under muxel's app-data
-  directory rather than beside the executable.
+  directory rather than beside the executable. On Windows, a new or restored
+  browser pane stays hidden while it sets up its copy shortcuts, so you can
+  keep typing in another pane. If you enter a different address during startup,
+  only the latest address loads.
 - **Linux: a separate browser window** — gpui can't embed WebKitGTK, so links open
   in a muxel-managed browser window (a crash-isolated `muxel --browser` process);
   if WebKit isn't installed it falls back to the system browser with a note.

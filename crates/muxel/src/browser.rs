@@ -288,8 +288,8 @@ mod imp {
             &self,
         ) -> Result<wry::raw_window_handle::WindowHandle<'_>, wry::raw_window_handle::HandleError>
         {
-            // SAFETY: the handle belongs to the gpui window hosting this pane,
-            // which outlives the pane and therefore the task borrowing it.
+            // SAFETY: the task gets the handle from the live host immediately
+            // before wry reads it, without yielding on the UI thread.
             Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(self.0) })
         }
     }
@@ -355,6 +355,53 @@ mod imp {
           }, true);
         })();
     "#;
+
+    fn child_attributes(
+        storage: wry::WebViewAttributes<'_>,
+        new_window_tx: std::sync::mpsc::Sender<String>,
+    ) -> wry::WebViewAttributes<'_> {
+        wry::WebViewAttributes {
+            new_window_req_handler: Some(Box::new(move |url, _features| {
+                // Deny the native popup even if the pane has gone away.
+                let _ = new_window_tx.send(url);
+                wry::NewWindowResponse::Deny
+            })),
+            ..storage
+        }
+    }
+
+    /// Even wry's async builder pumps Win32 messages for every initialization
+    /// script. Yield to gpui until the copy keys are ready for the first page.
+    #[cfg(target_os = "windows")]
+    async fn build_child<'a>(
+        attrs: wry::WebViewAttributes<'a>,
+        parent: &'a ParentWindow,
+    ) -> anyhow::Result<wry::WebView> {
+        use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler as Registered;
+        use windows_webview::core::{Error, HRESULT, HSTRING};
+
+        let view = wry::WebViewBuilder::new_with_attributes(attrs)
+            .build_as_child_async(parent)
+            .await?;
+        let (send, ready) = async_channel::bounded(1);
+        let registered = Registered::create(Box::new(move |status, _| {
+            // Keep any unwind inside the COM boundary. A closed pane needs no reply.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = send.try_send(status);
+            }))
+            .map_err(|_| Error::from_hresult(HRESULT(0x80004005_u32 as i32)))
+        }));
+        // SAFETY: the view stays on the creating apartment. WebView2 retains
+        // the callback until it completes or drops the request.
+        unsafe {
+            view.webview()
+                .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(COPY_SCRIPT), &registered)?;
+        }
+        // If WebView2 abandons the request, let the receiver see it close.
+        drop(registered);
+        ready.recv().await??;
+        Ok(view)
+    }
 
     pub struct BrowserView {
         instance_id: uuid::Uuid,
@@ -568,32 +615,13 @@ mod imp {
 
             // Build the native webview from a spawned task, never inline here.
             //
-            // WebView2 (Windows) initialises its controller by running a nested
-            // Win32 message pump. Called inline, that pump re-enters gpui while
-            // `App`'s RefCell is still mutably borrowed by the update building
-            // this view, so the first foreground task it happens to run — a
-            // terminal's PTY reader, say — panics with "RefCell already
-            // borrowed". The async builder awaits a completion handler rather
-            // than pumping, and a task body holds no borrow before its first
-            // `update`, so neither hazard applies.
+            // On Windows wry still pumps Win32 messages to install its own IPC
+            // script. Hold no App borrow across that pump. Our copy script
+            // registers separately so gpui can run while we wait.
             //
             // Failure (e.g. the WebView2 runtime is missing) degrades to a
             // visible error row instead of crashing the pane.
-            //
-            // `HasWindowHandle::window_handle` is spelled out because gpui's
-            // inherent `Window::window_handle` otherwise wins and yields gpui's
-            // own `AnyWindowHandle`.
-            //
-            // gpui's test windows have no native window to host one (asking
-            // panics), so a pane built in a test is the one a failed webview
-            // leaves: its address bar and URL, with no page.
-            let parent = if cfg!(test) {
-                None
-            } else {
-                HasWindowHandle::window_handle(&*window)
-                    .ok()
-                    .map(|h| ParentWindow(h.as_raw()))
-            };
+            #[cfg(target_os = "macos")]
             let requested = url.clone();
             let (focus_tx, focus_events) = std::sync::mpsc::channel();
             let (new_window_tx, new_window_events) = std::sync::mpsc::channel();
@@ -602,50 +630,70 @@ mod imp {
 
             cx.spawn_in(window, async move |this, cx| {
                 #[cfg(target_os = "windows")]
-                let mut web_context =
-                    crate::browser_storage::windows_context_dir(muxel_store::data_dir())
+                let mut web_context = if cfg!(test) {
+                    None
+                } else {
+                    cx.background_executor()
+                        .spawn(async {
+                            crate::browser_storage::windows_context_dir(muxel_store::data_dir())
+                        })
+                        .await
                         .map(|dir| wry::WebContext::new(Some(dir)))
                         .map_err(|error| log::warn!("could not prepare browser storage: {error}"))
-                        .ok();
+                        .ok()
+                };
 
+                // The pane or its host may have closed during storage setup.
+                // gpui test windows have no native handle (asking panics).
+                if this.upgrade().is_none() {
+                    return;
+                }
+                let parent = if cfg!(test) {
+                    None
+                } else {
+                    cx.update(|window, _| {
+                        HasWindowHandle::window_handle(&*window)
+                            .ok()
+                            .map(|h| ParentWindow(h.as_raw()))
+                    })
+                    .ok()
+                    .flatten()
+                };
                 let built = match parent.as_ref() {
                     Some(parent) => {
                         #[cfg(target_os = "windows")]
-                        let Some(builder) = web_context
-                            .as_mut()
-                            .map(wry::WebViewBuilder::new_with_web_context)
-                        else {
+                        let Some(context) = web_context.as_mut() else {
                             let _ = this.update_in(cx, |this, _window, cx| {
                                 this.webview_failed = true;
                                 cx.notify();
                             });
                             return;
                         };
+                        #[cfg(target_os = "windows")]
+                        let storage = crate::browser_storage::windows_attributes(context);
                         #[cfg(target_os = "macos")]
-                        let builder = wry::WebViewBuilder::new_with_attributes(
-                            crate::browser_storage::unix_attributes(
-                                crate::user_data_dir::is_isolated(),
-                            ),
+                        let storage = crate::browser_storage::unix_attributes(
+                            crate::user_data_dir::is_isolated(),
                         );
-
-                        let builder = builder
+                        let attrs = child_attributes(storage, new_window_tx);
+                        #[cfg(target_os = "macos")]
+                        let built = wry::WebViewBuilder::new_with_attributes(attrs)
                             .with_url(&requested)
                             .with_initialization_script(COPY_SCRIPT)
-                            .with_new_window_req_handler(move |url, _features| {
-                                // A dropped receiver means this BrowserView was already torn down;
-                                // still deny the native popup so no orphan OS window escapes.
-                                let _ = new_window_tx.send(url);
-                                wry::NewWindowResponse::Deny
-                            });
-                        #[cfg(target_os = "macos")]
-                        let builder = builder
                             .with_initialization_script(PAGE_CLICK_SCRIPT)
                             .with_ipc_handler(move |req| {
                                 if req.body().as_str() == CLICK_MSG {
                                     let _ = focus_tx.send(true);
                                 }
-                            });
-                        let built = builder.build_as_child_async(parent).await.ok();
+                            })
+                            .build_as_child_async(parent)
+                            .await
+                            .ok();
+                        #[cfg(target_os = "windows")]
+                        let built = build_child(attrs, parent)
+                            .await
+                            .map_err(|error| log::warn!("failed to start WebView2: {error}"))
+                            .ok();
 
                         #[cfg(target_os = "windows")]
                         if let Some(webview) = built.as_ref() {
@@ -700,9 +748,20 @@ mod imp {
                         cx.notify();
                         return;
                     };
+                    // Only a live pane navigates, to the address it wants now.
+                    // Keep the view for corrections if the first address fails.
+                    #[cfg(target_os = "windows")]
+                    if let Err(error) = wv.load_url(&this.url) {
+                        log::warn!("WebView2 refused the first navigation: {error}");
+                    }
                     let wv = cx.new(|cx2| gpui_wry::WebView::new(wv, window, cx2));
                     // Re-apply whatever the pane changed while the build ran.
                     let visible = this.native_visible;
+                    #[cfg(target_os = "windows")]
+                    if visible {
+                        wv.update(cx, |wv, _| wv.show());
+                    }
+                    #[cfg(target_os = "macos")]
                     if !visible {
                         wv.update(cx, |wv, _| wv.hide());
                     }
@@ -728,6 +787,7 @@ mod imp {
                             wv.read(cx).raw(),
                         );
                     }
+                    #[cfg(target_os = "macos")]
                     if this.url != requested {
                         let current = this.url.clone();
                         wv.update(cx, |wv, _| wv.load_url(&current));
@@ -1231,6 +1291,21 @@ mod imp {
                 .track_focus(&self.focus_handle)
                 .child(toolbar)
                 .child(content)
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    mod startup_tests {
+        #[test]
+        fn webview2_starts_hidden_without_a_script_or_destination() {
+            let mut context = wry::WebContext::new(None);
+            let (tx, _) = std::sync::mpsc::channel();
+            let storage = crate::browser_storage::windows_attributes(&mut context);
+            let page = super::child_attributes(storage, tx);
+            assert!(!page.focused, "a restored tab must not take the keyboard");
+            assert!(!page.visible, "wait for the pane's current visibility");
+            assert!(page.initialization_scripts.is_empty());
+            assert!(page.url.is_none());
         }
     }
 }
