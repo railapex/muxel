@@ -2046,6 +2046,9 @@ pub struct UnlandedWork {
     /// Files changed or never added, as `git status` lists them.
     pub files: usize,
     pub commits: usize,
+    /// The project's branch used for the comparison was the worktree's own.
+    /// It must survive even if the project switches away during removal.
+    pub keep_branch: bool,
     /// See [`LeftBehind::submodules`].
     pub submodules: bool,
 }
@@ -2075,7 +2078,12 @@ pub fn unlanded_work(
 ) -> Result<UnlandedWork> {
     let loc = RepoLoc::Local(repo.to_path_buf());
     match checked_out_branch(&loc) {
-        Some(target) => work_outside(repo, path, branch, &[branch_ref(&target)]),
+        Some(target) => {
+            let mut work = work_outside(repo, path, branch, &[branch_ref(&target)])?;
+            work.keep_branch =
+                branch.is_some_and(|name| name.to_lowercase() == target.to_lowercase());
+            Ok(work)
+        }
         None => work_only_there(repo, path, branch, made_from),
     }
 }

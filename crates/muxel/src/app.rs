@@ -9741,6 +9741,10 @@ impl WorktreeAnswer {
     }
 }
 
+/// Close and Review check the project's branch. A workflow checks for work held nowhere else.
+type WorktreeCheck =
+    fn(&Path, &Path, Option<&str>, Option<&str>) -> anyhow::Result<integrations::UnlandedWork>;
+
 /// A worktree whose last instance just closed with work that isn't fully landed
 /// (uncommitted changes and/or unmerged commits), awaiting a Commit / Merge /
 /// Discard / Keep decision (shown in the dispose modal).
@@ -26619,7 +26623,12 @@ impl MuxelApp {
     fn settle_worktree(&mut self, w: &Worktree, cx: &mut Context<Self>) {
         match self.worktree_question(w) {
             Ok((_, work)) if work.is_none() => {
-                self.remove_landed_worktree_unasked(w, work.submodules, cx);
+                self.remove_landed_worktree_unasked(
+                    w,
+                    work.submodules,
+                    integrations::unlanded_work,
+                    cx,
+                );
             }
             Ok((_, work)) if self.web.keep_worktrees.remove(&w.id) => {
                 let project = self.workspace.project(w.project_id);
@@ -26723,13 +26732,13 @@ impl MuxelApp {
         self.add_event(NotifKind::Error, t("Worktree kept"), detail);
     }
 
-    /// Remove worktree `w`, which holds nothing that isn't in the project, and its
-    /// branch. Git isn't forced: what it won't remove by itself is kept, and so is
-    /// one with `submodules`, whose own commits nobody counted.
+    /// Repeat the caller's check after looking for other panes. Git isn't forced,
+    /// and a worktree with submodules stays because nobody counted their commits.
     fn remove_landed_worktree_unasked(
         &mut self,
         w: &Worktree,
         submodules: bool,
+        recheck: WorktreeCheck,
         cx: &mut Context<Self>,
     ) {
         if submodules {
@@ -26746,16 +26755,12 @@ impl MuxelApp {
         let root = project.root_path.clone();
         let w = w.clone();
         self.when_unused(Some(w.id), w.path.clone(), cx, move |app, cx| {
-            let work = integrations::work_only_there(
-                &root,
-                &w.path,
-                Some(w.branch.as_str()),
-                w.base.as_deref(),
-            );
+            let work = recheck(&root, &w.path, Some(&w.branch), w.base.as_deref());
             match work {
                 Ok(work) if work.is_none() && !work.submodules => {
                     let left = integrations::remove_clean_worktree(&root, &w.path);
-                    let branch_gone = !integrations::removal_refused(&left)
+                    let branch_gone = !work.keep_branch
+                        && !integrations::removal_refused(&left)
                         && integrations::delete_branch(&root, &w.branch);
                     app.finish_worktree_removal(
                         w.id,

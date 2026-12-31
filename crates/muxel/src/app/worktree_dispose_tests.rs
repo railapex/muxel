@@ -534,6 +534,39 @@ fn a_branch_that_the_project_has_under_another_spelling_stays() {
     assert!(lost.is_empty(), "the commits are on no branch: {lost:?}");
 }
 
+/// The project can switch away between the final comparison and branch deletion.
+#[test]
+fn a_branch_that_held_the_work_at_recheck_survives_a_project_switch() {
+    with_app(|cx, main, fx| {
+        fx.a.git(&["branch", "Muxel/old"]);
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let tip = git_out(&wt.path, &["rev-parse", "HEAD"]);
+        let holders = || {
+            fx.a.git(&["branch", "--format=%(refname:short)", "--contains", &tip])
+        };
+        let listed = holders();
+        assert!(listed.eq_ignore_ascii_case("muxel/wt"), "{listed}");
+        // Use Git's spelling, including Muxel/wt on case-insensitive filesystems.
+        fx.a.git(&["switch", "-q", "--ignore-other-worktrees", &listed]);
+        main.update(cx, |app, _, cx| {
+            let w = app.workspace.worktree(wt.wid).unwrap().clone();
+            app.remove_landed_worktree_unasked(
+                &w,
+                false,
+                |root, path, branch, base| {
+                    let work = crate::integrations::unlanded_work(root, path, branch, base)?;
+                    git_out(root, &["switch", "-q", "main"]);
+                    Ok(work)
+                },
+                cx,
+            );
+        });
+        assert!(!wt.path.exists());
+        assert_eq!(fx.a.git(&["branch", "--show-current"]), "main");
+        assert_eq!(holders(), listed, "the commit lost its only branch");
+    });
+}
+
 /// With the project on a commit that is on no branch, such as a tag's, what the
 /// worktree started with isn't work of its own.
 #[test]

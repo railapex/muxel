@@ -1210,7 +1210,8 @@ impl MuxelApp {
         let root = self.workspace.project(made.project_id);
         let root = root.map(|p| p.root_path.clone()).unwrap_or_default();
         let (branch, base) = (Some(made.branch.as_str()), made.base.as_deref());
-        let work = integrations::work_only_there(&root, &made.path, branch, base);
+        let check = integrations::work_only_there;
+        let work = check(&root, &made.path, branch, base);
         if let Ok(work) = &work
             && work.is_none()
         {
@@ -1220,7 +1221,7 @@ impl MuxelApp {
                 // An answer waiting on these panes has nothing left to act on.
                 self.take_deferred_worktree_dispose(made.project_id, wid);
             }
-            self.remove_landed_worktree_unasked(&made, work.submodules, cx);
+            self.remove_landed_worktree_unasked(&made, work.submodules, check, cx);
             // Git refuses a locked one.
             return self.workspace.worktree(wid).is_none();
         }
