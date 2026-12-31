@@ -62,6 +62,10 @@ pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
 /// A send that must stay in one conversation. A host too old to check it
 /// refuses the version, so it can't type into another conversation instead.
 pub const PINNED_SEND_VERSION: u32 = 5;
+/// Close the named panes as one request.
+pub const CLOSE_VERSION: u32 = 9;
+/// Open a web page in a project.
+pub const OPEN_VERSION: u32 = 17;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -182,6 +186,8 @@ pub enum Command {
     },
     /// Poll a creation approval without keeping a connection open.
     NewStatus { request_id: Uuid },
+    /// Open a web page without selecting its pane.
+    Open { project: String, url: String },
     /// One agent's state, or every agent's.
     Status {
         #[serde(default)]
@@ -228,6 +234,12 @@ pub enum Command {
         agent: String,
         keys: Vec<String>,
         /// Override the caller's own-pane guard only.
+        #[serde(default, skip_serializing_if = "is_false")]
+        force: bool,
+    },
+    /// Close all the named panes or none of them.
+    Close {
+        agents: Vec<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
     },
@@ -325,6 +337,26 @@ pub struct Response {
     /// Deadline (unix ms) until which the user can undo this pane's close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_until: Option<i64>,
+    /// Which panes refused a batch close. Nothing in the batch closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refusal>,
+}
+
+/// One name as supplied to `close`, the pane it resolved to if any, and why it stayed open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_code"
+    )]
+    pub code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub error: String,
 }
 
 impl Response {
@@ -337,6 +369,7 @@ impl Response {
             pasted: None,
             error: None,
             undo_until: None,
+            refused: Vec::new(),
         }
     }
 
@@ -350,6 +383,7 @@ impl Response {
             pasted: error.pasted,
             error: Some(error.message),
             undo_until: error.undo_until,
+            refused: error.refused,
         }
     }
 
@@ -366,6 +400,7 @@ impl Response {
                 .error
                 .unwrap_or_else(|| "muxel refused the request".into()),
             undo_until: self.undo_until,
+            refused: self.refused,
         })
     }
 }
@@ -378,7 +413,7 @@ fn known_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorCod
 
 /// Why `muxel ctl` didn't type into an agent, or couldn't reach muxel, as a word a
 /// script can act on; `error` says the same for people and may be reworded. Other
-/// failures (a bad command line, no agent by that name) carry only `error`.
+/// failures such as a bad command line carry only `error`.
 ///
 /// These refusals type nothing, except `input_changed` (input was interrupted
 /// and may have reached the pane) and `keys_partly_pressed` (some keys went in).
@@ -386,6 +421,14 @@ fn known_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorCod
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    /// No pane matches the supplied name or no pane holds the keyboard.
+    UnknownAgent,
+    /// More than one pane matches the supplied name or ID prefix.
+    AmbiguousAgent,
+    /// No project matches the supplied name or there is no active project.
+    UnknownProject,
+    /// More than one project matches the supplied name or ID prefix.
+    AmbiguousProject,
     /// Outside control was revoked before the mutation.
     ControlDisabled,
     /// Outside terminal creation is Off.
@@ -456,7 +499,7 @@ pub enum ErrorCode {
     /// The endpoint's owner process did not pass the liveness check.
     StaleEndpoint,
     /// muxel was already serving as many `muxel ctl` connections as it takes at
-    /// once, and read nothing of this one. Try again shortly.
+    /// once, or `close` couldn't confirm a pane was idle.
     Busy,
     /// This muxel doesn't know the request's command, or a field in or beside it,
     /// or its version isn't the one they need: `reason` is `unknown_command`,
@@ -484,6 +527,7 @@ pub struct Error {
     pub pasted: Option<bool>,
     pub message: String,
     pub undo_until: Option<i64>,
+    pub refused: Vec<Refusal>,
 }
 
 impl Error {
@@ -494,6 +538,7 @@ impl Error {
             pasted: None,
             message: message.into(),
             undo_until: None,
+            refused: Vec::new(),
         }
     }
 
@@ -505,6 +550,7 @@ impl Error {
             message: "the pane is closing: undo the close in muxel before sending more input"
                 .into(),
             undo_until: Some(undo_until),
+            refused: Vec::new(),
         }
     }
 
@@ -554,6 +600,7 @@ impl From<String> for Error {
             pasted: None,
             message,
             undo_until: None,
+            refused: Vec::new(),
         }
     }
 }
@@ -832,7 +879,15 @@ fn normalize(name: &str) -> String {
 
 /// Whether `query` can be an id: a full UUID, or at least four hex digits.
 pub(crate) fn id_like(query: &str) -> bool {
-    query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    let mut digits = 0;
+    for byte in query.bytes() {
+        if byte.is_ascii_hexdigit() {
+            digits += 1;
+        } else if byte != b'-' {
+            return false;
+        }
+    }
+    digits >= 4
 }
 
 pub(crate) fn id_matches(id: Uuid, query: &str) -> bool {
@@ -847,17 +902,17 @@ pub fn resolve_agent(
     query: &str,
     agents: &[AgentEntry],
     focused: Option<Uuid>,
-) -> Result<Uuid, String> {
+) -> Result<Uuid, Error> {
     let query = query.trim();
     if query.is_empty() {
-        return Err("no agent given".into());
+        return Err(Error::new(ErrorCode::UnknownAgent, "no agent given"));
     }
     if matches!(query, "focused" | "active" | ".") {
         return focused
             .filter(|id| agents.iter().any(|a| a.id == *id))
-            .ok_or_else(|| "no pane is focused".into());
+            .ok_or_else(|| Error::new(ErrorCode::UnknownAgent, "no pane is focused"));
     }
-    let by_id = |id_query: &str| -> Option<Result<Uuid, String>> {
+    let by_id = |id_query: &str| -> Option<Result<Uuid, Error>> {
         let hits: Vec<&AgentEntry> = agents
             .iter()
             .filter(|a| id_matches(a.id, id_query))
@@ -890,22 +945,26 @@ pub fn resolve_agent(
             .filter(|id| id_like(id))
             .and_then(&by_id)
             .unwrap_or_else(|| {
-                Err(format!(
-                    "no agent matches '{query}' — run `muxel ctl panes` to list them"
+                Err(Error::new(
+                    ErrorCode::UnknownAgent,
+                    format!("no agent matches '{query}' — run `muxel ctl panes` to list them"),
                 ))
             }),
         many => Err(ambiguous(query, many)),
     }
 }
 
-fn ambiguous(query: &str, hits: &[&AgentEntry]) -> String {
+fn ambiguous(query: &str, hits: &[&AgentEntry]) -> Error {
     let list: Vec<String> = hits
         .iter()
         .map(|a| format!("{} ({} in {})", short_id(a.id), a.name, a.project))
         .collect();
-    format!(
-        "'{query}' matches more than one agent: {} — use an id",
-        list.join(", ")
+    Error::new(
+        ErrorCode::AmbiguousAgent,
+        format!(
+            "'{query}' matches more than one agent: {} — use an id",
+            list.join(", ")
+        ),
     )
 }
 
@@ -914,12 +973,12 @@ pub fn resolve_project(
     query: &str,
     projects: &[(Uuid, &str)],
     active: Option<Uuid>,
-) -> Result<Uuid, String> {
+) -> Result<Uuid, Error> {
     let query = query.trim();
     if matches!(query, "active" | "focused" | ".") {
-        return active.ok_or_else(|| "no project is active".into());
+        return active.ok_or_else(|| Error::new(ErrorCode::UnknownProject, "no project is active"));
     }
-    if id_like(query) {
+    let ambiguous_id = if id_like(query) {
         let hits: Vec<Uuid> = projects
             .iter()
             .filter(|(id, _)| id_matches(*id, query))
@@ -928,7 +987,10 @@ pub fn resolve_project(
         if let [one] = hits.as_slice() {
             return Ok(*one);
         }
-    }
+        !hits.is_empty()
+    } else {
+        false
+    };
     let name = normalize(query);
     let hits: Vec<Uuid> = projects
         .iter()
@@ -937,11 +999,13 @@ pub fn resolve_project(
         .collect();
     match hits.as_slice() {
         [one] => Ok(*one),
-        [] => Err(format!(
-            "no project matches '{query}' — run `muxel ctl projects` to list them"
+        [] if !ambiguous_id => Err(Error::new(
+            ErrorCode::UnknownProject,
+            format!("no project matches '{query}' — run `muxel ctl projects` to list them"),
         )),
-        _ => Err(format!(
-            "'{query}' matches more than one project — use its id"
+        _ => Err(Error::new(
+            ErrorCode::AmbiguousProject,
+            format!("'{query}' matches more than one project — use its id"),
         )),
     }
 }
@@ -1732,6 +1796,7 @@ usage: muxel ctl <command> [args]
                                  open in background; --focus selects and raises;
                                  --background is a compatibility no-op; --prompt - reads stdin
   new-status REQUEST_ID          poll a pending creation's final reply
+  open PROJECT URL               open an http or https page in the background
   status [AGENT]                 an agent's status (or every agent's)
   show AGENT [--full]            last prompt, last reply, pending question
   screen AGENT [--lines N]       raw terminal text (default 60 lines)
@@ -1747,6 +1812,7 @@ usage: muxel ctl <command> [args]
   answer AGENT OPTION [--force]  pick a numbered option of a pending question
   keys AGENT KEY... [--force]    press keys: enter esc tab shift-tab up down
                                  left right backspace space ctrl-c, or a character
+  close AGENT... [--force]       close named terminals, pages and saved files
   task list                      open tasks in the Tasks panel
   task show TASK                 one task and its notes
   task take TASK                 assign a task to yourself and start it
@@ -1846,6 +1912,12 @@ pub fn command_help(command: &str) -> Option<&'static str> {
         "keys" => {
             "usage: muxel ctl keys AGENT KEY... [--force]\nPress keys such as enter, esc, tab, arrows, backspace and ctrl-c. --force permits your own pane, and one that hasn't drawn anything yet."
         }
+        "open" => {
+            "usage: muxel ctl open PROJECT URL\nOpen an http or https page in the background. Requires outside control and the built-in browser. A pane in PROJECT opens the page beside itself. Reuses a page at the same address. Returns agent and uuid, both null for a separate browser window on Linux."
+        }
+        "close" => {
+            "usage: muxel ctl close AGENT... [--force]\nClose named terminals, pages and editors, all or none. `focused` means the pane muxel has focused, even while another app is in front. The user has 15 seconds to Undo a running terminal or page close. Undo restores only the page address. An exited terminal with no session left and a saved file close immediately. Unsaved text refuses even with --force. Terminals need the same permissions as typing. A busy or uncertain terminal needs --force, which skips its final work check. Check refused for the panes that kept the batch open."
+        }
         "task" => {
             "usage: muxel ctl task list | show TASK | take TASK | progress TASK TEXT [--percent N] [--status in_progress|blocked|done]\nWork with the Tasks panel. TASK is a task id or the start of one. With outside control off, a local task pane may use these on its own task if its environment reaches the agent's tools. The CLI reads the pane ID and per-launch proof from that environment. Relaunch older task panes to get a proof. progress adds a note; agents should report every meaningful step, and --status done when the task is finished."
         }
@@ -1870,6 +1942,7 @@ fn unknown_command_error(command: &str) -> String {
             "panes",
             "new",
             "new-status",
+            "open",
             "status",
             "show",
             "screen",
@@ -1877,6 +1950,7 @@ fn unknown_command_error(command: &str) -> String {
             "wait",
             "answer",
             "keys",
+            "close",
             "task",
             "workflow",
             "skill",
@@ -1938,6 +2012,15 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     }
     if cmd == "new" {
         return new::parse(rest);
+    }
+    if cmd == "open" {
+        return match rest {
+            [project, url] if !url.starts_with("--") => Ok(CliCommand::Request(Command::Open {
+                project: project.clone(),
+                url: url.clone(),
+            })),
+            _ => Err("usage: muxel ctl open PROJECT URL".into()),
+        };
     }
     if cmd == "task" {
         return parse_task(rest);
@@ -2084,6 +2167,18 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
                 return Err(format!("unknown key '{bad}'"));
             }
             Command::Keys { agent, keys, force }
+        }
+        "close" => {
+            agent(&words)?;
+            if full || turn || lines.is_some() || timeout.is_some() {
+                return Err("usage: muxel ctl close AGENT... [--force]".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            let agents = words
+                .into_iter()
+                .filter(|s| seen.insert(s.clone()))
+                .collect();
+            Command::Close { agents, force }
         }
         "wait" => {
             at_most(1)?;
@@ -2602,6 +2697,21 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   the agent is blocked on.
 - `muxel ctl keys AGENT KEY...` - press keys: enter, esc, tab, shift-tab, up, down,
   left, right, backspace, space, ctrl-c, or any single character.
+- `muxel ctl open PROJECT URL` - open an http or https page in the background.
+  Requires outside control and the built-in browser. When run from a pane in
+  PROJECT it opens beside that pane. An open page at the same address is
+  returned without reloading it. Addresses must omit user names and passwords.
+  The reply gives `agent` and `uuid` for `close`. Both are null on Linux, where
+  the browser opens in a separate window (`window` is `helper` or `system`).
+- `muxel ctl close AGENT... [--force]` - close named terminals, pages and editors.
+  If any refuse, all stay open and `refused` lists the reasons. A saved file
+  closes immediately. Unsaved text refuses even with `--force` (`unsaved_text`).
+  Terminals need the same permissions as typing. An exited terminal with no
+  session left closes immediately. Running terminals and pages give the user
+  15 seconds to Undo. A page gets only its address back. The reply gives
+  `undo_until` in Unix milliseconds, or null for an immediate close. Use
+  `--force` only if willing to interrupt work. A busy or uncertain pane then
+  closes without a final work check. Quiet panes are checked again.
 
 For an agent kept in tmux, `send`, `answer`, `keys` and a `new --prompt` task
 go to the agent's own tmux pane through tmux (`paste-buffer`, `send-keys`),
@@ -2735,7 +2845,7 @@ here).
 ## Errors
 
 Creation permission/approval refusals, typing refusals from `send`, `answer` or
-`keys`, and host connection failures have a `code`:
+`keys`, pane close refusals and host connection failures can have a `code`:
 
 - `working`, `blocked`, `starting` - not now: `wait`, answer its question, or try
   again in a moment. `blocked` with `reason: prompt_hidden` means muxel can't see
@@ -2795,7 +2905,9 @@ Creation permission/approval refusals, typing refusals from `send`, `answer` or
   started, or a creation status poll failed. `stale_endpoint` means the
   recorded host process could not be verified.
 - `busy` - muxel was already serving as many ctl connections as it takes and
-  read nothing of this request; nothing was done. Try again shortly.
+  read nothing of this request. Try again shortly. On a pane in `refused`,
+  check the reason before closing it (`settling`, `awaiting_reply`,
+  `another_client`, `session_may_outlive` or `unconfirmed_idle`).
 - `unsupported_request` - the running muxel doesn't know the command (`reason:
   unknown_command`) or a field in or beside it (`unknown_field`), or the request's
   `version` isn't the one they need (`version`). Nothing was done. Use the muxel
@@ -3277,6 +3389,53 @@ mod tests {
     }
 
     #[test]
+    fn open_takes_one_project_and_one_address() {
+        let args = words(&["open", "my project", "https://example.test/?a=b#c"]);
+        let CliCommand::Request(parsed) = parse_cli(&args).unwrap() else {
+            panic!("expected a request");
+        };
+        assert_eq!(super::request_version(&parsed), 17);
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::json!({"cmd":"open","project":"my project","url":"https://example.test/?a=b#c"})
+        );
+        for args in [
+            words(&["open", "active"]),
+            words(&["open", "active", "https://example.test/", "--focus"]),
+            words(&["open", "active", "https://example.test/", "--force"]),
+        ] {
+            assert!(parse_cli(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn close_names_each_pane_once_and_keeps_force_explicit() {
+        for (args, command) in [
+            (
+                words(&["close", "a", "b", "a", "--force"]),
+                serde_json::json!({"cmd":"close","agents":["a","b"],"force":true}),
+            ),
+            (
+                words(&["close", "a"]),
+                serde_json::json!({"cmd":"close","agents":["a"]}),
+            ),
+        ] {
+            let CliCommand::Request(parsed) = parse_cli(&args).unwrap() else {
+                panic!("expected a request");
+            };
+            assert_eq!(super::request_version(&parsed), 9);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), command);
+        }
+        for args in [
+            words(&["close", "--force"]),
+            words(&["close", "a", "--session-id", "s"]),
+            words(&["close", "a", "--lines", "2"]),
+        ] {
+            assert!(parse_cli(&args).is_err());
+        }
+    }
+
+    #[test]
     fn closing_refusal_round_trips_its_undo_deadline() {
         let deadline = 1_800_000_000_015;
         let error = Error::closing(deadline);
@@ -3691,8 +3850,9 @@ mod tests {
         assert_eq!(resolve_agent("focused", &agents, Some(b)), Ok(b));
         assert!(resolve_agent("focused", &agents, None).is_err());
         let err = resolve_agent("codex", &agents, None).unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::AmbiguousAgent));
         assert!(
-            err.contains("9f000000") && err.contains("9f001111"),
+            err.message.contains("9f000000") && err.message.contains("9f001111"),
             "{err}"
         );
         // A shared id prefix is ambiguous rather than silently picking one.
@@ -3722,9 +3882,14 @@ mod tests {
         assert!(
             resolve_agent("pane1a2b", &agents, None)
                 .unwrap_err()
+                .message
                 .contains("more than one")
         );
         assert_eq!(resolve_agent("panebench", &agents, None), Ok(a));
+        for query in ["pane----", "pane1-a2", "----", "1a2-"] {
+            assert!(resolve_agent(query, &agents[..1], None).is_err(), "{query}");
+        }
+        assert_eq!(resolve_agent("pane1a-2b", &agents[..1], None), Ok(a));
     }
 
     #[test]

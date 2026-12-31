@@ -15993,7 +15993,7 @@ impl MuxelApp {
                 }
             }
             InstanceKind::Browser => {
-                if !self.browsers.contains_key(&iid) {
+                if !self.is_closing(iid) && !self.browsers.contains_key(&iid) {
                     let instance = self.workspace.instance(iid);
                     let url = instance.and_then(|i| i.browser_url.clone());
                     // A project file's local URL is this machine's own, and a
@@ -21497,9 +21497,14 @@ impl MuxelApp {
         &mut self,
         request: crate::browser::LinuxBrowserRequest<'_>,
         cx: &mut Context<Self>,
-    ) {
-        let report_fallback = matches!(&request, crate::browser::LinuxBrowserRequest::Link(_));
-        match crate::browser::launch_linux_browser(request, cx) {
+    ) -> crate::browser::LinuxBrowserDispatch {
+        use crate::browser::LinuxBrowserRequest;
+        let report_fallback = matches!(
+            &request,
+            LinuxBrowserRequest::Link(_) | LinuxBrowserRequest::BackgroundLink(_)
+        );
+        let dispatch = crate::browser::launch_linux_browser(request, cx);
+        match dispatch {
             crate::browser::LinuxBrowserDispatch::SystemBrowser if report_fallback => self
                 .add_event(
                     NotifKind::Error,
@@ -21515,6 +21520,7 @@ impl MuxelApp {
             crate::browser::LinuxBrowserDispatch::Helper
             | crate::browser::LinuxBrowserDispatch::SystemBrowser => {}
         }
+        dispatch
     }
 
     /// Create a new agent from the current preset as a tab in the active pane.
@@ -22610,36 +22616,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
-        // Web resources require an exact URL match. Local files reuse by decoded
-        // path so raw/file URI spellings and source fragments share one pane.
-        // A popped-out page has left the layout but is still open. A page is
-        // matched by the page it's on now, as its webview reports it, which a
-        // link clicked in it or a redirect changes before the tick syncs the
-        // instance's URL; an address-bar navigation that hasn't committed
-        // counts as where it is going.
-        if let Some(iid) = self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(self.popouts.keys().copied())
-            .find(|iid| {
-                self.workspace.instance(*iid).is_some_and(|instance| {
-                    instance.kind == InstanceKind::Browser
-                        && instance.project_id == pid
-                        && match self.browser_view(*iid) {
-                            Some(view) => {
-                                same_browser_resource(&view.read(cx).current_url(cx), &url)
-                            }
-                            None => instance
-                                .browser_url
-                                .as_deref()
-                                .is_some_and(|existing| same_browser_resource(existing, &url)),
-                        }
-                })
-            })
-        {
+        if let Some(iid) = self.browser_showing(pid, &url, cx) {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
@@ -22657,6 +22634,53 @@ impl MuxelApp {
             cx.notify();
             return Some(iid);
         }
+        self.create_browser_in_project(pid, url, origin, placement, focus, window, cx)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn browser_showing(&self, pid: Uuid, url: &str, cx: &App) -> Option<Uuid> {
+        // Web resources require an exact URL match. Local files reuse by decoded
+        // path so raw/file URI spellings and source fragments share one pane.
+        // A popped-out page has left the layout but is still open. A page is
+        // matched by the page it's on now, as its webview reports it, which a
+        // link clicked in it or a redirect changes before the tick syncs the
+        // instance's URL; an address-bar navigation that hasn't committed
+        // counts as where it is going.
+        self.workspace
+            .project(pid)
+            .map(|p| p.instances())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.popouts.keys().copied())
+            .find(|iid| {
+                self.workspace.instance(*iid).is_some_and(|instance| {
+                    instance.kind == InstanceKind::Browser
+                        && instance.project_id == pid
+                        && match self.browser_view(*iid) {
+                            Some(view) => {
+                                same_browser_resource(&view.read(cx).current_url(cx), url)
+                            }
+                            None => instance
+                                .browser_url
+                                .as_deref()
+                                .is_some_and(|existing| same_browser_resource(existing, url)),
+                        }
+                })
+            })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_browser_in_project(
+        &mut self,
+        pid: Uuid,
+        url: String,
+        origin: ResourceOrigin,
+        placement: Option<PlacementMode>,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
         let instance = Instance::browser(pid, url.clone());
         let iid = instance.id;
         if !self.place_resource_instance(pid, instance, origin, placement) {
@@ -26192,6 +26216,12 @@ impl MuxelApp {
         ends_session: bool,
         cx: &mut Context<Self>,
     ) {
+        self.guard_popout_handoff(iid, cx);
+        self.close_pane(iid, reason, ends_session, cx);
+    }
+
+    /// An outside close can also take away the pop-out with the keyboard.
+    fn guard_popout_handoff(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         if let Some(popout) = self.popouts.get(&iid)
             && cx.active_window() == Some(popout.window.into())
         {
@@ -26201,7 +26231,6 @@ impl MuxelApp {
                 let _ = this.update(cx, |this, _| this.popout_handoff = None);
             }));
         }
-        self.close_pane(iid, reason, ends_session, cx);
     }
 
     /// [`Self::close_instance_inner`], which leaves tmux alone without `ends_session`.
@@ -26260,6 +26289,9 @@ impl MuxelApp {
         }
         // Editors just drop (their buffer is in memory); nothing to kill.
         self.editors.remove(&iid);
+        // A clean editor closed during a window move mustn't come back on the next frame.
+        self.pending_editor_rebuild.retain(|(id, _)| *id != iid);
+        self.pending_editor_redock.retain(|(id, ..)| *id != iid);
         // Dropping a BrowserView hides its native webview (gpui-wry Drop impl).
         self.browsers.remove(&iid);
 
