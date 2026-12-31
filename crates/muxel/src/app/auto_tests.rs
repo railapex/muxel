@@ -429,6 +429,31 @@ fn with_pane(agent: Option<&str>, run: impl FnOnce(&mut TestAppContext, &Main, &
     });
 }
 
+#[test]
+fn auto_waits_for_the_reset_before_typing() {
+    for (agent, prompt, notice) in [
+        (
+            "claude",
+            PROMPT,
+            "● You've hit your weekly limit · resets Jan 3, 2pm (UTC)",
+        ),
+        (
+            "codex",
+            CODEX_PROMPT,
+            "■ You’ve hit your usage limit. Try again later.",
+        ),
+    ] {
+        with_pane(Some(agent), |cx, main, pane| {
+            let mut rows = vec!["3 pending", "", notice, ""];
+            rows.extend_from_slice(&prompt[4..]);
+            pane.draw(cx, &rows);
+            pane.switch_auto_on(cx, main);
+            assert!(!pane.acts(cx, main, 20), "{agent} received input");
+            assert_eq!(Pane::told(cx, main), 1);
+        });
+    }
+}
+
 /// Whoever started the agent.
 #[test]
 fn auto_types_into_an_empty_box_and_presses_enter() {

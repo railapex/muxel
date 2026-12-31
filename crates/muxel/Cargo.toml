@@ -69,6 +69,8 @@ arboard = { version = "3.6", default-features = false }
 ignore = "0.4"
 # Local wall-clock time for scheduled Loops (time-of-day + interval firing).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Already in the tree through chrono. Only identify the local zone.
+iana-time-zone = "0.1"
 # In-app updater: check GitHub Releases (ureq, blocking on a bg thread), replace
 # the running binary (self_replace), and unpack the Windows/macOS zip (zip).
 ureq = { version = "2", features = ["json", "tls"] }
