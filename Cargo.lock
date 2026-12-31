@@ -5423,6 +5423,7 @@ dependencies = [
  "gpui_platform",
  "gtk",
  "hex",
+ "iana-time-zone",
  "ignore",
  "image",
  "keyring",

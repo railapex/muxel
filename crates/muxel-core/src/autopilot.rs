@@ -7,9 +7,9 @@
 //!
 //! Everything here is deterministic and unit-tested. The app (`muxel` crate)
 //! samples each auto-enabled pane every tick, feeds its status and visible screen
-//! to [`AutoContinue::step`], and acts on the returned [`AutoAction`]. No timers,
-//! no I/O, no agent-specific coupling beyond the todo-list heuristics below.
+//! to [`AutoContinue::step_at`], and acts on the returned [`AutoAction`].
 
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDateTime, Utc};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -62,6 +62,8 @@ pub fn has_own_auto_continue_message(pane: Option<&str>, default: &str) -> bool 
 /// resumes, re-pausing on the very same screen, forever. A responsive agent that
 /// keeps answering with fresh text never trips it, even if no todo item completes.
 pub const MAX_NO_PROGRESS_CONTINUES: u32 = 3;
+
+const RETRY: Duration = Duration::minutes(3);
 
 /// Ticks (the app samples ~once a second) to wait before nudging the *same*
 /// unchanged screen again — grace for the agent to react to the last nudge before
@@ -133,6 +135,10 @@ pub enum AutoAction {
     WaitsForText,
     /// The same, while muxel can't read an input box.
     WaitsForBox,
+    WaitUntil(DateTime<Utc>),
+    RetryUntil(DateTime<Utc>),
+    /// A reset didn't move forward, or the short retry window expired.
+    StopLimit,
     /// Auto-continue disarmed itself: `continue` fired repeatedly against a screen
     /// that never changed — a dead loop. The app tells the user and clears the toggle.
     StopStalled,
@@ -163,6 +169,15 @@ pub struct AutoContinue {
     last_nudge_screen: Option<u64>,
     /// Consecutive nudges fired against an unchanged screen.
     no_progress: u32,
+    /// A known reset and the last one we already tried.
+    reset: Option<DateTime<Utc>>,
+    tried: Option<DateTime<Utc>>,
+    /// Next attempt and hard stop for failures without a usable deadline.
+    retry: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    owner: Option<(u64, Option<std::time::Instant>)>,
+    cancelled: bool,
+    /// Anchor a date-less clock to the day the notice arrived, even across sleep.
+    notice: Option<(String, Option<DateTime<Utc>>)>,
     /// For how many ticks the agent has waited without the keyboard.
     keyless_ticks: u32,
     /// Whether the user was told of that.
@@ -231,7 +246,7 @@ impl AutoContinue {
         if let Some(screen) = screen {
             self.work_left = Some(has_work(screen));
         }
-        if self.work_left == Some(false) {
+        if self.work_left == Some(false) || self.reset.is_some() {
             return AutoAction::None;
         }
         self.keyless_ticks = self.keyless_ticks.saturating_add(1);
@@ -287,9 +302,25 @@ impl AutoContinue {
         self.box_read
     }
 
+    /// A pending send belongs to one conversation and ends when the person takes over.
+    pub fn observe(&mut self, binding: u64, input: Option<std::time::Instant>) {
+        let owner = (binding, input);
+        if self.owner.replace(owner).is_some_and(|old| old != owner) && self.notice.is_some() {
+            self.clear_wait();
+        }
+    }
+
+    fn clear_wait(&mut self) {
+        // Leave a cancelled notice alone until the reply changes.
+        self.cancelled = self.notice.is_some();
+        self.reset = None;
+        self.tried = None;
+        self.retry = None;
+    }
+
     /// `action` once it has waited long enough, and only once.
     fn tell(&mut self, waited: u32, action: AutoAction) -> AutoAction {
-        if self.told.is_some() || waited < WAITING_TICKS {
+        if self.reset.is_some() || self.told.is_some() || waited < WAITING_TICKS {
             return AutoAction::None;
         }
         self.told = Some(self.unsent.clone());
@@ -312,6 +343,17 @@ impl AutoContinue {
     ///   fast bounces (an agent that errors out and re-pauses in under a tick) that
     ///   slip through the sampling.
     pub fn step(&mut self, activity: PaneActivity, screen: &str) -> AutoAction {
+        self.step_at(activity, screen, Utc::now(), false, None)
+    }
+
+    pub fn step_at(
+        &mut self,
+        activity: PaneActivity,
+        screen: &str,
+        now: DateTime<Utc>,
+        remote: bool,
+        zone: Option<&str>,
+    ) -> AutoAction {
         if !self.enabled {
             return AutoAction::None;
         }
@@ -320,6 +362,9 @@ impl AutoContinue {
         self.keyless_told = false;
         self.work_left = (activity != PaneActivity::Working).then(|| has_work(screen));
 
+        if activity == PaneActivity::Working && self.reset.is_some() {
+            self.clear_wait();
+        }
         // Track screen stillness every tick, whatever the status.
         let digest = screen_digest(screen);
         if self.last_screen == Some(digest) {
@@ -368,6 +413,17 @@ impl AutoContinue {
             }
             return AutoAction::None;
         }
+        if let Some(error) = failure(screen) {
+            if self.notice.as_ref().is_none_or(|(text, _)| *text != error) {
+                let at = reset_at(&error, now, remote, zone);
+                self.notice = Some((error, at));
+                self.cancelled = false;
+            }
+            return self.at_limit(now);
+        }
+        if self.notice.take().is_some() {
+            self.clear_wait();
+        }
         if !should_continue(screen) {
             return AutoAction::None; // the plan looks done and it isn't asking
         }
@@ -394,6 +450,144 @@ impl AutoContinue {
         self.last_nudge_screen = Some(digest);
         self.cooldown = COOLDOWN_TICKS;
         AutoAction::Continue
+    }
+
+    fn at_limit(&mut self, now: DateTime<Utc>) -> AutoAction {
+        if self.cancelled || self.cooldown > 0 || !self.box_read {
+            return AutoAction::None;
+        }
+        let reset = self.notice.as_ref().and_then(|(_, at)| *at);
+        if let Some(at) = reset
+            && self.tried.is_some_and(|last| at <= last)
+        {
+            self.disable();
+            return AutoAction::StopLimit;
+        }
+        if let Some(at) = reset.filter(|at| *at > now || Some(*at) == self.reset) {
+            if now < at {
+                if self.reset.replace(at) != Some(at) {
+                    self.retry = None;
+                    return AutoAction::WaitUntil(at);
+                }
+                return AutoAction::None;
+            }
+            self.tried = self.reset.take();
+        } else {
+            self.reset = None;
+            let Some((next, stop)) = self.retry else {
+                let stop = now + RETRY * 4;
+                self.retry = Some((now + RETRY, stop));
+                return AutoAction::RetryUntil(stop);
+            };
+            if now >= stop {
+                self.disable();
+                return AutoAction::StopLimit;
+            }
+            if now < next {
+                return AutoAction::None;
+            }
+            self.retry = Some((now + RETRY, stop));
+        }
+        self.last_nudge_screen = self.last_screen;
+        self.cooldown = COOLDOWN_TICKS;
+        AutoAction::Continue
+    }
+}
+
+/// Only the opening of the last reply can be a notice. Claude can also hang
+/// an error directly under a prompt, but not under a tool call.
+fn failure(screen: &str) -> Option<String> {
+    let lines: Vec<_> = screen.lines().map(str::trim_end).collect();
+    let prompts = ['❯', '›', '»', '>'];
+    let bullets = ['●', '⏺', '■', '•'];
+    let mut at = lines
+        .iter()
+        .rposition(|l| l.starts_with(prompts) || l.starts_with(bullets))
+        .unwrap_or(0);
+    if lines.get(at)?.starts_with(prompts) {
+        at += 1;
+        while lines.get(at)?.is_empty() {
+            at += 1;
+        }
+        if !lines[at].trim_start().starts_with('⎿') {
+            return None;
+        }
+    }
+    let first = lines[at]
+        .trim_start()
+        .trim_start_matches(bullets)
+        .trim_start_matches('⎿')
+        .trim();
+    let mut words: String = std::iter::once(first)
+        .chain(
+            lines[at + 1..]
+                .iter()
+                .copied()
+                .take_while(|s| !s.is_empty() && !s.starts_with(['─', '✻', '⎿'])),
+        )
+        .flat_map(str::split_whitespace)
+        .collect();
+    words = words.replace('’', "'");
+    let limit = words.strip_prefix("You'vehityour").is_some_and(|s| {
+        s.starts_with("weeklylimit")
+            || s.starts_with("sessionlimit")
+            || s.starts_with("usagelimit")
+            || s.trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with("-hourlimit")
+    });
+    (limit
+        || words.starts_with("APIError:Can'treachtheAPIserver")
+        || words.starts_with("Connectionlost")
+        || words.starts_with("streamdisconnected"))
+    .then_some(words)
+}
+
+fn reset_at(
+    words: &str,
+    now: DateTime<Utc>,
+    remote: bool,
+    zone: Option<&str>,
+) -> Option<DateTime<Utc>> {
+    let codex = words.starts_with("You'vehityourusagelimit.");
+    let (_, time) = if codex {
+        words
+            .rsplit_once("tryagainat")
+            .or_else(|| words.rsplit_once("Tryagainat"))?
+    } else {
+        words.split_once("limit·resets")?
+    };
+    let time = time.split('·').next()?.trim_end_matches('.');
+    let (time, utc) = match time.split_once('(') {
+        Some((clock, "UTC)")) => (clock, true),
+        Some((clock, name)) if Some(name.strip_suffix(')')?) == zone => (clock, false),
+        None if !remote => (time, false),
+        _ => return None,
+    };
+    let today = if utc {
+        now.date_naive()
+    } else {
+        now.with_timezone(&Local).date_naive()
+    };
+    let mut stamp =
+        if let Some((day, clock)) = time.split_once(',').or_else(|| time.split_once("at")) {
+            if codex {
+                let day = day.trim_end_matches(char::is_alphabetic);
+                format!("{day},{clock}")
+            } else {
+                let year = today.year() + i32::from(today.month() == 12 && day.starts_with("Jan"));
+                format!("{day},{year}{clock}")
+            }
+        } else {
+            format!("{}{time}", today.format("%b%d,%Y"))
+        };
+    if !stamp.contains(':') && (stamp.ends_with("pm") || stamp.ends_with("am")) {
+        stamp.insert_str(stamp.len() - 2, ":00");
+    }
+    let stamp = NaiveDateTime::parse_from_str(&stamp, "%b%d,%Y%I:%M%p").ok()?;
+    if utc {
+        Some(stamp.and_utc())
+    } else {
+        Some(stamp.and_local_timezone(Local).single()?.to_utc())
     }
 }
 
@@ -521,6 +715,7 @@ mod tests {
         STABLE_TICKS_REQUIRED, WAITING_TICKS, auto_continue_message, has_own_auto_continue_message,
         has_pending_tasks, is_checkpoint_pause, looks_finished, pane_auto_continue_message,
     };
+    use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 
     #[test]
     fn only_a_pane_message_unlike_the_default_counts_as_its_own() {
@@ -1046,5 +1241,204 @@ Wrapped up.
             }
         }
         assert_eq!(continues, 1 + super::MAX_NO_PROGRESS_CONTINUES);
+    }
+
+    fn noon() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap()
+    }
+
+    fn settled(a: &mut AutoContinue, screen: &str, now: DateTime<Utc>) -> AutoAction {
+        for _ in 0..8 {
+            let activity = a.paused(BoxSeen::Empty, None);
+            let action = a.step_at(activity, screen, now, false, None);
+            if action != AutoAction::None {
+                return action;
+            }
+        }
+        AutoAction::None
+    }
+
+    const FIVE: &str = "❯ work\n  ⎿  You've hit your 5-hour limit · resets 1:15pm (UTC)";
+    const WEEK: &str =
+        "● You've hit your weekly\n  limit · resets Jan 3, 2pm (UT\n  C) · out of usage credits";
+
+    #[test]
+    fn auto_rechecks_ordinary_api_errors_at_the_plan_pace() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let message = "● API Error: overload";
+        assert_eq!(settled(&mut a, message, noon()), AutoAction::None);
+        let plan = format!("1 pending\n{message}");
+        assert_eq!(settled(&mut a, &plan, noon()), AutoAction::Continue);
+        for tick in 1..=20 {
+            let expected = match tick {
+                5 | 10 | 15 => AutoAction::Continue,
+                20 => AutoAction::StopStalled,
+                _ => AutoAction::None,
+            };
+            assert_eq!(a.step(PaneActivity::Paused, &plan), expected);
+        }
+    }
+
+    #[test]
+    fn auto_rechecks_the_pending_count_before_retrying() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let first = "1 pending, 5 completed";
+        assert_eq!(settled(&mut a, first, noon()), AutoAction::Continue);
+        for second in 1..=800 {
+            let now = noon() + Duration::seconds(second);
+            let action = a.step_at(
+                PaneActivity::Paused,
+                "0 pending, 6 completed",
+                now,
+                false,
+                None,
+            );
+            assert_ne!(action, AutoAction::Continue, "sent after {second}s");
+        }
+        assert!(a.enabled);
+    }
+
+    #[test]
+    fn reset_waits_once_then_requires_a_later_notice() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let at = noon() + Duration::minutes(75);
+        let later = Utc.with_ymd_and_hms(2027, 1, 3, 14, 0, 0).unwrap();
+        assert_eq!(settled(&mut a, FIVE, noon()), AutoAction::WaitUntil(at));
+        assert_eq!(
+            settled(&mut a, FIVE, at - Duration::seconds(1)),
+            AutoAction::None
+        );
+        assert_eq!(settled(&mut a, FIVE, at), AutoAction::Continue);
+        assert_eq!(settled(&mut a, WEEK, at), AutoAction::WaitUntil(later));
+        assert_eq!(
+            settled(&mut a, WEEK, at + Duration::days(5)),
+            AutoAction::None
+        );
+        assert_eq!(settled(&mut a, WEEK, later), AutoAction::Continue);
+        for screen in [WEEK, FIVE] {
+            let mut after = a.clone();
+            assert_eq!(settled(&mut after, screen, later), AutoAction::StopLimit);
+            assert_eq!(settled(&mut after, screen, later), AutoAction::None);
+        }
+    }
+
+    #[test]
+    fn reset_uses_the_agent_clock_only_when_known() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 28, 12, 0, 0)
+            .unwrap()
+            .to_utc();
+        let today = now + Duration::minutes(75);
+        let dated = Local
+            .with_ymd_and_hms(2027, 1, 2, 13, 15, 0)
+            .unwrap()
+            .to_utc();
+        let codex = "› continue\n\n■ You’ve hit your usage limit. ";
+        for (tail, expected) in [
+            ("Visit example.com or try again at 1:15 PM.", Some(today)),
+            ("Try again at Jan 2nd, 2027\n  1:15 PM.", Some(dated)),
+            ("Try again later.", None),
+        ] {
+            let words = super::failure(&format!("{codex}{tail}")).unwrap();
+            assert_eq!(super::reset_at(&words, now, false, None), expected);
+            assert_eq!(super::reset_at(&words, now, true, None), None);
+        }
+        let words = super::failure(&FIVE.replace("UTC", "America/Phoenix")).unwrap();
+        assert_eq!(
+            super::reset_at(&words, now, true, Some("America/Phoenix")),
+            Some(today)
+        );
+        assert_eq!(
+            super::reset_at(&words, now, false, Some("Europe/Paris")),
+            None
+        );
+    }
+
+    #[test]
+    fn reset_unknown_past_and_disconnected_share_one_short_budget() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        let screens = [
+            "● You've hit your session limit",
+            "● API Error: Can't reach the API server",
+            "■ You’ve hit your usage limit. Try again later.",
+            "■ stream disconnected before completion",
+            FIVE,
+        ];
+        let start = noon() + Duration::hours(2);
+        for minute in 0..15 {
+            let screen = screens[minute % screens.len()];
+            let expected = match minute {
+                0 => AutoAction::RetryUntil(start + Duration::minutes(12)),
+                3 | 6 | 9 => AutoAction::Continue,
+                12 => AutoAction::StopLimit,
+                _ => AutoAction::None,
+            };
+            assert_eq!(
+                settled(&mut a, screen, start + Duration::minutes(minute as i64)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn reset_ignores_quotes_old_turns_and_warnings() {
+        for reply in [
+            "● The log says:\n  You've hit your weekly limit · resets 1pm (UTC)",
+            "● The log says:\n  ● You've hit your weekly limit · resets 1pm (UTC)",
+            "❯ Explain this error:\n  You've hit your weekly limit · resets 1pm (UTC)",
+            "● Bash(tail log)\n  ⎿  You've hit your weekly limit · resets 1pm (UTC)",
+            "● You've hit your session limit\n❯ retry\n● Real work",
+            "● You've used 89% of your weekly limit · resets 1pm (UTC)",
+        ] {
+            let mut a = AutoContinue::default();
+            a.enable();
+            assert_eq!(
+                settled(&mut a, &format!("3 pending\n{reply}"), noon()),
+                AutoAction::Continue
+            );
+        }
+    }
+
+    #[test]
+    fn reset_wait_belongs_to_one_idle_turn() {
+        let mut a = AutoContinue::default();
+        a.enable();
+        a.observe(1, None);
+        assert!(matches!(
+            settled(&mut a, FIVE, noon()),
+            AutoAction::WaitUntil(_)
+        ));
+        let late = noon() + Duration::days(1);
+        for cause in 0..4 {
+            let mut b = a.clone();
+            match cause {
+                0 => b.observe(2, None),
+                1 => b.observe(1, Some(std::time::Instant::now())),
+                2 => {
+                    b.step_at(PaneActivity::Working, FIVE, noon(), false, None);
+                }
+                _ => b.disable(),
+            }
+            assert_eq!(settled(&mut b, FIVE, late), AutoAction::None);
+            if b.enabled {
+                let later = Utc.with_ymd_and_hms(2027, 1, 3, 14, 0, 0).unwrap();
+                assert_eq!(settled(&mut b, WEEK, late), AutoAction::WaitUntil(later));
+            }
+        }
+        for activity in [
+            PaneActivity::Drafted,
+            PaneActivity::Boxless,
+            PaneActivity::Blocked,
+        ] {
+            assert_eq!(
+                a.step_at(activity, FIVE, late, false, None),
+                AutoAction::None
+            );
+        }
+        assert_eq!(settled(&mut a, FIVE, late), AutoAction::Continue);
     }
 }
