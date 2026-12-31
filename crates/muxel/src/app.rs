@@ -20526,6 +20526,7 @@ impl MuxelApp {
             return;
         };
         let message = self.continue_message_for(iid);
+        let binding = session.binding_revision();
         if session.try_write_input(message.as_bytes()).is_err() {
             return;
         }
@@ -20537,7 +20538,7 @@ impl MuxelApp {
             while let Some(rest) = left.checked_sub(wait) {
                 cx.background_executor().timer(wait).await;
                 (left, wait) = (rest, AUTO_ENTER_LOOK);
-                if pending.interrupted() {
+                if pending.interrupted() || !session.prompt_binding_is_current(binding) {
                     return;
                 }
                 let look = this.update(cx, |app, cx| {
@@ -20754,6 +20755,14 @@ impl MuxelApp {
     /// resume a stalled-but-unfinished agent, tell the user what it waits for, or stand
     /// down when it's clearly getting nowhere.
     fn tick_auto_continue(&mut self, cx: &mut Context<Self>) {
+        self.tick_auto_continue_at(chrono::Utc::now(), cx);
+    }
+
+    fn tick_auto_continue_at(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+        cx: &mut Context<Self>,
+    ) {
         if self.auto.is_empty() || self.pending_inputs.departing() || self.restart_in_progress() {
             return;
         }
@@ -20767,11 +20776,13 @@ impl MuxelApp {
             .collect();
 
         for iid in armed {
+            let remote = self.is_remote_instance(iid);
             let (Some(v), Some(a)) = (self.terminals.get(&iid), self.auto.get_mut(&iid)) else {
                 continue;
             };
             let v = v.read(cx);
             let session = v.session().clone();
+            a.observe(session.binding_revision(), session.last_user_input());
             // In tmux another pane can have the keyboard.
             if !session.keys_reach_agent() {
                 // One that has ended waits for nothing.
@@ -20808,8 +20819,21 @@ impl MuxelApp {
                 AgentStatus::Idle | AgentStatus::Done => a.paused(seen, typed),
             };
             let box_agent = v.box_agent();
-            match a.step(activity, &screen) {
+            let remote =
+                remote || session.launch_work() == muxel_core::pane_work::LaunchWork::Client;
+            let zone = crate::LOCAL_ZONE.get().map(String::as_str);
+            let action = a.step_at(activity, &screen, now, remote, zone);
+            match action {
                 AutoAction::None | AutoAction::WaitsForKeyboard => {}
+                AutoAction::WaitUntil(at) | AutoAction::RetryUntil(at) => {
+                    let when = at.with_timezone(&chrono::Local).format("%b %d, %Y %H:%M %:z").to_string();
+                    let why = if matches!(action, AutoAction::WaitUntil(_)) {
+                        tf("Usage limit reached. Auto will send one message at {time}.", &[("time", &when)])
+                    } else {
+                        tf("Auto will retry every three minutes until {time}.", &[("time", &when)])
+                    };
+                    self.tell_auto_waits(iid, why, cx);
+                }
                 AutoAction::Continue => self.send_continue(iid, cx),
                 AutoAction::WaitsForText => self.tell_auto_waits(
                     iid,
@@ -20828,16 +20852,20 @@ impl MuxelApp {
                     };
                     self.tell_auto_waits(iid, why, cx);
                 }
-                // Both stops already disabled the state machine; drop the entry so
+                // The stops already disabled the state machine; drop the entry so
                 // the toolbar button reflects "off".
-                AutoAction::StopStalled => {
+                AutoAction::StopStalled | AutoAction::StopLimit => {
                     self.auto.remove(&iid);
                     let title = self.instance_title(iid, cx).to_string();
+                    let why = if action == AutoAction::StopLimit {
+                        t("The limit did not reset or the connection did not recover. Check the pane before turning Auto back on.")
+                    } else {
+                        t("It kept resuming without the screen changing, so it stood down. Look in on the agent and re-arm Auto if you want it to keep trying.")
+                    };
                     self.add_event(
                         NotifKind::Blocked,
                         tf("Auto-continue stopped for {title}", &[("title", &title)]),
-                        t("It kept resuming without the screen changing, so it stood down. Look in on the agent and re-arm Auto if you want it to keep trying.")
-                            .to_string(),
+                        why.to_string(),
                     );
                     cx.notify();
                 }

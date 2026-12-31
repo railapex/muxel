@@ -265,6 +265,8 @@ impl log::Log for LaunchLogger {
     }
 }
 
+static LOCAL_ZONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn main() {
     let mut raw_args = std::env::args_os().skip(1);
     if raw_args
@@ -338,6 +340,9 @@ fn main() {
         }
     };
     install_panic_reporter();
+    if let Ok(name) = iana_time_zone::get_timezone() {
+        let _ = LOCAL_ZONE.set(name);
+    }
     // Linux: find out now whether panes can run in systemd scopes of their own.
     pane_scope::warm();
     // gpui reports real render failures (swap-chain present, scene-too-large
