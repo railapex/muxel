@@ -5,7 +5,7 @@
 
 use super::{
     Command, Error, ErrorCode, GUARDED_SEND_VERSION, PARAMETERIZED_NEW_VERSION,
-    PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
+    PINNED_SEND_VERSION, PROTOCOL_VERSION, Request, SAFE_SEND_VERSION,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -86,8 +86,30 @@ const COMMANDS: &[CommandSpec] = &[
         fields: &["agent", "text", "force"],
         versioned: &[
             ("launch_id", GUARDED_SEND_VERSION),
+            ("once", SAFE_SEND_VERSION),
+            ("when_idle", SAFE_SEND_VERSION),
+            ("timeout_secs", SAFE_SEND_VERSION),
             ("session_id", PINNED_SEND_VERSION),
+            ("detach", 7),
         ],
+    },
+    CommandSpec {
+        name: "once_status",
+        version: SAFE_SEND_VERSION,
+        fields: &["agent", "key"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "once_cancel",
+        version: 6,
+        fields: &["agent", "key"],
+        versioned: &[],
+    },
+    CommandSpec {
+        name: "sends",
+        version: 10,
+        fields: &["agent", "states", "this_boot"],
+        versioned: &[],
     },
     plain("answer", &["agent", "option", "force"]),
     plain("keys", &["agent", "keys", "force"]),
@@ -176,6 +198,9 @@ pub fn read_request(line: &str, authorized: impl FnOnce(&str) -> bool) -> Result
              done: run `ctl` with the running muxel's own binary, which picks the version itself"
                 .into(),
         ));
+    }
+    if let Command::Send { options, force, .. } = &request.command {
+        options.validate(*force)?;
     }
     Ok(request)
 }
@@ -291,6 +316,25 @@ mod tests {
                 force: true,
                 launch_id: Some(Uuid::nil()),
                 session_id: text(),
+                options: crate::control::SendOptions {
+                    detach: true,
+                    once: text(),
+                    when_idle: true,
+                    timeout_secs: Some(1),
+                },
+            },
+            Command::OnceStatus {
+                agent: "x".into(),
+                key: "k".into(),
+            },
+            Command::OnceCancel {
+                agent: "x".into(),
+                key: "k".into(),
+            },
+            Command::Sends {
+                agent: text(),
+                states: vec![crate::control::SendState::Queued],
+                this_boot: true,
             },
             Command::Answer {
                 agent: "x".into(),
@@ -377,6 +421,18 @@ mod tests {
             |command: serde_json::Value| request_version(&serde_json::from_value(command).unwrap());
         let id = Uuid::nil();
         for (command, expected) in [
+            (
+                serde_json::json!({"cmd":"send","agent":"a","text":"t","when_idle":true}),
+                4,
+            ),
+            (
+                serde_json::json!({"cmd":"send","agent":"a","text":"t","once":"key"}),
+                4,
+            ),
+            (
+                serde_json::json!({"cmd":"send","agent":"a","text":"t","when_idle":true,"session_id":"s"}),
+                5,
+            ),
             (serde_json::json!({"cmd":"capabilities"}), 1),
             (serde_json::json!({"cmd":"send","agent":"a","text":"t"}), 1),
             (

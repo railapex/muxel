@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 #[serde(rename_all = "snake_case")]
 pub enum PromptOutcome {
     Submitted,
+    NoTurnExpected,
     PendingInComposer,
     NotDelivered,
     Unconfirmed,
@@ -54,11 +55,13 @@ impl PromptDelivery {
             outcome: Some(outcome),
             next: match outcome {
                 PromptOutcome::Submitted => None,
-                PromptOutcome::PendingInComposer
+                PromptOutcome::NoTurnExpected
+                | PromptOutcome::PendingInComposer
                 | PromptOutcome::NotDelivered
                 | PromptOutcome::Unconfirmed => Some(format!("muxel ctl screen {agent}")),
             },
-            submission_confirmed: Some(outcome == PromptOutcome::Submitted),
+            submission_confirmed: (outcome != PromptOutcome::NoTurnExpected)
+                .then_some(outcome == PromptOutcome::Submitted),
             ..Self::default()
         }
     }

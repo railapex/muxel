@@ -8205,7 +8205,7 @@ pub struct MuxelApp {
     /// (dropped — releasing it — when we switch workspaces or the process exits).
     /// Keeps two muxel processes from opening the same workspace and clobbering
     /// its `workspace.json`; different workspaces lock independently.
-    workspace_lock: Option<muxel_store::FileLock>,
+    workspace_lock: Option<Arc<muxel_store::FileLock>>,
     /// A workspace the user tried to enter that another muxel process already
     /// holds open — surfaced as an inline note in the selector. Cleared on a
     /// successful entry or when the selector is dismissed.
@@ -8503,6 +8503,7 @@ pub struct MuxelApp {
     control_failed: bool,
     /// Prompts typed through `muxel ctl`, per pane, for `show` and `wait`.
     control_turns: HashMap<Uuid, control_api::ControlTurn>,
+    control_sends: control_api::ControlSends,
     /// Runtime-only click approvals; no connection waits for the human.
     control_approvals: muxel_core::control::ApprovalQueue<control_api::PreparedCreation>,
     control_approval_notified: Option<Uuid>,
@@ -11762,6 +11763,7 @@ impl MuxelApp {
             web: web::Web::default(),
             control_failed: false,
             control_turns: HashMap::new(),
+            control_sends: Default::default(),
             control_approvals: Default::default(),
             control_approval_notified: None,
             issue_repos: HashMap::new(),
@@ -12484,8 +12486,8 @@ impl MuxelApp {
     /// saved path or UUID day directory here.
     fn session_resume_for(&mut self, iid: Uuid) -> anyhow::Result<Option<SessionResume>> {
         let started = ui_profile::is_enabled().then(Instant::now);
-        self.bump_session_binding_generation(iid);
         let result = self.session_resume_for_inner(iid);
+        self.bump_session_binding_generation(iid);
         if let Some(started) = started {
             use muxel_core::session_discovery::SessionProvider;
             let instance = self.workspace.instance(iid);
@@ -16046,6 +16048,7 @@ impl MuxelApp {
             (!self.close_groups.is_empty()).then(|| self.workspace_with_closes_restored());
         match muxel_store::save_workspace_to(&path, durable.as_ref().unwrap_or(&self.workspace)) {
             Ok(()) => {
+                self.control_sends.workspace_saved();
                 self.auto_name_save_due = None;
                 self.close_persist_pending = false;
                 self.close_flush_warned = false;
@@ -16161,7 +16164,7 @@ impl MuxelApp {
         self.drop_dictation();
         // Replacing the handle drops the previous workspace's lock, freeing it for
         // another process to open.
-        self.workspace_lock = Some(lock);
+        self.workspace_lock = Some(Arc::new(lock));
         // The old document's save is settled, or given up after one warning.
         self.close_persist_pending = false;
         self.close_flush_warned = false;
@@ -16172,6 +16175,7 @@ impl MuxelApp {
 
         self.failed_launches.clear();
         self.control_turns.clear();
+        self.control_sends = Default::default();
         // Invalidate background launches from the old workspace before ids from
         // the new document can be admitted.
         self.terminal_launching.clear();
@@ -16285,6 +16289,8 @@ impl MuxelApp {
             // The feed is in the sidebar, and this must be seen.
             self.sidebar_collapsed = false;
             self.add_event(NotifKind::Error, title, detail);
+        } else {
+            self.restore_control_sends(id, cx);
         }
         // Reopen per-monitor project windows for saved assignments whose display
         // is currently connected (a missing monitor keeps the pin for later).
@@ -18959,9 +18965,10 @@ impl MuxelApp {
         }
         for instance in instances {
             // A peer can replace the binding while this pane keeps its PTY.
-            self.bump_session_binding_generation(instance.id);
-            self.workspace.remove_instance_meta(instance.id);
+            let iid = instance.id;
+            self.workspace.remove_instance_meta(iid);
             self.workspace.add_instance(instance);
+            self.bump_session_binding_generation(iid);
         }
         for mut wt in worktrees {
             wt.project_id = pid;
@@ -19142,7 +19149,9 @@ impl MuxelApp {
             .and_then(|instance| instance.session_id.as_deref());
         // Before launch, a same-ID record is already represented by saved
         // metadata; there is no live runtime binding to retire.
-        let switches = !(launch.is_none() && bound == Some(binding.session_id.as_str()))
+        let already_saved = launch.is_none()
+            && bound.is_some_and(|id| id.eq_ignore_ascii_case(&binding.session_id));
+        let switches = !already_saved
             && crate::session_binding::claude_record_switches(
                 &binding, &receipt, seen, bound, false,
             );
@@ -19357,6 +19366,7 @@ impl MuxelApp {
             self.persist();
         }
         let live: HashSet<Uuid> = self.workspace.instances.iter().map(|i| i.id).collect();
+        self.control_sends.prune(&live, cx);
         self.pane_grids.borrow_mut().prune(&live);
         self.prune_tab_strips();
         self.claim_remote_window_sizes(cx);
@@ -20167,13 +20177,13 @@ impl MuxelApp {
         for (iid, title) in to_recover {
             // Reset to a brand-new session so the relaunch uses `--session-id`
             // (not the invalid `--resume`), then re-spawn the agent in place.
-            self.bump_session_binding_generation(iid);
             let agent_minted = is_codex_program(self.resume_program(iid));
             if let Some(inst) = self.workspace.instance_mut(iid) {
                 inst.session_id = (!agent_minted).then(|| Uuid::new_v4().to_string());
                 inst.session_path = None;
                 inst.session_started = false;
             }
+            self.bump_session_binding_generation(iid);
             self.persist();
             self.add_event(
                 NotifKind::Success,
@@ -28017,10 +28027,6 @@ impl MuxelApp {
         let mut instances = muxel_core::merge_peer_instances(&known, instances, pid);
         self.bind_peer_sessions(pid, &mut instances);
         self.retry_rebound_launches(&known, &instances);
-        for pane in &instances {
-            // One in its own window keeps its terminal, and still has its entry.
-            self.bump_session_binding_generation(pane.id);
-        }
         for wt in &mut worktrees {
             wt.project_id = pid;
         }
@@ -28030,8 +28036,11 @@ impl MuxelApp {
             self.workspace.add_worktree(wt);
         }
         for inst in instances {
-            self.workspace.remove_instance_meta(inst.id);
+            // One in its own window keeps its terminal, and still has its entry.
+            let iid = inst.id;
+            self.workspace.remove_instance_meta(iid);
             self.workspace.add_instance(inst);
+            self.bump_session_binding_generation(iid);
         }
         if let Some(p) = self.workspace.project_mut(pid) {
             p.layout = layout;
@@ -31798,7 +31807,7 @@ impl MuxelApp {
         // Another muxel window has it open: deleting its files under it would
         // leave that window saving a workspace no longer listed. The lock is held
         // until the files are gone, so no window can open it meanwhile.
-        let _held = if self.current_workspace == Some(id) {
+        let held = if self.current_workspace == Some(id) {
             None
         } else {
             match muxel_store::try_lock_workspace(id) {
@@ -31818,10 +31827,13 @@ impl MuxelApp {
             }
         });
         if self.current_workspace == Some(id) {
+            self.remove_control_sends(id, self.workspace_lock.clone(), cx);
             self.drop_dictation();
             self.current_workspace = None;
             // Release the lock so the now-deleted workspace's id is free.
             self.workspace_lock = None;
+        } else {
+            self.remove_control_sends(id, held.map(Arc::new), cx);
         }
         if self.workspace_busy.as_ref().map(BusyWorkspace::id) == Some(id) {
             self.workspace_busy = None;

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Send one request and let the app answer it.
-pub(super) fn ask(
+pub(in crate::app) fn ask(
     cx: &mut TestAppContext,
     window: WindowHandle<MuxelApp>,
     version: u32,
@@ -121,6 +121,163 @@ fn a_send_whose_caller_has_given_up_types_nothing() {
     });
 }
 
+pub(in crate::app) fn open_journal(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+) -> std::path::PathBuf {
+    let id = window
+        .update(cx, |app, _, cx| {
+            let id = app.current_workspace.unwrap();
+            app.workspace_lock = Some(std::sync::Arc::new(
+                muxel_store::try_lock_workspace(id).unwrap(),
+            ));
+            app.restore_control_sends(id, cx);
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    muxel_store::workspace_doc_path(id)
+        .unwrap()
+        .with_file_name("sends.json")
+}
+
+#[test]
+fn a_failed_enqueue_preserves_other_waits_and_only_holds_its_key_until_saved() {
+    with_app_drawing(false, |cx, window| {
+        let (first, _) = add_shell(cx, window);
+        let (second, _) = add_shell(cx, window);
+        let path = open_journal(cx, window);
+        let send = |pane: Uuid| json!({"cmd":"send","agent":pane,"text":"rem waiting","once":"key","when_idle":true,"detach":true});
+        let status = |pane: Uuid| json!({"cmd":"once_status","agent":pane,"key":"key"});
+        let cancel = |pane: Uuid| json!({"cmd":"once_cancel","agent":pane,"key":"key"});
+        let queued = ask(cx, window, 7, send(first));
+        assert_eq!(queued["result"]["queued"], true, "{queued}");
+        let old = path.with_extension("held");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let refused = ask(cx, window, 7, send(second));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        assert_eq!(refused["reason"], "journal_unavailable", "{refused}");
+        let failed = ask(cx, window, 4, status(second));
+        assert_eq!(failed["result"]["state"], "uncertain", "{failed}");
+        assert_eq!(
+            ask(cx, window, 7, send(second))["reason"],
+            "journal_unavailable"
+        );
+        assert_eq!(
+            ask(cx, window, 4, status(first))["result"]["state"],
+            "queued"
+        );
+        assert_eq!(
+            ask(cx, window, 6, cancel(first))["result"]["cancelled"],
+            true
+        );
+        assert_eq!(
+            ask(cx, window, 4, status(second))["result"]["state"],
+            "dropped"
+        );
+        assert_eq!(ask(cx, window, 7, send(second))["result"]["queued"], true);
+        assert_eq!(
+            ask(cx, window, 6, cancel(second))["result"]["cancelled"],
+            true
+        );
+    });
+}
+
+#[test]
+fn a_workspace_save_retries_a_failed_journal_removal() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, _) = add_shell(cx, window);
+        let path = open_journal(cx, window);
+        let send = json!({"cmd":"send","agent":pane,"text":"rem waiting","once":"key","when_idle":true,"detach":true});
+        let queued = ask(cx, window, 7, send);
+        assert_eq!(queued["result"]["queued"], true, "{queued}");
+        let old = path.with_extension("held");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let failed = ask(
+            cx,
+            window,
+            6,
+            json!({"cmd":"once_cancel","agent":pane,"key":"key"}),
+        );
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        assert_eq!(failed["reason"], "journal_unavailable", "{failed}");
+        window
+            .update(cx, |app, _, _| assert!(app.save_workspace_now()))
+            .unwrap();
+        cx.run_until_parked();
+        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["keys"][0]["state"], "dropped", "{saved}");
+        let status = ask(
+            cx,
+            window,
+            4,
+            json!({"cmd":"once_status","agent":pane,"key":"key"}),
+        );
+        assert_eq!(status["result"]["state"], "dropped", "{status}");
+        assert_eq!(status["result"]["result"]["code"], "cancelled");
+    });
+}
+
+#[test]
+fn a_detached_send_without_a_store_refuses_before_reserving_or_typing() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        let before = session.input_rev();
+        let send = json!({"cmd":"send","agent":pane,"text":"rem should not type","once":"key","when_idle":true,"detach":true});
+        let refusal = ask(cx, window, 7, send);
+        assert_eq!(refusal["reason"], "journal_unavailable", "{refusal}");
+        assert_eq!(session.input_rev(), before);
+        let status = ask(
+            cx,
+            window,
+            4,
+            json!({"cmd":"once_status","agent":pane,"key":"key"}),
+        );
+        assert_eq!(status["result"]["state"], "unused", "{status}");
+    });
+}
+
+#[test]
+fn a_disconnected_wait_cannot_type_once_the_app_catches_up() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        let before = session.input_rev();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let line = json!({"version":4,"token":"test","command":{
+            "cmd":"send","agent":pane,"text":"rem cancelled","when_idle":true
+        }});
+        writeln!(client, "{line}").unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            crate::control::serve(stream, "test", &tx, || {});
+        });
+        let incoming = rx.recv_blocking().unwrap();
+        drop(client);
+        let start = Instant::now();
+        while !worker.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.join().unwrap();
+        window
+            .update(cx, |app, _, cx| app.answer_control(incoming, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(session.input_rev(), before);
+        assert!(
+            window
+                .read_with(cx, |app, _| app.pending_inputs.pending().is_empty())
+                .unwrap()
+        );
+    });
+}
+
 #[test]
 fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
     let supported = json!({"ok":true,"result":{"operations":[
@@ -129,7 +286,14 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new.effort","version":3},
         {"name":"new_status","version":2},
         {"name":"send.launch_id","version":2},
+        {"name":"send.once","version":4},
+        {"name":"send.when_idle","version":4},
+        {"name":"send.timeout_secs","version":4},
         {"name":"send.session_id","version":5},
+        {"name":"send.detach","version":7},
+        {"name":"once_status","version":4},
+        {"name":"once_cancel","version":6},
+        {"name":"sends","version":10},
     ]}});
     let capabilities = || json!({"cmd":"capabilities"});
     with_app_drawing(false, |cx, window| {

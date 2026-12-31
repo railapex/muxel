@@ -630,7 +630,7 @@ impl EventListener for MuxelListener {
                     && let Some(next) = session_thread_field(&title)
                 {
                     let changed = match hint.as_deref().and_then(session_thread_field) {
-                        Some(previous) => previous != next,
+                        Some(previous) => !previous.eq_ignore_ascii_case(next),
                         None => evidence.first_thread_switches(next),
                     };
                     *hint = Some(title.clone());

@@ -126,6 +126,7 @@ fn send_on_socket(
         force: true,
         launch_id: None,
         session_id: None,
+        options: Default::default(),
     };
     let before = session.input_rev();
     serde_json::to_writer(
@@ -363,6 +364,60 @@ fn restart_waits_for_an_admitted_launch_to_finish() {
         wait_for_replacement(cx, window);
         let saved = muxel_store::load_workspace_from(&save).unwrap();
         assert_eq!(saved.project(project).unwrap().name, "Saved after launch");
+    });
+}
+
+#[test]
+fn a_detached_worker_checks_its_original_binding_after_a_failed_restart() {
+    use super::control_api::request_tests::{ask, open_journal};
+    use serde_json::json;
+
+    with_restart(|cx, window, project| {
+        let (pane, session) = install_shell(cx, window, project, "Waiting", None);
+        window
+            .update(cx, |app, _, _| {
+                app.workspace.instance_mut(pane).unwrap().session_id =
+                    Some(Uuid::new_v4().to_string());
+            })
+            .unwrap();
+        open_journal(cx, window);
+        let before = session.input_rev();
+        let send = json!({"cmd":"send","agent":pane,"text":"rem waiting","once":"key","when_idle":true,"detach":true});
+        let queued = ask(cx, window, 7, send);
+        assert_eq!(queued["result"]["queued"], true, "{queued}");
+        window
+            .update(cx, |app, window, cx| {
+                let _ = reserve_shell(app, project, window, cx);
+            })
+            .unwrap();
+        restart(cx, window);
+        // Give the wait a turn while restart is still holding input.
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, _| {
+                assert!(app.restart_preparing && app.pending_inputs.departing());
+                app.workspace.instance_mut(pane).unwrap().session_id =
+                    Some(Uuid::new_v4().to_string());
+                app.bump_session_binding_generation(pane);
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let status = ask(
+            cx,
+            window,
+            4,
+            json!({"cmd":"once_status","agent":pane,"key":"key"}),
+        );
+        assert_eq!(status["result"]["state"], "dropped", "{status}");
+        assert_eq!(
+            status["result"]["result"]["reason"], "conversation_changed",
+            "{status}"
+        );
+        assert_eq!(session.input_rev(), before);
     });
 }
 

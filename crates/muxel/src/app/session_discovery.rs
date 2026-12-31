@@ -691,6 +691,8 @@ struct SessionCandidate {
 impl MuxelApp {
     pub(super) fn bump_session_binding_generation(&mut self, iid: Uuid) {
         self.session_discoveries.binding_changed(iid);
+        self.control_sends
+            .observe_conversation(iid, &self.workspace);
     }
 
     /// Start a restored Codex pane's one pre-launch history lookup, if it needs

@@ -528,6 +528,7 @@ impl ThreadKey {
             len: bytes.len() as u8,
         };
         key.bytes[..bytes.len()].copy_from_slice(bytes);
+        key.bytes[..bytes.len()].make_ascii_lowercase();
         Some(key)
     }
 }

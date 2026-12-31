@@ -59,9 +59,79 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const GUARDED_SEND_VERSION: u32 = 2;
 /// Model/effort fields must never be silently ignored by older creation hosts.
 pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
+pub const SAFE_SEND_VERSION: u32 = 4;
+pub const WHEN_IDLE_TIMEOUT_SECS: u64 = 600;
+const MAX_WAIT_SECS: u64 = 3600;
+pub const DETACHED_TIMEOUT_SECS: u64 = 86_400;
 /// A send that must stay in one conversation. A host too old to check it
 /// refuses the version, so it can't type into another conversation instead.
 pub const PINNED_SEND_VERSION: u32 = 5;
+
+/// Extra guards on a send. Validate on the host as well as in the CLI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOptions {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detach: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub when_idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+pub fn valid_once_key(key: &str) -> bool {
+    !key.trim().is_empty() && key.len() <= 128 && !key.chars().any(char::is_control)
+}
+
+impl SendOptions {
+    pub fn validate(&self, force: bool) -> Result<(), String> {
+        if self.detach && (!self.when_idle || self.once.is_none()) {
+            return Err("--detach requires --when-idle and --once KEY".into());
+        }
+        if self.once.as_deref().is_some_and(|key| !valid_once_key(key)) {
+            return Err(
+                "--once needs a nonblank key of up to 128 bytes without control characters".into(),
+            );
+        }
+        if self.when_idle && force {
+            return Err(
+                "--when-idle waits for the checks --force skips. Pass one or the other".into(),
+            );
+        }
+        if self.timeout_secs.is_some() && !self.when_idle {
+            return Err("send --timeout requires --when-idle".into());
+        }
+        let max = if self.detach {
+            DETACHED_TIMEOUT_SECS
+        } else {
+            MAX_WAIT_SECS
+        };
+        if self.timeout_secs.is_some_and(|n| !(1..=max).contains(&n)) {
+            return Err(format!("send --timeout must be 1-{max} seconds"));
+        }
+        Ok(())
+    }
+
+    pub fn wait_secs(&self) -> u64 {
+        self.timeout_secs.unwrap_or(if self.detach {
+            DETACHED_TIMEOUT_SECS
+        } else {
+            WHEN_IDLE_TIMEOUT_SECS
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendState {
+    Pending,
+    Queued,
+    Typing,
+    Uncertain,
+    Done,
+    Dropped,
+}
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -181,7 +251,9 @@ pub enum Command {
         options: NewOptions,
     },
     /// Poll a creation approval without keeping a connection open.
-    NewStatus { request_id: Uuid },
+    NewStatus {
+        request_id: Uuid,
+    },
     /// One agent's state, or every agent's.
     Status {
         #[serde(default)]
@@ -214,6 +286,24 @@ pub enum Command {
         /// conversation (see [`check_session_id`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(flatten)]
+        options: SendOptions,
+    },
+    OnceStatus {
+        agent: String,
+        key: String,
+    },
+    OnceCancel {
+        agent: String,
+        key: String,
+    },
+    Sends {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        states: Vec<SendState>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        this_boot: bool,
     },
     /// Pick a numbered option of the question the agent is blocked on.
     Answer {
@@ -234,9 +324,13 @@ pub enum Command {
     /// The Tasks panel's open tasks.
     TaskList,
     /// One task with its progress notes. `task` is its id or an id prefix.
-    TaskShow { task: String },
+    TaskShow {
+        task: String,
+    },
     /// Take a task: assign it to this user and start it.
-    TaskTake { task: String },
+    TaskTake {
+        task: String,
+    },
     /// Report progress on a task, optionally with a percentage or a new
     /// status (`in_progress`, `blocked`, `done`).
     TaskProgress {
@@ -258,13 +352,22 @@ pub enum Command {
         runs: Option<usize>,
     },
     /// Queue a run of a workflow now.
-    WorkflowRun { workflow: String },
+    WorkflowRun {
+        workflow: String,
+    },
     /// Stop a workflow's run in flight.
-    WorkflowStop { workflow: String },
+    WorkflowStop {
+        workflow: String,
+    },
     /// Switch a workflow's schedule on or off.
-    WorkflowEnable { workflow: String, enabled: bool },
+    WorkflowEnable {
+        workflow: String,
+        enabled: bool,
+    },
     /// Pause or resume every workflow.
-    WorkflowPause { paused: bool },
+    WorkflowPause {
+        paused: bool,
+    },
 }
 
 impl Command {
@@ -325,6 +428,9 @@ pub struct Response {
     /// Deadline (unix ms) until which the user can undo this pane's close.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_until: Option<i64>,
+    /// With `duplicate`, the first attempt's failure as its own reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<Box<Value>>,
 }
 
 impl Response {
@@ -337,6 +443,7 @@ impl Response {
             pasted: None,
             error: None,
             undo_until: None,
+            original: None,
         }
     }
 
@@ -350,6 +457,7 @@ impl Response {
             pasted: error.pasted,
             error: Some(error.message),
             undo_until: error.undo_until,
+            original: error.original,
         }
     }
 
@@ -366,6 +474,7 @@ impl Response {
                 .error
                 .unwrap_or_else(|| "muxel refused the request".into()),
             undo_until: self.undo_until,
+            original: self.original,
         })
     }
 }
@@ -458,6 +567,14 @@ pub enum ErrorCode {
     /// muxel was already serving as many `muxel ctl` connections as it takes at
     /// once, and read nothing of this one. Try again shortly.
     Busy,
+    /// The first attempt using this key may have typed and failed.
+    Duplicate,
+    /// This key already names different text in this pane.
+    KeyReused,
+    /// A waiting send reached its deadline before pasting.
+    TimedOut,
+    /// A waiting send was withdrawn before pasting.
+    Cancelled,
     /// This muxel doesn't know the request's command, or a field in or beside it,
     /// or its version isn't the one they need: `reason` is `unknown_command`,
     /// `unknown_field` or `version`. Refused before the app saw it.
@@ -484,6 +601,7 @@ pub struct Error {
     pub pasted: Option<bool>,
     pub message: String,
     pub undo_until: Option<i64>,
+    pub original: Option<Box<Value>>,
 }
 
 impl Error {
@@ -494,6 +612,7 @@ impl Error {
             pasted: None,
             message: message.into(),
             undo_until: None,
+            original: None,
         }
     }
 
@@ -505,6 +624,7 @@ impl Error {
             message: "the pane is closing: undo the close in muxel before sending more input"
                 .into(),
             undo_until: Some(undo_until),
+            original: None,
         }
     }
 
@@ -554,6 +674,7 @@ impl From<String> for Error {
             pasted: None,
             message,
             undo_until: None,
+            original: None,
         }
     }
 }
@@ -592,6 +713,40 @@ pub const CONVERSATION_CHANGED: &str = "conversation_changed";
 /// `reason` of a [`ErrorCode::SessionMismatch`]: muxel can't tell yet which
 /// conversation the agent is in, so the same send may pass a little later.
 pub const CONVERSATION_UNCONFIRMED: &str = "conversation_unconfirmed";
+
+/// A wait without an identity belongs to its original terminal. Once that
+/// terminal names the conversation, use the learned ID on subsequent checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitDecision {
+    Type,
+    KeepWaiting,
+    Drop(&'static str),
+}
+
+/// Decide continuity before any input. A missing launch cannot establish
+/// continuity for an unnamed wait, including a journal read after restart.
+pub fn wait_decision(
+    known: Option<&str>,
+    launch: Option<Uuid>,
+    current: Option<&str>,
+    current_launch: Option<Uuid>,
+    replaced: bool,
+) -> WaitDecision {
+    use WaitDecision::*;
+    if known.is_none() && (launch.is_none() || launch != current_launch) {
+        return Drop(CONVERSATION_UNCONFIRMED);
+    }
+    if replaced {
+        return Drop(CONVERSATION_CHANGED);
+    }
+    match (known, current) {
+        (Some(expected), Some(now)) if !expected.eq_ignore_ascii_case(now) => {
+            Drop(CONVERSATION_CHANGED)
+        }
+        (Some(_), None) => KeepWaiting,
+        _ => Type,
+    }
+}
 
 /// Check immediately before pasting. `confirmed` is the conversation muxel can
 /// prove the agent is in, not the last one it stored. `--force` never overrides
@@ -1736,9 +1891,14 @@ usage: muxel ctl <command> [args]
   show AGENT [--full]            last prompt, last reply, pending question
   screen AGENT [--lines N]       raw terminal text (default 60 lines)
   send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]
+                  [--once KEY] [--when-idle [--timeout SECS] [--detach]]
                                  type TEXT and press Enter ('-' reads stdin);
                                  --launch-id refuses a replaced terminal,
                                  --session-id another conversation
+  once-status AGENT [KEY]        inspect a send, or list this agent's saved sends
+  once-cancel AGENT KEY          withdraw a detached send before it types
+  sends [AGENT] [--state STATE[,STATE...]] [--this-boot]
+                                 list detached sends without message text
   wait AGENT [--timeout SECS] [--full] [--turn]
                                  wait for the agent to finish, then show it;
                                  --turn stops at an observable turn end, even
@@ -1835,7 +1995,16 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
         }
         "send" => {
-            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID]\nPaste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. For Claude and Codex, blocked with the reason prompt_hidden means muxel can't see the agent's input box: it isn't ready or is asking something, and Enter would pick an answer, so look at `screen` and try again shortly. With pasted: true the text is in the agent but wasn't sent: don't send it again, and press `keys AGENT enter` once `screen` shows it in the input box. draft_present means your prompt would be added to text in its input box: with the reason typed_text, text is there; with leftover_paste, a prompt muxel pasted earlier never got its Enter and may still be there; with recent_input, a key or paste went in and may not show yet, so try again in a few seconds. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked, draft_present and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
+            "usage: muxel ctl send AGENT TEXT [--force] [--launch-id ID] [--session-id ID] [--once KEY] [--when-idle [--timeout SECS] [--detach]]\n--when-idle waits for a ready prompt for 600 seconds by default (1-3600) and cannot be forced. Keep the connection open unless you use --detach. --once returns a previous receipt for the same key and text in this pane. --detach requires --when-idle and --once KEY. It returns queued after saving the wait (1-86400 seconds, default 86400). For waits that can resume, sends.json holds readable text until typing starts or the wait ends. Check once-status or sends before retrying. Paste TEXT and press Enter. '-' reads stdin; `--` makes following text literal, including -h and --help. Provider confirmation can take up to 63 seconds. Inspect outcome and follow the read-only next command. Never re-send text after an uncertain receipt. pending_in_composer describes the observed draft; it does not authorize a later Enter. not_delivered means nothing was typed: resolve the refusal before trying again. For Claude and Codex, blocked with the reason prompt_hidden means muxel can't see the agent's input box: it isn't ready or is asking something, and Enter would pick an answer, so look at `screen` and try again shortly. With pasted: true the text is in the agent but wasn't sent: don't send it again, and press `keys AGENT enter` once `screen` shows it in the input box. draft_present means your prompt would be added to text in its input box: with the reason typed_text, text is there; with leftover_paste, a prompt muxel pasted earlier never got its Enter and may still be there; with recent_input, a key or paste went in and may not show yet, so try again in a few seconds. --launch-id refuses a terminal that was replaced since you read its launch_id. --session-id types only while muxel can confirm that a local Claude or Codex is in that conversation, the session_id in `status`. session_mismatch gives a reason: conversation_unconfirmed means muxel can't tell yet, so try again in a few seconds; conversation_changed means the agent is in another conversation, so read `status` and decide. With pasted: true muxel lost track of the conversation after the paste and withheld Enter: the text may be in the agent's input box, so look at `screen` first, then decide. parameter_unsupported means muxel can never tell for this agent: send without --session-id, or don't send. --force overrides working, blocked, draft_present and self_target, and claimed_elsewhere when another send to the agent hasn't pressed Enter or another request holds its tmux claim; it never overrides launch_mismatch or session_mismatch. It overrides starting too, once the agent has a launch_id, but that early the agent can lose the Enter: `wait` for it instead."
+        }
+        "sends" => {
+            "usage: muxel ctl sends [AGENT] [--state STATE[,STATE...]] [--this-boot]\nList detached sends without their text, oldest first. States are pending, queued, typing, uncertain, done and dropped. An uncertain withdrawal holds the key until saved. --this-boot keeps those queued or ended since startup."
+        }
+        "once-status" => {
+            "usage: muxel ctl once-status AGENT [KEY]\nInspect the first result for a key. An unused key has no retained record. Omit KEY to list this pane's detached sends."
+        }
+        "once-cancel" => {
+            "usage: muxel ctl once-cancel AGENT KEY\nWithdraw a queued detached send. cancelled is false if the send cannot be withdrawn. Inspect once-status before more input."
         }
         "wait" => {
             "usage: muxel ctl wait AGENT [--timeout SECS] [--full] [--turn]\nWait for the turn and any subagent hold to finish, or for the agent to block, exit or time out, then show its result. Shell and monitor listings do not delay completion. Subagent holds last at most three hours. --turn stops at an observable turn end even during a subagent hold; it cannot override a provider still reporting Working."
@@ -1874,6 +2043,9 @@ fn unknown_command_error(command: &str) -> String {
             "show",
             "screen",
             "send",
+            "sends",
+            "once-status",
+            "once-cancel",
             "wait",
             "answer",
             "keys",
@@ -1961,6 +2133,9 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     let mut force = false;
     let mut launch_id: Option<Uuid> = None;
     let mut session_id: Option<String> = None;
+    let mut send_options = SendOptions::default();
+    let mut states = Vec::new();
+    let mut this_boot = false;
     let mut lines: Option<usize> = None;
     let mut timeout: Option<u64> = None;
     let mut it = rest.iter();
@@ -1973,6 +2148,23 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             "--full" => full = true,
             "--turn" => turn = true,
             "--force" => force = true,
+            "--once" if cmd == "send" && send_options.once.is_none() => {
+                let key = it
+                    .next()
+                    .filter(|s| !s.starts_with("--"))
+                    .ok_or("--once needs a key")?;
+                send_options.once = Some(key.clone());
+            }
+            "--when-idle" if cmd == "send" => send_options.when_idle = true,
+            "--detach" if cmd == "send" => send_options.detach = true,
+            "--this-boot" if cmd == "sends" => this_boot = true,
+            "--state" if cmd == "sends" => {
+                for state in it.next().ok_or("--state needs a state")?.split(',') {
+                    states.push(serde_json::from_value(json!(state)).map_err(
+                        |_| "expected pending, queued, typing, uncertain, done or dropped",
+                    )?);
+                }
+            }
             "--launch-id" => {
                 let value = it.next().ok_or("--launch-id needs an ID")?;
                 launch_id = Some(Uuid::parse_str(value).map_err(|_| "--launch-id needs a UUID")?);
@@ -2013,6 +2205,33 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
         }
     };
     let command = match cmd.as_str() {
+        "sends" => {
+            at_most(1)?;
+            Command::Sends {
+                agent: words.first().cloned(),
+                states,
+                this_boot,
+            }
+        }
+        "once-status" if words.len() == 1 => Command::Sends {
+            agent: Some(agent(&words)?),
+            states,
+            this_boot,
+        },
+        "once-status" | "once-cancel" => {
+            at_most(2)?;
+            let agent = agent(&words)?;
+            let key = words
+                .get(1)
+                .filter(|s| valid_once_key(s))
+                .ok_or("expected a valid --once key")?
+                .clone();
+            if cmd == "once-status" {
+                Command::OnceStatus { agent, key }
+            } else {
+                Command::OnceCancel { agent, key }
+            }
+        }
         "capabilities" => {
             at_most(0)?;
             Command::Capabilities
@@ -2053,12 +2272,15 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             if text.is_empty() {
                 return Err("`send` needs the TEXT to type ('-' reads it from stdin)".into());
             }
+            send_options.timeout_secs = timeout;
+            send_options.validate(force)?;
             Command::Send {
                 agent,
                 text,
                 force,
                 launch_id,
                 session_id,
+                options: send_options,
             }
         }
         "answer" => {
@@ -2495,6 +2717,27 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   or multi-line text, pass `-` and pipe the text on stdin. Use `--` before
   literal prompt text that starts with `-`; `-h` and `--help` before `--` refuse
   with exit 2 and are never typed. Use `muxel ctl help COMMAND` for help.
+  Add `--when-idle` to wait up to 600 seconds for an empty, ready prompt
+  (`--timeout SECS` sets 1 to 3600). Stay connected unless detached. A second
+  wait for the pane gets `busy`. A `timed_out` wait typed nothing. A wait
+  stays with the first launch it sees and the conversation when known.
+  Add `--once KEY` to return the first receipt on a repeat in this pane.
+  A `key_reused` error means different text. A `duplicate` error means
+  the first paste may have gone in. Check the screen before more input.
+  Up to 64 completed keys per pane are retained. Attached keys last until
+  the workspace closes. Keep message text and paths out of keys.
+  With `--when-idle --once KEY --detach`, the reply says `queued` once the
+  wait is saved. The default and maximum timeout are one day. For waits that
+  can resume, `sends.json` beside `workspace.json` holds readable prompt text
+  until typing starts or the wait ends. If you get `journal_unavailable`, check
+  the key before retrying. Inspect the result with
+  `muxel ctl once-status AGENT KEY`, or `muxel ctl sends [AGENT]` for a list.
+  `muxel ctl once-cancel AGENT KEY` withdraws a wait before typing.
+  If saving the withdrawal fails, the state stays `uncertain`. Retry cancellation
+  before reusing the key. The saved wait could still run after restart.
+  A restart resumes only unexpired waits for a known local conversation.
+  A launch pin, a tmux pane or a missing conversation prevents resumption.
+  A send that may have started typing is never replayed.
   The reply waits for Enter. If muxel observes another input attempt for the
   pane after the paste, `send` withholds Enter. Of forwarded pointer events,
   only motion with no button held lets Enter proceed. Focus reports, terminal
@@ -2547,7 +2790,11 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   permission) or `retry_unanswered` (tmux didn't answer whether it pressed the
   retry Enter, so it may have arrived). Once Enter is in, the app produces this
   receipt even if the connection worker has already timed out.
-  `submission_confirmed` is null, without waiting, when the pane can't show a receipt: an
+  In a known local Codex conversation, a matching user message saved since
+  Enter can also confirm the send, even without a readable screen receipt.
+  Claude's exact `/remote-control` and `/rc` return `outcome: no_turn_expected`
+  after Enter, with `submission_confirmed` null. Inspect `screen` for the result.
+  Otherwise `submission_confirmed` is null, without waiting, when the pane can't show a receipt: an
   unsupported provider, or neither a readable idle status title nor OSC 7501
   status reports (tmux hides both) with a Grok, multi-paragraph or repeated
   prompt.
@@ -3254,6 +3501,7 @@ mod tests {
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }
         );
         // No guard: older requests retain their original shape.
@@ -3401,6 +3649,7 @@ mod tests {
             force: false,
             launch_id: None,
             session_id: None,
+            options: Default::default(),
         };
         assert_eq!(super::request_version(&send), 1);
         if let Command::Send { launch_id, .. } = &mut send {
@@ -3425,6 +3674,69 @@ mod tests {
             let error = super::check_launch_id(Some(launch), current).unwrap_err();
             assert_eq!(error.code, Some(ErrorCode::LaunchMismatch));
         }
+    }
+
+    #[test]
+    fn waiting_send_conversation_decisions() {
+        use super::WaitDecision::*;
+        let same = Some(id(1));
+        let other = Some(id(2));
+        let known = Some("019b-aa");
+        let different = Some("019b-bb");
+        let first = Some("019B-AA");
+        let changed = Drop("conversation_changed");
+        let unconfirmed = Drop("conversation_unconfirmed");
+        // Began with, current observation, replacement seen, launch, expected.
+        // The first title can name an already saved conversation in another case.
+        for (began, now, replaced, launch, expected) in [
+            (known, known, false, same, Type),
+            (known, known, false, other, Type),
+            (known, known, true, same, changed),
+            (known, known, true, other, changed),
+            (known, different, false, same, changed),
+            (known, different, false, other, changed),
+            (known, different, true, same, changed),
+            (known, different, true, other, changed),
+            (known, None, false, same, KeepWaiting),
+            (known, None, false, other, KeepWaiting),
+            (known, None, true, same, changed),
+            (known, None, true, other, changed),
+            (known, first, false, same, Type),
+            (known, first, false, other, Type),
+            (known, first, true, same, changed),
+            (known, first, true, other, changed),
+            (None, known, false, same, Type),
+            (None, known, false, other, unconfirmed),
+            (None, known, true, same, changed),
+            (None, known, true, other, unconfirmed),
+            (None, different, false, same, Type),
+            (None, different, false, other, unconfirmed),
+            (None, different, true, same, changed),
+            (None, different, true, other, unconfirmed),
+            (None, None, false, same, Type),
+            (None, None, false, other, unconfirmed),
+            (None, None, true, same, changed),
+            (None, None, true, other, unconfirmed),
+            (None, first, false, same, Type),
+            (None, first, false, other, unconfirmed),
+            (None, first, true, same, changed),
+            (None, first, true, other, unconfirmed),
+        ] {
+            assert_eq!(
+                super::wait_decision(began, same, now, launch, replaced),
+                expected,
+                "began={began:?} now={now:?} replaced={replaced} launch={launch:?}"
+            );
+        }
+        assert_eq!(
+            super::wait_decision(None, None, None, None, false),
+            unconfirmed
+        );
+        assert_eq!(
+            super::wait_decision(known, None, None, None, false),
+            KeepWaiting
+        );
+        assert_eq!(super::wait_decision(known, None, first, other, false), Type);
     }
 
     #[test]
@@ -3473,6 +3785,7 @@ mod tests {
                 force: true,
                 launch_id: Some(id(42)),
                 session_id: None,
+                options: Default::default(),
             }))
         );
         assert_eq!(
@@ -3491,6 +3804,7 @@ mod tests {
                 force: false,
                 launch_id: Some(id(42)),
                 session_id: Some("019b-aa".into()),
+                options: Default::default(),
             }))
         );
         for args in [
@@ -3501,7 +3815,10 @@ mod tests {
             words(&["send", "a", "hi", "--session-id", ""]),
             words(&["send", "a", "hi", "--session-id", "--force"]),
             words(&["status", "a", "--session-id", "019b-aa"]),
-            words(&["send", "a", "hi", "--once", "key"]),
+            words(&["send", "a", "hi", "--once", ""]),
+            words(&["send", "a", "hi", "--once", "--when-idle"]),
+            words(&["send", "a", "hi", "--when-idle", "--force"]),
+            words(&["send", "a", "hi", "--timeout", "30"]),
         ] {
             assert!(parse_cli(&args).is_err(), "{args:?}");
         }
@@ -3514,6 +3831,7 @@ mod tests {
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }))
         );
     }
@@ -3657,7 +3975,7 @@ mod tests {
             assert!(text.contains(&format!("`{reason}`")), "{reason}");
         }
         assert!(text.contains("\"pasted\": true"));
-        assert!(!text.contains("--once"));
+        assert!(text.contains("--once"));
         assert!(text.contains("launch_id"));
     }
 
@@ -4388,6 +4706,56 @@ Steps:
     }
 
     #[test]
+    fn detached_send_commands_keep_their_guards_and_versions() {
+        for (args, version) in [
+            (
+                words(&[
+                    "send",
+                    "a",
+                    "-",
+                    "--once",
+                    "abc",
+                    "--when-idle",
+                    "--detach",
+                    "--timeout",
+                    "86400",
+                ]),
+                7,
+            ),
+            (words(&["once-status", "a", "abc"]), 4),
+            (words(&["once-status", "a"]), 10),
+            (words(&["once-cancel", "a", "abc"]), 6),
+            (
+                words(&["sends", "a", "--state", "queued,typing", "--this-boot"]),
+                10,
+            ),
+        ] {
+            let CliCommand::Request(command) = parse_cli(&args).unwrap() else {
+                panic!("expected request")
+            };
+            assert_eq!(super::request_version(&command), version);
+        }
+        for args in [
+            words(&["send", "a", "hi", "--detach", "--once", "abc"]),
+            words(&["send", "a", "hi", "--detach", "--when-idle"]),
+            words(&[
+                "send",
+                "a",
+                "hi",
+                "--when-idle",
+                "--once",
+                "abc",
+                "--detach",
+                "--timeout",
+                "86401",
+            ]),
+            words(&["sends", "--state", "unknown"]),
+        ] {
+            assert!(parse_cli(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn cli_parses_commands_flags_and_literal_text() {
         assert_eq!(parse_cli(&[]), Ok(CliCommand::Help(None)));
         assert_eq!(
@@ -4409,6 +4777,7 @@ Steps:
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }))
         );
         assert_eq!(
@@ -4419,6 +4788,7 @@ Steps:
                 force: false,
                 launch_id: None,
                 session_id: None,
+                options: Default::default(),
             }))
         );
         assert_eq!(

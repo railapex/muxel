@@ -40,7 +40,7 @@ pub enum SendRefusal {
 
 /// The agents whose input box can be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Agent {
+pub enum Agent {
     Claude,
     Codex,
 }

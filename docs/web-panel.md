@@ -279,6 +279,7 @@ A change to one of these belongs in the panel too, or in the last column.
 | Tabs | All of it | |
 | Pop-out windows | Panes in them are listed and used like others | Putting a pane in a window of its own and back |
 | Agents | Presets, launching, importing, restarting, sending to all of them, dictation, reading aloud, memory, accomplishments, reminders | The spoken wake command, choosing voices and speech recognition |
+| Outside control | | Local `ctl` requests, including waiting for a free prompt, remembering receipts by key and inspecting or withdrawing sends |
 | Skills | All of it | |
 | Agent status | Labels, colors, the next one that needs you, auto-continue with a message for each pane | The default message of auto-continue |
 | Git worktrees | All of it. Closing the last pane keeps a worktree with work in it, for the question what to do with it is the desktop's | |

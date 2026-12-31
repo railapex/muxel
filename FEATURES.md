@@ -1919,6 +1919,49 @@ feature is added or changed, update the matching entry here in the same change**
   set to Allow, and `run` respects Pause all and the daily limit. A refusal
   names its reason (`already_running`, `paused`, `daily_limit`,
   `project_not_open`, …). Workflows a team shared are not listed.
+- **Wait for a free prompt** — `ctl send AGENT TEXT --when-idle` waits up to
+  ten minutes, or `--timeout SECS` (1–3600). One message can wait per pane.
+  It waits for a visibly empty input box with no unsent keystrokes, even in
+  a shell or tmux. It checks that same input box before Enter. A wait stays
+  with its launch until it learns a conversation ID. It then waits for that
+  conversation and stops if it sees a switch, even if the pane switches back.
+  In remote and tmux panes a wait follows the pane because muxel may miss
+  a conversation switch inside it. Disconnecting
+  withdraws an attached wait. A paste that already started may still go through.
+- **Check a repeat** — `once_pending` means the first attempt can still type.
+  A `duplicate` error includes its original failure in `original`.
+- **Send storage** — a workspace's delivery journal lives beside its layout.
+  The journal and its temporary files use owner-only permissions on Unix and
+  inherit directory permissions on Windows. The workspace lock covers cleanup
+  and pending writes. An older save cannot bring back a wait that has ended.
+- **Leave a send waiting** — `ctl send AGENT TEXT --when-idle --once KEY --detach`
+  returns `queued` once saved, with a default and maximum wait of one day.
+  Only unexpired waits for a known local conversation can resume on restart.
+  If restart fails, the original waits continue with their original deadlines.
+  A failed save leaves that key uncertain until a new save confirms its removal.
+  An interrupted paste is uncertain and never replayed.
+- **What stays on disk** — muxel atomically replaces the readable `sends.json`
+  beside `workspace.json`. It removes a resumable prompt before the first paste
+  or when the wait ends. Each record retains the caller's key, pane and boot IDs,
+  times, result and an unsalted SHA-256 fingerprint of the message. Identical
+  messages have the same fingerprint. Short, predictable messages can be guessed.
+  Muxel removes records for permanently closed panes during cleanup and on
+  reopen. Older waits get a fingerprint while the prompt is available. If
+  neither survives, a repeat returns `text_unverifiable` without typing.
+- **Inspect a send** — `ctl once-status AGENT KEY` looks up an attempt without
+  typing. `ctl sends [AGENT]` lists detached sends without their text, and
+  `ctl once-cancel AGENT KEY` withdraws a queued wait. An unconfirmed withdrawal
+  stays `uncertain` and holds the key. Retry the cancellation before resending.
+- **Avoid a second paste** — `ctl send AGENT TEXT --once KEY` remembers the
+  receipt, including uncertain input, for up to 64 keys per pane. Detached keys
+  survive a restart. Attached keys last until the workspace closes. The same key
+  with different text is refused. A confirmed refusal before typing frees the key.
+- **Send receipts** — if the screen misses a turn in a known local Codex
+  conversation, `ctl send` also checks the latest saved user message and gives
+  it up to three more seconds to appear. A complete draft still visible after
+  timeout gets `pending_in_composer`. Seeing the draft alone never triggers
+  another Enter. Claude's `/rc` and `/remote-control`
+  return `no_turn_expected` after Enter. Check `screen` for the command's result.
 - **A send looks first** — before an unforced `ctl send` types into Claude or
   Codex, muxel lets the pane catch up with its output and looks at what is where
   the prompt would go. It types nothing while something is in the way:
