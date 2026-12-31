@@ -2050,11 +2050,21 @@ feature is added or changed, update the matching entry here in the same change**
   conversation is in a background session. muxel can act only on a change the
   agent has reported: a prompt sent in the moment around the
   report can still land in the new conversation's box, and be submitted there.
+- **Follow a desktop theme on this computer** — With muxel running and Outside
+  control enabled, have your desktop hook call `muxel ctl theme tokyo-night`
+  for a bundled theme or `muxel ctl theme --file PATH [NAME]` for a JSON theme
+  set like the bundled files (up to 1 MiB). Give a name if the file contains
+  several themes. Names ignore case, spaces and hyphens. Run the command again
+  after changing the file. Muxel reads it again at startup and keeps the
+  Settings colours if it fails. Windows sharing a data directory follow the
+  same choice. Muxel never adds it to synced settings or layouts. `muxel ctl theme`
+  shows the active name and source. Use `muxel ctl theme --clear` or pick a
+  theme in Settings to stop following.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
-  version: `new`, `new.model`, `new.effort`, `new_status`, `send.launch_id`
-  and `send.session_id`. Those at version 1 aren't listed, so a script should use
-  an option it knows to need a later version only when it is. A request that uses
+  version. Examples include `theme` (v16), `new`, `new.model`, `new.effort`,
+  `new_status`, `send.launch_id` and `send.session_id`. Check for a versioned
+  option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
   but no workspace open, and muxel looks at no pane to answer. A muxel from
