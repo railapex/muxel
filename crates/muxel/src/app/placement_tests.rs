@@ -631,6 +631,39 @@ impl TwoWindows {
 }
 
 #[test]
+fn ctl_open_leaves_the_visible_page_and_keyboard_in_their_own_windows() {
+    use super::control_api::request_tests::ask;
+    use serde_json::json;
+
+    with_app(|cx, main| {
+        let w = two_windows(cx, main);
+        main.update(cx, |app, _, _| {
+            app.settings.control_enabled = true;
+            app.settings.browser_enabled = true;
+        })
+        .unwrap();
+        to_front(cx, main.into());
+        let open = |cx: &mut TestAppContext, url: &str| {
+            let request = json!({"cmd":"open","project":"second window","url":url});
+            let reply = ask(cx, main, 17, request);
+            assert_eq!(reply["ok"], true, "{reply}");
+            serde_json::from_value::<Uuid>(reply["result"]["uuid"].clone()).unwrap()
+        };
+        let first = open(cx, "https://example.test/first");
+        let next = open(cx, "https://example.test/next");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        w.assert_focus_kept(cx, main, "ctl open");
+        main.read_with(cx, |app, cx| {
+            assert_eq!(front_tab(app, w.other, next), first);
+            assert!(app.browsers[&first].read(cx).native_visible());
+            assert!(!app.browsers[&next].read(cx).native_visible());
+        })
+        .unwrap();
+    });
+}
+
+#[test]
 fn a_background_open_leaves_each_windows_focus_its_own() {
     with_app(|cx, main| {
         let w = two_windows(cx, main);

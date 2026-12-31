@@ -22,6 +22,7 @@ pub(crate) enum LinuxBrowserRequest<'a> {
     Preset(&'a str),
     Restored(&'a str),
     Link(&'a str),
+    BackgroundLink(&'a str),
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -49,9 +50,9 @@ pub(crate) fn dispatch_linux_browser(
                 url
             })
         }
-        LinuxBrowserRequest::Restored(url) | LinuxBrowserRequest::Link(url) => {
-            std::borrow::Cow::Borrowed(url)
-        }
+        LinuxBrowserRequest::Restored(url)
+        | LinuxBrowserRequest::Link(url)
+        | LinuxBrowserRequest::BackgroundLink(url) => std::borrow::Cow::Borrowed(url),
     };
     if spawn(&url) {
         LinuxBrowserDispatch::Helper
@@ -67,15 +68,16 @@ pub(crate) fn dispatch_linux_browser(
 /// whether the helper was launched. Only normal profiles fall back to the OS
 /// browser on spawn failure; an isolated profile reports the failure.
 #[cfg(target_os = "linux")]
-fn spawn_browser_window(url: &str) -> bool {
+fn spawn_browser_window(url: &str, background: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    muxel_core::child_env::command(exe)
-        .arg("--browser")
-        .arg(url)
-        .spawn()
-        .is_ok()
+    let mut helper = muxel_core::child_env::command(exe);
+    helper.arg("--browser").arg(url);
+    if background {
+        helper.arg("--background");
+    }
+    helper.spawn().is_ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -83,10 +85,11 @@ pub(crate) fn launch_linux_browser(
     request: LinuxBrowserRequest<'_>,
     cx: &mut App,
 ) -> LinuxBrowserDispatch {
+    let background = matches!(request, LinuxBrowserRequest::BackgroundLink(_));
     dispatch_linux_browser(
         request,
         crate::user_data_dir::is_isolated(),
-        spawn_browser_window,
+        |url| spawn_browser_window(url, background),
         |url| cx.open_url(url),
     )
 }
@@ -219,6 +222,7 @@ mod tests {
             LinuxBrowserRequest::Preset(""),
             LinuxBrowserRequest::Restored("about:blank"),
             LinuxBrowserRequest::Link("https://example.test"),
+            LinuxBrowserRequest::BackgroundLink("https://example.test"),
         ] {
             assert_eq!(
                 dispatch_linux_browser(request, true, |_| true, |_| panic!("helper succeeded")),
