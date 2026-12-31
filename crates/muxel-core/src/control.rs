@@ -62,6 +62,8 @@ pub const PARAMETERIZED_NEW_VERSION: u32 = 3;
 /// A send that must stay in one conversation. A host too old to check it
 /// refuses the version, so it can't type into another conversation instead.
 pub const PINNED_SEND_VERSION: u32 = 5;
+/// Set or clear a pane label independently of its current title.
+pub const LABEL_VERSION: u32 = 14;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -182,6 +184,12 @@ pub enum Command {
     },
     /// Poll a creation approval without keeping a connection open.
     NewStatus { request_id: Uuid },
+    /// Change a saved routing label without renaming the pane.
+    Label {
+        agent: String,
+        #[serde(default)]
+        text: String,
+    },
     /// One agent's state, or every agent's.
     Status {
         #[serde(default)]
@@ -688,6 +696,8 @@ pub struct AgentInfo {
     pub id: String,
     pub uuid: Uuid,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub project: String,
     pub project_id: String,
     /// `terminal`, `editor` or `browser`.
@@ -811,6 +821,7 @@ pub fn flag_value(args: &[String], flag: &str) -> Option<String> {
 pub struct AgentEntry<'a> {
     pub id: Uuid,
     pub name: &'a str,
+    pub label: Option<&'a str>,
     pub project: &'a str,
 }
 
@@ -828,6 +839,23 @@ fn normalize(name: &str) -> String {
         })
         .collect();
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Check the original text before trimming so a trailing line break is refused.
+pub fn pane_label(text: &str) -> Result<&str, String> {
+    let trimmed = text.trim();
+    if text.chars().any(is_hidden_char) || trimmed.chars().count() > MAX_LABEL_CHARS {
+        return Err(format!(
+            "a pane label takes up to {MAX_LABEL_CHARS} characters without controls, format characters or line breaks"
+        ));
+    }
+    let address = trimmed
+        .split_once('/')
+        .map_or(trimmed, |(_, pane)| pane.trim());
+    if pane_id_address(address).is_some() {
+        return Err("a pane label cannot be an ID or pane<ID> address".into());
+    }
+    Ok(trimmed)
 }
 
 /// Whether `query` can be an id: a full UUID, or at least four hex digits.
@@ -848,9 +876,17 @@ pub(crate) fn id_matches(id: Uuid, query: &str) -> bool {
     id.simple().to_string().starts_with(&query)
 }
 
+fn pane_id_address(query: &str) -> Option<&str> {
+    let id = match query.split_at_checked(4) {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("pane") => rest,
+        _ => query,
+    };
+    id_like(id).then_some(id)
+}
+
 /// Resolve an agent reference: `focused`, a UUID or short id (any unique prefix of
-/// four or more hex digits), a name, `project/name` when names repeat, or an id
-/// prefixed by `pane` that no agent's name matches.
+/// four or more hex digits), a name or label. A real name still takes precedence
+/// over `pane<ID>`. Labels never participate in ID lookup, even within a project.
 pub fn resolve_agent(
     query: &str,
     agents: &[AgentEntry],
@@ -865,10 +901,16 @@ pub fn resolve_agent(
             .filter(|id| agents.iter().any(|a| a.id == *id))
             .ok_or_else(|| "no pane is focused".into());
     }
+    let (project, target) = match query.split_once('/') {
+        Some((project, target)) => (Some(normalize(project)), target.trim()),
+        None => (None, query),
+    };
+    let in_project = |a: &AgentEntry| project.as_ref().is_none_or(|p| normalize(a.project) == *p);
+    let address = pane_id_address(target);
     let by_id = |id_query: &str| -> Option<Result<Uuid, String>> {
         let hits: Vec<&AgentEntry> = agents
             .iter()
-            .filter(|a| id_matches(a.id, id_query))
+            .filter(|a| id_matches(a.id, id_query) && in_project(a))
             .collect();
         match hits.as_slice() {
             [one] => Some(Ok(one.id)),
@@ -876,26 +918,30 @@ pub fn resolve_agent(
             many => Some(Err(ambiguous(query, many))),
         }
     };
-    if id_like(query)
-        && let Some(found) = by_id(query)
+    if address == Some(target)
+        && let Some(found) = by_id(target)
     {
         return found;
     }
-    let (project, name) = match query.split_once('/') {
-        Some((project, name)) => (Some(normalize(project)), normalize(name)),
-        None => (None, normalize(query)),
-    };
+    let name = normalize(target);
     let hits: Vec<&AgentEntry> = agents
         .iter()
-        .filter(|a| normalize(a.name) == name)
-        .filter(|a| project.as_ref().is_none_or(|p| normalize(a.project) == *p))
+        .filter(|a| {
+            if address.is_some() {
+                // Older layouts can also show an ID-shaped label as the title.
+                return a.label != Some(a.name) && normalize(a.name) == name;
+            }
+            normalize(a.name) == name
+                || a.label
+                    .is_some_and(|label| !label.trim().is_empty() && normalize(label) == name)
+        })
+        .filter(|a| in_project(a))
         .collect();
     match hits.as_slice() {
         [one] => Ok(one.id),
-        // `pane<ID>` only once no agent has that name.
-        [] => query
-            .strip_prefix("pane")
-            .filter(|id| id_like(id))
+        // An explicit name like `pane1234` retains its existing meaning.
+        [] => address
+            .filter(|id| *id != target)
             .and_then(&by_id)
             .unwrap_or_else(|| {
                 Err(format!(
@@ -1734,12 +1780,13 @@ usage: muxel ctl <command> [args]
   capabilities                   which newer commands and options this muxel supports
   projects                       list projects
   panes [PROJECT]                pane layout and agents (all projects, or one)
-  new PROJECT [--cwd DIR] [--name TEXT] [--tab | --split right|down]
+  new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
               [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait]
               [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]
                                  open in background; --focus selects and raises;
                                  --background is a compatibility no-op; --prompt - reads stdin
   new-status REQUEST_ID          poll a pending creation's final reply
+  label AGENT [TEXT]             set a saved label or clear it without TEXT
   status [AGENT]                 an agent's status (or every agent's)
   show AGENT [--full]            last prompt, last reply, pending question
   screen AGENT [--lines N]       raw terminal text (default 60 lines)
@@ -1772,7 +1819,9 @@ usage: muxel ctl <command> [args]
   skill                          instructions for an orchestrating agent
   help [COMMAND]                 show general or command-specific help
 
-AGENT is an id from `panes` (also pane<ID>), a name, project/name, or `focused`.
+AGENT is an id from `panes` (also pane<ID>), a name, a label, or `focused`.
+Use project/ID, project/pane<ID>, project/name or project/label to narrow the search.
+Labels cannot take the place of an ID.
 WORKFLOW is an id from \"workflow list\", a name, or project/name.
 Never re-send text after an uncertain receipt. Follow the read-only `next` command to inspect the current pane; a pending_in_composer receipt does not authorize a later Enter.
 send, answer and keys refuse the caller's own pane unless --force is explicit.
@@ -1828,10 +1877,13 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
         }
         "new" => {
-            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --prompt - reads stdin. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
+            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot look like pane IDs. --prompt - reads stdin. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
         }
         "new-status" => {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
+        }
+        "label" => {
+            "usage: muxel ctl label AGENT [TEXT]\nSet a saved label of up to 100 characters on one line. Omit TEXT to clear it. Labels cannot look like IDs or pane<ID> addresses, even with a project prefix. Returns id, uuid, name and label. Requires protocol v14."
         }
         "status" => {
             "usage: muxel ctl status [AGENT]\nShow one agent's status or every agent's status. A terminal's `send` says whether a send without options would be admitted now, or else its refusal's code, with a reason if it has one. It doesn't ask tmux whether another muxel has claimed the agent; `send` does."
@@ -1878,6 +1930,7 @@ fn unknown_command_error(command: &str) -> String {
             "panes",
             "new",
             "new-status",
+            "label",
             "status",
             "show",
             "screen",
@@ -1978,6 +2031,9 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
                 words.extend(it.by_ref().cloned());
                 break;
             }
+            flag if cmd == "label" && flag.starts_with("--") => {
+                return Err(format!("unknown label option {flag}"));
+            }
             "--full" => full = true,
             "--turn" => turn = true,
             "--force" => force = true,
@@ -2033,6 +2089,17 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             at_most(1)?;
             Command::Panes {
                 project: words.first().cloned(),
+            }
+        }
+        "label" => {
+            at_most(2)?;
+            let agent = agent(&words)?;
+            if agent.trim().is_empty() {
+                return Err("label needs an AGENT".into());
+            }
+            Command::Label {
+                agent,
+                text: pane_label(words.get(1).map_or("", String::as_str))?.into(),
             }
         }
         "status" => {
@@ -2382,7 +2449,7 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   many agents are working / blocked / done / idle.
 - `muxel ctl panes [PROJECT]` - the pane layout and every agent in it: id, name,
   program, model, status, which pane it's in, and which one the user has focused.
-- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--tab | --split right|down]
+- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
   [--focus] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]` - open a terminal as a
   new tab: in your own pane's group when you run it from one of that project's
   panes, otherwise in the group the user has focused. `--split right|down` makes
@@ -2479,6 +2546,10 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   Remote projects are currently refused.
   `new` opens terminal panes; browser presets, including a browser default, are
   not supported yet and receive a refusal.
+- `muxel ctl label AGENT [TEXT]` sets a pane's routing label. Omit TEXT to clear it.
+  `new --label` sets it at launch. `new --name` keeps a fixed display name.
+  IDs and `pane<ID>` addresses, including those qualified by project, are
+  reserved. Older versions of muxel drop labels when saving a workspace.
 - `muxel ctl status [AGENT]` - one agent's status, or every agent's. A terminal's
   `send` says what a `send` without options would get at that moment:
   `admitted: true`, or `admitted: false` with the refusal's `code` and, if it has
@@ -2649,9 +2720,10 @@ a round trip. That legacy path has a small race if the user enters copy mode
 between the check and Enter; stock 2.2/2.3 use it too (server version reporting
 arrived in 2.4). There is no new tmux version requirement.
 
-AGENT is an agent's `id` from `panes` (like `1a2b3c4d`, also `pane1a2b3c4d`), its name (`Claude`),
-`project/name` when names repeat, or `focused` for the pane the user is looking
-at. PROJECT is a project's id or name. muxels on different computers that share
+AGENT is an agent's `id` from `panes` (like `1a2b3c4d`, also `pane1a2b3c4d`),
+its name, its label, or `focused` for the pane the user is looking at. Use
+`project/ID`, `project/pane<ID>`, `project/name` or `project/label` to limit
+the search. PROJECT is a project's id or name. muxels on different computers that share
 a project usually show its agents under the same ids, but each command only
 reaches the muxel on the computer it runs on.
 
@@ -3532,6 +3604,7 @@ mod tests {
             id: short_id(id(7)),
             uuid: id(7),
             name: "Claude".into(),
+            label: None,
             project: "p".into(),
             project_id: "11111111".into(),
             kind: "terminal".into(),
@@ -3670,6 +3743,105 @@ mod tests {
     }
 
     #[test]
+    fn ctl_label_parses_optional_single_line_text() {
+        let parse = |args: &[&str]| match parse_cli(&words(args))? {
+            CliCommand::Request(command) => Ok(command),
+            _ => Err(String::from("expected a label request")),
+        };
+        let limit = "界".repeat(100);
+        for (input, expected) in [
+            (vec!["label", "pane"], ""),
+            (vec!["label", "pane", ""], ""),
+            (vec!["label", "pane", "  Page review  "], "Page review"),
+            (vec!["label", "pane", "--", "--help"], "--help"),
+            (vec!["label", "pane", &limit], limit.as_str()),
+        ] {
+            let command = parse(&input).unwrap();
+            assert_eq!(super::request_version(&command), 14);
+            assert_eq!(
+                serde_json::to_value(command).unwrap(),
+                serde_json::json!({"cmd":"label", "agent":"pane", "text":expected})
+            );
+        }
+        for args in [
+            vec!["label"],
+            vec!["label", "pane", "first", "second"],
+            vec!["label", "pane", "--force"],
+            vec!["label", "pane", "ends in newline\n"],
+            vec!["label", "pane", "\t"],
+            vec!["label", "pane", "line\u{2028}break"],
+            vec!["label", "pane", "bad\x1b"],
+            vec!["label", "pane", "ab\u{202e}cd"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        assert!(parse(&["label", "pane", &"界".repeat(101)]).is_err());
+    }
+
+    #[test]
+    fn saved_labels_cannot_redirect_pane_addresses() {
+        let original = id(0x1a2b3c4d_0000_0000_0000_000000000001);
+        let sibling = id(0x1a2bffff_0000_0000_0000_000000000002);
+        let other = id(0x56780000_0000_0000_0000_000000000003);
+        for address in ["pane1a2b3c4d", "1a2b3c4d", "pane1A2B-3C4D"] {
+            // A saved label can also be the displayed name before a title arrives.
+            for name in ["Other", address] {
+                let agents = [
+                    AgentEntry {
+                        id: original,
+                        name: "Builder",
+                        label: None,
+                        project: "repo",
+                    },
+                    AgentEntry {
+                        id: sibling,
+                        name: "Reviewer",
+                        label: None,
+                        project: "other",
+                    },
+                    AgentEntry {
+                        id: other,
+                        name,
+                        label: Some(address),
+                        project: "repo",
+                    },
+                ];
+                for query in [address.to_string(), format!("repo/{address}")] {
+                    assert_eq!(
+                        resolve_agent(&query, &agents, None),
+                        Ok(original),
+                        "{query}"
+                    );
+                    assert!(
+                        resolve_agent(&query, &agents[1..], None).is_err(),
+                        "{query}"
+                    );
+                }
+                assert!(resolve_agent("pane1a2b", &agents, None).is_err());
+                assert_eq!(resolve_agent("repo/pane1a2b", &agents, None), Ok(original));
+                assert_eq!(resolve_agent("other/1a2b", &agents, None), Ok(sibling));
+            }
+        }
+    }
+
+    #[test]
+    fn pane_labels_refuse_id_addresses_even_before_a_matching_pane_exists() {
+        for address in [
+            "1a2b",
+            " pane1A2b ",
+            "pane1a-2b",
+            "repo/1a2b",
+            "repo/pane1A2b",
+            "1a2b3c4d-0000-0000-0000-000000000001",
+        ] {
+            assert!(super::pane_label(address).is_err(), "{address}");
+        }
+        for ordinary in ["pane", "panebench", "1ab", "release 1234"] {
+            assert_eq!(super::pane_label(ordinary).unwrap(), ordinary);
+        }
+    }
+
+    #[test]
     fn agents_resolve_by_id_name_project_and_focus() {
         let a = id(0x1a2b3c4d_0000_0000_0000_000000000001);
         let b = id(0x9f000000_0000_0000_0000_000000000002);
@@ -3678,19 +3850,24 @@ mod tests {
             AgentEntry {
                 id: a,
                 name: "✳ Claude",
+                label: Some("build team"),
                 project: "muxel",
             },
             AgentEntry {
                 id: b,
                 name: "Codex",
+                label: Some("builder"),
                 project: "muxel",
             },
             AgentEntry {
                 id: c,
                 name: "Codex",
+                label: Some("Codex"),
                 project: "Other Repo",
             },
         ];
+        assert_eq!(resolve_agent("build team", &agents, None), Ok(a));
+        assert_eq!(resolve_agent("muxel/builder", &agents, None), Ok(b));
         assert_eq!(resolve_agent("1a2b3c4d", &agents, None), Ok(a));
         assert_eq!(resolve_agent("1A2B", &agents, None), Ok(a));
         assert_eq!(resolve_agent(&a.to_string(), &agents, None), Ok(a));
@@ -3717,11 +3894,13 @@ mod tests {
             AgentEntry {
                 id: a,
                 name: "panebench",
+                label: None,
                 project: "sample",
             },
             AgentEntry {
                 id: b,
                 name: "other",
+                label: None,
                 project: "sample",
             },
         ];
@@ -3747,11 +3926,13 @@ mod tests {
             AgentEntry {
                 id: named,
                 name: "pane1234",
+                label: None,
                 project: "sample",
             },
             AgentEntry {
                 id: other,
                 name: "other",
+                label: None,
                 project: "sample",
             },
         ];
