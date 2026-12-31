@@ -358,7 +358,9 @@ impl Drop for WorkerEnd<'_> {
 pub(crate) enum Landing {
     Paste,
     /// Keys that can put text in the input box.
-    Keys,
+    Keys {
+        history: bool,
+    },
     /// An Enter: its admission time, and whether it follows a prompt.
     Submission(SystemTime, bool),
 }
@@ -631,7 +633,7 @@ fn work(route: &TmuxInputRoute, shared: &Shared, jobs: mpsc::Receiver<Work>) {
                     session.commit_submission(at, prompt);
                 }
                 Landing::Paste if typed => session.paste_landed(),
-                Landing::Keys if typed => session.keys_landed(),
+                Landing::Keys { history } if typed => session.keys_landed(history),
                 _ => {}
             }
         }
