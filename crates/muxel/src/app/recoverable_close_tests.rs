@@ -3651,6 +3651,9 @@ fn ctl_close_undo_reopens_the_current_page_but_a_saved_file_closes_at_once() {
         let address = "https://example.test/second";
         let (file, page) = window
             .update(cx, |app, window, cx| {
+                // Restored pages load only in a project that is on screen.
+                app.show_terms = false;
+                app.show_workspace_selector = false;
                 let path = app
                     .workspace
                     .project(pid)

@@ -631,6 +631,120 @@ impl TwoWindows {
 }
 
 #[test]
+fn ctl_open_waits_for_selection_in_the_window_showing_the_project() {
+    use super::control_api::request_tests::ask;
+    use serde_json::json;
+
+    with_app(|cx, main| {
+        let w = two_windows(cx, main);
+        let app = main.entity(cx).unwrap();
+        main.update(cx, |app, _, _| {
+            app.settings.control_enabled = true;
+            app.settings.browser_enabled = true;
+        })
+        .unwrap();
+        to_front(cx, main.into());
+        let url = "https://example.test/path";
+        let command = json!({"cmd":"open","project":"second window","url":url});
+        let reply = ask(cx, main, 17, command.clone());
+        assert_eq!(reply["ok"], true, "{reply}");
+        let page: Uuid = serde_json::from_value(reply["result"]["uuid"].clone()).unwrap();
+        w.secondary
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    assert_eq!(front_tab(app, w.other, page), w.c);
+                    assert!(app.browser_view(page).is_none());
+                    // A restore pass visits even the tabs behind the one in front.
+                    app.spawn_project_pane(page, window, cx);
+                    assert!(app.browser_view(page).is_none());
+                })
+            })
+            .unwrap();
+        assert_eq!(reply["result"]["waiting"], true, "{reply}");
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        w.assert_focus_kept(cx, main, "ctl open");
+
+        to_front(cx, w.secondary.into());
+        w.secondary
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.focus_instance(page, window, cx))
+            })
+            .unwrap();
+        to_front(cx, main.into());
+        let again = ask(cx, main, 17, command);
+        assert_eq!(again["result"]["uuid"], page.to_string(), "{again}");
+        assert_eq!(again["result"]["waiting"], false, "{again}");
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        app.read_with(cx, |app, cx| {
+            let view = app.browsers[&page].read(cx);
+            assert_eq!(view.url(), url);
+            assert_eq!(view.host_window_for_test(), w.secondary.window_id());
+            assert_eq!(view.reloads_for_test(), 0);
+        });
+    });
+}
+
+#[test]
+fn ctl_open_a_waiting_page_also_loads_when_revealed_without_focus() {
+    with_visual_app(|app, cx| {
+        let main = cx.update(|window, _| window.window_handle());
+        let cx: &mut TestAppContext = cx;
+        let page = app.update(cx, |app, cx| {
+            let pid = add_project(app, main, "visible");
+            let front = pane(app, pid, None);
+            let tab = Instance::browser(pid, "https://example.test/path".into());
+            let page = tab.id;
+            app.workspace.add_instance(tab);
+            let layout = &mut app.workspace.project_mut(pid).unwrap().layout;
+            assert!(add_tab(layout, front, page));
+            app.workspace.show_tab(front);
+            cx.notify();
+            page
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            assert!(app.browser_view(page).is_none());
+            app.workspace.show_tab(page);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, cx| {
+            assert_eq!(
+                app.browsers[&page].read(cx).url(),
+                "https://example.test/path"
+            );
+        });
+    });
+}
+
+#[test]
+fn ctl_open_loads_the_first_tab_only_if_the_project_is_on_screen() {
+    use super::control_api::request_tests::ask;
+    use serde_json::json;
+
+    with_app(|cx, main| {
+        let visible = project(cx, main, "visible");
+        project(cx, main, "hidden");
+        main.update(cx, |app, _, _| {
+            app.settings.control_enabled = true;
+            app.settings.browser_enabled = true;
+        })
+        .unwrap();
+        for (name, waiting) in [("hidden", true), ("visible", false)] {
+            let request = json!({"cmd":"open","project":name,"url":"https://example.test/"});
+            let reply = ask(cx, main, 17, request);
+            assert_eq!(reply["result"]["waiting"], waiting, "{reply}");
+            let page: Uuid = serde_json::from_value(reply["result"]["uuid"].clone()).unwrap();
+            main.read_with(cx, |app, _| {
+                assert_eq!(app.workspace.active_project, Some(visible));
+                assert_eq!(app.browser_view(page).is_none(), waiting);
+            })
+            .unwrap();
+        }
+    });
+}
+
+#[test]
 fn a_background_open_leaves_each_windows_focus_its_own() {
     with_app(|cx, main| {
         let w = two_windows(cx, main);
