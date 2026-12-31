@@ -397,7 +397,7 @@ fn read_request(stream: &TcpStream, token: &str) -> Result<Request, control::Err
 
 fn attached_wait(command: &Command) -> Option<Duration> {
     match command {
-        Command::Send { options, .. } if options.when_idle => {
+        Command::Send { options, .. } if options.when_idle && !options.detach => {
             Some(Duration::from_secs(options.wait_secs()))
         }
         _ => None,
@@ -786,6 +786,8 @@ pub(crate) fn failure_body(error: control::Error, task: Task) -> Value {
         && error.pasted != Some(true)
         && match (task, error.code) {
             (_, None) => false,
+            // The original wait may still run when restoration finishes.
+            (_, Some(ErrorCode::Busy)) if error.reason.as_deref() == Some("restoring") => false,
             // A lost or refused poll says nothing of the creation it was asking after.
             (
                 Task::Admitted,
@@ -1979,6 +1981,10 @@ mod tests {
             assert_eq!(reply["prompt_pending"], true);
             assert_eq!(reply["outcome"], "unconfirmed");
         }
+        let restoring = control::Error::new(ErrorCode::Busy, "loading").with_reason("restoring");
+        let reply = first_request_failure(&send, restoring);
+        assert_eq!(reply["outcome"], "unconfirmed");
+        assert!(reply.get("prompt_pending").is_none());
     }
 
     #[test]
