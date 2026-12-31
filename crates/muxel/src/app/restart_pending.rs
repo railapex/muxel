@@ -104,6 +104,7 @@ impl MuxelApp {
                         app.pending_inputs.resume();
                         cx.notify();
                         if !app.confirm_quit {
+                            app.resume_control_sends(cx);
                             let reason = app.restart_failure_detail(reason);
                             app.retry_restart_launches(cx);
                             app.show_restart_error(plan, reason, &cancelled, cx);
