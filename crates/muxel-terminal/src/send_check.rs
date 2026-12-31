@@ -168,12 +168,14 @@ impl SendScreen {
         self.read(self.box_rows(agent).filter(|found| !found.open)?, since)
     }
 
-    /// The screen's text without the agent's input box, or `None` if that can't be read.
-    pub(crate) fn beside_input_box(&self, agent: Agent) -> Option<String> {
+    /// Text outside the box and the number of rows above it, excluding Claude's top rule.
+    pub(crate) fn beside_input_box(&self, agent: Agent) -> Option<(String, usize)> {
         let BoxRows { rows, .. } = self.box_rows(agent)?;
+        let above = rows.start - usize::from(agent == Agent::Claude);
         let beside = |&(row, _): &(usize, &str)| !rows.contains(&row);
         let lines = self.screen.text.lines().enumerate().filter(beside);
-        Some(lines.map(|(_, line)| line).collect::<Vec<_>>().join("\n"))
+        let text = lines.map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+        Some((text, above))
     }
 
     fn box_rows(&self, agent: Agent) -> Option<BoxRows> {

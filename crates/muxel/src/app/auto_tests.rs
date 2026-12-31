@@ -361,10 +361,20 @@ impl Pane {
 
     /// Give Auto `ticks` seconds, or until it types or presses Enter. Whether it did.
     fn acts(&self, cx: &mut TestAppContext, main: &Main, ticks: u32) -> bool {
+        self.acts_at(cx, main, ticks, chrono::Utc::now())
+    }
+
+    fn acts_at(
+        &self,
+        cx: &mut TestAppContext,
+        main: &Main,
+        ticks: u32,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
         let before = self.session.input_rev();
         for _ in 0..ticks {
             show_output(cx, &self.session);
-            main.update(cx, |app, _, cx| app.tick_auto_continue(cx));
+            main.update(cx, |app, _, cx| app.tick_auto_continue_at(now, cx));
             cx.run_until_parked();
             if self.session.input_rev() != before {
                 return true;
@@ -427,6 +437,46 @@ fn with_pane(agent: Option<&str>, run: impl FnOnce(&mut TestAppContext, &Main, &
         pane.until(cx, "it didn't end", TerminalView::exited);
         let _ = std::fs::remove_dir_all(&pane.dir);
     });
+}
+
+#[test]
+fn auto_waits_for_the_reset_before_typing() {
+    use chrono::{TimeZone, Utc};
+    let at = Utc.with_ymd_and_hms(2027, 1, 3, 14, 0, 0).unwrap();
+    for (agent, prompt, notice) in [
+        (
+            "claude",
+            PROMPT,
+            "● You've hit your weekly limit · resets Jan 3, 2pm (UTC)",
+        ),
+        (
+            "codex",
+            CODEX_PROMPT,
+            "■ You’ve hit your usage limit. Try again later.",
+        ),
+    ] {
+        with_pane(Some(agent), |cx, main, pane| {
+            let mut rows = vec!["3 pending", "", notice, ""];
+            rows.extend_from_slice(&prompt[4..]);
+            pane.draw(cx, &rows);
+            pane.switch_auto_on(cx, main);
+            let before = at - chrono::Duration::seconds(1);
+            assert!(
+                !pane.acts_at(cx, main, 20, before),
+                "{agent} received input"
+            );
+            assert_eq!(Pane::told(cx, main), 1);
+            if agent == "claude" {
+                assert!(pane.acts_at(cx, main, 1, at));
+                assert!(!pane.session.has_submitted_turn());
+                pane.show(&holding(&rows, "continue"));
+                assert!(pane.enters(cx));
+                pane.draw(cx, &rows);
+                assert!(!pane.acts_at(cx, main, 20, at + chrono::Duration::minutes(5)));
+                assert!(!main.update(cx, |app, _, _| app.auto_continue_on(pane.id)));
+            }
+        });
+    }
 }
 
 /// Whoever started the agent.

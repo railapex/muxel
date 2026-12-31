@@ -5214,9 +5214,8 @@ impl TerminalView {
         screen.input_box(self.send_agent()?, since)
     }
 
-    /// [`Self::input_box`], and the screen's text without what's in that box. All of it as
-    /// long as muxel can't tell what the box holds.
-    pub fn input_box_and_rest(&self) -> (Option<crate::InputBox>, String) {
+    /// The input box, screen outside it and number of reply rows above the box.
+    pub fn input_box_and_rest(&self) -> (Option<crate::InputBox>, String, usize) {
         use crate::send_check::Agent::{Claude, Codex};
         let input_box = self.input_box();
         let screen = self.session.send_screen();
@@ -5226,7 +5225,8 @@ impl TerminalView {
                 .find_map(|agent| screen.beside_input_box(agent)),
             _ => None,
         };
-        (input_box, rest.unwrap_or(screen.screen.text))
+        let (text, above) = rest.unwrap_or((screen.screen.text, 0));
+        (input_box, text, above)
     }
 
     /// Whether Claude or Codex here isn't at its prompt, as far as its screen shows.

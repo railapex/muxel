@@ -987,14 +987,25 @@ feature is added or changed, update the matching entry here in the same change**
   goes elsewhere before its Enter and isn't back within those three seconds, the text
   stays in the agent's input box. When an agent with work left has waited for the
   keyboard for a minute, a notification says so, and Auto goes on once the agent has it
-  back. If
-  `continue` fires a few times and the screen never changes at all — a dead loop,
-  like an agent erroring out the instant it resumes — it stands down on its own and posts a notification rather than
-  hammering forever; but an agent that keeps answering with fresh work (even when
-  its remaining tasks are blocked on you and no checkbox moves) is left running.
+  back. Before each ordinary nudge, Auto checks that work remains or the agent
+  is asking to continue. On an unchanged screen it tries again every five ticks,
+  up to three more times, then stops and notifies you.
+
+  When the entire latest reply is a Claude or Codex usage limit notice,
+  Auto tells you the reset time and waits
+  quietly, even for several days. It sends one message when the time comes and the
+  input box is idle and empty. A later reset starts another wait. The same or an
+  earlier reset stops Auto with a notification. Auto understands UTC and this
+  computer’s time zone. A time without a zone counts as local only for a local agent.
+  If the limit has no usable future reset time, or Claude reports an unreachable
+  API server or a connection lost mid-response, Auto tells you when it will stop.
+  It retries every three minutes, up to
+  three times, then stops and notifies you after twelve minutes without progress.
+  Your input, resumed work, changing conversations or turning Auto off cancels the
+  wait. Restarting muxel turns Auto off and discards the wait.
   When the agent says it's out of work it can do ("no responsible work left",
   "nothing further I can do"), auto-continue stops and notifies you rather than
-  nudging a finished agent in circles. Runtime-only: it's off again after a restart.
+  nudging a finished agent in circles.
 
 ## Git worktrees
 

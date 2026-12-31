@@ -18,6 +18,8 @@ uuid.workspace = true
 base64 = "0.22"
 # Already resolved for the app/store; decode UUIDv7 rollout dates in local time.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Already resolved through env_logger. Match complete provider notices.
+regex = "1"
 # Team libraries (`library`): parse `muxel-library.toml` and strip Unicode format
 # characters. Both already in the tree (via muxel-store and rustybuzz), so these
 # add dependency edges, not new crates.
