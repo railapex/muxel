@@ -550,6 +550,9 @@ pub(crate) struct ProgramStatusSnapshot {
     /// [`Self::launch_facts`]. One newer than a read taken as Enter went in
     /// shows a turn began after that Enter, even one over before it's sampled.
     pub working_revision: u64,
+    /// Unlike the start of a turn, this also advances on a repeated Working.
+    /// A UI read may see that wake and its Done together.
+    pub last_working_report: u64,
     /// Whether this launch's program has sent any root report, `clear`
     /// included. Nothing retires it before the launch ends: a reporter stays
     /// one through `/clear`, RIS and binding switches.
@@ -637,6 +640,7 @@ impl ProgramStatusSnapshot {
         }
         match report.state {
             ProgramState::Working => {
+                self.last_working_report = self.revision;
                 if !self.working_active {
                     self.working_revision = self.revision;
                 }

@@ -283,6 +283,7 @@ struct RuntimeStatusState {
     program_status_active: bool,
     program_explicit_completions: u64,
     program_idle_completions: u64,
+    claude_turn_end: ClaudeTurnEnd,
     completion_revision: u64,
     codex_idle_done: bool,
     snapshot_seq: u64,
@@ -356,6 +357,7 @@ impl RuntimeStatusState {
             program_status_active: false,
             program_explicit_completions: 0,
             program_idle_completions: 0,
+            claude_turn_end: ClaudeTurnEnd::default(),
             completion_revision: 0,
             codex_idle_done: false,
             snapshot_seq: 0,
@@ -439,7 +441,8 @@ impl RuntimeStatusState {
         let binding_rev = session.binding_revision();
         let binding_changed = binding_rev != self.binding_rev;
         let program_root = (!exited).then_some(program_status.root.as_ref()).flatten();
-        let program_status_cleared = program_status.clear_revision > self.program_status_revision;
+        let previous_report = self.program_status_revision;
+        let program_status_cleared = program_status.clear_revision > previous_report;
         let program_status_changed_source =
             program_root.is_some() != self.program_status_active || program_status_cleared;
         self.program_status_revision = program_status.revision;
@@ -463,6 +466,7 @@ impl RuntimeStatusState {
             self.background_hold = BackgroundHold::default();
             self.program_explicit_completions = 0;
             self.program_idle_completions = 0;
+            self.claude_turn_end = ClaudeTurnEnd::default();
             self.completion_revision = 0;
             self.codex_idle_done = false;
             // Read the new binding's title edges from its start: from the
@@ -660,6 +664,7 @@ impl RuntimeStatusState {
             || !blocked_markers.is_empty()
             || needs_provider_screen_scan;
         let mut next_deadline = session.program_status_sync_deadline();
+        let mut claude_frame = None;
         let away = session.agent_place() == PanePlace::Away;
         if away {
             // tmux shows something else, so what the agent's screen said last still holds,
@@ -730,6 +735,23 @@ impl RuntimeStatusState {
                     }
                     self.antigravity_ui |= footer.is_some();
                 }
+                if title_provider == TitleProvider::Claude
+                    && program_root.is_some_and(|root| root.state == ProgramState::Working)
+                {
+                    // Only a recognised Claude composer on the live, direct
+                    // screen can contradict a report. A shell prompt cannot.
+                    claude_frame = Some(
+                        if matches!(screen, Cow::Borrowed(_))
+                            || session.launch_work() == muxel_core::pane_work::LaunchWork::Client
+                            || session.delivers_through_tmux()
+                            || session.grid_metrics().1 != 0
+                        {
+                            ClaudeTurnFrame::Unknown
+                        } else {
+                            claude_turn_frame(&captured)
+                        },
+                    );
+                }
             }
             StatusScreenCapture::At(deadline) => next_deadline = Some(deadline),
             StatusScreenCapture::None if !has_visible_sources => {
@@ -764,14 +786,62 @@ impl RuntimeStatusState {
             activity_fallback,
             idle,
         );
-        let new_explicit = program_status
+        let mut new_explicit = program_status
             .explicit_completions
             .saturating_sub(self.program_explicit_completions);
-        let new_idle = program_status
+        let mut new_idle = program_status
             .idle_completions
             .saturating_sub(self.program_idle_completions);
+        // Claude can leave its root Working until a background shell exits.
+        // Count the visible finish once, even if its report comes much later.
+        let mut screen_done = false;
+        if title_provider == TitleProvider::Claude {
+            let submission = evidence.submission_seq;
+            let reported_end = new_explicit + new_idle > 0;
+            // Working then Done in one read finishes a new turn. Done then
+            // Working acknowledges the finish we counted before the wake.
+            let woke_before_end = program_status.last_working_report > previous_report
+                && program_status.working_revision <= previous_report;
+            let counted =
+                self.claude_turn_end.counted() && self.claude_turn_end.submission == submission;
+            if counted && reported_end && !program_status_cleared && !woke_before_end {
+                if new_idle > 0 {
+                    new_idle -= 1;
+                } else {
+                    new_explicit -= 1;
+                }
+            }
+            if program_status_cleared || program_root.is_none() {
+                self.claude_turn_end = ClaudeTurnEnd::default();
+            } else if program_root.is_some_and(|root| root.state != ProgramState::Working)
+                || reported_end
+                || settling
+                || self.screen_held
+                || self.silent_switch_until.is_some()
+                || self.working_marker
+                || self.blocked_marker
+                || self.provider_screen.is_some()
+                || fresh_title == Some(AgentStatus::Blocked)
+            {
+                self.claude_turn_end.retire();
+            } else {
+                if let Some(deadline) = self.claude_turn_end.observe(
+                    claude_frame,
+                    submission,
+                    program_status.revision != previous_report,
+                    now,
+                    self.content_generation == content_generation,
+                ) {
+                    next_deadline = Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
+                }
+                screen_done = self.claude_turn_end.state == ClaudeFinish::Visible;
+                new_explicit += u64::from(screen_done && !counted);
+            }
+        }
         let turn_over = match program_root {
-            Some(root) => matches!(root.state, ProgramState::Done | ProgramState::Idle),
+            Some(root) => {
+                screen_done || matches!(root.state, ProgramState::Done | ProgramState::Idle)
+            }
             None => {
                 !matches!(title, Some(AgentStatus::Working | AgentStatus::Blocked))
                     && self.provider_screen.is_none()
@@ -986,7 +1056,7 @@ impl RuntimeStatusState {
                 AgentStatus::Blocked
             } else if background_held {
                 AgentStatus::Working
-            } else if root.state == ProgramState::Idle && self.codex_idle_done {
+            } else if screen_done || root.state == ProgramState::Idle && self.codex_idle_done {
                 AgentStatus::Done
             } else {
                 program_status_state(root)
@@ -994,6 +1064,7 @@ impl RuntimeStatusState {
         });
         let raw_reason = masked_blocked
             .or(background_held.then_some(TerminalStatusReason::BackgroundWork))
+            .or(screen_done.then_some(TerminalStatusReason::ProviderScreen))
             .unwrap_or_else(|| {
                 program_root.map_or_else(
                     || {
@@ -1082,6 +1153,7 @@ impl RuntimeStatusState {
 
         let reason = masked_blocked
             .or(background_held.then_some(TerminalStatusReason::BackgroundWork))
+            .or(screen_done.then_some(TerminalStatusReason::ProviderScreen))
             .unwrap_or_else(|| {
                 program_root.map_or_else(
                     || {
@@ -1109,14 +1181,17 @@ impl RuntimeStatusState {
         } else {
             reason
         };
-        let attributable = status_is_attributable(settling, self.screen_held, reason);
+        // The root guards send and close while the prompt is covered. Don't
+        // record a new turn in the gap and ring again on the same finish.
+        let attributable = self.claude_turn_end.state != ClaudeFinish::Hidden
+            && status_is_attributable(settling, self.screen_held, reason);
         if exited {
             next_deadline = None;
         }
         // A report that the provider isn't working settles it, as an Idle
         // title does. A Working report alone is not readiness: Codex reports
         // Working while it boots a resumed session, with no prompt.
-        if program_root.is_some_and(|root| root.state != ProgramState::Working) {
+        if screen_done || program_root.is_some_and(|root| root.state != ProgramState::Working) {
             self.provider_settled = true;
         }
         let completion_ready = self.provider_settled || submitted_turn;
@@ -1770,6 +1845,125 @@ fn is_grok_question(screen: &str) -> bool {
             >= 2
 }
 
+/// A redraw between tools can briefly leave Claude without an interrupt hint.
+const CLAUDE_DONE_SETTLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct ClaudeTurnEnd {
+    submission: u64,
+    row: Option<Box<str>>,
+    state: ClaudeFinish,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ClaudeFinish {
+    /// A wake or submission retired this row. Redrawing it proves nothing.
+    #[default]
+    Retired,
+    Pending(Instant),
+    Visible,
+    /// Already counted, but currently no proof that the prompt is free.
+    Hidden,
+}
+
+impl ClaudeTurnEnd {
+    fn counted(&self) -> bool {
+        matches!(self.state, ClaudeFinish::Visible | ClaudeFinish::Hidden)
+    }
+
+    fn retire(&mut self) {
+        if matches!(self.state, ClaudeFinish::Pending(_)) {
+            self.row = None;
+        }
+        self.state = ClaudeFinish::Retired;
+    }
+
+    fn observe(
+        &mut self,
+        frame: Option<ClaudeTurnFrame>,
+        submission: u64,
+        fresh_report: bool,
+        now: Instant,
+        current: bool,
+    ) -> Option<Instant> {
+        if self.submission != submission || fresh_report {
+            self.submission = submission;
+            self.retire();
+        }
+        match frame {
+            Some(ClaudeTurnFrame::Unknown) if self.counted() => self.state = ClaudeFinish::Hidden,
+            Some(ClaudeTurnFrame::Running | ClaudeTurnFrame::Unknown) => self.retire(),
+            Some(ClaudeTurnFrame::Finished(row)) => {
+                if self.row.as_ref() != Some(&row) {
+                    self.row = Some(row);
+                    self.state = ClaudeFinish::Pending(now + CLAUDE_DONE_SETTLE);
+                } else if self.state == ClaudeFinish::Hidden {
+                    self.state = ClaudeFinish::Visible;
+                }
+            }
+            None => {}
+        }
+        // A throttled capture has its own deadline. Let it read the newer
+        // frame before confirming what was on the previous one.
+        if current && let ClaudeFinish::Pending(until) = self.state {
+            if now < until {
+                return Some(until);
+            }
+            self.state = ClaudeFinish::Visible;
+        }
+        None
+    }
+}
+
+enum ClaudeTurnFrame {
+    Unknown,
+    Running,
+    Finished(Box<str>),
+}
+
+/// Read only the footer below the live box and the activity immediately
+/// above it. An earlier finish in the transcript cannot finish this turn.
+fn claude_turn_frame(screen: &crate::startup::Screen) -> ClaudeTurnFrame {
+    let Some(rows) = screen
+        .claude_input_rows(true)
+        .or_else(|| screen.claude_input_rows(false))
+    else {
+        return ClaudeTurnFrame::Unknown;
+    };
+    let mut footer = false;
+    for line in screen.text.lines().skip(rows.end + 1) {
+        if line.contains("esc to interrupt") {
+            return ClaudeTurnFrame::Running;
+        }
+        footer |= claude_mode_footer(line).is_some();
+    }
+    if !footer {
+        return ClaudeTurnFrame::Unknown;
+    }
+    // After some idle time Claude adds a wrapped recap below the finish.
+    let mut finished = None;
+    let mut recap = false;
+    for line in screen.text.lines().take(rows.start - 1).map(str::trim) {
+        if line.is_empty() {
+            recap = false;
+        } else if finished.is_some() && line.starts_with("※ recap: ") {
+            recap = true;
+        } else if !recap {
+            finished = is_claude_completed_foreground_row(line).then_some(line);
+        }
+    }
+    if let Some(line) = finished {
+        // The count after the clock can change without a new finish.
+        let row = line
+            .rsplit_once(" · ")
+            .filter(|(_, suffix)| suffix.ends_with(" still running"))
+            .map_or(line, |(row, _)| row);
+        ClaudeTurnFrame::Finished(row.into())
+    } else {
+        ClaudeTurnFrame::Unknown
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ClaudeScreenWork {
     foreground: bool,
@@ -1979,6 +2173,10 @@ fn is_claude_completed_foreground_row(line: &str) -> bool {
     };
     let Some((activity, elapsed)) = summary.rsplit_once(" for ") else {
         return false;
+    };
+    let finished_at = match finished_at.rsplit_once(" · ") {
+        Some((time, _)) if claude_background_row_work(line).is_some() => time,
+        _ => finished_at,
     };
     !activity.trim().is_empty()
         && is_claude_elapsed(elapsed.trim())
@@ -12595,6 +12793,190 @@ mod provider_switch_tests {
             assert_eq!(failed.status, AgentStatus::Done);
             assert_eq!(failed.reason, TerminalStatusReason::ProgramStatusError);
             session.kill();
+        }
+
+        // Claude 2.1.358. The count on the finished row can outlive the
+        // shell. Only the footer below the live box says what's running now.
+        const SHELL_DONE: &str = "✻ Worked for 23s · done 6:36 AM · 1 shell still running";
+        const SHELL_FOOTER: &str = "⏵⏵ auto mode on · 1 shell · ← 5 agents · ↓ to manage";
+        const SHELL_BUSY: &str = "⏵⏵ auto mode on · 1 shell · esc to interrupt";
+
+        fn shell_screen(activity: &str, footer: &str) -> String {
+            format!(
+                "❯ Check the build.\n\n● Checked.\n\n{activity}\n\n{}",
+                input_box("", &format!("  [project]\n  {footer}"))
+            )
+        }
+
+        fn shell_reader(
+            session: &TerminalSession,
+        ) -> impl FnMut(u64, Option<&str>) -> (crate::view::TerminalRuntimeSnapshot, Option<Instant>) + '_
+        {
+            use std::time::Duration;
+            let (working, blocked) = builtin();
+            let mut runtime = RuntimeStatusState::new(TerminalStatusCoverage::ProviderVisible);
+            let start = Instant::now();
+            session.mark_turn_submitted();
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            move |ms, screen| {
+                if let Some(screen) = screen {
+                    draw(session, None, screen);
+                }
+                let (_, deadline) = runtime.reconcile(
+                    session,
+                    TitleProvider::Claude,
+                    &working,
+                    &blocked,
+                    false,
+                    start + Duration::from_millis(ms),
+                );
+                (runtime.snapshot(session), deadline)
+            }
+        }
+
+        #[test]
+        fn claude_shell_turn_releases_the_prompt_once_after_a_stable_finish() {
+            use crate::send_check::Agent;
+            use crate::view::TerminalStatusReason;
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            let busy = shell_screen(SHELL_DONE, SHELL_BUSY);
+            read(0, Some(&busy));
+            assert_eq!(read(5000, None).0.status, AgentStatus::Working);
+            // The interrupt hint returns just as the timer fires, inside
+            // the scan throttle. The older screen can't free the prompt.
+            read(5100, Some(&done));
+            read(8099, Some(&done));
+            assert_eq!(read(8100, Some(&busy)).0.status, AgentStatus::Working);
+            assert_eq!(read(9000, None).0.completion_revision, 0);
+            let (pending, deadline) = read(9100, Some(&done));
+            assert_eq!(pending.status, AgentStatus::Working);
+            assert!(deadline.is_some(), "a silent pane needs a wake");
+            assert_eq!(read(12099, None).0.status, AgentStatus::Working);
+            let (finished, deadline) = read(12100, None);
+            assert_eq!(finished.status, AgentStatus::Done);
+            assert_eq!(finished.reason, TerminalStatusReason::ProviderScreen);
+            assert!(finished.is_attributable_to(session.binding_revision()));
+            assert!(finished.completion_ready);
+            assert_eq!(finished.completion_revision, 1);
+            assert_eq!(finished.background.unwrap().shells, 1);
+            assert_eq!(deadline, None);
+            assert_eq!(
+                session
+                    .send_screen()
+                    .refusal(Agent::Claude, false, session.since_enter()),
+                None
+            );
+            let same = read(13000, Some(&done)).0;
+            assert_eq!(same.snapshot_seq, finished.snapshot_seq);
+            let recap = done.replace("1 shell", "2 shells").replace(
+                "still running",
+                "still running\n\n※ recap: The checks\npassed.",
+            );
+            let updated = read(13100, Some(&recap)).0;
+            assert_eq!(updated.status, AgentStatus::Done);
+            assert_eq!(updated.background.unwrap().shells, 2);
+            assert_eq!(updated.completion_revision, 1);
+
+            let covered = read(13200, Some("Loading…")).0;
+            assert_eq!(covered.status, AgentStatus::Working);
+            assert!(!covered.attributable, "a gap must not record a new turn");
+            let back = read(13300, Some(&done)).0;
+            assert_eq!(back.status, AgentStatus::Done);
+            assert_eq!(back.completion_revision, 1);
+            read(13400, Some("Loading…"));
+            session.test_program_status(b"\x1b]7501;state=done\x07");
+            assert_eq!(read(13500, None).0.completion_revision, 1);
+            session.kill();
+        }
+
+        #[test]
+        fn claude_shell_turn_needs_a_current_finish_and_a_live_prompt() {
+            let (session, _receiver) = fixture();
+            let mut read = shell_reader(&session);
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            for (i, screen) in [
+                shell_screen(SHELL_DONE, ""),
+                shell_screen(&format!("{SHELL_DONE}\n❯ Next task."), SHELL_FOOTER),
+                shell_screen("✻ Reading… (12s · ↑ 45 tokens)", SHELL_FOOTER),
+                done.replace("❯ \n", "Menu\n"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ms = i as u64 * 6000;
+                read(ms, Some(screen));
+                assert_eq!(read(ms + 5000, None).0.status, AgentStatus::Working);
+            }
+            session.process_output("\r\n".repeat(40).as_bytes());
+            read(24000, Some(&done));
+            session.set_display_offset(2);
+            assert_ne!(session.grid_metrics().1, 0);
+            read(25000, None);
+            assert_eq!(read(30000, None).0.status, AgentStatus::Working);
+            session.set_display_offset(0);
+            read(31000, None);
+            assert_eq!(read(35000, None).0.status, AgentStatus::Done);
+            session.kill();
+
+            let (tmux, _receiver) = super::fixture_in_tmux();
+            let mut read = shell_reader(&tmux);
+            read(0, Some(&done));
+            assert_eq!(read(5000, None).0.status, AgentStatus::Working);
+            tmux.kill();
+        }
+
+        #[test]
+        fn claude_shell_turn_a_wake_or_submission_retires_the_old_finish() {
+            let done = shell_screen(SHELL_DONE, SHELL_FOOTER);
+            let busy = shell_screen(SHELL_DONE, SHELL_BUSY);
+            for wake in ["report", "submission", "footer"] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&done));
+                assert_eq!(read(4000, None).0.completion_revision, 1);
+                let mut screen = &done;
+                match wake {
+                    "report" => session.test_program_status(b"\x1b]7501;state=working\x07"),
+                    "submission" => session.mark_turn_submitted(),
+                    _ => screen = &busy,
+                }
+                assert_eq!(
+                    read(5000, Some(screen)).0.status,
+                    AgentStatus::Working,
+                    "{wake}"
+                );
+                read(6000, Some(&done));
+                assert_eq!(read(10000, None).0.status, AgentStatus::Working, "{wake}");
+                let next = done.replace("6:36", "6:37");
+                read(11000, Some(&next));
+                assert_eq!(read(15000, None).0.completion_revision, 2, "{wake}");
+                session.test_program_status(b"\x1b]7501;state=done\x07");
+                assert_eq!(read(16000, None).0.completion_revision, 2, "{wake}");
+                session.kill();
+            }
+        }
+
+        #[test]
+        fn claude_shell_turn_keeps_wake_and_finish_in_one_read_in_order() {
+            for (reports, expected) in [
+                ("working\x07\x1b]7501;state=done", 2),
+                ("done\x07\x1b]7501;state=working", 1),
+                ("idle\x07\x1b]7501;state=working", 1),
+            ] {
+                let (session, _receiver) = fixture();
+                let mut read = shell_reader(&session);
+                read(0, Some(&shell_screen(SHELL_DONE, SHELL_FOOTER)));
+                assert_eq!(read(4000, None).0.completion_revision, 1);
+                session.test_program_status(format!("\x1b]7501;state={reports}\x07").as_bytes());
+                assert_eq!(
+                    read(5000, None).0.completion_revision,
+                    expected,
+                    "{reports:?}"
+                );
+                session.kill();
+            }
         }
 
         /// Shell and monitor listings finish normally; only subagents get a hold.

@@ -875,9 +875,14 @@ feature is added or changed, update the matching entry here in the same change**
   a current empty footer is drawn below it. Closing a pane asks while anything is
   listed, `ctl status` and `ctl wait` report it as `background`, plain `ctl wait`
   waits out subagent holds (`--turn` doesn't), and `ctl send` still delivers to a
-  held pane once its status belongs to the current conversation. Claude's
-  visible foreground progress row also preserves **working** when a narrow tmux
-  pane truncates the usual interrupt marker. Brief
+  held pane once its status belongs to the current conversation.
+  When Claude leaves a shell running and still reports **working**, muxel shows
+  **done** after three seconds with a finished reply above the live prompt and
+  no interrupt hint. Another submission, a fresh working report, an interrupt
+  hint or loss of the prompt brings **working** back. Redrawing the same finish
+  gives no second alert.
+  Claude's visible foreground progress row also preserves **working** when a
+  narrow tmux pane truncates the usual interrupt marker. Brief
   Grok redraw gaps do not forge completion. Panes judged by output activity
   (shells, and agents whose titles can't be read) ignore a tmux status bar's
   repaints, so its clock turning over doesn't flash an idle shell to **working**.
