@@ -41,6 +41,8 @@ impl InputState {
 pub enum TaskNotStarted {
     /// The agent asks this.
     Asked(StartupQuestion),
+    /// Someone used the keyboard before startup finished.
+    KeyboardInput { pasted: bool },
     /// In tmux the agent's pane doesn't have the keyboard. When the task is `typed`, only its
     /// Enter is missing. The agent is `gone` when it ended or its pane went to another session.
     NoKeyboard { typed: bool, gone: bool },
@@ -1232,6 +1234,46 @@ impl Screen {
         self.composer_rows_marked(Some(at_start), &['❯', SHELL_MARK])
     }
 
+    /// A send can race the next status scan. Read the live footer even if
+    /// tmux has the cursor elsewhere. Quoted hints above the box don't count.
+    pub(crate) fn claude_interrupt_hint(&self) -> bool {
+        self.text.contains("esc to interrupt")
+            && self
+                .composer_rows_marked(None, &['❯', SHELL_MARK])
+                .is_some_and(|rows| self.claude_footer_busy(rows.end) == Some(true))
+    }
+
+    /// An optional status line and then the mode line, immediately under
+    /// the lower rule. Wrapped `·`-delimited continuations of the mode line
+    /// still belong to it; unrelated rows after the mode line do not.
+    pub(crate) fn claude_footer_busy(&self, bottom: usize) -> Option<bool> {
+        let mut lines = self
+            .text
+            .lines()
+            .skip(bottom + 1)
+            .map(str::trim)
+            .take_while(|line| !line.is_empty());
+        for _ in 0..2 {
+            let mut prev = lines.next()?;
+            if prev.contains("esc to interrupt") {
+                return Some(true);
+            }
+            if claude_mode_line(prev) {
+                for next in lines.take(2) {
+                    if !(next.starts_with('·') || prev.ends_with('·')) {
+                        break;
+                    }
+                    if next.contains("esc to interrupt") {
+                        return Some(true);
+                    }
+                    prev = next;
+                }
+                return Some(false);
+            }
+        }
+        None
+    }
+
     /// `empty` is the startup-input test, which needs the visible cursor inside
     /// the box. `None` finds the box for status alone and never grants input.
     fn composer_rows_marked(
@@ -1293,6 +1335,11 @@ impl Screen {
             .is_none_or(|empty| cursor_at_start == empty)
             .then_some(top + 1..bottom)
     }
+}
+
+pub(crate) fn claude_mode_line(line: &str) -> bool {
+    let mode = line.trim().split(" · ").next().unwrap_or_default();
+    mode.starts_with('⏵') || mode.starts_with('⏸') || mode.ends_with("for shortcuts")
 }
 
 /// The top edge of Claude's input box whose bottom edge is `rows[bottom]`: the

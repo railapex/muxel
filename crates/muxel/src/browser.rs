@@ -274,6 +274,8 @@ mod imp {
     #[cfg(target_os = "windows")]
     use webview2_com::FocusChangedEventHandler;
     #[cfg(target_os = "windows")]
+    use webview2_com::Microsoft::Web::WebView2::Win32 as webview2;
+    #[cfg(target_os = "windows")]
     use wry::WebViewExtWindows as _;
     use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -284,8 +286,9 @@ mod imp {
         pane: &WeakEntity<T>,
         hosts: async_channel::Receiver<AnyWindowHandle>,
         cx: &mut AsyncWindowContext,
-        mut build: impl FnMut(Option<&ParentWindow>) -> Page,
-        mut attach: impl FnMut(&mut T, Page, &mut Window, &mut Context<T>),
+        mut build: impl FnMut(Option<&ParentWindow>) -> Option<Page>,
+        mut register: impl AsyncFnMut(&Page) -> anyhow::Result<()>,
+        mut attach: impl FnMut(&mut T, Option<Page>, &mut Window, &mut Context<T>),
     ) {
         while let Ok(host) = hosts.recv().await {
             if pane.upgrade().is_none() {
@@ -306,7 +309,21 @@ mod imp {
                 continue;
             };
             // Hold neither the pane nor an App borrow across the pump.
-            let page = build(parent.as_ref());
+            let mut page = build(parent.as_ref());
+            if !hosts.is_empty() {
+                continue;
+            }
+            if pane.upgrade().is_none() {
+                return;
+            }
+            // The pane can close or move during registration too. Only
+            // the live host gets to navigate and show the finished page.
+            if let Some(child) = page.as_ref()
+                && let Err(error) = register(child).await
+            {
+                log::warn!("failed to register browser copy shortcuts: {error}");
+                page = None;
+            }
             if !hosts.is_empty() {
                 continue;
             }
@@ -401,6 +418,34 @@ mod imp {
         })();
     "#;
 
+    /// wry pumps Win32 messages for each builder script. Give control back
+    /// to GPUI while WebView2 installs ours on the still-blank child.
+    #[cfg(target_os = "windows")]
+    async fn register_copy_script(
+        add: impl FnOnce(
+            &windows_webview::core::HSTRING,
+            &webview2::ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+        ) -> windows_webview::core::Result<()>,
+    ) -> anyhow::Result<()> {
+        use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler as Registered;
+        use windows_webview::Win32::Foundation::E_FAIL;
+        use windows_webview::core::{Error, HSTRING};
+
+        let (send, ready) = async_channel::bounded(1);
+        let registered = Registered::create(Box::new(move |status, _| {
+            // Keep any unwind inside the COM boundary. A closed pane needs no reply.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = send.try_send(status);
+            }))
+            .map_err(|_| Error::from_hresult(E_FAIL))
+        }));
+        add(&HSTRING::from(COPY_SCRIPT), &registered)?;
+        // If WebView2 abandons the request, let the receiver see it close.
+        drop(registered);
+        ready.recv().await??;
+        Ok(())
+    }
+
     pub struct BrowserView {
         instance_id: uuid::Uuid,
         #[cfg(target_os = "windows")]
@@ -412,6 +457,8 @@ mod imp {
         /// Set once the deferred build finished *and* failed, so `render` can
         /// tell "still starting" apart from "gave up".
         webview_failed: bool,
+        /// Enter in the address bar while the native page was still starting.
+        focus_when_ready: bool,
         address: Entity<InputState>,
         /// The window `address` was made for. gpui-component stops a box's blink
         /// when that window takes focus from it, and in no other.
@@ -512,6 +559,7 @@ mod imp {
                         if !typed.is_empty() {
                             this.address_settled = input.read(cx).value().to_string();
                             this.navigate(&muxel_core::normalize_url(&typed), cx);
+                            this.focus_when_ready = this.webview.is_none();
                             this.focus_page(window, cx);
                         }
                     }
@@ -595,6 +643,7 @@ mod imp {
             // On Windows WebView2 runs a nested message pump to create the
             // controller. Building inside an App update lets a paint or a
             // terminal's PTY reader re-enter that borrow and panic.
+            #[cfg(target_os = "macos")]
             let requested = url.clone();
             let (focus_tx, focus_events) = std::sync::mpsc::channel();
             let (new_window_tx, new_window_events) = std::sync::mpsc::channel();
@@ -605,11 +654,18 @@ mod imp {
 
             cx.spawn_in(window, async move |this, cx| {
                 #[cfg(target_os = "windows")]
-                let mut web_context =
-                    crate::browser_storage::windows_context_dir(muxel_store::data_dir())
+                let mut web_context = if cfg!(test) {
+                    None
+                } else {
+                    cx.background_executor()
+                        .spawn(async {
+                            crate::browser_storage::windows_context_dir(muxel_store::data_dir())
+                        })
+                        .await
                         .map(|dir| wry::WebContext::new(Some(dir)))
                         .map_err(|error| log::warn!("could not prepare browser storage: {error}"))
-                        .ok();
+                        .ok()
+                };
 
                 build_for_host(
                     &this,
@@ -627,8 +683,10 @@ mod imp {
                         #[cfg(target_os = "macos")]
                         let focus_tx = focus_tx.clone();
                         let builder = builder
-                            .with_url(&requested)
-                            .with_initialization_script(COPY_SCRIPT)
+                            // WebView2 can take focus on creation. Hiding the page
+                            // afterwards would move focus again, to the parent.
+                            .with_focused(false)
+                            .with_visible(false)
                             .with_new_window_req_handler(move |url, _features| {
                                 // A dropped receiver means this BrowserView was already torn down;
                                 // still deny the native popup so no orphan OS window escapes.
@@ -637,13 +695,18 @@ mod imp {
                             });
                         #[cfg(target_os = "macos")]
                         let builder = builder
+                            .with_url(&requested)
+                            .with_initialization_script(COPY_SCRIPT)
                             .with_initialization_script(PAGE_CLICK_SCRIPT)
                             .with_ipc_handler(move |req| {
                                 if req.body().as_str() == CLICK_MSG {
                                     let _ = focus_tx.send(true);
                                 }
                             });
-                        let built = builder.build_as_child(parent).ok();
+                        let built = builder
+                            .build_as_child(parent)
+                            .map_err(|error| log::warn!("failed to start browser page: {error}"))
+                            .ok();
 
                         #[cfg(target_os = "windows")]
                         if let Some(webview) = built.as_ref() {
@@ -689,6 +752,20 @@ mod imp {
 
                         built
                     },
+                    #[cfg(target_os = "windows")]
+                    async |view: &wry::WebView| {
+                        register_copy_script(|script, done| {
+                            // SAFETY: the view stays on its creating apartment.
+                            // WebView2 retains the handler until completion or cancellation.
+                            unsafe {
+                                view.webview()
+                                    .AddScriptToExecuteOnDocumentCreated(script, done)
+                            }
+                        })
+                        .await
+                    },
+                    #[cfg(target_os = "macos")]
+                    async |_| Ok(()),
                     |this, built, window, cx| {
                         #[cfg(all(test, windows))]
                         {
@@ -699,13 +776,19 @@ mod imp {
                             cx.notify();
                             return;
                         };
+                        // Enter during startup may have replaced the address.
+                        // Keep the view for corrections if the first URL fails.
+                        #[cfg(target_os = "windows")]
+                        if let Err(error) = wv.load_url(&this.url) {
+                            log::warn!("WebView2 refused the first navigation: {error}");
+                        }
                         let wv = cx.new(|cx2| gpui_webview::WebView::new(wv, window, cx2));
                         #[cfg(target_os = "macos")]
                         Self::observe_page_focus(&wv.read(cx).focus_handle(cx), window, cx);
                         // Re-apply whatever the pane changed while the build ran.
                         let visible = this.native_visible;
-                        if !visible {
-                            wv.update(cx, |wv, _| wv.hide());
+                        if visible {
+                            wv.update(cx, |wv, _| wv.show());
                         }
                         #[cfg(target_os = "windows")]
                         if crate::ui_profile::is_enabled() {
@@ -729,11 +812,13 @@ mod imp {
                                 wv.read(cx).raw(),
                             );
                         }
+                        #[cfg(target_os = "macos")]
                         if this.url != requested {
                             let current = this.url.clone();
                             wv.update(cx, |wv, _| wv.load_url(&current));
                         }
                         this.webview = Some(wv);
+                        this.focus_after_load(window, cx);
                         cx.notify();
                     },
                 )
@@ -749,6 +834,7 @@ mod imp {
                 webview: None,
                 pending_host,
                 webview_failed: false,
+                focus_when_ready: false,
                 address,
                 address_window: Window::window_handle(window).window_id(),
                 other_addresses: Vec::new(),
@@ -862,6 +948,16 @@ mod imp {
             self.page_focus_for_test = Some(page.clone());
             cx.notify();
             page
+        }
+
+        fn focus_after_load(&mut self, window: &mut Window, cx: &mut App) {
+            if std::mem::take(&mut self.focus_when_ready)
+                && self.native_visible
+                && self.focus_handle.is_focused(window)
+                && window.is_window_active()
+            {
+                self.focus_page(window, cx);
+            }
         }
 
         pub fn focus_page(&self, window: &mut Window, cx: &mut App) {
@@ -1110,7 +1206,12 @@ mod imp {
             should_publish_url(changed, navigation_committed).then_some(current)
         }
 
-        /// Show/hide the NATIVE child window. The app drives this every frame:
+        /// Whether the app has asked the native page to be visible.
+        pub(crate) fn native_visible(&self) -> bool {
+            self.native_visible
+        }
+
+        /// Show/hide the NATIVE child window. The page is
         /// hidden whenever an overlay covers the pane area or this tab isn't
         /// the active one (the native view otherwise floats above everything).
         pub fn set_native_visible(
@@ -1126,6 +1227,7 @@ mod imp {
                 self.native_visible = visible;
                 if let Some(wv) = &self.webview {
                     wv.update(cx, |wv, _| if visible { wv.show() } else { wv.hide() });
+                    cx.notify();
                 }
             }
             #[cfg(not(target_os = "windows"))]
@@ -1263,6 +1365,9 @@ mod imp {
                 );
 
             let content: AnyElement = match &self.webview {
+                // gpui-webview starts with its own visibility flag set. Its first
+                // layout would show even a page built hidden behind a dialog.
+                Some(_) if !self.native_visible => div().flex_1().into_any_element(),
                 Some(wv) => div()
                     .flex_1()
                     .min_h_0()
@@ -1300,6 +1405,125 @@ mod imp {
         use gpui::{AppContext, TestAppContext};
         use std::{cell::Cell, rc::Rc};
 
+        #[cfg(windows)]
+        #[test]
+        fn webview2_abandoning_registration_fails_instead_of_waiting_forever() {
+            use futures::FutureExt as _;
+
+            // WebView2 accepted the call but released the handler without invoking it.
+            let result = super::register_copy_script(|_, _| Ok(())).now_or_never();
+            assert!(matches!(result, Some(Err(_))));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn webview2_registers_before_attaching_to_the_latest_host() {
+            use windows_webview::core::{HRESULT, HSTRING};
+
+            let mut cx = TestAppContext::single();
+            let other = cx.add_window(|_, _| gpui::Empty);
+            let installed = Rc::new(Cell::new(None));
+            let seen = installed.clone();
+            let mut keep = None;
+            let (send, hosts) = async_channel::bounded(1);
+            let (pending, callbacks) = std::sync::mpsc::channel();
+            cx.add_window(|window, cx| {
+                let pane = cx.new(|_| "first");
+                let weak = pane.downgrade();
+                keep = Some(pane);
+                send.try_send(window.window_handle()).unwrap();
+                window
+                    .spawn(cx, async move |cx| {
+                        build_for_host(
+                            &weak,
+                            hosts,
+                            cx,
+                            |_| Some(()),
+                            async |_| {
+                                super::register_copy_script(|script, done| {
+                                    assert_eq!(script.to_string_lossy(), super::COPY_SCRIPT);
+                                    pending.send(done.clone()).unwrap();
+                                    Ok(())
+                                })
+                                .await
+                            },
+                            |url, page, window, _| {
+                                assert!(page.is_some());
+                                assert_eq!(
+                                    seen.replace(Some((*url, window.window_handle()))),
+                                    None
+                                );
+                            },
+                        )
+                        .await;
+                    })
+                    .detach();
+                gpui::Empty
+            });
+            let complete = || {
+                let done = callbacks.try_recv().unwrap();
+                // SAFETY: invoke our own handler once on the creating thread.
+                unsafe { done.Invoke(HRESULT(0), &HSTRING::from("id")).unwrap() };
+            };
+            cx.run_until_parked();
+            assert_eq!(installed.get(), None);
+            send.force_send(other.into()).unwrap();
+            complete();
+            cx.run_until_parked();
+            assert_eq!(installed.get(), None, "the first host lost the pane");
+            keep.as_ref()
+                .unwrap()
+                .update(&mut cx, |url, _| *url = "latest");
+            complete();
+            cx.run_until_parked();
+            assert_eq!(installed.get(), Some(("latest", other.into())));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_page_starting_behind_another_tab_never_requests_the_keyboard() {
+            let root = std::env::temp_dir().join(format!("browser-focus-{}", uuid::Uuid::new_v4()));
+            let _storage = muxel_store::test_support::set_root(root.clone());
+            let mut cx = TestAppContext::single();
+            cx.skip_drawing();
+            cx.update(gpui_component::init);
+            let host = cx.add_window(|_, _| gpui::Empty);
+            host.update(&mut cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            host.update(&mut cx, |_, window, cx| {
+                let page = cx.new(|cx| {
+                    super::BrowserView::new(
+                        uuid::Uuid::new_v4(),
+                        uuid::Uuid::new_v4(),
+                        "https://example.test/".into(),
+                        window,
+                        cx,
+                    )
+                });
+                page.update(cx, |page, cx| {
+                    // Enter was pressed, but the user switched before the page attached.
+                    page.focus_when_ready = true;
+                    let other = cx.focus_handle();
+                    window.focus(&other, cx);
+                    page.focus_after_load(window, cx);
+                    assert!(other.is_focused(window));
+                    assert_eq!(page.native_focus_calls.get(), 0);
+
+                    // The old request is spent. Only a fresh Enter can take focus.
+                    window.focus(&page.focus_handle, cx);
+                    page.focus_after_load(window, cx);
+                    assert_eq!(page.native_focus_calls.get(), 0);
+                    page.focus_when_ready = true;
+                    page.focus_after_load(window, cx);
+                    assert_eq!(page.native_focus_calls.get(), 1);
+                });
+            })
+            .unwrap();
+            drop(cx);
+            let _ = std::fs::remove_dir_all(root);
+        }
+
         #[test]
         fn a_page_can_dispatch_a_close_while_it_is_being_built() {
             let mut cx = TestAppContext::single();
@@ -1322,7 +1546,9 @@ mod imp {
                                 // Simulate the nested message pump calling back into GPUI.
                                 app.update(|_| drop(pane.take()));
                                 seen.set(true);
+                                Some(())
                             },
+                            async |_| panic!("registered a script on a closed pane"),
                             |_, _, _, _| panic!("attached a page to a closed pane"),
                         )
                         .await;
@@ -1359,10 +1585,11 @@ mod imp {
                                 if attempt == 1 {
                                     send.force_send(other.into()).unwrap();
                                 }
-                                attempt
+                                Some(attempt)
                             },
+                            async |_| Ok(()),
                             |_, page, window, _| {
-                                seen.set(Some((page, window.window_handle())));
+                                seen.set(Some((page.unwrap(), window.window_handle())));
                             },
                         )
                         .await;
