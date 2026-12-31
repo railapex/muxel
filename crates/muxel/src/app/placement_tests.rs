@@ -631,6 +631,67 @@ impl TwoWindows {
 }
 
 #[test]
+fn ctl_open_leaves_the_visible_page_and_keyboard_in_their_own_windows() {
+    use super::control_api::request_tests::ask;
+    use serde_json::json;
+
+    with_app(|cx, main| {
+        let w = two_windows(cx, main);
+        main.update(cx, |app, _, _| {
+            app.settings.control_enabled = true;
+            app.settings.browser_enabled = true;
+        })
+        .unwrap();
+        to_front(cx, main.into());
+        let open = |cx: &mut TestAppContext, url: &str| {
+            let request = json!({"cmd":"open","project":"second window","url":url});
+            let reply = ask(cx, main, 17, request);
+            assert_eq!(reply["ok"], true, "{reply}");
+            serde_json::from_value::<Uuid>(reply["result"]["uuid"].clone()).unwrap()
+        };
+        let first = open(cx, "https://example.test/first");
+        let next = open(cx, "https://example.test/next");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        w.assert_focus_kept(cx, main, "ctl open");
+        let page = main
+            .read_with(cx, |app, cx| {
+                assert_eq!(front_tab(app, w.other, next), first);
+                assert!(app.browsers[&first].read(cx).native_visible());
+                assert!(!app.browsers[&next].read(cx).native_visible());
+                app.browsers[&next].clone()
+            })
+            .unwrap();
+
+        // A hidden ctl page can request a popup as soon as it starts loading.
+        page.read_with(cx, |page, _| page.request_window_for_test(POPUP));
+        two_ticks(cx, main);
+        assert_eq!(deliveries(cx, main, w.other, POPUP), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        w.assert_focus_kept(cx, main, "popup before the page was shown");
+
+        // Reveal it without a click into the webview, then hide it again.
+        // Its next popup must now behave like one from any other page.
+        for show in [next, first] {
+            main.update(cx, |app, _, cx| {
+                app.workspace.show_tab(show);
+                app.project_panes_changed(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(
+                page.read_with(cx, |page, _| page.native_visible()),
+                show == next
+            );
+        }
+        page.read_with(cx, |page, _| page.request_window_for_test(LATE));
+        two_ticks(cx, main);
+        assert_eq!(deliveries(cx, main, w.other, LATE), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(w.secondary.into()));
+    });
+}
+
+#[test]
 fn a_background_open_leaves_each_windows_focus_its_own() {
     with_app(|cx, main| {
         let w = two_windows(cx, main);
@@ -1691,6 +1752,87 @@ fn a_docked_pages_new_window_uses_its_secondary_project_window_as_native_host() 
             );
         })
         .unwrap();
+    });
+}
+
+/// A sign-in popup can arrive before the first click into a foreground page.
+/// Finding the page again through ctl must not change its behavior.
+#[test]
+fn ctl_open_reusing_a_regular_page_leaves_its_sign_in_popup_in_front() {
+    use super::control_api::request_tests::ask;
+    use serde_json::json;
+
+    with_app(|cx, main| {
+        let w = two_windows(cx, main);
+        let app = main.entity(cx).unwrap();
+        let url = "https://example.test/login";
+        let id = w
+            .secondary
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.settings.control_enabled = true;
+                    app.settings.browser_enabled = true;
+                    app.open_browser_in_project(
+                        w.other,
+                        url.into(),
+                        ResourceOrigin::Chrome { near: None },
+                        None,
+                        OpenFocus::Focus,
+                        window,
+                        cx,
+                    )
+                    .unwrap()
+                })
+            })
+            .unwrap();
+        to_front(cx, main.into());
+        let request = json!({"cmd":"open","project":"second window","url":url});
+        let reply = ask(cx, main, 17, request);
+        assert_eq!(reply["result"]["uuid"], id.to_string(), "{reply}");
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        app.read_with(cx, |app, cx| {
+            app.browsers[&id].read(cx).request_window_for_test(POPUP)
+        });
+        two_ticks(cx, main);
+        assert_eq!(deliveries(cx, main, w.other, POPUP), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(w.secondary.into()));
+    });
+}
+
+#[test]
+fn ctl_open_clicking_the_page_restores_ordinary_popup_behavior() {
+    use super::control_api::request_tests::ask;
+    use serde_json::json;
+
+    with_app(|cx, main| {
+        let w = two_windows(cx, main);
+        main.update(cx, |app, _, _| {
+            app.settings.control_enabled = true;
+            app.settings.browser_enabled = true;
+        })
+        .unwrap();
+        to_front(cx, main.into());
+        let request =
+            json!({"cmd":"open","project":"second window","url":"https://example.test/start"});
+        let reply = ask(cx, main, 17, request);
+        let id: Uuid = serde_json::from_value(reply["result"]["uuid"].clone()).unwrap();
+        let page = main
+            .read_with(cx, |app, _| app.browsers[&id].clone())
+            .unwrap();
+        page.read_with(cx, |v, _| v.request_window_for_test(POPUP));
+        two_ticks(cx, main);
+        assert_eq!(deliveries(cx, main, w.other, POPUP), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        w.assert_focus_kept(cx, main, "popup before a click");
+
+        to_front(cx, w.secondary.into());
+        page.read_with(cx, |v, _| v.click_page_for_test());
+        two_ticks(cx, main);
+        to_front(cx, main.into());
+        page.read_with(cx, |v, _| v.request_window_for_test(LATE));
+        two_ticks(cx, main);
+        assert_eq!(deliveries(cx, main, w.other, LATE), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(w.secondary.into()));
     });
 }
 

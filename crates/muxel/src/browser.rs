@@ -22,6 +22,7 @@ pub(crate) enum LinuxBrowserRequest<'a> {
     Preset(&'a str),
     Restored(&'a str),
     Link(&'a str),
+    BackgroundLink(&'a str),
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -32,7 +33,7 @@ pub(crate) enum LinuxBrowserDispatch {
     Refused,
 }
 
-/// All Linux built-in browser entry points share one fallback policy.
+/// The system browser cannot promise to leave a background request in the background.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn dispatch_linux_browser(
     request: LinuxBrowserRequest<'_>,
@@ -49,13 +50,13 @@ pub(crate) fn dispatch_linux_browser(
                 url
             })
         }
-        LinuxBrowserRequest::Restored(url) | LinuxBrowserRequest::Link(url) => {
-            std::borrow::Cow::Borrowed(url)
-        }
+        LinuxBrowserRequest::Restored(url)
+        | LinuxBrowserRequest::Link(url)
+        | LinuxBrowserRequest::BackgroundLink(url) => std::borrow::Cow::Borrowed(url),
     };
     if spawn(&url) {
         LinuxBrowserDispatch::Helper
-    } else if isolated {
+    } else if isolated || matches!(request, LinuxBrowserRequest::BackgroundLink(_)) {
         LinuxBrowserDispatch::Refused
     } else {
         open_system(&url);
@@ -64,18 +65,18 @@ pub(crate) fn dispatch_linux_browser(
 }
 
 /// Spawn the separate Linux browser window (`muxel --browser <url>`), returning
-/// whether the helper was launched. Only normal profiles fall back to the OS
-/// browser on spawn failure; an isolated profile reports the failure.
+/// whether the helper was launched.
 #[cfg(target_os = "linux")]
-fn spawn_browser_window(url: &str) -> bool {
+fn spawn_browser_window(url: &str, background: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    muxel_core::child_env::command(exe)
-        .arg("--browser")
-        .arg(url)
-        .spawn()
-        .is_ok()
+    let mut helper = muxel_core::child_env::command(exe);
+    helper.arg("--browser").arg(url);
+    if background {
+        helper.arg("--background");
+    }
+    helper.spawn().is_ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -83,10 +84,11 @@ pub(crate) fn launch_linux_browser(
     request: LinuxBrowserRequest<'_>,
     cx: &mut App,
 ) -> LinuxBrowserDispatch {
+    let background = matches!(request, LinuxBrowserRequest::BackgroundLink(_));
     dispatch_linux_browser(
         request,
         crate::user_data_dir::is_isolated(),
-        spawn_browser_window,
+        |url| spawn_browser_window(url, background),
         |url| cx.open_url(url),
     )
 }
@@ -213,12 +215,29 @@ mod tests {
     }
 
     #[test]
+    fn a_background_page_never_falls_back_to_the_system_browser() {
+        use super::{LinuxBrowserDispatch, LinuxBrowserRequest, dispatch_linux_browser};
+        for isolated in [false, true] {
+            assert_eq!(
+                dispatch_linux_browser(
+                    LinuxBrowserRequest::BackgroundLink("https://example.test"),
+                    isolated,
+                    |_| false,
+                    |_| panic!("a system browser could take the keyboard"),
+                ),
+                LinuxBrowserDispatch::Refused
+            );
+        }
+    }
+
+    #[test]
     fn linux_browser_success_and_link_failure_use_the_same_dispatch_policy() {
         use super::{LinuxBrowserDispatch, LinuxBrowserRequest, dispatch_linux_browser};
         for request in [
             LinuxBrowserRequest::Preset(""),
             LinuxBrowserRequest::Restored("about:blank"),
             LinuxBrowserRequest::Link("https://example.test"),
+            LinuxBrowserRequest::BackgroundLink("https://example.test"),
         ] {
             assert_eq!(
                 dispatch_linux_browser(request, true, |_| true, |_| panic!("helper succeeded")),
@@ -493,6 +512,9 @@ mod imp {
         host_window_for_test: gpui::WindowId,
         /// What the app last asked of the native child (dedupes plaform calls).
         native_visible: bool,
+        /// Only a newly created ctl page starts with its popups in the
+        /// background. Selecting, revealing or clicking it ends that once.
+        pub(crate) unseen_ctl_open: bool,
         #[cfg(target_os = "windows")]
         profile_project_active: bool,
         #[cfg(target_os = "windows")]
@@ -533,6 +555,7 @@ mod imp {
                 window,
                 |this: &mut Self, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Focus => {
+                        this.unseen_ctl_open = false;
                         // Now the text can be set in full: the bar has the keyboard,
                         // so losing it stops the blink this starts. After a move, the
                         // click can come before the draw that shows the new address.
@@ -861,6 +884,7 @@ mod imp {
                 #[cfg(test)]
                 committed_for_test: None,
                 native_visible: true,
+                unseen_ctl_open: false,
                 #[cfg(target_os = "windows")]
                 profile_project_active: true,
                 #[cfg(target_os = "windows")]
@@ -921,6 +945,10 @@ mod imp {
         pub fn take_native_focus(&mut self) -> Option<bool> {
             let mut focused = None;
             while let Ok(next) = self.focus_events.try_recv() {
+                // A click still counts if focus left again before this tick.
+                if next {
+                    self.unseen_ctl_open = false;
+                }
                 focused = Some(next);
             }
             focused
@@ -1191,6 +1219,9 @@ mod imp {
             let visibility_changed = self.native_visible != visible;
             if visibility_changed {
                 self.native_visible = visible;
+                if visible {
+                    self.unseen_ctl_open = false;
+                }
                 if let Some(wv) = &self.webview {
                     wv.update(cx, |wv, _| if visible { wv.show() } else { wv.hide() });
                 }
