@@ -354,6 +354,65 @@ fn a_send_waits_a_moment_for_the_input_box() {
     });
 }
 
+/// A parent can finish its turn before the agent it started has answered.
+#[test]
+fn codex_background_child_keeps_the_finished_parent_working() {
+    use std::fs;
+    with_agent("codex", true, |cx, window, agent| {
+        let home = muxel_store::data_dir().unwrap().join("home");
+        let _home = super::super::claude_test_home(Some(home.clone()));
+        let now = chrono::Utc::now();
+        let day = home
+            .join(".codex/sessions")
+            .join(now.format("%Y/%m/%d").to_string());
+        fs::create_dir_all(&day).unwrap();
+        let parent = Uuid::new_v4().to_string();
+        let child =
+            Uuid::from_u128(((now.timestamp_millis() as u128) << 80) | 0x7000_8000_0000_0000_0001);
+        let header =
+            json!({"type":"session_meta","payload":{"id":child,"parent_thread_id":parent}});
+        let started = json!({"timestamp":now.to_rfc3339(),"type":"event_msg","payload":{"type":"task_started","turn_id":"helper"}});
+        fs::write(
+            day.join(format!("rollout-{child}.jsonl")),
+            format!("{header}\n{started}\n"),
+        )
+        .unwrap();
+        let path = day.join(format!("rollout-{parent}.jsonl"));
+        fs::write(&path, "{}\n").unwrap();
+        agent.draw_box("");
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        window
+            .update(cx, |app, _, _| {
+                let pane = app.workspace.instance_mut(agent.pane).unwrap();
+                pane.session_id = Some(parent);
+                pane.session_path = Some(path);
+            })
+            .unwrap();
+        // The fixture turns off the status timer. Give discovery a second
+        // tick in case the first one exhausted its time slice.
+        for _ in 0..2 {
+            window
+                .update(cx, |app, _, cx| app.refresh_status(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        let held = window
+            .read_with(cx, |app, cx| {
+                app.terminals[&agent.pane].read(cx).runtime_snapshot()
+            })
+            .unwrap();
+        assert_eq!(held.status, AgentStatus::Working);
+        assert!(held.background.is_some_and(|work| work.subagents));
+    });
+}
+
 /// It shows nothing under its prompt that a menu's choice couldn't have as well.
 #[test]
 fn a_codex_that_has_just_started_gets_an_enter_only_for_the_prompt() {

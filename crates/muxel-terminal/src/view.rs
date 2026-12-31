@@ -298,6 +298,8 @@ struct RuntimeStatusState {
     /// Only its choices tell that `provider_screen` is Blocked.
     choice_card: bool,
     provider_background: Option<BackgroundWork>,
+    /// Binding and last child observation. The inner None means the reader is catching up.
+    codex_subagents: Option<(u64, Option<bool>)>,
     background_hold: BackgroundHold,
     background: Option<BackgroundWork>,
     prev_raw: Option<AgentStatus>,
@@ -368,6 +370,7 @@ impl RuntimeStatusState {
             provider_screen: None,
             choice_card: false,
             provider_background: None,
+            codex_subagents: None,
             background_hold: BackgroundHold::default(),
             background: None,
             prev_raw: None,
@@ -779,6 +782,17 @@ impl RuntimeStatusState {
                     && !self.blocked_marker
             }
         };
+        // A child belongs to one binding. An unfinished read holds the turn
+        // without adding a subagent to the visible count.
+        let mut background = self.provider_background;
+        let child = self.codex_subagents.filter(|(binding, _)| {
+            !gone && title_provider == TitleProvider::Codex && *binding == binding_rev
+        });
+        if matches!(child, Some((_, Some(true)))) {
+            background.get_or_insert_default().subagents = true;
+        }
+        let child_pending = matches!(child, Some((_, None)));
+
         // A switch doesn't change this. Until a new turn says otherwise the pane has
         // nothing running in its foreground. Only a title reading Working would end the
         // screen hold, and between turns Claude's title reads Idle, or has no glyph at all
@@ -786,7 +800,7 @@ impl RuntimeStatusState {
         // life. The screen hold still keeps it from alerting, and work that ends under it
         // gets no wake grace: this conversation has run no turn.
         let ended_before_a_turn =
-            self.provider_background.is_none() && self.screen_held && program_root.is_none();
+            background.is_none() && !child_pending && self.screen_held && program_root.is_none();
         // Ordered parser facts retain a Working turn that ended in one batch.
         // A repeated Done or a Blocked-only menu cannot reopen a released turn.
         let turn_ran = if program_root.is_some() {
@@ -814,20 +828,22 @@ impl RuntimeStatusState {
             (false, None)
         } else if !turn_over {
             if foreground_running {
-                self.background_hold.observe(None, true, now);
+                self.background_hold.observe(None, false, true, now);
             }
             (false, None)
         } else {
             self.background_hold
-                .observe(self.provider_background, false, now)
+                .observe(background, child_pending, false, now)
         };
         if let Some(deadline) = background_deadline {
             next_deadline = Some(next_deadline.map_or(deadline, |old| old.min(deadline)));
         }
+        // Catch-up by itself must not start activity or manufacture a completion.
+        let unconfirmed_hold = background_holds && !self.background_hold.confirmed_work;
         // Returning metadata cannot reopen a released turn. Foreground evidence
         // still reports Working independently of the background hold.
-        let background_reads_working = background_holds
-            || (self.provider_background.is_some_and(|work| work.subagents) && !turn_over);
+        let background_reads_working =
+            background_holds || (background.is_some_and(|work| work.subagents) && !turn_over);
         let provider_screen = self
             .provider_screen
             .or(background_reads_working.then_some(AgentStatus::Working));
@@ -1016,11 +1032,18 @@ impl RuntimeStatusState {
                     program_status_reason,
                 )
             });
-        let raw_attributable = status_is_attributable(settling, self.screen_held, raw_reason);
+        let raw_attributable =
+            !unconfirmed_hold && status_is_attributable(settling, self.screen_held, raw_reason);
         let (status, latch, armed) = if program_root.is_some() {
             // Authoritative protocol states bypass the visible-source latch.
             // Only the Codex transition above derives Done from PSP Idle.
             (raw, false, submitted_turn)
+        } else if unconfirmed_hold {
+            (
+                raw,
+                self.done_latch,
+                self.completion_armed || submitted_turn,
+            )
         } else if silent_switch_settled {
             // Retiring stale level state is neither a finish nor readiness
             // evidence for a turn in the replacement conversation.
@@ -1065,9 +1088,13 @@ impl RuntimeStatusState {
         {
             self.completion_revision = self.completion_revision.wrapping_add(title_completions);
         }
-        self.prev_raw =
-            (program_root.is_none() && raw_attributable && !silent_switch_settled && !is_starting)
+        if !unconfirmed_hold {
+            self.prev_raw = (program_root.is_none()
+                && raw_attributable
+                && !silent_switch_settled
+                && !is_starting)
                 .then_some(raw);
+        }
         self.done_latch = latch;
         self.completion_armed = armed;
 
@@ -1109,7 +1136,8 @@ impl RuntimeStatusState {
         } else {
             reason
         };
-        let attributable = status_is_attributable(settling, self.screen_held, reason);
+        let attributable =
+            !unconfirmed_hold && status_is_attributable(settling, self.screen_held, reason);
         if exited {
             next_deadline = None;
         }
@@ -1129,7 +1157,7 @@ impl RuntimeStatusState {
         } else {
             self.fallback_coverage
         };
-        let background = self.provider_background.filter(|_| !exited);
+        let background = background.filter(|_| !exited);
         let public_changed = status != self.status
             || background != self.background
             || reason != self.reason
@@ -1606,6 +1634,7 @@ struct BackgroundHold {
     turn_ended_at: Option<Instant>,
     holding: bool,
     cleared_at: Option<Instant>,
+    confirmed_work: bool,
     released: bool,
 }
 
@@ -1614,6 +1643,7 @@ impl BackgroundHold {
     fn observe(
         &mut self,
         work: Option<BackgroundWork>,
+        pending_child: bool,
         turn_running: bool,
         now: Instant,
     ) -> (bool, Option<Instant>) {
@@ -1624,7 +1654,9 @@ impl BackgroundHold {
         if self.released {
             return (false, None);
         }
-        if work.is_some_and(|work| work.subagents) {
+        let subagents = work.is_some_and(|work| work.subagents);
+        if subagents || pending_child {
+            self.confirmed_work |= subagents;
             let until = *self.turn_ended_at.get_or_insert(now) + BACKGROUND_HOLD;
             self.cleared_at = None;
             if now < until {
@@ -5229,6 +5261,48 @@ impl TerminalView {
 
     pub fn runtime_snapshot(&self) -> TerminalRuntimeSnapshot {
         self.runtime.snapshot(&self.session)
+    }
+
+    /// Withhold a finish only until the first read for this binding arrives.
+    pub fn begin_codex_subagents(
+        &mut self,
+        thread: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(Uuid, u64, SystemTime)> {
+        if self.exited
+            || self.title_provider != TitleProvider::Codex
+            || self.child_pid().is_none()
+            || self.session.title_in_conversation(thread) == Some(false)
+        {
+            return None;
+        }
+        let binding = self.session.binding_revision();
+        if self
+            .runtime
+            .codex_subagents
+            .is_none_or(|(seen, _)| seen != binding)
+        {
+            self.set_codex_subagents(self.session.id, binding, None, cx);
+        }
+        Some((self.session.id, binding, self.session.launched_at()))
+    }
+
+    /// A delayed observation cannot apply to a new process or conversation.
+    pub fn set_codex_subagents(
+        &mut self,
+        launch: Uuid,
+        binding: u64,
+        running: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exited || self.session.id != launch || self.session.binding_revision() != binding {
+            return;
+        }
+        let observed = Some((binding, running));
+        if self.runtime.codex_subagents != observed {
+            self.runtime.codex_subagents = observed;
+            self.refresh_runtime(cx);
+        }
     }
 
     /// Current-binding background metadata, without capturing the input state.
@@ -13026,25 +13100,31 @@ mod provider_switch_tests {
                 ..Default::default()
             };
             let mut hold = BackgroundHold::default();
-            assert_eq!(hold.observe(Some(shell), false, now), (false, None));
+            assert_eq!(hold.observe(Some(shell), false, false, now), (false, None));
             let mut hold = BackgroundHold::default();
             assert_eq!(
-                hold.observe(Some(subagents), false, now),
+                hold.observe(Some(subagents), false, false, now),
                 (true, Some(now + BACKGROUND_HOLD)),
             );
             // A new turn restarts the clock: the limit counts from the last finish.
             let mut hold = BackgroundHold::default();
-            hold.observe(Some(subagents), false, now);
+            hold.observe(Some(subagents), false, false, now);
             let later = now + Duration::from_secs(600);
-            assert_eq!(hold.observe(Some(subagents), true, later), (false, None));
             assert_eq!(
-                hold.observe(Some(subagents), false, later),
+                hold.observe(Some(subagents), false, true, later),
+                (false, None)
+            );
+            assert_eq!(
+                hold.observe(Some(subagents), false, false, later),
                 (true, Some(later + BACKGROUND_HOLD))
             );
             // Past the limit nothing is held, so the listing ending changes nothing.
             let past = later + BACKGROUND_HOLD;
-            assert_eq!(hold.observe(Some(subagents), false, past), (false, None));
-            assert_eq!(hold.observe(None, false, past), (false, None));
+            assert_eq!(
+                hold.observe(Some(subagents), false, false, past),
+                (false, None)
+            );
+            assert_eq!(hold.observe(None, false, false, past), (false, None));
         }
 
         #[test]
