@@ -1150,6 +1150,26 @@ fn is_rule(line: &str) -> bool {
             .any(|c| is_box_char(c) && !matches!(c, '│' | '┃' | '║'))
 }
 
+/// Split the number from an option. In a narrow pane its label can start
+/// on the next row, leaving just the number and the dot here.
+fn numbered_option(s: &str) -> Option<(&str, &str)> {
+    let after = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = &s[..s.len() - after.len()];
+    if digits.is_empty() || digits.len() > 2 {
+        return None;
+    }
+    let row = match after.strip_prefix(['.', ')']) {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest.trim(),
+        Some(_) => return None,
+        None => after
+            .strip_prefix(" (○) ")
+            .or_else(|| after.strip_prefix(" (●) "))?
+            .trim_start()
+            .trim_end_matches(|c: char| c == '█' || c.is_whitespace()),
+    };
+    Some((digits, row))
+}
+
 /// `❯ 1. Yes` → ("1", "Yes", selected). Grok draws its question's options as
 /// `1 (○) Alpha (Recommended)  Choose Alpha.`, with a scrollbar `█` at the
 /// row's end. Codex and Grok both set an option's description in a column
@@ -1163,26 +1183,13 @@ fn option_line(line: &str) -> Option<QuestionOption> {
         Some(rest) => (true, rest.trim_start()),
         None => (false, s),
     };
-    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() || digits.len() > 2 {
-        return None;
-    }
-    let after = &s[digits.len()..];
-    let row = match after.strip_prefix(['.', ')']) {
-        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim(),
-        Some(_) => return None,
-        None => after
-            .strip_prefix(" (○) ")
-            .or_else(|| after.strip_prefix(" (●) "))?
-            .trim_start()
-            .trim_end_matches(|c: char| c == '█' || c.is_whitespace()),
-    };
+    let (digits, row) = numbered_option(s)?;
     let (label, description) = match row.find("  ") {
         Some(at) => (&row[..at], Some(row[at..].trim().to_string())),
         None => (row, None),
     };
     (!label.is_empty()).then(|| QuestionOption {
-        key: digits,
+        key: digits.to_string(),
         label: label.to_string(),
         description,
         selected,
@@ -1363,6 +1370,17 @@ pub fn codex_question_keys(keys: &str) -> bool {
             | "tab to add notes enter to submit answer ←/→ to navigate questions esc to interrupt"
             | "tab to add notes enter to submit all ←/→ to navigate questions esc to interrupt"
     )
+}
+
+/// A highlighted numbered choice anywhere on screen, even if the other options
+/// wrap or the card names no keys. A numbered draft looks the same, so
+/// only use this when the input box can't be read.
+pub(crate) fn cursor_on_a_choice(screen: &str) -> bool {
+    screen
+        .lines()
+        .map(unbox)
+        .filter_map(|row| row.strip_prefix(['❯', '›', '»']))
+        .any(|row| numbered_option(row.trim_start()).is_some())
 }
 
 /// Whether the screen ends in a card that waits for one of its numbered choices: the cursor
@@ -3962,6 +3980,16 @@ mod tests {
 
     /// Claude's form, wrapped by hand as a pane of 30 columns would.
     const NARROW_CARD: &str = " Do you want to create\n note.txt?\n   1. Yes\n ❯ 2. Yes, and allow\n      Claude to edit its own\n      settings for this\n      session (shift+tab)\n   3. No\n\n Esc to cancel · Tab to\n amend\n";
+
+    #[test]
+    fn a_highlighted_number_can_stand_alone_when_the_label_wraps() {
+        use super::cursor_on_a_choice;
+
+        assert!(cursor_on_a_choice(" ❯ 1.\n      Yes\n   2. No"));
+        assert!(cursor_on_a_choice("│ › 2. Beta │"));
+        assert!(option_line(" ❯ 1.").is_none());
+        assert!(!cursor_on_a_choice("  1. Build\n  2. Test\n❯ 1.5 times"));
+    }
 
     /// The cards as Claude 2.1.322 and Codex 0.164.0 drew them.
     #[test]
