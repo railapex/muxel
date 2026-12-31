@@ -10895,6 +10895,7 @@ fn link_shows_folder(path: &Path, os: &str) -> bool {
 
 /// Web content may request a new browsing context, but it must not gain the
 /// broader file and OS-protocol powers intentionally available to terminal links.
+#[cfg(any(test, not(target_os = "linux")))]
 fn browser_popup_url_allowed(url: &str) -> bool {
     url.split_once(':').is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
@@ -19523,6 +19524,54 @@ impl MuxelApp {
         view.read(cx).focus_native(cx);
     }
 
+    /// A page can request a popup while loading. Check the source at delivery,
+    /// after any queued focus changes, including moves to or from a pop-out.
+    #[cfg(not(target_os = "linux"))]
+    fn queue_browser_popups(
+        source: Uuid,
+        view: &Entity<crate::browser::BrowserView>,
+        cx: &mut Context<Self>,
+    ) {
+        for url in view.update(cx, |v, _| v.take_new_window_requests()) {
+            if !browser_popup_url_allowed(&url) {
+                continue;
+            }
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let Ok(Some((pid, target, owner, page))) = this.read_with(cx, |app, _| {
+                    let pid = app.workspace.instance(source)?.project_id;
+                    let target = app.project_window(pid)?;
+                    let owner = app.popouts.get(&source).map_or(target, |p| p.window.into());
+                    Some((pid, target, owner, app.browser_view(source)?.clone()))
+                }) else {
+                    return;
+                };
+                let focused = cx.active_window() == Some(owner)
+                    && owner
+                        .update(cx, |_, window, cx| {
+                            window.is_window_active() && page.read(cx).has_page_keyboard(window, cx)
+                        })
+                        .unwrap_or(false);
+                Self::update_in_window(&this, target, cx, |app, window, cx| {
+                    if focused {
+                        app.open_link_from(&url, Some(source), OpenFocus::Focus, window, cx);
+                        if target != owner {
+                            window.activate_window();
+                        }
+                    } else if app.settings.browser_enabled {
+                        app.open_background_page(
+                            pid,
+                            url,
+                            ResourceOrigin::Pane(source),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            });
+        }
+    }
+
     /// Status-refresh tick: re-render and fire desktop notifications for
     /// unfocused agents when they finish or ring the terminal bell. The bell is
     /// the agent's deliberate "I need you" signal (e.g. Claude on a permission
@@ -19619,7 +19668,6 @@ impl MuxelApp {
             let views: Vec<(Uuid, Entity<crate::browser::BrowserView>)> =
                 self.browsers.iter().map(|(i, v)| (*i, v.clone())).collect();
             let mut changed = false;
-            let mut new_windows: Vec<(Uuid, String)> = Vec::new();
             let here = window.window_handle().window_id();
             for (iid, view) in views {
                 // A page's address bar and focus belong to the window showing its
@@ -19679,27 +19727,8 @@ impl MuxelApp {
                         }
                     }
                 }
-                new_windows.extend(
-                    view.update(cx, |v, _| v.take_new_window_requests())
-                        .into_iter()
-                        .map(|url| (iid, url)),
-                );
-            }
-            for (source, url) in new_windows {
-                if browser_popup_url_allowed(&url) {
-                    let target = self
-                        .workspace
-                        .instance(source)
-                        .and_then(|instance| self.project_window(instance.project_id));
-                    if target.is_some_and(|target| target.window_id() != here) {
-                        // Build the native child in the window that will draw it.
-                        cx.defer(move |cx| {
-                            Self::open_popout_link(&url, source, OpenFocus::Focus, cx)
-                        });
-                    } else {
-                        self.open_link_from(&url, Some(source), OpenFocus::Focus, window, cx);
-                    }
-                }
+                #[cfg(not(target_os = "linux"))]
+                Self::queue_browser_popups(iid, &view, cx);
             }
             if changed {
                 self.persist();
@@ -19738,13 +19767,8 @@ impl MuxelApp {
                 inst.browser_url = Some(url);
                 changed = true;
             }
-            // A link asking for a new window opens as one clicked in a
-            // popped-out terminal does: in its project's window, raised.
-            for url in view.update(cx, |v, _| v.take_new_window_requests()) {
-                if browser_popup_url_allowed(&url) {
-                    cx.defer(move |cx| Self::open_popout_link(&url, iid, OpenFocus::Focus, cx));
-                }
-            }
+            #[cfg(not(target_os = "linux"))]
+            Self::queue_browser_popups(iid, &view, cx);
         }
         if changed {
             self.persist();
@@ -22836,36 +22860,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
-        // Web resources require an exact URL match. Local files reuse by decoded
-        // path so raw/file URI spellings and source fragments share one pane.
-        // A popped-out page has left the layout but is still open. A page is
-        // matched by the page it's on now, as its webview reports it, which a
-        // link clicked in it or a redirect changes before the tick syncs the
-        // instance's URL; an address-bar navigation that hasn't committed
-        // counts as where it is going.
-        if let Some(iid) = self
-            .workspace
-            .project(pid)
-            .map(|p| p.instances())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(self.popouts.keys().copied())
-            .find(|iid| {
-                self.workspace.instance(*iid).is_some_and(|instance| {
-                    instance.kind == InstanceKind::Browser
-                        && instance.project_id == pid
-                        && match self.browser_view(*iid) {
-                            Some(view) => {
-                                same_browser_resource(&view.read(cx).current_url(cx), &url)
-                            }
-                            None => instance
-                                .browser_url
-                                .as_deref()
-                                .is_some_and(|existing| same_browser_resource(existing, &url)),
-                        }
-                })
-            })
-        {
+        let iid = if let Some(iid) = self.browser_showing(pid, &url, cx) {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
@@ -22878,11 +22873,97 @@ impl MuxelApp {
                     }
                 });
             }
-            self.focus_resource(iid, focus, window, cx);
-            self.persist();
-            cx.notify();
+            iid
+        } else {
+            self.create_browser_in_project(pid, url, origin, placement, window, cx)?
+        };
+        self.focus_resource(iid, focus, window, cx);
+        self.persist();
+        cx.notify();
+        Some(iid)
+    }
+
+    /// Hiding a native page focuses its parent, which may be another window.
+    /// Keep that page in front before visibility is synchronized. Reusing a
+    /// page must also leave its current form and navigation alone.
+    #[cfg(not(target_os = "linux"))]
+    fn open_background_page(
+        &mut self,
+        pid: Uuid,
+        url: String,
+        origin: ResourceOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        if let Some(iid) = self.browser_showing(pid, &url, cx) {
             return Some(iid);
         }
+        let shown = self.visible_browser_ids();
+        let mut page = None;
+        let focus = OpenFocus::Background;
+        self.open_with_focus(focus, window, cx, |app, window, cx| {
+            let Some(iid) = app.create_browser_in_project(pid, url, origin, None, window, cx)
+            else {
+                return;
+            };
+            let keep = app
+                .workspace
+                .project(pid)
+                .and_then(|p| p.layout.as_ref()?.tab_group(iid))
+                .and_then(|tabs| tabs.iter().find(|id| shown.contains(*id)).copied());
+            if let Some(keep) = keep {
+                app.workspace.show_tab(keep);
+            } else {
+                app.focus_resource(iid, focus, window, cx);
+            }
+            page = Some(iid);
+        });
+        self.persist();
+        page
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn browser_showing(&self, pid: Uuid, url: &str, cx: &App) -> Option<Uuid> {
+        // Web resources require an exact URL match. Local files reuse by decoded
+        // path so raw/file URI spellings and source fragments share one pane.
+        // A popped-out page has left the layout but is still open. A page is
+        // matched by the page it's on now, as its webview reports it, which a
+        // link clicked in it or a redirect changes before the tick syncs the
+        // instance's URL; an address-bar navigation that hasn't committed
+        // counts as where it is going.
+        self.workspace
+            .project(pid)
+            .map(|p| p.instances())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.popouts.keys().copied())
+            .find(|iid| {
+                self.workspace.instance(*iid).is_some_and(|instance| {
+                    instance.kind == InstanceKind::Browser
+                        && instance.project_id == pid
+                        && match self.browser_view(*iid) {
+                            Some(view) => {
+                                same_browser_resource(&view.read(cx).current_url(cx), url)
+                            }
+                            None => instance
+                                .browser_url
+                                .as_deref()
+                                .is_some_and(|existing| same_browser_resource(existing, url)),
+                        }
+                })
+            })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn create_browser_in_project(
+        &mut self,
+        pid: Uuid,
+        url: String,
+        origin: ResourceOrigin,
+        placement: Option<PlacementMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
         let instance = Instance::browser(pid, url.clone());
         let iid = instance.id;
         if !self.place_resource_instance(pid, instance, origin, placement) {
@@ -22891,9 +22972,6 @@ impl MuxelApp {
         let view = cx.new(|cx| crate::browser::BrowserView::new(iid, pid, url, window, cx));
         self.browsers.insert(iid, view);
         self.project_panes_changed(cx);
-        self.focus_resource(iid, focus, window, cx);
-        self.persist();
-        cx.notify();
         Some(iid)
     }
 

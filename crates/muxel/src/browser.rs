@@ -22,6 +22,7 @@ pub(crate) enum LinuxBrowserRequest<'a> {
     Preset(&'a str),
     Restored(&'a str),
     Link(&'a str),
+    BackgroundLink(&'a str),
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -32,7 +33,7 @@ pub(crate) enum LinuxBrowserDispatch {
     Refused,
 }
 
-/// All Linux built-in browser entry points share one fallback policy.
+/// The system browser cannot promise to leave a background request in the background.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn dispatch_linux_browser(
     request: LinuxBrowserRequest<'_>,
@@ -49,13 +50,13 @@ pub(crate) fn dispatch_linux_browser(
                 url
             })
         }
-        LinuxBrowserRequest::Restored(url) | LinuxBrowserRequest::Link(url) => {
-            std::borrow::Cow::Borrowed(url)
-        }
+        LinuxBrowserRequest::Restored(url)
+        | LinuxBrowserRequest::Link(url)
+        | LinuxBrowserRequest::BackgroundLink(url) => std::borrow::Cow::Borrowed(url),
     };
     if spawn(&url) {
         LinuxBrowserDispatch::Helper
-    } else if isolated {
+    } else if isolated || matches!(request, LinuxBrowserRequest::BackgroundLink(_)) {
         LinuxBrowserDispatch::Refused
     } else {
         open_system(&url);
@@ -64,18 +65,18 @@ pub(crate) fn dispatch_linux_browser(
 }
 
 /// Spawn the separate Linux browser window (`muxel --browser <url>`), returning
-/// whether the helper was launched. Only normal profiles fall back to the OS
-/// browser on spawn failure; an isolated profile reports the failure.
+/// whether the helper was launched.
 #[cfg(target_os = "linux")]
-fn spawn_browser_window(url: &str) -> bool {
+fn spawn_browser_window(url: &str, background: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    muxel_core::child_env::command(exe)
-        .arg("--browser")
-        .arg(url)
-        .spawn()
-        .is_ok()
+    let mut helper = muxel_core::child_env::command(exe);
+    helper.arg("--browser").arg(url);
+    if background {
+        helper.arg("--background");
+    }
+    helper.spawn().is_ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -83,10 +84,11 @@ pub(crate) fn launch_linux_browser(
     request: LinuxBrowserRequest<'_>,
     cx: &mut App,
 ) -> LinuxBrowserDispatch {
+    let background = matches!(request, LinuxBrowserRequest::BackgroundLink(_));
     dispatch_linux_browser(
         request,
         crate::user_data_dir::is_isolated(),
-        spawn_browser_window,
+        |url| spawn_browser_window(url, background),
         |url| cx.open_url(url),
     )
 }
@@ -213,12 +215,29 @@ mod tests {
     }
 
     #[test]
+    fn a_background_page_never_falls_back_to_the_system_browser() {
+        use super::{LinuxBrowserDispatch, LinuxBrowserRequest, dispatch_linux_browser};
+        for isolated in [false, true] {
+            assert_eq!(
+                dispatch_linux_browser(
+                    LinuxBrowserRequest::BackgroundLink("https://example.test"),
+                    isolated,
+                    |_| false,
+                    |_| panic!("a system browser could take the keyboard"),
+                ),
+                LinuxBrowserDispatch::Refused
+            );
+        }
+    }
+
+    #[test]
     fn linux_browser_success_and_link_failure_use_the_same_dispatch_policy() {
         use super::{LinuxBrowserDispatch, LinuxBrowserRequest, dispatch_linux_browser};
         for request in [
             LinuxBrowserRequest::Preset(""),
             LinuxBrowserRequest::Restored("about:blank"),
             LinuxBrowserRequest::Link("https://example.test"),
+            LinuxBrowserRequest::BackgroundLink("https://example.test"),
         ] {
             assert_eq!(
                 dispatch_linux_browser(request, true, |_| true, |_| panic!("helper succeeded")),
@@ -936,6 +955,48 @@ mod imp {
             }
         }
 
+        /// A GPUI pane can stay selected after another native child gets focus.
+        /// Only the webview itself (or a descendant) may raise a popup.
+        pub(crate) fn has_page_keyboard(&self, window: &Window, cx: &App) -> bool {
+            if !self.native_visible || self.address_focused(window, cx) {
+                return false;
+            }
+            let Some(child) = &self.webview else {
+                // Test windows don't create a native child.
+                return cfg!(test) && self.focus_handle.is_focused(window);
+            };
+            let webview = child.read(cx).raw();
+            #[cfg(target_os = "windows")]
+            {
+                use windows_webview::Win32::Foundation::HWND;
+                use windows_webview::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+                use windows_webview::Win32::UI::WindowsAndMessaging::IsChild;
+                // SAFETY: read the live controller and focus on their UI thread.
+                unsafe {
+                    let focus = GetFocus();
+                    let mut host = HWND::default();
+                    focus != HWND::default()
+                        && webview.controller().ParentWindow(&mut host).is_ok()
+                        && (focus == host || IsChild(host, focus).as_bool())
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use objc2::{class, msg_send};
+                use wry::WebViewExtMacOS as _;
+                let page = webview.webview();
+                let Some(responder) = page.window().and_then(|w| w.firstResponder()) else {
+                    return false;
+                };
+                // SAFETY: both objects are retained on the main thread. Only
+                // ask an NSView about its place in the view hierarchy.
+                unsafe {
+                    let view: bool = msg_send![&*responder, isKindOfClass: class!(NSView)];
+                    view && msg_send![&*responder, isDescendantOf: &*page]
+                }
+            }
+        }
+
         /// Hand the OS keyboard focus to the native webview, so typing (and paste)
         /// goes to the page rather than to the pane muxel last focused.
         pub fn focus_native(&self, cx: &App) {
@@ -1405,11 +1466,6 @@ mod imp {
             _cx: &mut Context<Self>,
         ) -> Option<String> {
             None
-        }
-
-        /// Linux has no embedded webview, so it cannot emit native popup requests.
-        pub fn take_new_window_requests(&mut self) -> Vec<String> {
-            Vec::new()
         }
 
         /// Nothing to hand over or carry: a page here has no request queues.

@@ -631,6 +631,39 @@ impl TwoWindows {
 }
 
 #[test]
+fn ctl_open_leaves_the_visible_page_and_keyboard_in_their_own_windows() {
+    use super::control_api::request_tests::ask;
+    use serde_json::json;
+
+    with_app(|cx, main| {
+        let w = two_windows(cx, main);
+        main.update(cx, |app, _, _| {
+            app.settings.control_enabled = true;
+            app.settings.browser_enabled = true;
+        })
+        .unwrap();
+        to_front(cx, main.into());
+        let open = |cx: &mut TestAppContext, url: &str| {
+            let request = json!({"cmd":"open","project":"second window","url":url});
+            let reply = ask(cx, main, 17, request);
+            assert_eq!(reply["ok"], true, "{reply}");
+            serde_json::from_value::<Uuid>(reply["result"]["uuid"].clone()).unwrap()
+        };
+        let first = open(cx, "https://example.test/first");
+        let next = open(cx, "https://example.test/next");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        w.assert_focus_kept(cx, main, "ctl open");
+        main.read_with(cx, |app, cx| {
+            assert_eq!(front_tab(app, w.other, next), first);
+            assert!(app.browsers[&first].read(cx).native_visible());
+            assert!(!app.browsers[&next].read(cx).native_visible());
+        })
+        .unwrap();
+    });
+}
+
+#[test]
 fn a_background_open_leaves_each_windows_focus_its_own() {
     with_app(|cx, main| {
         let w = two_windows(cx, main);
@@ -1692,6 +1725,50 @@ fn a_docked_pages_new_window_uses_its_secondary_project_window_as_native_host() 
         })
         .unwrap();
     });
+}
+
+/// The native callback queues a URL even when the page opens it during load.
+#[test]
+fn a_background_pages_popup_keeps_the_keyboard_and_front_window() {
+    for front_is_main in [true, false] {
+        with_app(|cx, main| {
+            let w = two_windows(cx, main);
+            let app = main.entity(cx).unwrap();
+            let page = w
+                .secondary
+                .update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        let id = app
+                            .open_browser_in_project(
+                                w.other,
+                                "https://example.test/loading".into(),
+                                ResourceOrigin::Chrome { near: None },
+                                None,
+                                OpenFocus::Background,
+                                window,
+                                cx,
+                            )
+                            .unwrap();
+                        app.browsers[&id].clone()
+                    })
+                })
+                .unwrap();
+            let front = if front_is_main {
+                main.into()
+            } else {
+                w.secondary.into()
+            };
+            to_front(cx, front);
+            let before = cx.update(|cx| cx.active_window());
+            page.read_with(cx, |page, _| page.request_window_for_test(POPUP));
+            two_ticks(cx, main);
+            assert_eq!(deliveries(cx, main, w.other, POPUP), 1);
+            assert_eq!(cx.update(|cx| cx.active_window()), before);
+            assert_eq!(focused(cx, main), Some(w.a_focus));
+            assert_eq!(focused(cx, w.secondary), Some(w.c_focus));
+            assert!(page.read_with(cx, |page, _| page.native_visible()));
+        });
+    }
 }
 
 /// A click into a page never reaches GPUI either. In a popped-out page the tick
