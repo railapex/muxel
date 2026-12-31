@@ -32,6 +32,32 @@ const QUESTION: &[&str] = &[
     "Enter to select · ↑/↓ to navigate · Esc to cancel",
 ];
 
+/// Four wrapped descriptions put the highlight 19 nonempty rows from the bottom.
+const LONG_QUESTION: &[&str] = &[
+    " ☐ Order",
+    "Which comes first?",
+    "",
+    "❯ 1. Parser",
+    "     Read the input",
+    "     and report any",
+    "     syntax errors.",
+    "  2. Editor",
+    "     Show errors",
+    "     beside each",
+    "     affected line.",
+    "  3. Tests",
+    "     Cover errors",
+    "     in the first",
+    "     and last lines.",
+    "  4. Docs",
+    "     Explain how",
+    "     to fix each",
+    "     kind of error.",
+    "Enter to select ·",
+    "↑/↓ to navigate ·",
+    "Esc to cancel",
+];
+
 /// It asks for permission, and what it said before is still on the screen.
 const PERMISSION: &[&str] = &[
     "● Phase 1 is done. Want me to continue?",
@@ -420,6 +446,190 @@ fn auto_types_into_an_empty_box_and_presses_enter() {
             });
         }
     }
+}
+
+/// Keep a task open through more retries than an ordinary stall allows. A
+/// local Claude can also report the limit in its file after it scrolls away.
+#[test]
+fn auto_waits_out_a_limit() {
+    use muxel_core::{AgentPreset, Instance};
+    use serde_json::json;
+    use std::io::Write as _;
+
+    for from_file in [false, true] {
+        with_pane(Some("claude"), |cx, main, pane| {
+            let _home = super::claude_test_home(Some(pane.dir.clone()));
+            let session = Uuid::new_v4().to_string();
+            let path = pane
+                .dir
+                .join(".claude/projects/demo")
+                .join(format!("{session}.jsonl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut transcript = std::fs::File::create(&path).unwrap();
+            main.update(cx, |app, _, _| {
+                let pid = app.workspace.active_project.unwrap();
+                let mut instance = Instance::from_preset(pid, &AgentPreset::claude());
+                instance.id = pane.id;
+                instance.session_id = Some(session);
+                instance.session_path = Some(path.clone());
+                app.workspace.add_instance(instance);
+            });
+            let mut prompt = PROMPT.to_vec();
+            pane.gets_the_message(cx, main, &prompt);
+            for attempt in 1..=7 {
+                pane.show(&holding(&prompt, "continue"));
+                let before = pane.session.prompt_input_rev();
+                pane.enters(cx);
+                assert_ne!(
+                    pane.session.prompt_input_rev(),
+                    before,
+                    "no Enter on attempt {attempt}"
+                );
+                // After the reset, two fresh text replies must each get
+                // the next message as soon as the screen settles.
+                let reply = match attempt {
+                    6 => "● Phase 2 is underway.",
+                    7 => "● The plan covers both cases.",
+                    _ => "● You've hit your session limit · resets 1pm (UTC)",
+                };
+                let limited = attempt < 6;
+                if !from_file || !limited {
+                    prompt[0] = reply;
+                }
+                if from_file {
+                    let at = chrono::Utc::now().to_rfc3339();
+                    let user =
+                        json!({"type":"user", "timestamp":at, "message":{"content":"continue"}});
+                    writeln!(transcript, "{user}").unwrap();
+                    if attempt == 6 {
+                        // Auto got an error, then the person retried and got fresh work.
+                        let error = json!({"type":"assistant","isApiErrorMessage":true,
+                            "message":{"content":[{"type":"text","text":"API Error: try again"}]}});
+                        let retry =
+                            json!({"type":"user","timestamp":at,"message":{"content":"retry"}});
+                        writeln!(transcript, "{error}\n{retry}").unwrap();
+                    }
+                    let text = reply.trim_start_matches("● ");
+                    let reply = json!({"type":"assistant", "isApiErrorMessage":limited,
+                        "message":{"content":[{"type":"text","text":text}]}});
+                    writeln!(transcript, "{reply}").unwrap();
+                }
+                pane.session
+                    .process_probe_output(b"\x1b]7501;state=idle\x07");
+                pane.show(&prompt);
+                pane.session.clear_bell();
+                let within = match attempt {
+                    6 | 7 => 10,
+                    4 | 5 => {
+                        assert!(!pane.acts(cx, main, 590), "retried early at the limit");
+                        30
+                    }
+                    _ => 150,
+                };
+                assert!(
+                    pane.acts(cx, main, within),
+                    "gave up after {attempt} messages, from_file={from_file}"
+                );
+            }
+            let notices = main.update(cx, |app, _, _| {
+                app.notifications
+                    .iter()
+                    .filter(|n| n.title.starts_with("Auto-continue is slowing down for "))
+                    .count()
+            });
+            assert_eq!(notices, 1);
+        });
+    }
+}
+
+/// The choice can replace the prompt before Auto types or just before Enter.
+#[test]
+fn auto_never_answers_a_choice_at_a_limit() {
+    let choice = [
+        "  ⎿  You've hit     ",
+        "      your session limit · resets 1pm (UTC)",
+        "  ☐ Phase 2",
+        "What do you want to do?",
+        "❯ ▌Wait for the reset",
+        "  Buy more",
+    ];
+    for (agent, prompt) in [("claude", PROMPT), ("pi", OTHER_AGENT)] {
+        with_pane(Some(agent), |cx, main, pane| {
+            pane.draw(cx, &choice);
+            pane.switch_auto_on(cx, main);
+            assert!(!pane.acts(cx, main, 60), "typed into the choice");
+            pane.draw(cx, prompt);
+            assert!(pane.acts(cx, main, 10), "never resumed at the prompt");
+            pane.show(&choice);
+            assert!(!pane.enters(cx), "selected a choice");
+            assert!(!pane.enters_late(cx), "selected a choice later");
+        });
+    }
+}
+
+#[test]
+fn auto_leaves_its_enter_behind_when_the_conversation_changes() {
+    with_pane(Some("claude"), |cx, main, pane| {
+        pane.gets_the_message(cx, main, PROMPT);
+        let now = std::time::SystemTime::now();
+        pane.session.provider_switched(now, now);
+        pane.show(&holding(PROMPT, "continue"));
+        assert!(!pane.enters(cx));
+        assert!(!pane.enters_late(cx));
+    });
+}
+
+#[test]
+fn auto_withholds_enter_once_it_is_switched_off() {
+    for switches in [1, 2] {
+        with_pane(Some("claude"), |cx, main, pane| {
+            pane.gets_the_message(cx, main, PROMPT);
+            pane.show(&holding(PROMPT, "continue"));
+            for _ in 0..switches {
+                main.update(cx, |app, _, cx| app.toggle_auto_continue(pane.id, cx));
+            }
+            assert!(!pane.enters(cx), "sent after {switches} toggle(s)");
+            assert!(!pane.enters_late(cx));
+        });
+    }
+}
+
+/// A launcher like cmd /C gives Auto no Claude markers or previous input box.
+#[test]
+fn auto_leaves_numbered_choices_alone_under_a_custom_launcher() {
+    for (first, later) in [
+        (PLAN, PLAN_SECOND),
+        (PLAN_THIRD, NARROW),
+        (LONG_QUESTION, LONG_QUESTION),
+    ] {
+        with_pane(Some("cmd.exe"), |cx, main, pane| {
+            pane.draw(cx, first);
+            pane.switch_auto_on(cx, main);
+            assert!(!pane.acts(cx, main, WAITING_TICKS), "typed into a choice");
+            assert!(!pane.enters(cx), "accepted a choice");
+            assert_eq!(Pane::told(cx, main), 1);
+
+            // Still going by keys only. A choice can appear after the text.
+            pane.draw(cx, OTHER_AGENT);
+            assert!(pane.acts(cx, main, 10), "never resumed at the prompt");
+            pane.show(later);
+            assert!(!pane.enters(cx), "accepted a choice");
+            assert!(!pane.enters_late(cx), "accepted a choice later");
+        });
+    }
+}
+
+#[test]
+fn auto_can_submit_its_numbered_message_in_a_readable_box() {
+    with_pane(Some("cmd.exe"), |cx, main, pane| {
+        let message = "1. fix this";
+        main.update(cx, |app, _, _| {
+            app.settings.auto_continue_message = message.into();
+        });
+        pane.gets_the_message(cx, main, PROMPT);
+        pane.show(&holding(PROMPT, message));
+        assert!(pane.enters(cx), "mistook the message for a choice");
+    });
 }
 
 /// Enter takes the first choice, and that's for a person to say, whoever started the agent and
