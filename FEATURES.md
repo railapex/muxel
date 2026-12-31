@@ -961,9 +961,10 @@ feature is added or changed, update the matching entry here in the same change**
   and haven't sent. If it has waited for a minute, a notification says for what, and
   it goes on by itself. Enter follows the text after a short pause, so an
   agent that reads text and Enter arriving together as a paste (pi under Windows'
-  console, for one) still submits it. If you press a key in the pane first, or the
-  message doesn't show up in the box within about three seconds, there's no Enter,
-  and the message is yours to send. Change what it types in Settings → General
+  console, for one) still submits it. If you press a key in the pane first, switch
+  Auto off, or the message doesn't show up in the box within about three seconds,
+  the message is yours to send. Switching Auto back on won't send it.
+  Change what it types in Settings → General
   → Auto-continue message (kept to one line; blank restores `continue`), and
   right-clicking a pane's **Auto** button gives that one pane its own, in a popup
   pre-filled with what it types now. A pane's message stays with it, across
@@ -974,20 +975,24 @@ feature is added or changed, update the matching entry here in the same change**
   unless you want that scaled run."), so a plan keeps moving without you babysitting
   it. "Idle" is judged by the screen going still
   rather than by a status guess, so it won't fire over an agent that's plainly
-  mid-work (spinner still turning) even if its "working" marker isn't recognized;
-  and the *next* nudge keys off the todo list actually moving, so it follows a
-  multi-phase plan even when a phase finishes and the agent re-pauses in a blink. It
+  mid-work (spinner still turning) even if its "working" marker isn't recognized. It
   never nudges a genuinely-finished agent, and never answers a permission prompt
   (that needs your real yes/no). In tmux it types only while the agent has the
   keyboard, and not while a split, another window or copy mode has it. If the keyboard
   goes elsewhere before its Enter and isn't back within those three seconds, the text
   stays in the agent's input box. When an agent with work left has waited for the
   keyboard for a minute, a notification says so, and Auto goes on once the agent has it
-  back. If
-  `continue` fires a few times and the screen never changes at all — a dead loop,
-  like an agent erroring out the instant it resumes — it stands down on its own and posts a notification rather than
-  hammering forever; but an agent that keeps answering with fresh work (even when
-  its remaining tasks are blocked on you and no checkbox moves) is left running.
+  back. When Claude or Codex reports a usage limit, or Claude can't reach the
+  server, Auto spaces out its retries to every ten minutes for up to a day.
+  It leaves choices such as buying more usage to you. Otherwise, if the agent
+  makes no progress, Auto retries after about 5 seconds, 30 seconds, 2 minutes
+  and 10 minutes, then stops. It tells you when retries slow down and when it stops.
+  Fresh analysis counts as progress even without a tool call. A different
+  error keeps the same retry count and deadline. Auto checks the settled
+  screen and, for a local Claude session, the reply to its own message.
+  A new conversation leaves the old reply and any pending Enter behind.
+  Once work resumes, Auto sends its next message when the agent pauses with
+  work left.
   When the agent says it's out of work it can do ("no responsible work left",
   "nothing further I can do"), auto-continue stops and notifies you rather than
   nudging a finished agent in circles. Runtime-only: it's off again after a restart.
