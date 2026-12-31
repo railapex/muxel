@@ -1531,12 +1531,28 @@ fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -
 fn startup_question(
     provider: TitleProvider,
     screen: &crate::startup::Screen,
+    own: bool,
 ) -> Option<StartupQuestion> {
     if folder_trust_card(provider, screen) {
         return Some(StartupQuestion::FolderTrust);
     }
-    let waiting = provider == TitleProvider::Claude
-        && is_claude_blocked_prompt(&status_screen_context(provider, screen));
+    let waiting = match provider {
+        TitleProvider::Claude | TitleProvider::Codex => {
+            let context = status_screen_context(provider, screen);
+            let keys = if provider == TitleProvider::Claude {
+                muxel_core::control::claude_question_keys
+            } else {
+                muxel_core::control::codex_question_keys
+            };
+            // A card quoted above or in a live composer isn't asking us.
+            (provider == TitleProvider::Claude && is_claude_blocked_prompt(&context))
+                || (matches!(context, Cow::Borrowed(_))
+                    && muxel_core::control::asks_for_a_choice(&context, own, keys))
+        }
+        TitleProvider::Grok => is_grok_question(&screen.text),
+        TitleProvider::Antigravity => screen.antigravity_waiting_for_answer(),
+        TitleProvider::Muse | TitleProvider::Other => false,
+    };
     waiting.then_some(StartupQuestion::Other)
 }
 
@@ -3317,6 +3333,36 @@ fn controlled_startup_deadline(startup_delay_ms: u32, auto_mode_presses: u8) -> 
     )
 }
 
+/// A key to the program takes over the prompt, even if it only opens a
+/// search or recalls history. An answer goes to the card instead. Look at
+/// that card when the key is sent, before the program can dismiss it.
+pub(crate) struct StartupKeyboard {
+    provider: TitleProvider,
+    taken: std::sync::atomic::AtomicBool,
+}
+
+impl StartupKeyboard {
+    pub(crate) fn taken(&self) -> bool {
+        self.taken.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn note_input(&self, session: &TerminalSession) {
+        if self.taken() {
+            return;
+        }
+        if matches!(self.provider, TitleProvider::Muse | TitleProvider::Other)
+            || startup_question(
+                self.provider,
+                &session.startup_screen(),
+                session.shows_only_the_agent(),
+            )
+            .is_none()
+        {
+            self.taken.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// The terminal side of [`quiet_startup`], so its timing can be tested
 /// without a PTY.
 trait QuietStartupTarget {
@@ -3327,6 +3373,8 @@ trait QuietStartupTarget {
     fn paste(&self, text: &str) -> std::io::Result<()>;
     fn mark_turn_submitted(&self);
     fn output_unparsed(&self) -> bool;
+    /// See [`TerminalSession::startup_input_state`].
+    fn startup_input_state(&self) -> (u64, bool);
     /// The question `provider` has up, for a person to answer.
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion>;
     fn keys_reach_agent(&self) -> bool;
@@ -3346,10 +3394,10 @@ impl QuietStartupTarget for TerminalSession {
         TerminalSession::idle_for(self)
     }
     fn write_input(&self, data: &[u8]) {
-        TerminalSession::write_input(self, data)
+        self.write_startup_key(data)
     }
     fn paste(&self, text: &str) -> std::io::Result<()> {
-        TerminalSession::try_paste(self, text)
+        self.write_paste(text)
     }
     fn mark_turn_submitted(&self) {
         TerminalSession::mark_prompt_submitted(self)
@@ -3357,8 +3405,15 @@ impl QuietStartupTarget for TerminalSession {
     fn output_unparsed(&self) -> bool {
         TerminalSession::output_unparsed(self)
     }
+    fn startup_input_state(&self) -> (u64, bool) {
+        TerminalSession::startup_input_state(self)
+    }
     fn question(&self, provider: TitleProvider) -> Option<StartupQuestion> {
-        startup_question(provider, &self.startup_screen())
+        startup_question(
+            provider,
+            &self.startup_screen(),
+            self.shows_only_the_agent(),
+        )
     }
     fn keys_reach_agent(&self) -> bool {
         TerminalSession::keys_reach_agent(self)
@@ -3387,7 +3442,8 @@ enum Typed {
     /// Shift+Tab, which can open Claude's question about auto mode. The Enter that follows is
     /// there to answer that one, so only the folder-trust question counts.
     ModeKey,
-    Task,
+    /// The keyboard revision just after our paste.
+    Task(u64),
 }
 
 /// Whether startup automation may send its next key. If not, the task is given up: while the
@@ -3410,15 +3466,31 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     if !can_write() {
         return false;
     }
-    let why = if !target.keys_reach_agent() {
+    // Before pasting, leave the keyboard to the person who took it.
+    // After the paste any key can edit the task. Enter sent it already.
+    let (revision, taken) = target.startup_input_state();
+    let intervened = match typed {
+        Typed::Task(pasted) => taken || revision != pasted,
+        Typed::Nothing | Typed::ModeKey => taken,
+    };
+    let pasted = matches!(typed, Typed::Task(_));
+    // If the keyboard also moved in tmux, don't suggest pressing Enter
+    // on a task the person has changed or already sent.
+    let why = if intervened {
+        (!pasted || revision != 0).then_some(TaskNotStarted::KeyboardInput { pasted })
+    } else if !target.keys_reach_agent() {
         Some(TaskNotStarted::NoKeyboard {
-            typed: typed == Typed::Task,
+            typed: pasted,
             gone: target.agent_is_gone(),
         })
     } else if known {
         target
             .question(plan.provider)
-            .filter(|asked| typed != Typed::ModeKey || *asked == StartupQuestion::FolderTrust)
+            .filter(|asked| {
+                typed != Typed::ModeKey
+                    || plan.provider != TitleProvider::Claude
+                    || *asked == StartupQuestion::FolderTrust
+            })
             .map(TaskNotStarted::Asked)
     } else {
         None // No question muxel knows.
@@ -3429,7 +3501,7 @@ async fn may_type<T: QuietStartupTarget + ?Sized, F: std::future::Future<Output 
     {
         target.task_not_started(why);
     }
-    why.is_none()
+    why.is_none() && !intervened
 }
 
 /// Whether a pane's program started with this launch. Not if its tmux session ran
@@ -3561,11 +3633,12 @@ async fn quiet_startup<T: QuietStartupTarget + ?Sized, F: std::future::Future<Ou
             event("automation-paste-refused", 0);
             return;
         }
+        let pasted = Typed::Task(target.startup_input_state().0);
         event("automation-pasted", input.len());
         // On restore, leave the prompt typed but unsubmitted.
         if plan.submit {
             timer(STARTUP_SUBMIT_DELAY_MS).await;
-            if !may_type(target, &plan, Typed::Task, &mut timer, &can_write).await {
+            if !may_type(target, &plan, pasted, &mut timer, &can_write).await {
                 return;
             }
             target.mark_turn_submitted();
@@ -4436,6 +4509,10 @@ impl TerminalView {
             // before its first poll as well as between its timed writes.
             let input_epoch = session.input_epoch();
             let automation_program = startup_program.clone();
+            session.startup_keyboard.get_or_init(|| StartupKeyboard {
+                provider: title_provider,
+                taken: false.into(),
+            });
             let plan = QuietStartup {
                 provider: title_provider,
                 input: startup_input,
@@ -7277,6 +7354,8 @@ mod startup_readiness_tests {
         away_from: Option<u64>,
         /// Whether the agent has ended by then.
         gone: bool,
+        /// A person's input and when it happens.
+        person: Option<(u64, &'static [u8])>,
         writes: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
         submitted: std::cell::Cell<bool>,
         given_up: std::cell::RefCell<Vec<TaskNotStarted>>,
@@ -7313,6 +7392,15 @@ mod startup_readiness_tests {
         }
         fn output_unparsed(&self) -> bool {
             false
+        }
+        fn startup_input_state(&self) -> (u64, bool) {
+            let writes = self.writes.borrow().len() as u64;
+            match self.person {
+                Some((at, keys)) if self.clock.get() >= at => {
+                    (if keys == b"\r" { 0 } else { writes + 1 }, true)
+                }
+                _ => (writes, false),
+            }
         }
         fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
             let (question, at) = self.asked?;
@@ -7592,6 +7680,9 @@ mod startup_readiness_tests {
             fn output_unparsed(&self) -> bool {
                 false
             }
+            fn startup_input_state(&self) -> (u64, bool) {
+                (0, false)
+            }
             fn question(&self, _: TitleProvider) -> Option<StartupQuestion> {
                 None
             }
@@ -7694,6 +7785,46 @@ mod startup_readiness_tests {
         };
         assert!(startup_asked(&reopened, None).is_empty());
         assert!(reopened.given_up.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_startup_task_is_given_up_at_a_persons_draft() {
+        const DRAFT: &[u8] = b"half a prompt";
+        const ALL: [&str; 4] = ["\x1b[Z", "\r", TASK, "\r"];
+        // When they press keys, how much goes in, and whether that's reported.
+        let cases: [(u64, &'static [u8], usize, bool); 11] = [
+            (0, DRAFT, 0, true),
+            (2_050, DRAFT, 1, true),
+            (2_200, DRAFT, 2, true),
+            (2_650, DRAFT, 3, true),
+            // Any key to the prompt takes over, even before the mode confirmation.
+            (0, b"\r", 0, true),
+            (0, b"\x1b[B", 0, true),
+            (2_050, b"\t", 1, true),
+            (2_200, b"\x7f", 2, true),
+            // After that, any key may have changed it. Their Enter sent it.
+            (2_650, b"\x1b[B", 3, true),
+            (2_650, b"\x7f", 3, true),
+            (2_650, b"\r", 3, false),
+        ];
+        for (at, keys, goes_in, told) in cases {
+            let ui = FakeUi {
+                output_at: Some(0),
+                person: Some((at, keys)),
+                ..Default::default()
+            };
+            let case = format!("{:?} at {at}", String::from_utf8_lossy(keys));
+            assert_eq!(startup_asked(&ui, Some(TASK)), ALL[..goes_in], "{case}");
+            assert_eq!(ui.submitted.get(), goes_in == 4, "{case}");
+            let given_up = if told {
+                vec![TaskNotStarted::KeyboardInput {
+                    pasted: goes_in == 3,
+                }]
+            } else {
+                vec![]
+            };
+            assert_eq!(*ui.given_up.borrow(), given_up, "{case}");
+        }
     }
 
     /// In tmux the keys go to the pane with the focus, and that can be a split.
@@ -10517,7 +10648,7 @@ mod provider_switch_tests {
     fn a_question_claude_rewords_still_stops_a_startup_task() {
         use crate::startup::StartupQuestion::{FolderTrust, Other};
         let claude = TitleProvider::from_program("claude");
-        let asked = |text| super::startup_question(claude, &drawn(text));
+        let asked = |text| super::startup_question(claude, &drawn(text), true);
         let recorded = trust_question("claude_2_1_356");
         let reworded = recorded
             .replace("No, exit", "Leave")
