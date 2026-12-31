@@ -375,6 +375,76 @@ fn start(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, agent: &Agent,
 }
 
 #[test]
+fn a_detached_wait_is_on_disk_before_ack_and_its_cancellation_survives_reopen() {
+    with_agent("codex", |cx, window, agent| {
+        start(cx, window, &agent, "codex");
+        let open = |cx: &mut TestAppContext| {
+            let id = window
+                .update(cx, |app, _, cx| {
+                    let id = app.current_workspace.unwrap();
+                    if app.workspace_lock.is_none() {
+                        app.workspace_lock =
+                            Some(Arc::new(muxel_store::try_lock_workspace(id).unwrap()));
+                    }
+                    app.restore_control_sends(id, cx);
+                    id
+                })
+                .unwrap();
+            cx.run_until_parked();
+            muxel_store::workspace_doc_path(id)
+                .unwrap()
+                .with_file_name("sends.json")
+        };
+        let path = open(cx);
+        let before = agent.session.input_rev();
+        let send = json!({"cmd":"send","agent":agent.pane,"text":"only in this thread","once":"one","when_idle":true,"detach":true});
+        let queued = ask(cx, window, 7, send.clone());
+        assert_eq!(queued["result"]["queued"], true, "{queued}");
+        let saved = || std::fs::read_to_string(&path).unwrap();
+        assert!(saved().contains("only in this thread"));
+        assert_eq!(ask(cx, window, 7, send)["result"]["duplicate"], true);
+        let list = ask(cx, window, 10, json!({"cmd":"sends","states":["queued"]}));
+        assert_eq!(list["result"]["sends"][0]["key"], "one", "{list}");
+        assert!(!list.to_string().contains("only in this thread"));
+        open(cx);
+        let status = json!({"cmd":"once_status","agent":agent.pane,"key":"one"});
+        let restored = ask(cx, window, 4, status.clone());
+        assert_eq!(restored["result"]["state"], "queued", "{restored}");
+        assert_eq!(restored["result"]["restored"], true);
+        let cancel = json!({"cmd":"once_cancel","agent":agent.pane,"key":"one"});
+        // Keep the old journal but make its replacement fail. Nothing may
+        // release the key while a restart could still restore the wait.
+        let old = path.with_extension("held");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let failed = ask(cx, window, 6, cancel.clone());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        assert_eq!(failed["reason"], "journal_unavailable", "{failed}");
+        let uncertain = ask(cx, window, 4, status.clone());
+        assert_eq!(uncertain["result"]["state"], "uncertain", "{uncertain}");
+        let retry = ask(
+            cx,
+            window,
+            4,
+            json!({
+                "cmd":"send","agent":agent.pane,"text":"only in this thread","once":"one"
+            }),
+        );
+        assert_eq!(retry["reason"], "journal_unavailable", "{retry}");
+        assert!(saved().contains("only in this thread"));
+        let withdrawn = ask(cx, window, 6, cancel);
+        assert_eq!(withdrawn["result"]["cancelled"], true, "{withdrawn}");
+        assert!(!saved().contains("only in this thread"));
+        open(cx);
+        let ended = ask(cx, window, 4, status);
+        assert_eq!(ended["result"]["state"], "dropped", "{ended}");
+        assert_eq!(ended["result"]["result"]["code"], "cancelled");
+        assert_eq!(agent.session.input_rev(), before);
+    });
+}
+
+#[test]
 fn a_waiting_send_refuses_a_different_conversation_even_without_an_explicit_pin() {
     with_agent("codex", |cx, window, agent| {
         start(cx, window, &agent, "codex");

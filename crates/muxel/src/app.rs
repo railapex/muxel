@@ -8205,7 +8205,7 @@ pub struct MuxelApp {
     /// (dropped — releasing it — when we switch workspaces or the process exits).
     /// Keeps two muxel processes from opening the same workspace and clobbering
     /// its `workspace.json`; different workspaces lock independently.
-    workspace_lock: Option<muxel_store::FileLock>,
+    workspace_lock: Option<Arc<muxel_store::FileLock>>,
     /// A workspace the user tried to enter that another muxel process already
     /// holds open — surfaced as an inline note in the selector. Cleared on a
     /// successful entry or when the selector is dismissed.
@@ -16048,6 +16048,7 @@ impl MuxelApp {
             (!self.close_groups.is_empty()).then(|| self.workspace_with_closes_restored());
         match muxel_store::save_workspace_to(&path, durable.as_ref().unwrap_or(&self.workspace)) {
             Ok(()) => {
+                self.control_sends.workspace_saved();
                 self.auto_name_save_due = None;
                 self.close_persist_pending = false;
                 self.close_flush_warned = false;
@@ -16163,7 +16164,7 @@ impl MuxelApp {
         self.drop_dictation();
         // Replacing the handle drops the previous workspace's lock, freeing it for
         // another process to open.
-        self.workspace_lock = Some(lock);
+        self.workspace_lock = Some(Arc::new(lock));
         // The old document's save is settled, or given up after one warning.
         self.close_persist_pending = false;
         self.close_flush_warned = false;
@@ -16288,6 +16289,8 @@ impl MuxelApp {
             // The feed is in the sidebar, and this must be seen.
             self.sidebar_collapsed = false;
             self.add_event(NotifKind::Error, title, detail);
+        } else {
+            self.restore_control_sends(id, cx);
         }
         // Reopen per-monitor project windows for saved assignments whose display
         // is currently connected (a missing monitor keeps the pin for later).
@@ -31803,7 +31806,7 @@ impl MuxelApp {
         // Another muxel window has it open: deleting its files under it would
         // leave that window saving a workspace no longer listed. The lock is held
         // until the files are gone, so no window can open it meanwhile.
-        let _held = if self.current_workspace == Some(id) {
+        let held = if self.current_workspace == Some(id) {
             None
         } else {
             match muxel_store::try_lock_workspace(id) {
@@ -31823,10 +31826,13 @@ impl MuxelApp {
             }
         });
         if self.current_workspace == Some(id) {
+            self.remove_control_sends(id, self.workspace_lock.clone(), cx);
             self.drop_dictation();
             self.current_workspace = None;
             // Release the lock so the now-deleted workspace's id is free.
             self.workspace_lock = None;
+        } else {
+            self.remove_control_sends(id, held.map(Arc::new), cx);
         }
         if self.workspace_busy.as_ref().map(BusyWorkspace::id) == Some(id) {
             self.workspace_busy = None;
