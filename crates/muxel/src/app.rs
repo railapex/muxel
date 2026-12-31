@@ -7511,6 +7511,16 @@ struct ReplySource {
 }
 
 impl ReplySource {
+    /// What the agent did after Auto's message. The transcript must contain
+    /// that message in this turn. Blocking, run on the background executor.
+    fn turn_after(self, message: &str, since: chrono::DateTime<chrono::Utc>) -> autopilot::Turn {
+        self.transcript
+            .as_deref()
+            .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES))
+            .and_then(|jsonl| autopilot::turn_in_claude_transcript(&jsonl, message, since))
+            .unwrap_or_else(|| autopilot::turn_on_screen(&self.screen))
+    }
+
     /// The words to say for the pane's last reply, or `None` if it has none that
     /// aren't code. Blocking — call it off the UI thread.
     fn utterance(
@@ -20320,9 +20330,14 @@ impl MuxelApp {
             return;
         };
         let message = self.continue_message_for(iid);
+        let Some(auto) = self.auto.get_mut(&iid).filter(|auto| auto.enabled) else {
+            return;
+        };
+        let sent = chrono::Utc::now();
         if session.try_write_input(message.as_bytes()).is_err() {
             return;
         }
+        auto.note_message(message, sent);
         let typed = session.prompt_input_rev();
         cx.spawn(async move |this, cx| {
             let mut wait = Duration::from_millis(control_api::SUBMIT_DELAY_MS);
@@ -20335,7 +20350,7 @@ impl MuxelApp {
                     return;
                 }
                 let look = this.update(cx, |app, cx| {
-                    app.press_continue_enter(iid, &session, typed, &message, cx)
+                    app.press_continue_enter(iid, &session, typed, sent, cx)
                 });
                 if !look.is_ok_and(|again| again) {
                     return;
@@ -20345,7 +20360,7 @@ impl MuxelApp {
         .detach();
     }
 
-    /// Press Enter on the auto-continue `message` typed into `session`, once the input box
+    /// Press Enter on the message typed into `session` at `sent`, once the input box
     /// shows it and nothing else. Returns whether to look again: the agent can be slow to
     /// draw it, or ask something first, and in tmux another pane can have the keyboard. Not
     /// once Auto was switched off, the pane was replaced, exited or is closing, or anything
@@ -20356,13 +20371,17 @@ impl MuxelApp {
         iid: Uuid,
         session: &Arc<TerminalSession>,
         typed: u64,
-        message: &str,
+        sent: chrono::DateTime<chrono::Utc>,
         cx: &App,
     ) -> bool {
         if self.is_closing(iid) || session.prompt_input_rev() != typed {
             return false;
         }
         let Some(auto) = self.auto.get(&iid).filter(|auto| auto.enabled) else {
+            return false;
+        };
+        // Switching Auto off and on again forgets the old message.
+        let Some((message, _)) = auto.last_message().filter(|(_, at)| *at == sent) else {
             return false;
         };
         let Some(view) = self.terminals.get(&iid).map(|v| v.read(cx)) else {
@@ -20384,8 +20403,13 @@ impl MuxelApp {
             // The menu of commands takes away what muxel knows Codex's box by. In one before
             // 0.179 any text can.
             None if view.codex_holds(message) => true,
-            // There's nothing to read in this agent's pane.
-            None => !auto.box_read() && Self::auto_goes_by_keys(view),
+            // At a limit a choice can take the place of an unreadable prompt.
+            None => {
+                !auto.box_read()
+                    && Self::auto_goes_by_keys(view)
+                    && !auto.held()
+                    && !autopilot::limit_on_screen(&view.visible_text())
+            }
         };
         if alone {
             session.mark_prompt_submitted();
@@ -20589,8 +20613,11 @@ impl MuxelApp {
                 Some(InputBox::Text(text)) => BoxSeen::Text(text),
                 None => BoxSeen::Unread,
             };
-            let typed = Self::auto_goes_by_keys(v)
-                .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
+            // At a limit the agent may be asking what to do about it, such as
+            // whether to buy more. Require an input box even for a custom launch.
+            let typed =
+                (Self::auto_goes_by_keys(v) && !a.held() && !autopilot::limit_on_screen(&screen))
+                    .then(|| session.unsent_text().then(|| session.prompt_input_rev()));
             let activity = match v.status() {
                 AgentStatus::Working => a.working(seen, typed),
                 AgentStatus::Blocked => PaneActivity::Blocked,
@@ -20600,6 +20627,28 @@ impl MuxelApp {
             match a.step(activity, &screen) {
                 AutoAction::None | AutoAction::WaitsForKeyboard => {}
                 AutoAction::Continue => self.send_continue(iid, cx),
+                AutoAction::Look(screen) => self.look_at_turn(iid, screen, cx),
+                AutoAction::Slowing => {
+                    let held = a.held();
+                    let title = self.instance_title(iid, cx).to_string();
+                    let body = if held {
+                        t(
+                            "The agent has reached a limit or has no connection. Auto-continue tries again every ten minutes, for up to a day.",
+                        )
+                    } else {
+                        t(
+                            "The agent hasn't made progress. Auto-continue will wait longer between retries and stop after five attempts.",
+                        )
+                    };
+                    self.add_event(
+                        NotifKind::Blocked,
+                        tf(
+                            "Auto-continue is slowing down for {title}",
+                            &[("title", &title)],
+                        ),
+                        body.to_string(),
+                    );
+                }
                 AutoAction::WaitsForText => self.tell_auto_waits(
                     iid,
                     t("There's text in its input box that hasn't been sent. Send it or delete it, and auto-continue goes on. If the box is empty, press Enter there.")
@@ -20625,7 +20674,7 @@ impl MuxelApp {
                     self.add_event(
                         NotifKind::Blocked,
                         tf("Auto-continue stopped for {title}", &[("title", &title)]),
-                        t("It kept resuming without the screen changing, so it stood down. Look in on the agent and re-arm Auto if you want it to keep trying.")
+                        t("The agent made no progress. Check the pane and turn Auto on again if you want it to keep trying.")
                             .to_string(),
                     );
                     cx.notify();
@@ -20643,6 +20692,35 @@ impl MuxelApp {
                 }
             }
         }
+    }
+
+    /// Read only a settled turn. A result belongs to both the screen that
+    /// asked for it and the message that was sent before it.
+    fn look_at_turn(&self, iid: Uuid, screen: u64, cx: &mut Context<Self>) {
+        let message = self
+            .auto
+            .get(&iid)
+            .and_then(AutoContinue::last_message)
+            .cloned();
+        let source = self.reply_source(iid, cx);
+        cx.spawn(async move |this, cx| {
+            let sent = message.as_ref().map(|(_, at)| *at);
+            let turn = match (source, message) {
+                (Some(source), Some((message, since))) => {
+                    let look = async move { source.turn_after(&message, since) };
+                    cx.background_executor().spawn(look).await
+                }
+                _ => autopilot::Turn::Unknown,
+            };
+            let _ = this.update(cx, |app, _| {
+                if let Some(auto) = app.auto.get_mut(&iid)
+                    && auto.last_message().map(|(_, at)| *at) == sent
+                {
+                    auto.judge(screen, turn);
+                }
+            });
+        })
+        .detach();
     }
 
     fn tell_auto_waits(&mut self, iid: Uuid, why: String, cx: &mut Context<Self>) {
