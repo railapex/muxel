@@ -289,7 +289,7 @@ pub fn reply_from_screen(screen: &str, scope: ReadAloudScope) -> Option<String> 
 fn screen_reply(screen: &str, scope: ReadAloudScope, require_bullet: bool) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     // Right-aligned chrome (`◉ xhigh · /effort`) belongs to no message.
-    let region: Vec<&str> = last_turn(&lines)
+    let region: Vec<&str> = last_turn(&lines[..composer_start(&lines)])
         .iter()
         .copied()
         .filter(|line| indent(line) < RIGHT_ALIGNED)
@@ -330,6 +330,78 @@ fn screen_reply(screen: &str, scope: ReadAloudScope, require_bullet: bool) -> Op
     };
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The last paragraph of the reply visible above the input box. A long
+/// question can start above the viewport, leaving only its indented tail.
+pub fn question_from_screen(screen: &str) -> Option<String> {
+    let lines: Vec<_> = screen.lines().map(str::trim_end).collect();
+    let end = composer_start(&lines);
+    if end == lines.len() {
+        return None;
+    }
+    let blocks = split_blocks(last_turn(&lines[..end]));
+    let block = blocks.iter().rev().find(|b| kind(b) != Kind::Chrome)?;
+    if kind(block) != Kind::Message {
+        return None;
+    }
+    // Keep indentation inside code samples. Only the two columns of the
+    // reply marker belong to the terminal UI.
+    let head = if block.head.is_empty() {
+        ""
+    } else {
+        block.head.strip_prefix(BULLETS)?
+    };
+    let reply = std::iter::once(head.strip_prefix(' ').unwrap_or(head))
+        .chain(
+            block
+                .body
+                .iter()
+                .filter(|line| indent(line) < RIGHT_ALIGNED)
+                .map(|line| dedent(line, 2)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    final_question(&reply).map(str::to_owned)
+}
+
+/// A written question is the final paragraph, including any wrapped lines.
+/// Earlier questions in a reply that ends with a statement don't count.
+fn final_question(reply: &str) -> Option<&str> {
+    let reply = reply.trim_end();
+    if !reply.ends_with('?') {
+        return None;
+    }
+    let mut start = reply.len();
+    for line in reply.rsplit('\n') {
+        if line.trim().is_empty() {
+            break;
+        }
+        start = start.saturating_sub(line.len() + 1);
+    }
+    let paragraph = &reply[start..];
+    if !paragraph.chars().any(char::is_alphabetic)
+        || paragraph.lines().any(|line| {
+            line.starts_with("    ")
+                || line.starts_with('\t')
+                || line.trim_start().starts_with(['>', '│', '┃'])
+                || looks_like_code(line)
+        })
+    {
+        return None;
+    }
+    let mut fence = None;
+    for line in reply.lines().map(str::trim_start) {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = &line[..3];
+            if fence.is_none() {
+                fence = Some(marker);
+            } else if fence == Some(marker) {
+                fence = None;
+            }
+        }
+    }
+    fence.is_none().then(|| paragraph.trim_start())
 }
 
 /// Whether `line` is a prompt line. The glyph only counts at the left edge — or
@@ -401,7 +473,7 @@ pub fn prompt_from_screen(screen: &str) -> Option<String> {
 /// composer. Either end may be missing — no composer in view, or a turn so long its
 /// prompt scrolled out of the buffer — and then the turn runs to that edge.
 fn last_turn<'l, 'a>(lines: &'l [&'a str]) -> &'l [&'a str] {
-    let end = composer_start(lines);
+    let end = lines.len();
     // The prompt that opened the turn, and the lines it wrapped onto.
     let start = match lines[..end].iter().rposition(|line| prompt_line(line)) {
         Some(prompt) => {
@@ -433,6 +505,17 @@ fn composer_start(lines: &[&str]) -> usize {
                 end = i;
                 // …and the rules framing it.
                 while end > 0 && (is_rule(lines[end - 1]) || lines[end - 1].trim().is_empty()) {
+                    end -= 1;
+                }
+                // Codex puts this notice in a separate paragraph above
+                // the box. Elsewhere the same words can be a reply.
+                if line.starts_with('›')
+                    && end >= 2
+                    && end < i
+                    && lines[end - 2].is_empty()
+                    && lines[end - 1]
+                        == "  1 background terminal running · /ps to view · /stop to close"
+                {
                     end -= 1;
                 }
             }
@@ -1543,6 +1626,79 @@ mod tests {
             final_msg(&screen).as_deref(),
             Some("Get to finished work sooner.")
         );
+    }
+
+    #[test]
+    fn codex_background_notice_is_not_part_of_the_reply() {
+        // Last rows of a recorded 80-column Codex screen, with the same
+        // notice standing between the final paragraph and the input box.
+        let notice = "  1 background terminal running · /ps to view · /stop to close";
+        let screen = format!(
+            "• ok\n\n{notice}\n\n\n› Ask Codex to do anything\n\n  ← for agents · ? for shortcuts"
+        );
+        assert_eq!(final_msg(&screen).as_deref(), Some("ok"));
+        let reply = "Keep the background terminal running?";
+        let screen = screen.replace("• ok", &format!("• {reply}"));
+        assert_eq!(final_msg(&screen).as_deref(), Some(reply));
+        let quoted = format!("• Example:\n{notice}\n\n›");
+        assert_eq!(
+            final_msg(&quoted).unwrap(),
+            format!("Example:\n{}", notice.trim())
+        );
+    }
+
+    #[test]
+    fn a_written_question_comes_from_the_visible_reply() {
+        use super::question_from_screen as asks;
+        // Narrow examples made by wrapping replacement questions in the
+        // recorded 80-column layouts. The last one starts above the screen.
+        for screen in [
+            "● Publish the changes\n  or hold them?\n\n✻ Brewed for 11s · done 10:54 AM\n\n   You've used 98% of your weekly limit\n────\n❯\n────",
+            "• Publish the changes\n  or hold them?\n\n› Draft?\n  ? for shortcuts",
+            "  Publish the changes\n  or hold them?\n\n✻ Worked for 10s\n────\n❯\n────",
+        ] {
+            assert_eq!(
+                asks(screen).as_deref(),
+                Some("Publish the changes\nor hold them?")
+            );
+        }
+        assert_eq!(
+            asks(
+                "• Keep it?\n\n  1 background terminal running · /ps to view · /stop to close\n\n›"
+            )
+            .as_deref(),
+            Some("Keep it?")
+        );
+        for screen in [
+            "• Saved.\n\n› Ask now?",
+            "❯ Why?\n\n⏺ Read(file)\n────\n❯\n────",
+            "● Example:\n\n      save()?\n────\n❯\n────",
+        ] {
+            assert_eq!(asks(screen), None, "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_question_must_be_prose_in_the_last_reply_paragraph() {
+        for text in [
+            "Copied:\n\n> Overwrite?",
+            "Example:\n\n    overwrite()?",
+            "\toverwrite()?",
+            "Example:\n\n```rust\noverwrite()?",
+        ] {
+            assert_eq!(super::final_question(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_last_paragraph_can_be_a_written_question() {
+        assert_eq!(
+            super::final_question("Done.\r\n \r\nKeep the file\r\nor delete it?  \r\n"),
+            Some("Keep the file\r\nor delete it?")
+        );
+        assert_eq!(super::final_question("Ça va?"), Some("Ça va?"));
+        assert_eq!(super::final_question("Keep it?\n\nI kept it."), None);
+        assert_eq!(super::final_question(""), None);
     }
 
     #[test]

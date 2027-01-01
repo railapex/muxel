@@ -313,6 +313,8 @@ struct RuntimeStatusState {
     /// provider binding change, unlike `completion_revision`: the held-close
     /// checkpoint spans that change.
     launch_completion_revision: u64,
+    // Until this catches up, the visible reply predates the last Enter.
+    finished_submission: u64,
     /// The current Working spell began after this launch's first submitted
     /// turn was recorded. A spell already running at that submission (an
     /// agent still starting up) doesn't count until it leaves Working.
@@ -383,6 +385,7 @@ impl RuntimeStatusState {
             done_latch: false,
             completion_armed: false,
             launch_completion_revision: 0,
+            finished_submission: 0,
             working_after_submission: false,
             draft_before_question: false,
             provider_settled: false,
@@ -1181,11 +1184,13 @@ impl RuntimeStatusState {
             completions = completions.max(1);
         }
         self.launch_completion_revision = self.launch_completion_revision.wrapping_add(completions);
-        // Codex reports a finished turn, but tmux doesn't pass that on. There its titles tell,
-        // and a whole turn can run between two looks of the app.
-        if title_provider == TitleProvider::Codex
-            && session.titles_are_passed_on()
-            && raw_attributable
+        // A whole title-only turn can fit between two looks. Advance the
+        // same completion signal that dates replies and marks them unread.
+        if raw_attributable
+            && !background_holds
+            && new_completions == 0
+            && (program_root.is_none()
+                || (title_provider == TitleProvider::Codex && session.titles_are_passed_on()))
         {
             self.completion_revision = self.completion_revision.wrapping_add(title_completions);
         }
@@ -1258,6 +1263,11 @@ impl RuntimeStatusState {
             self.fallback_coverage
         };
         let background = background.filter(|_| !exited);
+        if self.completion_revision != previous_completion_revision
+            || (status == AgentStatus::Done && self.status != status && !binding_changed)
+        {
+            self.finished_submission = evidence.submission_seq;
+        }
         let public_changed = status != self.status
             || background != self.background
             || reason != self.reason
@@ -2956,6 +2966,7 @@ pub struct TerminalView {
     paint_hold_until: std::cell::Cell<Option<std::time::Instant>>,
     /// Which windows display this terminal. See [`DisplayEpoch`].
     displayed_in: std::cell::RefCell<DisplayStamps>,
+    written_question: std::cell::RefCell<Option<(u64, PanePlace, Option<String>)>>,
     /// While no window displays it: the facts its last repaint carried.
     hidden_facts: Option<RenderFacts>,
     _drain: Task<()>,
@@ -5081,6 +5092,7 @@ impl TerminalView {
             paint_timer_generation: std::cell::Cell::new(0),
             paint_hold_until: std::cell::Cell::new(None),
             displayed_in: Default::default(),
+            written_question: Default::default(),
             hidden_facts: None,
             _drain: drain,
             _runtime_events: runtime_event_task,
@@ -5306,6 +5318,43 @@ impl TerminalView {
     /// split keeps this terminal open, so [`Self::exited`] doesn't tell.
     pub fn ended_mid_turn(&self) -> bool {
         self.runtime.ended_mid_turn
+    }
+
+    /// Read on demand, including between a live Done and the next app tick.
+    /// A submission can precede the status update that acknowledges it.
+    pub fn written_question(&self) -> Option<String> {
+        if self.exited()
+            || self.ended_mid_turn()
+            || self.reply_out_of_sight()
+            || !matches!(self.status(), AgentStatus::Idle | AgentStatus::Done)
+            || !self.status_attributable()
+        {
+            return None;
+        }
+        let session = &self.session;
+        let latest = session.runtime_evidence_at(self.runtime.title_cursor, SystemTime::now());
+        if latest.submission_seq != self.runtime.finished_submission {
+            return None;
+        }
+        let generation = session.content_generation();
+        let place = session.agent_place();
+        let mut cache = self.written_question.borrow_mut();
+        if let Some((seen, area, text)) = &*cache
+            && (*seen, *area) == (generation, place)
+        {
+            return text.clone();
+        }
+        let screen = session.startup_screen();
+        let text = if session.grid_metrics().1 == 0
+            && startup_question(self.title_provider, &screen, session.shows_only_the_agent())
+                .is_none()
+        {
+            muxel_core::readaloud::question_from_screen(&screen.text)
+        } else {
+            None
+        };
+        *cache = Some((generation, place, text.clone()));
+        text
     }
 
     /// The question on the part of the screen that is the agent's.
@@ -13825,11 +13874,12 @@ mod provider_switch_tests {
                 );
                 runtime.snapshot(&session)
             };
-            sample(Duration::ZERO, "⠂ Left it running");
+            let busy = sample(Duration::ZERO, "⠂ Left it running");
             let ended = Duration::from_secs(1);
             let held = sample(ended, "✳ Left it running");
             assert_eq!(held.status, AgentStatus::Working);
             assert_eq!(held.reason, TerminalStatusReason::BackgroundWork);
+            assert_eq!(held.completion_revision, busy.completion_revision);
             let past = sample(ended + BACKGROUND_HOLD, "✳ Left it running");
             assert_eq!(past.status, AgentStatus::Done);
             assert!(past.background.is_some());
