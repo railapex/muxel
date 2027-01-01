@@ -42,6 +42,7 @@ pub mod rich_copy;
 mod saved_item;
 pub mod session_discovery;
 mod shell;
+pub mod sidebar;
 pub mod skills;
 pub mod sound_alert;
 pub mod ssh;
@@ -82,7 +83,7 @@ pub use pane::{
     FocusDir, LeafData, PaneNode, SplitDirection, add_tab, add_tab_at, focus_in_direction,
     move_into_split, move_into_tabs, move_pane_beside, move_tab_to, move_tab_to_gap,
     place_peer_panes, remove, set_active_tab, set_split_sizes, set_tab_order, split, split_beside,
-    swap_instances, swap_panes,
+    swap_panes,
 };
 pub use readaloud::{ReadAloudAuto, ReadAloudScope};
 pub use saved_item::{SavedItem, SavedKind};
