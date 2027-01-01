@@ -86,7 +86,7 @@ impl Agent {
             "codex" => "demo | Ready",
             _ => "✳ demo",
         };
-        let screen = screen.replace('\n', "\r\n");
+        let screen = screen.lines().collect::<Vec<_>>().join("\r\n");
         self.session.process_probe_output(
             format!(
                 "\x1b]0;{title}\x07\x1b[?2004h\x1b[?25h\x1b[2J\x1b[H{screen}\x1b[{row};{column}H"
@@ -340,10 +340,27 @@ fn a_written_question_is_the_visible_reply_when_asked() {
         assert!(info["result"]["last_spoke_at"].is_null(), "{info}");
         assert_eq!(info["result"]["is_unread"], false, "{info}");
         assert_eq!(info["result"]["asks"], "Keep the file?");
+        let waiting = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let row = &waiting["result"]["attention"][0];
+        assert_eq!(row["kind"], "asks", "{waiting}");
+        assert_eq!(row["asks"], "Keep the file?");
+        assert_eq!(row["is_unread"], true);
+        assert_eq!(row["age_ms"], 0);
         window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
         let after = ask(cx, window, 1, json!({"cmd":"status","agent":pane}));
         assert!(after["result"]["last_spoke_at"].is_i64(), "{after}");
         assert_eq!(after["result"]["is_unread"], true, "{after}");
+        let finish = after["result"]["last_spoke_at"].as_i64().unwrap();
+        assert_eq!(attention_at(cx, window, finish + 700)[0]["age_ms"], 700);
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(pane)
+                    .unwrap()
+                    .activity
+                    .attend(finish);
+            })
+            .unwrap();
         // Codex 0.164 shows just the model and project below the box.
         agent.draw("• Publish?\n\n  Worked for 3s • 06:53\n\n› Ask Codex to do anything\n\n  Daybreak Blue low · [project]", (5, 3));
         assert_eq!(status(cx), "Publish?");
@@ -370,6 +387,8 @@ fn a_written_question_is_the_visible_reply_when_asked() {
         agent.session.set_display_offset(0);
         agent.session.mark_turn_submitted();
         assert!(status(cx).is_null());
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        assert_eq!(attention["result"]["attention"], json!([]));
         // An unchanged Done after Enter doesn't revive the question.
         agent.read_status(cx);
         assert!(status(cx).is_null());
@@ -384,6 +403,324 @@ fn a_written_question_is_the_visible_reply_when_asked() {
             .process_probe_output(b"\x1b]7501;state=done\x07");
         agent.read_status(cx);
         assert_eq!(status(cx), "Publish now?");
+        // Still Done, but this completion hasn't reached the timer yet.
+        let next = attention_at(cx, window, finish + 1000);
+        assert_eq!(next[0]["is_unread"], true);
+        assert_eq!(next[0]["age_ms"], 0);
+    });
+}
+
+#[test]
+fn attention_includes_a_permission_request_with_no_numbered_choices() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+        agent.read_status(cx);
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let row = &response["result"]["attention"][0];
+        assert_eq!(row["uuid"], agent.pane.to_string(), "{response}");
+        assert_eq!(row["kind"], "question");
+    });
+}
+
+#[test]
+fn attention_shows_the_reply_after_an_answered_antigravity_card() {
+    with_agent("agy", true, |cx, window, agent| {
+        let cards: Value = serde_json::from_str(include_str!(
+            "../../../../muxel-terminal/src/fixtures/agy-1.5.13-screens.json"
+        ))
+        .unwrap();
+        let screens: Value = serde_json::from_str(include_str!(
+            "../../../../muxel-terminal/src/fixtures/agy-1.5.14-screens.json"
+        ))
+        .unwrap();
+        let attention = |cx: &mut TestAppContext| {
+            ask(cx, window, 12, json!({"cmd":"attention"}))["result"]["attention"].clone()
+        };
+        agent.draw(cards["permission"].as_str().unwrap(), (5, 3));
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+        agent.read_status(cx);
+        assert_eq!(attention(cx)[0]["kind"], "question");
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["enter"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention(cx), json!([]));
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+
+        // Once it reports its own status, Antigravity no longer needs a
+        // card scan at the finish. Attention is the first observer.
+        agent.draw(
+            &screens["idle"]
+                .as_str()
+                .unwrap()
+                .replace("The command output probe-done.", "Publish?"),
+            (4, 3),
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        let waiting = attention(cx);
+        assert_eq!(waiting[0]["asks"], "Publish?", "{waiting}");
+        assert_eq!(waiting[0]["is_unread"], true);
+        assert_eq!(waiting[0]["age_ms"], 0);
+        window
+            .read_with(cx, |app, _| {
+                let activity = &app.workspace.instance(agent.pane).unwrap().activity;
+                assert!(activity.completed_at.is_none());
+                assert!(activity.blocked_at.is_none());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn attention_recognizes_a_grok_title_finish_after_a_visited_reply() {
+    with_agent("grok", true, |cx, window, agent| {
+        let title = |cx: &mut TestAppContext, title: &str| {
+            agent
+                .session
+                .process_probe_output(format!("\x1b]0;{title}\x07").as_bytes());
+            agent.read_status(cx);
+        };
+        title(cx, "grok");
+        let now = super::now_ms();
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(agent.pane).unwrap().activity;
+                activity.completed_at = Some(now - 3_600_000);
+                activity.attend(now - 1000);
+            })
+            .unwrap();
+        // Grok 1.0.77 uses the title alone for this turn.
+        agent.session.mark_turn_submitted();
+        for frame in [
+            "| - Waiting for response… - grok",
+            "/ - Thinking - grok",
+            "\\ - Ping localhost fifteen times and wait… - Ping localhost fifteen times command - grok",
+            "- - Running stop hook… - Ping localhost fifteen times command - grok",
+        ] {
+            title(cx, frame);
+        }
+        window
+            .update(cx, |app, w, cx| {
+                app.tick(w, cx);
+                let activity = &app.workspace.instance(agent.pane).unwrap().activity;
+                assert!(activity.work_started_at.is_some());
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+        agent.session.process_probe_output(
+            concat!(
+                "\x1b[2J\x1b[H     Publish?                                      6:54 AM\r\n\r\n",
+                "     Worked for 2.7s\r\n\r\n  ╭─────────╮\r\n  │ >       │\r\n  ╰─────────╯"
+            )
+            .as_bytes(),
+        );
+        title(cx, "Ping localhost fifteen times command - grok");
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let rows = &response["result"]["attention"];
+        assert_eq!(rows[0]["asks"], "Publish?", "{response}");
+        assert_eq!(rows[0]["is_unread"], true, "{rows}");
+        assert_eq!(rows[0]["age_ms"], 0, "{rows}");
+    });
+}
+
+fn attention_at(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, at: i64) -> Value {
+    window
+        .read_with(cx, |app, cx| {
+            app.control_attention(at, cx)["attention"].clone()
+        })
+        .unwrap()
+}
+
+#[test]
+fn attention_ages_an_idle_question_from_its_first_read() {
+    with_agent("codex", true, |cx, window, agent| {
+        // Attach to an idle conversation, without seeing the turn that finished.
+        agent
+            .session
+            .process_probe_output(&b"history\r\n".repeat(64));
+        agent.draw("• Publish the file?\n\n›\n  ? for shortcuts", (3, 3));
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=idle\x07");
+        agent.read_status(cx);
+        let start = super::now_ms();
+        let at = |cx: &mut TestAppContext, elapsed: i64| attention_at(cx, window, start + elapsed);
+        let first = at(cx, 0);
+        assert_eq!(first[0]["asks"], "Publish the file?", "{first}");
+        assert_eq!(first[0]["age_ms"], 0);
+        assert_eq!(at(cx, 300_000)[0]["age_ms"], 300_000);
+        // A status poll sees the Escape hint in place of the usual footer.
+        agent.draw(
+            "• Publish the file?\n\n› Ask Codex to do anything\n\n  esc again to edit previous message",
+            (3, 3),
+        );
+        let status = ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}));
+        assert_eq!(status["ok"], true, "{status}");
+        assert!(status["result"]["asks"].is_null(), "{status}");
+        assert_eq!(at(cx, 301_000), json!([]));
+        agent.draw("• Publish the file?\n\n›\n  ? for shortcuts", (3, 3));
+        assert_eq!(at(cx, 305_000)[0]["age_ms"], 305_000);
+        let rows = agent.session.grid_metrics().2;
+        agent.session.set_display_offset(rows);
+        let scrolled = at(cx, 310_000);
+        assert_eq!(scrolled[0]["asks"], "Publish the file?", "{scrolled}");
+        assert_eq!(scrolled[0]["age_ms"], 310_000);
+        assert_eq!(agent.session.grid_metrics().1, rows);
+        agent.session.set_display_offset(0);
+        agent.draw("• Publish\n  the file?\n\n›\n  ? for shortcuts", (4, 3));
+        assert_eq!(at(cx, 360_000)[0]["age_ms"], 360_000);
+        agent.draw("• Keep the file?\n\n›\n  ? for shortcuts", (3, 3));
+        assert_eq!(at(cx, 370_000)[0]["age_ms"], 0);
+    });
+}
+
+#[test]
+fn attention_ages_an_idle_update_until_enter_or_work_resumes() {
+    with_agent("codex", true, |cx, window, agent| {
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(agent.pane)
+                    .unwrap()
+                    .activity
+                    .completed_at = Some(100);
+                assert!(!app.control_turns.contains_key(&agent.pane));
+            })
+            .unwrap();
+        let before = super::now_ms();
+        agent.draw("Update available\n1. Update now\n2. Skip", (2, 1));
+        agent.read_status(cx);
+        let now = super::now_ms();
+        let rows = attention_at(cx, window, now);
+        assert_eq!(rows[0]["kind"], "update", "{rows}");
+        let age = rows[0]["age_ms"].as_i64().unwrap();
+        assert!(age <= now - before);
+        assert_eq!(attention_at(cx, window, now + 500)[0]["age_ms"], age + 500);
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["down","enter"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention_at(cx, window, super::now_ms()), json!([]));
+        let later = super::now_ms() + muxel_core::control::ANSWER_GRACE_MS;
+        assert_eq!(attention_at(cx, window, later), json!([]));
+        // Work can resume before the old card is repainted.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        assert_eq!(attention_at(cx, window, later), json!([]));
+    });
+}
+
+#[test]
+fn attention_asks_again_for_a_changed_edit_or_a_repeat_after_work() {
+    with_agent("claude", true, |cx, window, agent| {
+        let form = include_str!("../../../../muxel-terminal/src/fixtures/claude-2.1.322-write.txt");
+        let working = b"\x1b]7501;state=working\x07";
+        let show = |cx: &mut TestAppContext, command: &str| {
+            agent.draw(&form.replace("1 hi", &format!("1 {command}")), (10, 2));
+            agent
+                .session
+                .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+            agent.read_status(cx);
+        };
+        agent.session.process_probe_output(working);
+        show(cx, "cargo test");
+        // First only the proposed contents change. Then the same request
+        // comes back, with both reports in one UI drain in the final case.
+        for (edge, drain) in [
+            (b"".as_slice(), false),
+            (working.as_slice(), true),
+            (b"\x1b[2J\x1b[H".as_slice(), true),
+            (working.as_slice(), false),
+        ] {
+            let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
+            assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
+            assert_eq!(attention_at(cx, window, super::now_ms()), json!([]));
+            if !edge.is_empty() {
+                agent.session.process_probe_output(edge);
+            }
+            if drain {
+                agent.read_status(cx);
+                if edge == working {
+                    // The report beat the repaint. The old permission can
+                    // still override Working, but it was already answered.
+                    assert_eq!(attention_at(cx, window, super::now_ms() + 6000), json!([]));
+                }
+            }
+            let before = super::now_ms();
+            show(cx, "cargo test --workspace");
+            let rows = attention_at(cx, window, super::now_ms());
+            assert_eq!(rows[0]["kind"], "question", "drain={drain} {rows}");
+            assert!(rows[0]["age_ms"].as_i64().unwrap() <= super::now_ms() - before);
+        }
+    });
+}
+
+#[test]
+fn attention_keeps_age_on_navigation_and_replaces_an_answered_question() {
+    with_agent("codex", true, |cx, window, agent| {
+        // Only the explicit visit below should count as seeing a card.
+        gpui::VisualTestContext::from_window(window.into(), cx).deactivate_window();
+        let at = super::now_ms() + 1000;
+        let draw = |cx: &mut TestAppContext, screen: &str| {
+            agent.draw(screen, (1, 1));
+            agent
+                .session
+                .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+            agent.read_status(cx);
+            attention_at(cx, window, at)
+        };
+        let menu = include_str!("../../../../muxel-terminal/src/fixtures/codex-0.167.2-menu.txt");
+        let moved = menu
+            .replace("› /model", "  /model")
+            .replace("  /fast", "› /fast");
+        let original = draw(cx, menu);
+        assert_eq!(original[0]["kind"], "question");
+        assert_eq!(draw(cx, &moved), original);
+
+        let first = draw(cx, "Run tests?\n› 1. Yes\n  2. No");
+        assert_eq!(first[0]["kind"], "question");
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["down"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention_at(cx, window, at), first);
+        assert_eq!(draw(cx, "Run tests?\n  1. Yes\n› 2. No"), first);
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}))["result"].clone()
+        };
+        let before = status(cx)["last_spoke_at"].as_i64().unwrap();
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(agent.pane)
+                    .unwrap()
+                    .activity
+                    .attend(before);
+            })
+            .unwrap();
+        assert_eq!(attention_at(cx, window, at)[0]["is_unread"], false);
+        let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
+        assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
+        assert_eq!(attention_at(cx, window, at), json!([]));
+        assert_eq!(attention_at(cx, window, at + 6000), json!([]));
+        let next = draw(cx, "Publish now?\n  1. Yes\n› 2. No");
+        assert_eq!(next[0]["kind"], "question");
+        assert_eq!(next[0]["is_unread"], true, "{next}");
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        assert_eq!(attention_at(cx, window, at), next);
+        let state = status(cx);
+        assert_eq!(state["is_unread"], true, "{state}");
+        let spoken = state["last_spoke_at"].as_i64().unwrap();
+        assert!(spoken > before, "{state}");
+        assert_eq!(attention_at(cx, window, spoken + 1000)[0]["age_ms"], 1000);
     });
 }
 
