@@ -5,6 +5,7 @@
 
 mod dictation_tests;
 mod editor_owner_window_tests;
+mod last_move_tests;
 mod marked_pane_tests;
 
 use super::hotbar::MainView;
