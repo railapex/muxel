@@ -338,26 +338,7 @@ mod tests {
 
     #[test]
     fn a_request_is_read_with_its_command_and_whole_choices() {
-        let question = read(
-            "──────────────────────────────────────────────
- Bash command
- Create a file and list the folder
-
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
- touch made-by-claude.txt &&
-   ls -la
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-
- Do you want to proceed?
- ❯ 1. Yes
-   2. Yes, and always allow access to /home/me
-      /projects/a-long-name/that/goes/on/and/o
-      n/Demo_70d30091
-      from this project
-   3. No
-
- tab to amend · esc to cancel",
-        );
+        let question = read(include_str!("fixtures/claude-2.1.358-bash.txt").trim_end());
         assert_eq!(
             question.text,
             "Bash command\nCreate a file and list the folder\n\ntouch made-by-claude.txt &&\n  \
