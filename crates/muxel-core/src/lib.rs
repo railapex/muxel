@@ -42,6 +42,7 @@ pub mod rich_copy;
 mod saved_item;
 pub mod session_discovery;
 mod shell;
+pub mod sidebar;
 pub mod skills;
 pub mod sound_alert;
 pub mod ssh;
