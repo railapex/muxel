@@ -32,6 +32,37 @@ fn approval_now() -> u64 {
 }
 
 impl MuxelApp {
+    pub(super) fn control_attention(&self, now: i64, cx: &App) -> Value {
+        let mut waiting = Vec::new();
+        for inst in &self.workspace.instances {
+            let Some(decision) = self.pane_attention(inst, now, cx) else {
+                continue;
+            };
+            let mut row = json!({
+                "kind": decision.kind,
+                "agent": ctl::short_id(inst.id),
+                "uuid": inst.id,
+                "name": inst.display_name(),
+                "age_ms": now.saturating_sub(decision.since).max(0),
+            });
+            if let Some(asks) = decision.asks {
+                row["asks"] = json!(asks);
+            }
+            waiting.push(row);
+        }
+        let now = approval_now();
+        waiting.extend(self.control_approvals.pending().map(|entry| {
+            json!({
+                "kind": "creation_approval",
+                "request_id": entry.id,
+                "name": entry.payload.preview.display_name(),
+                "age_ms": now.saturating_sub(entry.admitted_at),
+            })
+        }));
+        waiting.sort_by_key(|row| std::cmp::Reverse(row["age_ms"].as_u64()));
+        json!({ "attention": waiting })
+    }
+
     pub(in crate::app) fn sync_control_approvals(&mut self, cx: &mut Context<Self>) {
         let before = self.control_approvals.len();
         let now = approval_now();

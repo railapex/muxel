@@ -86,7 +86,7 @@ impl Agent {
             "codex" => "demo | Ready",
             _ => "✳ demo",
         };
-        let screen = screen.replace('\n', "\r\n");
+        let screen = screen.lines().collect::<Vec<_>>().join("\r\n");
         self.session.process_probe_output(
             format!(
                 "\x1b]0;{title}\x07\x1b[?2004h\x1b[?25h\x1b[2J\x1b[H{screen}\x1b[{row};{column}H"
@@ -275,6 +275,10 @@ fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
         let done = "\x1b[2J\x1b[H› Review\r\n\r\n• Finished.\r\n\r\n  Keep the file?\x1b]7501;state=done\x07".as_bytes();
         observe(cx, done, AgentStatus::Done);
         assert_eq!(status(cx), "Keep the file?");
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let waiting = &attention["result"]["attention"][0];
+        assert_eq!(waiting["kind"], "asks", "{attention}");
+        assert_eq!(waiting["asks"], "Keep the file?");
         agent
             .session
             .process_probe_output(b"\x1b[2J\x1b[HAnother screen.");
@@ -312,6 +316,141 @@ fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
         );
         agent.session.write_user_input(b"y");
         assert!(status(cx).is_null());
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        assert_eq!(attention["result"]["attention"], json!([]));
+    });
+}
+
+#[test]
+fn attention_includes_a_permission_request_with_no_numbered_choices() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+        agent.read_status(cx);
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let row = &response["result"]["attention"][0];
+        assert_eq!(row["uuid"], agent.pane.to_string(), "{response}");
+        assert_eq!(row["kind"], "question");
+    });
+}
+
+fn attention_at(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, at: i64) -> Value {
+    window
+        .read_with(cx, |app, cx| {
+            app.control_attention(at, cx)["attention"].clone()
+        })
+        .unwrap()
+}
+
+#[test]
+fn attention_ages_an_idle_update_until_enter_or_work_resumes() {
+    with_agent("codex", true, |cx, window, agent| {
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(agent.pane)
+                    .unwrap()
+                    .activity
+                    .completed_at = Some(100);
+                assert!(!app.control_turns.contains_key(&agent.pane));
+            })
+            .unwrap();
+        let before = super::now_ms();
+        agent.draw("Update available\n1. Update now\n2. Skip", (2, 1));
+        agent.read_status(cx);
+        let now = super::now_ms();
+        let rows = attention_at(cx, window, now);
+        assert_eq!(rows[0]["kind"], "update", "{rows}");
+        let age = rows[0]["age_ms"].as_i64().unwrap();
+        assert!(age <= now - before);
+        assert_eq!(attention_at(cx, window, now + 500)[0]["age_ms"], age + 500);
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["down","enter"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention_at(cx, window, super::now_ms()), json!([]));
+        let later = super::now_ms() + muxel_core::control::ANSWER_GRACE_MS;
+        assert_eq!(attention_at(cx, window, later)[0]["kind"], "update");
+        // Work can resume before the old card is repainted.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        assert_eq!(attention_at(cx, window, later), json!([]));
+    });
+}
+
+#[test]
+fn attention_asks_again_for_a_changed_edit_or_a_repeat_after_work() {
+    with_agent("claude", true, |cx, window, agent| {
+        let form = include_str!("../../../../muxel-terminal/src/fixtures/claude-2.1.322-write.txt");
+        let working = b"\x1b]7501;state=working\x07";
+        let show = |cx: &mut TestAppContext, command: &str| {
+            agent.draw(&form.replace("1 hi", &format!("1 {command}")), (10, 2));
+            agent
+                .session
+                .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+            agent.read_status(cx);
+        };
+        agent.session.process_probe_output(working);
+        show(cx, "cargo test");
+        // First only the proposed contents change. Then the same request
+        // comes back, with both reports in one UI drain in the final case.
+        for (edge, drain) in [
+            (b"".as_slice(), false),
+            (working.as_slice(), true),
+            (b"\x1b[2J\x1b[H".as_slice(), true),
+            (working.as_slice(), false),
+        ] {
+            let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
+            assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
+            assert_eq!(attention_at(cx, window, super::now_ms()), json!([]));
+            if !edge.is_empty() {
+                agent.session.process_probe_output(edge);
+            }
+            if drain {
+                agent.read_status(cx);
+            }
+            let before = super::now_ms();
+            show(cx, "cargo test --workspace");
+            let rows = attention_at(cx, window, super::now_ms());
+            assert_eq!(rows[0]["kind"], "question", "drain={drain} {rows}");
+            assert!(rows[0]["age_ms"].as_i64().unwrap() <= super::now_ms() - before);
+        }
+    });
+}
+
+#[test]
+fn attention_keeps_age_on_navigation_and_replaces_an_answered_question() {
+    with_agent("codex", true, |cx, window, agent| {
+        let at = super::now_ms() + 1000;
+        let draw = |cx: &mut TestAppContext, screen: &str| {
+            agent.draw(screen, (1, 1));
+            agent
+                .session
+                .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+            agent.read_status(cx);
+            attention_at(cx, window, at)
+        };
+        let menu = include_str!("../../../../muxel-terminal/src/fixtures/codex-0.167.2-menu.txt");
+        let moved = menu
+            .replace("› /model", "  /model")
+            .replace("  /fast", "› /fast");
+        let original = draw(cx, menu);
+        assert_eq!(original[0]["kind"], "question");
+        assert_eq!(draw(cx, &moved), original);
+
+        let first = draw(cx, "Run tests?\n› 1. Yes\n  2. No");
+        assert_eq!(first[0]["kind"], "question");
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["down"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention_at(cx, window, at), first);
+        assert_eq!(draw(cx, "Run tests?\n  1. Yes\n› 2. No"), first);
+
+        let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
+        assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
+        assert_eq!(attention_at(cx, window, at), json!([]));
+        let next = draw(cx, "Publish now?\n  1. Yes\n› 2. No");
+        assert_eq!(next[0]["kind"], "question");
     });
 }
 
@@ -351,6 +490,12 @@ fn answering_a_permission_card_does_not_hide_the_next_written_question() {
             json!({"cmd":"answer","agent":pane,"option":"1"}),
         );
         assert_eq!(answer["result"]["answered"], "1", "{answer}");
+        let list = ask(cx, window, 12, json!({"cmd":"attention"}));
+        assert_eq!(list["result"]["attention"], json!([]), "{list}");
+        // If the same card is still waiting after the answer grace period,
+        // it needs a person again.
+        let later = super::now_ms() + muxel_core::control::ANSWER_GRACE_MS;
+        assert_eq!(attention_at(cx, window, later)[0]["kind"], "question");
         observe(
             cx,
             "\x1b[2J\x1b[H\x1b]7501;state=working\x07",
