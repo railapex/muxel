@@ -401,6 +401,10 @@ impl LifecycleEvidence {
         self.read_at(cursor, SystemTime::now())
     }
 
+    pub(crate) fn submission_seq(&self) -> u64 {
+        self.submitted.map_or(0, |mark| mark.seq)
+    }
+
     /// Read for the reducer at wall-clock time `now`. `cursor: None` reads the
     /// current binding's title edges from its start; a cursor never reaches
     /// back into a retired binding.
@@ -415,7 +419,7 @@ impl LifecycleEvidence {
             titles,
             cursor,
             overflowed,
-            submission_seq: self.submitted.map_or(0, |mark| mark.seq),
+            submission_seq: self.submission_seq(),
             submitted: self.submitted.is_some_and(|mark| match window {
                 // Input written after the switch went to the new conversation,
                 // even before muxel learned of the switch.
