@@ -5035,7 +5035,20 @@ fn ctrl_tab_leaves_a_tab_that_is_still_starting() {
             [Start::NotThereYet, Start::Silent, Start::Printed].map(|start| {
                 let tab = open_a_tab(cx, &app, &on, start);
                 cx.simulate_keystrokes(on.window, "ctrl-tab");
-                app.read_with(cx, |app, _| app.active_instance) != Some(tab)
+                let left = app.read_with(cx, |app, _| app.active_instance) != Some(tab);
+                if start == Start::Printed && left {
+                    app.update(cx, |app, _| {
+                        let activity = &mut app.workspace.instance_mut(tab).unwrap().activity;
+                        activity.last_attended_at = None;
+                        activity.completed_at = Some(100);
+                    });
+                    click_on(cx, &app, on.window, tab);
+                    app.read_with(cx, |app, _| {
+                        assert!(app.on_screen(tab));
+                        assert!(!app.workspace.instance(tab).unwrap().activity.is_unread());
+                    });
+                }
+                left
             })
         });
         assert_eq!(left, [[true; 3]; 2]);

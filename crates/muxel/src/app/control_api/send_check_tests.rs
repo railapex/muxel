@@ -441,11 +441,17 @@ fn answering_a_permission_card_does_not_hide_the_next_written_question() {
         window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
         cx.run_until_parked();
         assert!(status(cx).is_null());
-        // A silent turn in this thread cannot claim the old prompt and reply.
-        agent.session.mark_turn_submitted();
-        observe(cx, "\x1b]7501;state=working\x07", AgentStatus::Working);
-        observe(cx, "\x1b]7501;state=done\x07", AgentStatus::Done);
-        assert!(status(cx).is_null());
+        // A silent turn cannot claim the old exchange, even after a full repaint.
+        for paint in ["", "\x1b[2J\x1b[H› Review\r\n\r\n• Publish the results?"] {
+            agent.session.mark_turn_submitted();
+            observe(cx, "\x1b]7501;state=working\x07", AgentStatus::Working);
+            observe(
+                cx,
+                &format!("{paint}\x1b]7501;state=done\x07"),
+                AgentStatus::Done,
+            );
+            assert!(status(cx).is_null());
+        }
         // A peer can replace a conversation without replacing its terminal.
         agent.session.mark_turn_submitted();
         observe(cx, "\x1b]7501;state=working\x07", AgentStatus::Working);

@@ -290,6 +290,7 @@ struct RuntimeStatusState {
     codex_idle_done: bool,
     snapshot_seq: u64,
     binding_rev: u64,
+    submission_seq: u64,
     /// Last title edge read from the session; `None` replays the current
     /// binding's edges from its start.
     title_cursor: Option<u64>,
@@ -369,6 +370,7 @@ impl RuntimeStatusState {
             codex_idle_done: false,
             snapshot_seq: 0,
             binding_rev: 0,
+            submission_seq: 0,
             title_cursor: None,
             content_generation: 0,
             last_screen_capture: None,
@@ -541,6 +543,8 @@ impl RuntimeStatusState {
         // Only a submission in the current binding arms its completion: the
         // Enter that picked a conversation in `/resume` ran no turn in it.
         let submitted_turn = evidence.submitted;
+        let new_submission = self.submission_seq != evidence.submission_seq;
+        self.submission_seq = evidence.submission_seq;
         let settling = evidence.settling;
         if binding_changed {
             // A switch reported out of band starts the screen hold; the
@@ -1186,7 +1190,7 @@ impl RuntimeStatusState {
         // A whole title-only turn can fit between two looks. Advance the
         // same completion signal that dates replies and marks them unread.
         if raw_attributable
-            && !background_held
+            && !background_holds
             && new_completions == 0
             && (program_root.is_none()
                 || (title_provider == TitleProvider::Codex && session.titles_are_passed_on()))
@@ -1275,9 +1279,8 @@ impl RuntimeStatusState {
                 binding: binding_rev,
                 completion: self.launch_completion_revision,
                 keys: session.key_input_rev(),
-                printed_reply: session.take_printed_reply(),
             });
-        } else if binding_changed {
+        } else if binding_changed || new_submission {
             self.finished_turn = None;
         }
         let public_changed = status != self.status
@@ -2928,8 +2931,13 @@ pub struct FinishedTurn {
     binding: u64,
     completion: u64,
     keys: u64,
-    pub printed_reply: bool,
 }
+
+/// Take the previous exchange before the next app tick can see a finish.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReplyBoundary(Uuid, u64, u64);
+
+impl EventEmitter<ReplyBoundary> for TerminalView {}
 
 pub struct TerminalView {
     instance_id: Uuid,
@@ -5635,7 +5643,7 @@ impl TerminalView {
     /// facts are current for readers on return; the caller decides when to paint.
     /// Returns whether the public snapshot changed.
     fn update_runtime(&mut self, cx: &mut Context<Self>) -> bool {
-        let previous_binding = self.runtime.binding_rev;
+        let previous = self.reply_boundary();
         let (changed, deadline) = self.runtime.reconcile(
             &self.session,
             self.title_provider,
@@ -5644,8 +5652,18 @@ impl TerminalView {
             self.exited,
             Instant::now(),
         );
-        self.schedule_runtime_deadline(deadline, previous_binding != self.runtime.binding_rev, cx);
+        let boundary = self.reply_boundary();
+        if previous != boundary && self.runtime.finished_turn.is_none() && !self.exited {
+            cx.emit(boundary);
+        }
+        self.schedule_runtime_deadline(deadline, previous.1 != boundary.1, cx);
         changed
+    }
+
+    /// A prompt or conversation change can leave the old reply on screen.
+    pub fn reply_boundary(&self) -> ReplyBoundary {
+        let state = &self.runtime;
+        ReplyBoundary(self.session.id, state.binding_rev, state.submission_seq)
     }
 
     pub fn finished_turn(&self) -> Option<FinishedTurn> {
@@ -13865,11 +13883,12 @@ mod provider_switch_tests {
                 );
                 runtime.snapshot(&session)
             };
-            sample(Duration::ZERO, "⠂ Left it running");
+            let busy = sample(Duration::ZERO, "⠂ Left it running");
             let ended = Duration::from_secs(1);
             let held = sample(ended, "✳ Left it running");
             assert_eq!(held.status, AgentStatus::Working);
             assert_eq!(held.reason, TerminalStatusReason::BackgroundWork);
+            assert_eq!(held.completion_revision, busy.completion_revision);
             let past = sample(ended + BACKGROUND_HOLD, "✳ Left it running");
             assert_eq!(past.status, AgentStatus::Done);
             assert!(past.background.is_some());

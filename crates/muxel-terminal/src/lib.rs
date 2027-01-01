@@ -67,6 +67,7 @@ pub use session::{
     muse_config_supported, resolve_program_for_spawn, sanitize_appimage_command_env,
 };
 pub use startup::{StartupQuestion, TaskNotStarted};
+pub use view::ReplyBoundary;
 pub use view::{
     AgentStatus, DisplayEpoch, FinishedTurn, LocalPaste, LocalPasteHandler, OpenLink,
     OpenLinkBackground, PathPasteErrorHandler, PromptSubmission, PromptSubmissionState,
