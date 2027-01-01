@@ -1595,6 +1595,15 @@ impl MuxelApp {
         out
     }
 
+    // An ended terminal can still have a view in the layout while its last
+    // screen is on display. It cannot have just requested a new session.
+    fn caller_running(&self, pane: Uuid, cx: &App) -> bool {
+        !self.is_closing(pane)
+            && self
+                .terminal_view(pane)
+                .is_some_and(|view| !view.read(cx).exited())
+    }
+
     fn control_label(
         &mut self,
         agent: &str,
@@ -1752,6 +1761,14 @@ impl MuxelApp {
         cx: &App,
     ) -> AgentInfo {
         let mut info = self.control_info(inst, now, cx);
+        info.screen_quiet_ms = self.terminal_view(inst.id).map(|view| {
+            let session = view.read(cx).session();
+            if session.output_unparsed() {
+                0
+            } else {
+                session.idle_for().as_millis() as u64
+            }
+        });
         info.send = (inst.kind == InstanceKind::Terminal).then(|| {
             ctl::check_self_target(caller, inst.id, false)
                 .and_then(|()| self.control_writable(inst.id, cx))
@@ -1795,11 +1812,22 @@ impl MuxelApp {
             .working_directory()
             .map(|p| p.to_string_lossy().into_owned())
             .or(root);
+        let live_finish = self
+            .terminal_view(inst.id)
+            .and_then(|view| view.read(cx).finished_at());
+        // The app tick publishes this same timestamp to the workspace.
+        let mut activity = std::borrow::Cow::Borrowed(&inst.activity);
+        if live_finish > activity.completed_at {
+            activity.to_mut().completed_at = live_finish;
+        }
         AgentInfo {
             id: ctl::short_id(inst.id),
             uuid: inst.id,
             name: inst.display_name().to_string(),
             label: inst.label.clone(),
+            opened_by: inst.opened_by,
+            opened_at: inst.opened_at,
+            created_at: inst.created_at,
             project: project.map(|p| p.name.clone()).unwrap_or_default(),
             project_id: ctl::short_id(inst.project_id),
             kind: kind_name(inst.kind).to_string(),
@@ -1814,7 +1842,14 @@ impl MuxelApp {
                     .terminal_view(inst.id)
                     .is_some_and(|view| view.read(cx).folder_trust_card()))
             .then_some(ctl::StartupBlockerKind::FolderTrust),
-            status_since: ctl::status_since(&inst.activity),
+            status_since: ctl::status_since(&activity),
+            last_spoke_at: activity.last_spoke_at(),
+            is_unread: activity.is_unread(),
+            screen_quiet_ms: None,
+            asks: self
+                .terminal_view(inst.id)
+                .filter(|_| muxel_core::readaloud::is_agent_program(inst.program.as_deref()))
+                .and_then(|view| view.read(cx).written_question()),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)
@@ -1826,7 +1861,7 @@ impl MuxelApp {
             awaiting_reply: self
                 .control_turns
                 .get(&inst.id)
-                .is_some_and(|turn| turn.awaiting_reply(status, &inst.activity, now)),
+                .is_some_and(|turn| turn.awaiting_reply(status, &activity, now)),
             background: self
                 .terminal_view(inst.id)
                 .and_then(|view| view.read(cx).background_work()),

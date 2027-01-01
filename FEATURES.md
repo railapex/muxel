@@ -2160,10 +2160,30 @@ feature is added or changed, update the matching entry here in the same change**
   ID lookups ignore labels. A project prefix still selects by name, so
   `repo/1234` looks for a pane named `1234` in `repo`. If a name and label
   match different panes, muxel asks for an ID.
+- **Pane origins** — `status`, `panes` and the agent in `show` include
+  `created_at`, `opened_by` (the session's pane UUID) and `opened_at` when
+  known. Times are Unix milliseconds. A live pane in the same project can
+  be the parent of a `ctl new` pane, even from a pop-out. Pass `--top-level`
+  to leave the parent unset. A duplicate starts with its own creation time
+  and no parent. Files, diffs and pages remember the last session that
+  opened them. Opening one from the project tree preserves that link.
+  Shared layouts carry the creation time. Opener details stay local.
+- **Unread activity** — `last_spoke_at` is the last finish or request for
+  input in Unix milliseconds. `is_unread` stays true through a subsequent
+  turn until you visit the pane.
+- **Written questions** — for an idle or done agent without a card,
+  `status`, `panes` and the agent in `show` include `asks` when the visible
+  reply above the input ends in a question. A submission hides it until
+  the next finish. A silent turn can leave the old question visible.
+  Only the visible end of a long question is shown, including in tmux.
+  Claude, Codex, Grok and Antigravity have recognized reply layouts.
+  Use `ctl send` to reply. Only a provider's choices accept `ctl answer`.
+  When a turn finishes, `ctl wait` allows up to one second for 250 ms
+  without new output. `status` reports this quiet time in `screen_quiet_ms`.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
   version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
-  `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
+  `new.top_level` (v18), `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
   `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
   Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what

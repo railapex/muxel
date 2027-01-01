@@ -1159,6 +1159,14 @@ fn request_at(path: &Path, command: Command) -> Result<Value, control::Error> {
     response.into_result()
 }
 
+// Done can beat the last paint. A clock or animation must not keep a
+// finished turn waiting indefinitely. Older hosts send no quiet time.
+fn final_screen_delay(info: &Value, settling: Duration) -> Duration {
+    let quiet = info["screen_quiet_ms"].as_u64().unwrap_or(250);
+    Duration::from_millis(250_u64.saturating_sub(quiet))
+        .min(Duration::from_secs(1).saturating_sub(settling))
+}
+
 /// `wait`: check on the agent until its turn ends (it finishes, blocks on a
 /// question or exits) or `timeout` passes, then show it.
 fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value, control::Error> {
@@ -1167,6 +1175,7 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
     let mut target = agent.to_string();
     let mut background: Value;
     let mut seen_turn = false;
+    let mut finishing = None;
     let outcome = loop {
         let info = request(Command::Status {
             agent: Some(target.clone()),
@@ -1179,8 +1188,17 @@ fn wait(agent: &str, timeout: Duration, full: bool, turn: bool) -> Result<Value,
         };
         background = info["background"].clone();
         if let Some(outcome) = wait_poll(&info, state, turn, &mut seen_turn) {
+            if outcome == WaitOutcome::Finished {
+                let since = finishing.get_or_insert_with(Instant::now);
+                let delay = final_screen_delay(&info, since.elapsed());
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                    continue;
+                }
+            }
             break outcome;
         }
+        finishing = None;
         if started.elapsed() >= timeout {
             break WaitOutcome::TimedOut;
         }
@@ -1282,6 +1300,23 @@ mod tests {
     fn first_request_failure(args: &[&str], error: control::Error) -> serde_json::Value {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         failure_body(error, task_of(&control::parse_cli(&args).unwrap()))
+    }
+
+    #[test]
+    fn wait_allows_a_last_paint_but_bounds_continuous_output() {
+        use std::time::Duration;
+        let delay = |quiet: u64, elapsed| {
+            super::final_screen_delay(
+                &serde_json::json!({"screen_quiet_ms":quiet}),
+                Duration::from_millis(elapsed),
+            )
+            .as_millis()
+        };
+        assert_eq!(delay(0, 0), 250);
+        assert_eq!(delay(31, 250), 219);
+        assert_eq!(delay(250, 469), 0);
+        assert_eq!(delay(0, 950), 50);
+        assert_eq!(delay(0, 1000), 0);
     }
 
     /// An agent launched with its task waits behind a folder-trust card for as

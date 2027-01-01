@@ -227,6 +227,108 @@ impl Agent {
     }
 }
 
+#[test]
+fn a_written_question_is_read_on_demand_after_enabling_control() {
+    with_agent("codex", true, |cx, window, agent| {
+        window
+            .update(cx, |app, w, cx| {
+                app.focus_instance(agent.pane, w, cx);
+                app.toggle_dashboard(cx);
+                app.settings.control_enabled = false;
+            })
+            .unwrap();
+        agent.session.mark_turn_submitted();
+        agent.session.process_probe_output(
+            "\x1b[2J\x1b[H\x1b]7501;state=working\x07› Review\r\n• Publish?\r\n\r\n›\r\n  ? for shortcuts\x1b]7501;state=done\x07".as_bytes(),
+        );
+        agent.read_status(cx);
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, _| app.settings.control_enabled = true)
+            .unwrap();
+        cx.run_until_parked();
+        let state = ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}));
+        assert_eq!(state["result"]["asks"], "Publish?", "{state}");
+        assert_eq!(state["result"]["is_unread"], true, "{state}");
+    });
+}
+
+#[test]
+fn a_failed_exit_is_not_an_unread_reply() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        session.write_input(b"exit 7\r");
+        poll_app(cx, |cx| {
+            window
+                .read_with(cx, |app, cx| app.program_failed(pane, cx))
+                .unwrap()
+        });
+        window
+            .update(cx, |app, w, cx| {
+                app.tick(w, cx);
+                app.focus_instance(pane, w, cx);
+                let activity = &app.workspace.instance(pane).unwrap().activity;
+                assert_eq!(activity.last_spoke_at(), None);
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_written_question_is_the_visible_reply_when_asked() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":pane}))["result"]["asks"].clone()
+        };
+        agent.session.mark_turn_submitted();
+        agent.session.process_probe_output(
+            "\x1b[2J\x1b[H\x1b]7501;state=working\x07› Review\r\n• Finished.\r\n\r\n  Keep the file?\r\n\r\n›\r\n  ? for shortcuts\x1b]7501;state=done\x07".as_bytes(),
+        );
+        agent.read_status(cx);
+        // No app tick between observing Done and asking for the question.
+        let info = ask(cx, window, 1, json!({"cmd":"status","agent":pane}));
+        let finish = info["result"]["last_spoke_at"].as_i64().unwrap();
+        assert_eq!(info["result"]["is_unread"], true, "{info}");
+        assert!(info["result"]["screen_quiet_ms"].is_u64(), "{info}");
+        assert_eq!(info["result"]["asks"], "Keep the file?");
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        let after = ask(cx, window, 1, json!({"cmd":"status","agent":pane}));
+        assert_eq!(after["result"]["last_spoke_at"], finish);
+        agent.draw("› Review\n• Saved.\n\n› Draft?\n  ? for shortcuts", (4, 9));
+        let show = ask(cx, window, 1, json!({"cmd":"show","agent":pane}));
+        assert!(show["result"]["agent"]["asks"].is_null(), "{show}");
+        assert!(show["result"]["question"].is_null());
+        // The last character can arrive after Done. The draft isn't a submission.
+        agent.draw("• Publish now\n\n› Draft?\n  ? for shortcuts", (3, 9));
+        assert!(status(cx).is_null());
+        agent.session.process_probe_output(b"\x1b[1;14H?");
+        let panes = ask(cx, window, 1, json!({"cmd":"panes"}));
+        assert_eq!(
+            panes["result"]["projects"][0]["agents"][0]["asks"], "Publish now?",
+            "{panes}"
+        );
+        agent.session.mark_turn_submitted();
+        assert!(status(cx).is_null());
+        // An unchanged Done after Enter doesn't revive the question.
+        agent.read_status(cx);
+        assert!(status(cx).is_null());
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        assert!(status(cx).is_null());
+        // A silent turn leaves the old question on the screen.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        assert_eq!(status(cx), "Publish now?");
+    });
+}
+
 /// What the run is told of the fix.
 fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
     poll_app(cx, |cx| {

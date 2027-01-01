@@ -313,6 +313,9 @@ struct RuntimeStatusState {
     /// provider binding change, unlike `completion_revision`: the held-close
     /// checkpoint spans that change.
     launch_completion_revision: u64,
+    // Until this catches up, the visible reply predates the last Enter.
+    finished_submission: u64,
+    finished_at: Option<i64>,
     /// The current Working spell began after this launch's first submitted
     /// turn was recorded. A spell already running at that submission (an
     /// agent still starting up) doesn't count until it leaves Working.
@@ -383,6 +386,8 @@ impl RuntimeStatusState {
             done_latch: false,
             completion_armed: false,
             launch_completion_revision: 0,
+            finished_submission: 0,
+            finished_at: None,
             working_after_submission: false,
             draft_before_question: false,
             provider_settled: false,
@@ -1258,6 +1263,13 @@ impl RuntimeStatusState {
             self.fallback_coverage
         };
         let background = background.filter(|_| !exited);
+        if !exited
+            && (self.completion_revision != previous_completion_revision
+                || (status == AgentStatus::Done && self.status != status && !binding_changed))
+        {
+            self.finished_submission = evidence.submission_seq;
+            self.finished_at = Some(startup_now_ms());
+        }
         let public_changed = status != self.status
             || background != self.background
             || reason != self.reason
@@ -2956,6 +2968,7 @@ pub struct TerminalView {
     paint_hold_until: std::cell::Cell<Option<std::time::Instant>>,
     /// Which windows display this terminal. See [`DisplayEpoch`].
     displayed_in: std::cell::RefCell<DisplayStamps>,
+    written_question: std::cell::RefCell<Option<(u64, PanePlace, Option<String>)>>,
     /// While no window displays it: the facts its last repaint carried.
     hidden_facts: Option<RenderFacts>,
     _drain: Task<()>,
@@ -5081,6 +5094,7 @@ impl TerminalView {
             paint_timer_generation: std::cell::Cell::new(0),
             paint_hold_until: std::cell::Cell::new(None),
             displayed_in: Default::default(),
+            written_question: Default::default(),
             hidden_facts: None,
             _drain: drain,
             _runtime_events: runtime_event_task,
@@ -5306,6 +5320,54 @@ impl TerminalView {
     /// split keeps this terminal open, so [`Self::exited`] doesn't tell.
     pub fn ended_mid_turn(&self) -> bool {
         self.runtime.ended_mid_turn
+    }
+
+    /// Wall time of the live finish, available before the app samples it.
+    pub fn finished_at(&self) -> Option<i64> {
+        self.runtime.finished_at
+    }
+
+    /// Read on demand, including between a live Done and the next app tick.
+    /// A submission can precede the status update that acknowledges it.
+    pub fn written_question(&self) -> Option<String> {
+        let program = match self.title_provider {
+            TitleProvider::Claude => "claude",
+            TitleProvider::Codex => "codex",
+            TitleProvider::Grok => "grok",
+            TitleProvider::Antigravity => "agy",
+            _ => return None,
+        };
+        if self.exited()
+            || self.ended_mid_turn()
+            || self.reply_out_of_sight()
+            || !matches!(self.status(), AgentStatus::Idle | AgentStatus::Done)
+            || !self.status_attributable()
+        {
+            return None;
+        }
+        let session = &self.session;
+        if session.submission_seq() != self.runtime.finished_submission {
+            return None;
+        }
+        let generation = session.content_generation();
+        let place = session.agent_place();
+        let mut cache = self.written_question.borrow_mut();
+        if let Some((seen, area, text)) = &*cache
+            && (*seen, *area) == (generation, place)
+        {
+            return text.clone();
+        }
+        let screen = session.startup_screen();
+        let text = if session.grid_metrics().1 == 0
+            && startup_question(self.title_provider, &screen, session.shows_only_the_agent())
+                .is_none()
+        {
+            muxel_core::readaloud::question_from_screen(program, &screen.text)
+        } else {
+            None
+        };
+        *cache = Some((generation, place, text.clone()));
+        text
     }
 
     /// The question on the part of the screen that is the agent's.
@@ -13076,7 +13138,11 @@ mod provider_switch_tests {
                     false,
                     start + Duration::from_millis(100 * index as u64),
                 );
-                seen.push(runtime.snapshot(&session).status);
+                let sample = runtime.snapshot(&session);
+                if sample.status == AgentStatus::Blocked {
+                    assert_eq!(sample.completion_revision, 0, "permission title {title:?}");
+                }
+                seen.push(sample.status);
             }
             session.kill();
             seen
