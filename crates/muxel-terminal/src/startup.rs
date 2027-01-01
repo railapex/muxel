@@ -469,7 +469,7 @@ struct CodexCtlDraft {
     end_row: usize,
 }
 
-fn antigravity_model_footer(row: &str) -> bool {
+pub(crate) fn antigravity_model_footer(row: &str) -> bool {
     // The CLI separates the model from the left edge by a column gap.
     let content = row.trim_start_matches(' ');
     row.len() - content.len() >= 8
