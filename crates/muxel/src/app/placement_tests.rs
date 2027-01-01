@@ -2538,6 +2538,37 @@ fn a_popped_out_agent_whose_notification_is_clicked_takes_focus_in_its_window() 
 }
 
 #[test]
+fn next_attention_reaches_a_marked_popout() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let (agent, _) = waiting_agent(cx, main, pid, None);
+        let popout: AnyWindowHandle = main
+            .update(cx, |app, w, cx| {
+                app.pop_out_instance(agent, w, cx);
+                app.popouts[&agent].window.into()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        main.update(cx, |app, w, _| {
+            w.activate_window();
+            app.workspace
+                .instance_mut(agent)
+                .unwrap()
+                .activity
+                .summon(3);
+        })
+        .unwrap();
+        assert_ne!(cx.update(|cx| cx.active_window()), Some(popout));
+        pick_in(cx, main, main, MuxelApp::focus_attention);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
+        main.read_with(cx, |app, _| {
+            assert!(!app.workspace.instance(agent).unwrap().activity.summoned());
+        })
+        .unwrap();
+    });
+}
+
+#[test]
 fn a_waiting_agent_behind_the_dashboard_is_shown() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
