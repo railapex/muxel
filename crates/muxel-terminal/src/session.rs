@@ -2124,9 +2124,6 @@ pub(crate) struct PointerHit {
 /// This only finds boundaries; VTE still decides whether bytes form an event.
 #[derive(Default)]
 struct OutputReadClock {
-    glyph: u32,
-    first_prompt: Option<usize>,
-    last_bullet: Option<usize>,
     osc_since: Option<SystemTime>,
     escape_at: Option<SystemTime>,
     sync_since: Option<SystemTime>,
@@ -2161,7 +2158,7 @@ impl OutputReadClock {
 
     /// Split after an OSC ends, an Escape-state C0 executes, or DEC 2026
     /// changes frames so the next event in the same read gets its own origin.
-    fn scan(&mut self, byte: u8, read_at: SystemTime, index: usize) -> Option<OutputBoundary> {
+    fn scan(&mut self, byte: u8, read_at: SystemTime) -> Option<OutputBoundary> {
         let mut boundary = None;
         if self.osc_since.is_some() {
             match byte {
@@ -2199,26 +2196,6 @@ impl OutputReadClock {
             }
         } else if byte == 0x1b {
             self.escape_at = Some(read_at);
-            self.glyph = 0;
-        } else if byte == b'>' {
-            self.first_prompt.get_or_insert(index);
-            self.glyph = 0;
-        } else if byte == 0xe2 || self.glyph != 0 {
-            // The prompt and assistant marks are '>' or three-byte UTF-8.
-            // Carry split glyphs across reads. OSC titles never count.
-            self.glyph = (self.glyph << 8) | u32::from(byte);
-            if self.glyph >> 16 == 0xe2 {
-                let bytes = std::mem::take(&mut self.glyph).to_be_bytes();
-                if let Ok(text) = std::str::from_utf8(&bytes[1..])
-                    && let Some(c) = text.chars().next()
-                {
-                    if muxel_core::readaloud::PROMPT_GLYPHS.contains(&c) {
-                        self.first_prompt.get_or_insert(index);
-                    } else if muxel_core::readaloud::BULLETS.contains(&c) {
-                        self.last_bullet = Some(index);
-                    }
-                }
-            }
         }
 
         const PREFIX: &[u8] = b"\x1b[?2026";
@@ -3211,7 +3188,7 @@ impl TerminalSession {
         // parses the incoming bytes in the same advance call. Give the replay
         // its old time and the new bytes their own time.
         const VTE_SYNC_BUFFER_SIZE: usize = 0x20_0000;
-        let at = if processor.sync_timeout().sync_timeout().is_some()
+        let fresh = if processor.sync_timeout().sync_timeout().is_some()
             && processor.sync_bytes_count().saturating_add(bytes.len()) >= VTE_SYNC_BUFFER_SIZE - 1
         {
             self.evidence
@@ -3220,19 +3197,9 @@ impl TerminalSession {
             processor.stop_sync(term);
             clock.sync_since = None;
             clock.next_sync_since = None;
-            incoming_at
+            self.evidence.lock().begin_read(incoming_at)
         } else {
-            effective_at
-        };
-        let fresh = {
-            let mut evidence = self.evidence.lock();
-            let fresh = evidence.begin_read(at);
-            let prompt = clock.first_prompt.take();
-            let bullet = clock.last_bullet.take();
-            if fresh {
-                evidence.printed(prompt, bullet, at);
-            }
-            fresh
+            self.evidence.lock().begin_read(effective_at)
         };
         self.observe_program_status(bytes, fresh);
         let progress = self.shell_prompt.progress();
@@ -3345,7 +3312,7 @@ impl TerminalSession {
             let mut effective_at = clock.effective_at(read_at);
             let mut unbuffered_at = clock.unbuffered_at(read_at);
             for (index, byte) in bytes.iter().copied().enumerate() {
-                if let Some(boundary) = clock.scan(byte, read_at, index) {
+                if let Some(boundary) = clock.scan(byte, read_at) {
                     if matches!(boundary, OutputBoundary::ExecutedControl) {
                         if start < index {
                             self.advance_timed_segment(
@@ -4480,10 +4447,6 @@ impl TerminalSession {
     /// and whether a turn was submitted in the current binding.
     pub(crate) fn runtime_evidence_at(&self, cursor: Option<u64>, now: SystemTime) -> EvidenceRead {
         self.evidence.lock().read_at(cursor, now)
-    }
-
-    pub(crate) fn take_printed_reply(&self) -> bool {
-        self.evidence.lock().take_printed_reply()
     }
 
     /// Coalesced lifecycle invalidations for the runtime reducer. Receivers

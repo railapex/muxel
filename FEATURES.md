@@ -2173,8 +2173,9 @@ feature is added or changed, update the matching entry here in the same change**
   turn until you visit the pane.
 - **Written questions** — when a finished reply ends with a question,
   `status`, `panes` and the agent in `show` can include its last paragraph
-  as `asks`. Muxel checks the screen for the sent prompt and an assistant
-  reply in the same turn. Muxel skips this check with outside control off.
+  as `asks`. With outside control on, muxel compares the reply and any visible
+  prompt with the previous exchange. A repaint or an identical exchange
+  in consecutive turns gives no new question.
   Typing, starting a turn or changing conversations clears the question.
   Only a provider's choices accept `ctl answer`.
 - **Waiting for a person** — `muxel ctl attention` lists written questions,

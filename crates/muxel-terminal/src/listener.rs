@@ -182,8 +182,6 @@ pub(crate) struct LifecycleEvidence {
     /// The latest bell. Acknowledging it clears the session's flag, not this.
     bell: Option<EvidenceMark>,
     submitted: Option<EvidenceMark>,
-    printed_prompt: bool,
-    printed_reply: bool,
     /// A prompt with draft text was submitted before the first title bound it.
     /// A bare Enter can be a resume selector and does not establish this fact.
     initial_unbound_prompt: bool,
@@ -278,24 +276,7 @@ impl LifecycleEvidence {
         self.output_is_fresh(at)
     }
 
-    /// A title or report alone can finish a turn over an unchanged screen.
-    /// Only a prompt followed by an assistant mark in this turn permits a read.
-    pub(crate) fn printed(&mut self, prompt: Option<usize>, bullet: Option<usize>, at: SystemTime) {
-        if self.submitted.is_some_and(|s| at < s.at) {
-            return;
-        }
-        self.printed_reply |=
-            bullet.is_some_and(|b| self.printed_prompt || prompt.is_some_and(|p| p < b));
-        self.printed_prompt |= prompt.is_some();
-    }
-
-    pub(crate) fn take_printed_reply(&mut self) -> bool {
-        self.printed_prompt = false;
-        std::mem::take(&mut self.printed_reply)
-    }
-
     pub(crate) fn record_submission(&mut self, at: SystemTime) {
-        self.take_printed_reply();
         self.first_submission_at.get_or_insert(at);
         let mark = self.mark(at);
         self.submitted = Some(mark);
@@ -368,7 +349,6 @@ impl LifecycleEvidence {
         let since = since.max(self.binding_since);
         self.binding_rev += 1;
         self.binding_since = since;
-        self.take_printed_reply();
         let retired = |mark: Option<EvidenceMark>| mark.is_some_and(|mark| mark.seq < since);
         let switch = BindingSwitch {
             title: retired(self.title),

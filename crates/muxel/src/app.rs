@@ -7749,11 +7749,13 @@ struct PaneAttention<'a> {
     asks: Option<&'a str>,
 }
 
-/// One slot per finished turn. A slow transcript read can only fill its own
-/// slot, even if another turn has already replaced it.
+/// Capture on submission, conversation switch and finish. Only a finish
+/// can publish a question, and a late read can only fill its own slot.
 struct ReplyQuestion {
-    turn: muxel_terminal::FinishedTurn,
+    boundary: muxel_terminal::ReplyBoundary,
+    turn: Option<muxel_terminal::FinishedTurn>,
     session_id: Option<String>,
+    exchange: Task<Option<muxel_core::readaloud::Exchange>>,
     text: Arc<std::sync::OnceLock<String>>,
 }
 
@@ -14525,6 +14527,10 @@ impl MuxelApp {
                 view
             }
         };
+        cx.subscribe(&view, move |app, _, _, cx| {
+            app.update_reply_question(instance_id, false, cx);
+        })
+        .detach();
         if self.restart_preparing {
             self.restart_writers
                 .hold(instance_id, view.read(cx).session().clone());
@@ -17367,8 +17373,8 @@ impl MuxelApp {
         let Some(pid) = another else {
             return self.focus_instance_with_attendance(iid, true, window, cx);
         };
-        self.bring_tab_forward(iid, true, cx);
-        self.focus_where_shown(iid, pid, cx);
+        self.bring_tab_forward(iid, cx);
+        self.focus_where_shown(iid, pid, true, cx);
         cx.notify();
     }
 
@@ -17390,9 +17396,8 @@ impl MuxelApp {
         });
     }
 
-    /// Pane `iid` was picked, in whichever window: show its tab in its group, and with
-    /// `attend` take it as seen.
-    fn bring_tab_forward(&mut self, iid: Uuid, attend: bool, cx: &mut Context<Self>) {
+    /// Show the picked tab. Its window records attendance after switching focus.
+    fn bring_tab_forward(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         // Make `iid` the active tab of its pane, so the right tab is shown.
         self.workspace.show_tab(iid);
@@ -17404,9 +17409,6 @@ impl MuxelApp {
         // a background tab out of the group leaves the maximize where it is.
         if self.maximized.is_some_and(|m| m != iid) && self.maximized_group().contains(&iid) {
             self.maximized = Some(iid);
-        }
-        if attend && self.on_screen(iid) {
-            self.attend_instance(iid, cx);
         }
     }
 
@@ -17459,12 +17461,12 @@ impl MuxelApp {
         }
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
-        self.bring_tab_forward(iid, attend, cx);
+        self.bring_tab_forward(iid, cx);
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         if let Some(pid) = pid.filter(|pid| !self.shows_project(*pid, window)) {
             // Only a window that shows the pane gets the keyboard for it. What is typed next
             // in this one can be meant for that pane, so no other one gets it.
-            self.focus_where_shown(iid, pid, cx);
+            self.focus_where_shown(iid, pid, attend, cx);
             self.cut_off_typing(window, cx);
             return;
         }
@@ -17477,6 +17479,9 @@ impl MuxelApp {
         if self.password_prompt.is_some() && self.is_main_window(window) {
             cx.notify();
             return;
+        }
+        if attend && self.on_screen(iid) {
+            self.attend_instance(iid, cx);
         }
         if self.waiting_pages.contains(&iid) {
             self.spawn_project_pane(iid, window, cx);
@@ -22412,8 +22417,8 @@ impl MuxelApp {
             cx,
         );
         if focus && stayed {
-            self.bring_tab_forward(iid, false, cx);
-            self.focus_where_shown(iid, pid, cx);
+            self.bring_tab_forward(iid, cx);
+            self.focus_where_shown(iid, pid, false, cx);
         }
     }
 
@@ -31657,7 +31662,7 @@ impl MuxelApp {
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
                     if typing {
-                        self.focus_where_shown(iid, pid, cx);
+                        self.focus_where_shown(iid, pid, false, cx);
                     }
                 }
             }
@@ -31699,7 +31704,7 @@ impl MuxelApp {
             self.editors.insert(iid, ed);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
         true
@@ -31716,7 +31721,7 @@ impl MuxelApp {
                 let bv = rebuilt_page(iid, pid, url, requested, window, cx);
                 self.browsers.insert(iid, bv);
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
     }
@@ -31726,7 +31731,7 @@ impl MuxelApp {
     /// is. A box that has the keyboard keeps it, and so does every pane while the active
     /// one is dictated to or a palette acts on it. Then it only gets a keyboard that is on
     /// nothing, and isn't the active one.
-    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, attend: bool, cx: &mut Context<Self>) {
         if self.asker().is_some() {
             return;
         }
@@ -31762,7 +31767,7 @@ impl MuxelApp {
                 if this.typing_in_a_box(window, cx) {
                     return;
                 }
-                this.focus_instance_with_attendance(iid, false, window, cx);
+                this.focus_instance_with_attendance(iid, attend, window, cx);
                 // Behind another window, it's the active one when that comes forward.
                 if others || this.window_in_front().is_some_and(|front| front != target) {
                     this.active_instance = active;
@@ -34626,57 +34631,59 @@ impl MuxelApp {
     }
 
     fn update_reply_question(&mut self, iid: Uuid, failed: bool, cx: &App) {
-        let Some(view) = self.terminal_view(iid) else {
+        let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return;
         };
-        let view = view.read(cx);
-        let Some(turn) = view.finished_turn().filter(|_| !failed) else {
-            self.reply_questions.remove(&iid);
-            return;
-        };
-        if self
-            .reply_questions
-            .get(&iid)
-            .is_some_and(|q| q.turn == turn)
-        {
+        let boundary = view.reply_boundary();
+        let turn = view.finished_turn();
+        let old = self.reply_questions.get(&iid);
+        if old.is_some_and(|q| q.boundary == boundary && (turn.is_none() || q.turn == turn)) {
             return;
         }
         let Some(inst) = self.workspace.instance(iid) else {
             return;
         };
-        let session = Arc::clone(view.session());
-        let eligible = self.settings.control_enabled
-            && turn.printed_reply
-            && !session.unsent_text()
-            && Self::can_read_reply(inst, view);
         let text = Arc::new(std::sync::OnceLock::new());
-        self.reply_questions.insert(
-            iid,
-            ReplyQuestion {
-                turn,
-                session_id: inst.session_id.clone(),
-                text: text.clone(),
-            },
-        );
-        // Remember even a skipped turn. Uncovering a different screen later
-        // cannot make it evidence of what the agent said at this finish.
-        if !eligible {
-            return;
-        }
-        let transcript = self.reply_transcript_path(inst);
-        cx.background_executor()
-            .spawn(async move {
+        let enabled = self.settings.control_enabled && !failed && !view.session().unsent_text();
+        let exchange = if enabled && Self::can_read_reply(inst, view) {
+            let session = Arc::clone(view.session());
+            let transcript = self.reply_transcript_path(inst);
+            let previous = self
+                .reply_questions
+                .remove(&iid)
+                .map_or_else(|| Task::ready(None), |q| q.exchange);
+            let result = text.clone();
+            cx.background_executor().spawn(async move {
                 let screen = session.recent_text(READ_ALOUD_LINES);
                 let jsonl = transcript
                     .as_deref()
-                    .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES));
-                if let Some(question) =
-                    muxel_core::readaloud::question_from_turn(&screen, jsonl.as_deref())
-                {
-                    let _ = text.set(question);
+                    .and_then(|p| read_file_tail(p, READ_ALOUD_TRANSCRIPT_BYTES));
+                let current = muxel_core::readaloud::last_exchange(&screen, jsonl.as_deref());
+                // A fast finish can overtake the preceding transcript read.
+                let before = previous.await;
+                // A permission dialog can cover the last exchange at Enter.
+                if turn.is_none() {
+                    return current.or(before);
                 }
+                let reply = current?;
+                if let Some(question) = reply.question_since(before.as_ref()) {
+                    let _ = result.set(question.to_owned());
+                }
+                Some(reply)
             })
-            .detach();
+        } else {
+            Task::ready(None)
+        };
+        self.reply_questions.insert(
+            iid,
+            ReplyQuestion {
+                boundary,
+                turn,
+                session_id: inst.session_id.clone(),
+                exchange,
+                text,
+            },
+        );
     }
 
     // A replacement can leave the status Blocked. The card owns its age.
@@ -34744,7 +34751,8 @@ impl MuxelApp {
 
     fn reply_question(&self, inst: &Instance, view: &TerminalView) -> Option<&str> {
         let question = self.reply_questions.get(&inst.id)?;
-        if view.finished_turn() != Some(question.turn)
+        if view.finished_turn()? != question.turn?
+            || view.reply_boundary() != question.boundary
             || inst.session_id != question.session_id
             || view.reply_out_of_sight()
         {

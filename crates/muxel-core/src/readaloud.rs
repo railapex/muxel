@@ -242,8 +242,7 @@ fn reply_tail_matches(reply: &str, screen: &str, at_end: bool) -> bool {
     }
     let reply = letters(&strip_link_targets(reply));
     if at_end {
-        // The question is only the last paragraph of an already isolated
-        // message. The rest of that message can precede it on screen.
+        // The end of the current message must match even when its start has scrolled away.
         let tail = &reply[reply.len().saturating_sub(TAIL)..];
         return !tail.is_empty() && letters(screen).ends_with(tail);
     }
@@ -279,9 +278,9 @@ fn strip_link_targets(text: &str) -> String {
 
 /// Glyphs that open a prompt line — the composer, and every prompt already sent:
 /// `❯`/`>` Claude, `›` Codex, `▌` older Codex, `>` Gemini (inside its box).
-pub const PROMPT_GLYPHS: &[char] = &['❯', '>', '›', '▌'];
+const PROMPT_GLYPHS: &[char] = &['❯', '>', '›', '▌'];
 /// Glyphs agent TUIs put in front of each message and each tool call.
-pub const BULLETS: &[char] = &['⏺', '●', '•', '✦', '◆'];
+const BULLETS: &[char] = &['⏺', '●', '•', '✦', '◆'];
 /// Spinner and status glyphs: a block that opens with one is agent chrome
 /// (`✻ Worked for 1m 3s`, `✶ Thinking…`, `※ Tip: …`).
 const STATUS_GLYPHS: &[char] = &['✻', '✶', '✳', '✢', '✽', '·', '※', '∗'];
@@ -350,11 +349,27 @@ fn screen_reply(screen: &str, scope: ReadAloudScope, require_bullet: bool) -> Op
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// Require a sent prompt even with a matching Claude transcript. A pane
-/// can retain another conversation's last reply after a switch.
-/// Read Aloud can use earlier text during a silent turn or a tool call. Here
-/// that would bring back a question that the user has already answered.
-pub fn question_from_turn(screen: &str, claude: Option<&str>) -> Option<String> {
+/// The last exchange the pane shows, even if the prompt has scrolled away.
+pub struct Exchange {
+    prompt: Option<String>,
+    reply: String,
+}
+
+impl Exchange {
+    pub fn question_since(&self, before: Option<&Self>) -> Option<&str> {
+        let question = final_question(&self.reply)?;
+        // A resize can wrap the same words differently or hide the prompt.
+        let same = |a: &str, b: &str| a.split_whitespace().eq(b.split_whitespace());
+        let Some(old) = before else {
+            return Some(question);
+        };
+        let prompts = old.prompt.as_deref().zip(self.prompt.as_deref());
+        (!same(&old.reply, &self.reply) || prompts.is_some_and(|(a, b)| !same(a, b)))
+            .then_some(question)
+    }
+}
+
+pub fn last_exchange(screen: &str, claude: Option<&str>) -> Option<Exchange> {
     let lines: Vec<_> = screen.lines().map(str::trim_end).collect();
     let end = composer_start(&lines);
     // A fresh prompt without an answer also looks like a composer. Only skip
@@ -365,28 +380,22 @@ pub fn question_from_turn(screen: &str, claude: Option<&str>) -> Option<String> 
             return None;
         }
     }
-    let prompt = lines[..end].iter().rposition(|line| prompt_line(line))?;
-    if lines[prompt]
-        .trim_matches(|c: char| c.is_whitespace() || is_box_char(c) || PROMPT_GLYPHS.contains(&c))
-        .is_empty()
-    {
-        return None;
-    }
-    let start = prompt + 1;
-    let blocks = split_blocks(&lines[start..end]);
+    let at = lines[..end].iter().rposition(|line| prompt_line(line));
+    let prompt = at.and_then(|at| prompt_text(&lines, at, end));
+    let blocks = split_blocks(&lines[at.map_or(0, |i| i + 1)..end]);
     let block = blocks.iter().rev().find(|b| kind(b) != Kind::Chrome)?;
     if kind(block) != Kind::Message {
         return None;
     }
     if let Some(jsonl) = claude {
         let reply = claude_reply(jsonl, ReadAloudScope::FinalMessage, true, None)?;
-        let question = final_question(&reply)?;
-        return reply_tail_matches(question, &block_text(block), true).then(|| question.to_owned());
+        return reply_tail_matches(&reply, &block_text(block), true)
+            .then_some(Exchange { prompt, reply });
     }
     // Strip just the two columns of the TUI marker. Dedenting the whole
     // message can turn an indented code sample into ordinary prose.
     let head = block.head.strip_prefix(BULLETS)?;
-    let message = std::iter::once(head.strip_prefix(' ').unwrap_or(head))
+    let reply = std::iter::once(head.strip_prefix(' ').unwrap_or(head))
         .chain(
             block
                 .body
@@ -396,7 +405,7 @@ pub fn question_from_turn(screen: &str, claude: Option<&str>) -> Option<String> 
         )
         .collect::<Vec<_>>()
         .join("\n");
-    final_question(&message).map(str::to_owned)
+    Some(Exchange { prompt, reply })
 }
 
 /// A written question is the final paragraph, including any wrapped lines.
@@ -486,6 +495,10 @@ pub fn prompt_from_screen(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let end = composer_start(&lines);
     let at = lines[..end].iter().rposition(|line| prompt_line(line))?;
+    prompt_text(&lines, at, end)
+}
+
+fn prompt_text(lines: &[&str], at: usize, end: usize) -> Option<String> {
     let first = lines[at]
         .trim_start_matches(['│', '┃'])
         .trim_start()
@@ -1652,38 +1665,31 @@ mod tests {
     }
 
     #[test]
-    fn a_matching_transcript_cannot_replace_a_missing_prompt() {
+    fn a_claude_question_can_outlast_its_prompt() {
         let transcript = jsonl(&[prompt("Review"), said("Publish both?")]);
         let reply = "⏺ Publish both?\n\n✻ Worked for 1m\n────\n❯\n────";
-        assert_eq!(super::question_from_turn(reply, Some(&transcript)), None);
-        assert_eq!(
-            super::question_from_turn(&format!("❯ Review\n{reply}"), Some(&transcript)).as_deref(),
-            Some("Publish both?")
-        );
+        let old = super::last_exchange(&format!("❯ Review\n{reply}"), Some(&transcript)).unwrap();
+        let current = super::last_exchange(reply, Some(&transcript)).unwrap();
+        assert_eq!(current.question_since(None), Some("Publish both?"));
+        assert_eq!(current.question_since(Some(&old)), None);
     }
 
     #[test]
     fn a_silent_turn_cannot_revive_a_question_in_scrollback() {
-        use super::question_from_turn;
+        use super::last_exchange;
         let screen = "❯ Review\n\n⏺ Keep the file?";
         let silent = jsonl(&[prompt("Review"), said("Keep the file?"), prompt("Yes")]);
-        assert_eq!(question_from_turn(screen, Some(&silent)), None);
+        assert!(last_exchange(screen, Some(&silent)).is_none());
         let old = jsonl(&[prompt("Review"), said("Keep the file?")]);
         let current = format!("{screen}\n❯ Yes\n\n⏺ Saved.");
-        assert_eq!(question_from_turn(&current, Some(&old)), None);
-        assert_eq!(question_from_turn(&format!("{screen}\n❯ Yes"), None), None);
-        assert_eq!(
-            question_from_turn(&format!("{screen}\n⏺ Read(file)"), None),
-            None
-        );
-        assert_eq!(
-            question_from_turn("❯ Review\n⏺ Example:\n\n      save()?", None),
-            None
-        );
-        assert_eq!(
-            question_from_turn(screen, Some(&old)).as_deref(),
-            Some("Keep the file?")
-        );
+        assert!(last_exchange(&current, Some(&old)).is_none());
+        for tail in ["❯ Yes", "⏺ Read(file)"] {
+            assert!(last_exchange(&format!("{screen}\n{tail}"), None).is_none());
+        }
+        let code = last_exchange("❯ Review\n⏺ Example:\n\n      save()?", None).unwrap();
+        assert_eq!(code.question_since(None), None);
+        let first = last_exchange(screen, Some(&old)).unwrap();
+        assert_eq!(first.question_since(None), Some("Keep the file?"));
     }
 
     #[test]
