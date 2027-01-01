@@ -601,6 +601,10 @@ pub struct Instance {
     /// Durable lifecycle/attention timestamps for terminal instances.
     #[serde(default)]
     pub activity: AgentActivity,
+    /// Unix milliseconds of the last start, wake or input by a person here.
+    /// Until then the pane keeps its first start time on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_move_at: Option<i64>,
     /// Run inside a persistent tmux session (Unix only).
     #[serde(default)]
     pub use_tmux: bool,
@@ -831,6 +835,7 @@ impl Instance {
 
     /// A duplicated pane copies launch settings, not the source conversation.
     pub fn reset_conversation_for_duplicate(&mut self) {
+        self.last_move_at = None;
         self.session_id = None;
         self.session_path = None;
         self.claude_hook_record = None;
@@ -880,6 +885,7 @@ impl Instance {
             preset_id: Some(preset.id),
             env: preset.env.clone(),
             activity: AgentActivity::default(),
+            last_move_at: None,
             use_tmux: false,
             use_worktree: false,
             tmux_session: None,
@@ -982,6 +988,7 @@ impl Instance {
             preset_id: None,
             env: Vec::new(),
             activity: AgentActivity::default(),
+            last_move_at: None,
             use_tmux: false,
             use_worktree: false,
             tmux_session: None,
@@ -1890,9 +1897,14 @@ fn serialize_shared_instances<S: serde::Serializer>(
         let antigravity = is_antigravity_program(instance.program.as_deref());
         // A project file's page is on this machine's copy, a path no peer has.
         let local_page = instance.machine_url() && instance.browser_url.is_some();
-        if instance.claude_hook_record.is_some() || antigravity || local_page {
+        if instance.claude_hook_record.is_some()
+            || instance.last_move_at.is_some()
+            || antigravity
+            || local_page
+        {
             let mut shared = instance.clone();
             shared.claude_hook_record = None;
+            shared.last_move_at = None;
             if local_page {
                 shared.browser_url = None;
             }
@@ -1929,7 +1941,11 @@ impl RemoteLayout {
         let mut instances: Vec<Instance> = panes
             .unwrap_or_default()
             .iter()
-            .filter_map(|id| workspace.instance(*id).cloned())
+            .filter_map(|id| {
+                let mut pane = workspace.instance(*id)?.clone();
+                pane.last_move_at = None;
+                Some(pane)
+            })
             .collect();
         instances.sort_by_key(|i| i.id);
 
@@ -2025,6 +2041,7 @@ impl RemoteLayout {
                 instance.project_id = Uuid::nil();
                 instance.auto_name = None;
                 instance.claude_hook_record = None;
+                instance.last_move_at = None;
                 instance.grid = None;
                 instance.activity = AgentActivity::default();
                 if instance.machine_url() {
@@ -2239,6 +2256,7 @@ pub fn merge_peer_instances(
             // when this is the first time it has seen the pane.
             instance.claude_hook_record = None;
             let mine = local.iter().find(|l| l.id == instance.id);
+            instance.last_move_at = mine.and_then(|pane| pane.last_move_at);
             let antigravity = is_antigravity_program(instance.program.as_deref());
             let local_antigravity =
                 mine.filter(|local| is_antigravity_program(local.program.as_deref()));
@@ -5397,6 +5415,47 @@ mod remote_layout_tests {
         ws.instances[0].custom_name = Some("Shared rename".into());
         let renamed = RemoteLayout::capture(&project, &ws, 1);
         assert_ne!(renamed.content_key(), original.content_key());
+    }
+
+    #[test]
+    fn last_move_stays_in_the_local_workspace_across_layout_sync() {
+        let mut project = remote_project("/srv/app");
+        let pane = Instance::shell(project.id);
+        project.layout = Some(PaneNode::leaf(pane.id));
+        let mut ws = Workspace::default();
+        ws.add_instance(pane);
+        let mut file = serde_json::to_value(&ws).unwrap();
+        let record = &mut file["instances"][0];
+        record.as_object_mut().unwrap().remove("last_move_at");
+        let old: Workspace = serde_json::from_value(file.clone()).unwrap();
+        let before = RemoteLayout::capture(&project, &old, 1);
+        file["instances"][0]["last_move_at"] = 123.into();
+        let local: Workspace = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&local).unwrap()["instances"][0]["last_move_at"],
+            123
+        );
+        let shared = RemoteLayout::capture(&project, &local, 1);
+        assert_eq!(shared.content_key(), before.content_key());
+        assert!(
+            serde_json::to_value(&shared).unwrap()["instances"][0]
+                .get("last_move_at")
+                .is_none()
+        );
+
+        file["instances"][0]["last_move_at"] = 456.into();
+        let peer: Workspace = serde_json::from_value(file).unwrap();
+        let merged = merge_peer_instances(&local.instances, peer.instances.clone(), project.id);
+        assert_eq!(
+            serde_json::to_value(merged).unwrap()[0]["last_move_at"],
+            123
+        );
+        let new = merge_peer_instances(&[], peer.instances, project.id);
+        assert!(
+            serde_json::to_value(new).unwrap()[0]
+                .get("last_move_at")
+                .is_none()
+        );
     }
 
     #[test]

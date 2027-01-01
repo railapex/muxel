@@ -6024,7 +6024,9 @@ pub fn paste_clipboard_into_session(session: &TerminalSession, cx: &App) {
             ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
                 match session.local_paste_handler() {
                     Some(handler) => handler(LocalPaste::Image(image.clone()), cx),
-                    None => session.write_input(&[0x16]),
+                    None => {
+                        let _ = session.try_user_keys(&[0x16]);
+                    }
                 }
                 return;
             }
@@ -6039,7 +6041,7 @@ pub fn paste_clipboard_into_session(session: &TerminalSession, cx: &App) {
         }
     }
     if let Some(text) = item.text()
-        && let Err(error) = session.try_paste(&text)
+        && let Err(error) = session.try_user_paste(&text)
     {
         match session.text_paste_error_handler() {
             Some(handler) => handler(error.to_string(), cx),

@@ -7239,7 +7239,7 @@ fn type_snippet(session: &TerminalSession, steps: &[SnippetStep]) -> std::io::Re
     for step in steps {
         match step {
             SnippetStep::Paste(text) => {
-                session.try_paste(text)?;
+                session.try_user_paste(text)?;
                 supplied_prompt |= !text.is_empty();
             }
             SnippetStep::Write(bytes) => {
@@ -7250,7 +7250,7 @@ fn type_snippet(session: &TerminalSession, steps: &[SnippetStep]) -> std::io::Re
                         session.mark_turn_submitted();
                     }
                 }
-                session.write_input(bytes);
+                let _ = session.try_user_keys(bytes);
             }
         }
     }
@@ -8350,6 +8350,9 @@ pub struct MuxelApp {
     /// It has moved, with what was typed before.
     rename_moved: bool,
     rename_input: Entity<InputState>,
+    /// Coalesce typing by pane, including writes from a viewer or a pop-out.
+    pending_moves: Arc<Mutex<HashMap<Uuid, i64>>>,
+    move_save_due: Option<Instant>,
     /// A changed OSC title is held briefly so chatty programs do not rewrite the
     /// workspace file for every intermediate title.
     auto_name_save_due: Option<Instant>,
@@ -11746,6 +11749,8 @@ impl MuxelApp {
             rename_window: None,
             rename_moved: false,
             rename_input,
+            pending_moves: Default::default(),
+            move_save_due: None,
             auto_name_save_due: None,
             collapsed: HashSet::new(),
             settings_scroll: ScrollHandle::new(),
@@ -14513,6 +14518,20 @@ impl MuxelApp {
         } else {
             self.restoring_activity.remove(&instance_id);
         }
+        let moves = self.pending_moves.clone();
+        view.read(cx).session().on_user_move(move || {
+            moves
+                .lock()
+                .unwrap()
+                .insert(instance_id, chrono::Utc::now().timestamp_millis());
+        });
+        // Older workspaces and newly imported panes have no local start time.
+        if let Some(pane) = self.workspace.instance_mut(instance_id)
+            && pane.last_move_at.is_none()
+        {
+            pane.last_move_at = Some(chrono::Utc::now().timestamp_millis());
+            self.defer_move_save();
+        }
         // Remote panes upload files/images before pasting. Successful local
         // input stays synchronous; only a local refusal needs an app callback.
         if self.remote_host_for_instance(instance_id).is_some() {
@@ -16384,6 +16403,50 @@ impl MuxelApp {
         }
     }
 
+    /// New panes have a starting place even when nobody types in them.
+    fn add_new_pane(&mut self, mut pane: Instance) {
+        if pane.kind == InstanceKind::Terminal {
+            pane.last_move_at = Some(chrono::Utc::now().timestamp_millis());
+        }
+        self.workspace.add_instance(pane);
+    }
+
+    /// Only explicit starts count here. Automatic recovery also launches terminals.
+    fn note_user_start(&self, iid: Uuid) {
+        self.pending_moves
+            .lock()
+            .unwrap()
+            .insert(iid, chrono::Utc::now().timestamp_millis());
+    }
+
+    /// Drain before a save too, so a workspace switch between ticks loses no keys.
+    fn collect_moves(&mut self) {
+        let mut moves = self.pending_moves.lock().unwrap();
+        if moves.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for pane in &mut self.workspace.instances {
+            if let Some(at) = moves.remove(&pane.id) {
+                pane.last_move_at = Some(at);
+                changed = true;
+                if moves.is_empty() {
+                    break;
+                }
+            }
+        }
+        moves.clear();
+        drop(moves);
+        if changed {
+            self.defer_move_save();
+        }
+    }
+
+    fn defer_move_save(&mut self) {
+        self.move_save_due
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+    }
+
     /// Persist the current workspace to disk. A failure lands in the
     /// NOTIFICATIONS feed (deduped — this runs on nearly every interaction).
     fn persist(&mut self) {
@@ -16412,11 +16475,13 @@ impl MuxelApp {
         let Some(path) = muxel_store::workspace_doc_path(id) else {
             return false;
         };
+        self.collect_moves();
         let durable =
             (!self.close_groups.is_empty()).then(|| self.workspace_with_closes_restored());
         match muxel_store::save_workspace_to(&path, durable.as_ref().unwrap_or(&self.workspace)) {
             Ok(()) => {
                 self.auto_name_save_due = None;
+                self.move_save_due = None;
                 self.close_persist_pending = false;
                 self.close_flush_warned = false;
                 self.workspace_unread = false;
@@ -16428,6 +16493,9 @@ impl MuxelApp {
                 self.report_save_error(SaveTarget::Workspace, format!("{}: {e:#}", path.display()));
                 if self.auto_name_save_due.is_some() {
                     self.auto_name_save_due = Some(Instant::now() + Duration::from_secs(3));
+                }
+                if self.move_save_due.is_some() {
+                    self.move_save_due = Some(Instant::now() + Duration::from_secs(3));
                 }
                 false
             }
@@ -16532,6 +16600,8 @@ impl MuxelApp {
         // Replacing the handle drops the previous workspace's lock, freeing it for
         // another process to open.
         self.workspace_lock = Some(lock);
+        self.pending_moves = Default::default();
+        self.move_save_due = None;
         // The old document's save is settled, or given up after one warning.
         self.close_persist_pending = false;
         self.close_flush_warned = false;
@@ -16924,7 +16994,7 @@ impl MuxelApp {
         let iid = instance.id;
         project.layout = Some(PaneNode::leaf(iid));
 
-        self.workspace.add_instance(instance);
+        self.add_new_pane(instance);
         self.workspace.add_project(project);
         self.show_new_project(pid);
         self.start_new_project_logs(pid, cx);
@@ -19758,6 +19828,7 @@ impl MuxelApp {
         self.pane_grids.borrow_mut().prune(&live);
         self.prune_tab_strips();
         self.claim_remote_window_sizes(cx);
+        self.collect_moves();
 
         // Keep the program-supplied name for restart/resume UI. A manual name is
         // stored separately and always wins at render time.
@@ -19798,9 +19869,11 @@ impl MuxelApp {
         }
         if name_changed && self.auto_name_save_due.is_none() {
             self.auto_name_save_due = Some(Instant::now() + Duration::from_secs(3));
-        } else if self
+        }
+        if self
             .auto_name_save_due
             .is_some_and(|due| Instant::now() >= due)
+            || self.move_save_due.is_some_and(|due| Instant::now() >= due)
         {
             self.persist();
         }
@@ -21402,7 +21475,7 @@ impl MuxelApp {
                 None => p.layout = Some(PaneNode::leaf(iid)),
             }
         }
-        self.workspace.add_instance(instance);
+        self.add_new_pane(instance);
         // This does NOT focus (focus is a separate step we skip here).
         self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
@@ -22219,7 +22292,7 @@ impl MuxelApp {
         }) {
             return;
         }
-        self.workspace.add_instance(instance);
+        self.add_new_pane(instance);
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -32661,6 +32734,7 @@ impl MuxelApp {
                 return;
             }
             self.forget_connection(iid);
+            self.note_user_start(iid);
             self.spawn_terminal(iid, window, cx);
             self.focus_relaunched(iid, window, cx);
             cx.notify();
@@ -32811,6 +32885,7 @@ impl MuxelApp {
         if launch.is_some_and(|launch| launch_holds_admission(launch, Instant::now())) {
             return;
         }
+        self.note_user_start(iid);
         self.redock_for_restart(iid, cx);
         self.terminal_launching.remove(&iid);
         self.failed_launches.remove(&iid);
@@ -32997,6 +33072,7 @@ impl MuxelApp {
                 }
                 this.forget_ended_session(iid);
                 // The host has ended the old agent, which the launch below can't check.
+                this.note_user_start(iid);
                 this.retire_control_startup(iid);
                 // A project restore may have reattached the old session meanwhile.
                 this.redock_for_restart(iid, cx);
@@ -33110,7 +33186,7 @@ impl MuxelApp {
         if !ok {
             return;
         }
-        self.workspace.add_instance(inst);
+        self.add_new_pane(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
@@ -33384,7 +33460,7 @@ impl MuxelApp {
             if let Some(view) = self.terminals.get(&iid) {
                 let session = view.read(cx).session();
                 session.mark_prompt_submitted();
-                session.write_input(payload.as_bytes());
+                let _ = session.try_user_keys(payload.as_bytes());
             }
         }
         self.broadcast_input
@@ -33394,7 +33470,7 @@ impl MuxelApp {
 
     /// Type saved snippet `id` into pane `iid` (an already-running terminal),
     /// pressing Enter afterward when the snippet auto-submits. Text goes in via
-    /// `try_paste` (bracketed-paste-aware) so a multi-line snippet doesn't submit on
+    /// `try_user_paste` (bracketed-paste-aware) so a multi-line snippet doesn't submit on
     /// its own internal newlines. Focuses the pane so the result is visible.
     fn send_snippet_to(
         &mut self,
@@ -34745,6 +34821,7 @@ impl MuxelApp {
         // A wake is an explicit retry, like the toolbar's Restart: drop the sticky
         // launch failure so the pane isn't skipped as a known-bad launch.
         self.failed_launches.remove(&iid);
+        self.note_user_start(iid);
         self.spawn_terminal(iid, window, cx);
         true
     }
@@ -34919,7 +34996,7 @@ impl MuxelApp {
         let Some(session) = self.admitted_terminal(target, cx) else {
             return false;
         };
-        if let Err(error) = session.try_paste(text) {
+        if let Err(error) = session.try_user_paste(text) {
             let title = self.instance_title(target.iid, cx);
             self.keep_words(
                 tf("{title} couldn't take your words", &[("title", &title)]),
@@ -36908,6 +36985,7 @@ impl MuxelApp {
             view.read(cx).session().kill();
         }
         self.failed_launches.remove(&iid);
+        self.note_user_start(iid);
         self.spawn_terminal_deferred(iid, muxel_core::TerminalLaunchReason::RunAgain, window, cx);
         self.focus_instance_with_attendance(iid, true, window, cx);
         cx.notify();

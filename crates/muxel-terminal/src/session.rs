@@ -2400,6 +2400,9 @@ pub struct TerminalSession {
     /// When the user last sent this terminal input themselves (see
     /// [`Self::mark_user_input`]), as opposed to text muxel typed on its own.
     last_user_input: Mutex<Option<Instant>>,
+    /// Only a person's keys and pastes that the writer accepted. Mouse activity
+    /// still counts for terminal sizing and for `last_user_input`.
+    on_user_move: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Somebody at a viewer has turned the wheel back, and typed nothing since.
     viewer_scrolled: AtomicBool,
     submission_pending: AtomicBool,
@@ -3085,6 +3088,7 @@ impl TerminalSession {
             focused: AtomicBool::new(false),
             turn_submitted: AtomicBool::new(false),
             last_user_input: Mutex::new(None),
+            on_user_move: std::sync::OnceLock::new(),
             viewer_scrolled: AtomicBool::new(false),
             submission_pending: AtomicBool::new(false),
             input_state: AtomicU64::new(0),
@@ -3450,12 +3454,12 @@ impl TerminalSession {
         if crate::view::is_submission_input(bytes) {
             self.mark_turn_submitted();
         }
-        self.try_write_input(bytes)
+        self.try_user_keys(bytes)
     }
 
     pub fn viewer_pasted(&self, text: &str) -> std::io::Result<()> {
         self.viewer_types();
-        self.try_paste(text)
+        self.try_user_paste(text)
     }
 
     /// Paste where files are, as [`Self::paste_path_strings`] does.
@@ -4308,7 +4312,35 @@ impl TerminalSession {
     /// into the pane — so it counts as someone being at this machine.
     pub fn write_user_input(&self, data: &[u8]) {
         self.mark_user_input();
-        self.write_input(data);
+        let _ = self.try_user_keys(data);
+    }
+
+    /// Install once when the pane gets its terminal. A viewer may write from
+    /// another thread, so the callback only records the move for the app.
+    pub fn on_user_move(&self, record: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_user_move.set(Box::new(record));
+    }
+
+    fn record_user_move(&self, data: &[u8]) {
+        if !data.is_empty()
+            && let Some(record) = self.on_user_move.get()
+        {
+            record();
+        }
+    }
+
+    /// Keep this separate from `try_write_input`, which Auto and workflows use too.
+    pub fn try_user_keys(&self, data: &[u8]) -> std::io::Result<()> {
+        self.try_write_input(data)?;
+        self.record_user_move(data);
+        Ok(())
+    }
+
+    /// A person's paste, including paths once any upload has succeeded.
+    pub fn try_user_paste(&self, text: &str) -> std::io::Result<()> {
+        self.try_paste(text)?;
+        self.record_user_move(text.as_bytes());
+        Ok(())
     }
 
     /// Note that the user just sent this terminal input themselves: a key, a
@@ -4504,7 +4536,7 @@ impl TerminalSession {
     pub fn paste_path_strings(&self, paths: &[&str]) -> Result<(), PastePathError> {
         let text = muxel_core::path_paste::format_paths(self.paste_shell, paths)?;
         if !text.is_empty() {
-            self.try_paste(&text)
+            self.try_user_paste(&text)
                 .map_err(|_| PastePathError::InputRefused)?;
         }
         Ok(())
