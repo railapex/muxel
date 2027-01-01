@@ -843,6 +843,11 @@ feature is added or changed, update the matching entry here in the same change**
   when tmux keeps the same terminal session.
 
   An Antigravity Working report after Enter can confirm `ctl send`.
+  Antigravity can keep reporting **working** after replying while a background
+  task runs. Three seconds with a listed task, the shortcuts hint and an empty
+  prompt with the cursor in it give **done**. The task still counts for close
+  warnings. If the task wakes the agent after an unforced `ctl send` pastes
+  its prompt, muxel withholds Enter.
   With no reports, as under tmux, an Antigravity pane reads its footer instead:
   **working** while `esc to cancel` sits under the composer, **done** when the
   turn ends, and blocked at a trust, command, file-edit, or question card, with

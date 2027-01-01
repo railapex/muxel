@@ -2231,7 +2231,6 @@ impl MuxelApp {
         SendAdmission {
             state,
             just_submitted,
-            // Always None for an agent whose input box muxel has no reader for.
             refusal: view.filter(|_| !force).and_then(TerminalView::send_refusal),
             force,
         }
@@ -2256,19 +2255,31 @@ impl MuxelApp {
     }
 
     /// Something can be over the `prompt` that an unforced `send` or a workflow just
-    /// pasted, and Enter would pick an answer there. Only Claude and Codex are asked,
-    /// since elsewhere the prompt itself can read as a question.
+    /// pasted, and Enter would pick an answer there. A background task can also
+    /// wake Antigravity in the meantime.
     pub(super) fn control_enter_guard(
         &self,
         iid: Uuid,
         prompt: &str,
         force: bool,
+        task_turn: Option<u64>,
         cx: &App,
     ) -> CtlResult<()> {
         let view = self.terminal_view(iid).map(|view| view.read(cx));
-        let Some(view) = view.filter(|view| !force && view.checks_sends()) else {
+        let Some(view) = view.filter(|_| !force) else {
             return Ok(());
         };
+        if view.antigravity_task_woke(task_turn) {
+            return Err(ctl::Error::new(
+                ErrorCode::Working,
+                "Antigravity may have resumed work after the paste, so Enter was withheld. \
+                 The prompt may still be there. Check `screen` before sending again.",
+            )
+            .after_paste());
+        }
+        if !view.checks_sends() {
+            return Ok(());
+        }
         if let Some(refusal) = view.enter_refusal(prompt) {
             if refusal == SendRefusal::Working {
                 return Err(ctl::Error::new(
@@ -2521,9 +2532,9 @@ impl MuxelApp {
                 if let Err(error) = self.control_trust_guard(iid, force, cx) {
                     return Task::ready(Err(error));
                 }
-                let mut attempt = self
-                    .terminal_view(iid)
-                    .and_then(|view| view.read(cx).begin_prompt_submission(&text));
+                let view = self.terminal_view(iid).map(|view| view.read(cx));
+                let task_turn = view.and_then(TerminalView::antigravity_task_turn);
+                let mut attempt = view.and_then(|view| view.begin_prompt_submission(&text));
                 let (mut reply, paste) =
                     match paste_prompt(&session, iid, &text, launch_id, admission) {
                         Ok(pasted) => pasted,
@@ -2581,7 +2592,7 @@ impl MuxelApp {
                         });
                         enter_verdict(live, &session, pasted, session.prompt_input_rev())?;
                         // So can any other question.
-                        app.control_enter_guard(iid, &text, force, cx)?;
+                        app.control_enter_guard(iid, &text, force, task_turn, cx)?;
                         if let Some(pin) = &pin
                             && app.check_pin(iid, pin, read.as_ref(), cx).is_err()
                         {

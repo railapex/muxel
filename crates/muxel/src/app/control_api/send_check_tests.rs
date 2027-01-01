@@ -721,6 +721,78 @@ fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
     });
 }
 
+fn antigravity_task_screen(hint: &str, input: &str) -> String {
+    let rule = "─".repeat(80);
+    format!(
+        "  ok\n{rule}\n> {input}\n{rule}\n  ● [12:34:28] sleep 180 running\n{rule}\n\
+         {hint:<34}auto · Gemini Neon · high · 1 task(s) · /tasks"
+    )
+}
+
+#[test]
+fn antigravity_task_waking_during_a_send_gets_no_enter() {
+    with_agent("agy", true, |cx, window, agent| {
+        let rule = "─".repeat(80);
+        let wake = format!(
+            "  ok\n⡿ Generating...\n{rule}\n>\n{rule}\nesc to cancel          auto · Gemini Neon · high"
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        poll_app(cx, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            window
+                .read_with(cx, |app, cx| {
+                    app.terminals[&agent.pane].read(cx).status() == AgentStatus::Done
+                })
+                .unwrap()
+        });
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.draw(&wake, (4, 3));
+        });
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(withheld["code"], "working", "{withheld}");
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+    });
+}
+
+#[test]
+fn antigravity_task_waking_before_the_status_scan_gets_no_paste() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        agent.draw(&antigravity_task_screen("esc to cancel", ""), (3, 3));
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "paste: {refused}");
+        assert_eq!(refused["code"], "working", "{refused}");
+    });
+}
+
+#[test]
+fn antigravity_task_accepts_enter_when_the_paste_replaces_the_shortcuts_hint() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        let mut pasted = 0;
+        let sent = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.draw(&antigravity_task_screen("", "a prompt"), (3, 11));
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        assert!(agent.session.input_rev() > pasted, "no Enter: {sent}");
+    });
+}
+
 #[test]
 fn claude_shell_review_live_interrupt_hint_stops_the_paste() {
     with_agent("claude", true, |cx, window, agent| {
