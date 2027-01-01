@@ -147,6 +147,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let stays = matches!(next, NextWorkspace::Listed(id) if self.current_workspace == Some(id));
+        if !stays && self.git_busy_in(None, cx) {
+            return;
+        }
         if stays || self.unsaved_rows(Dropped::All, cx).is_empty() {
             self.go_to_workspace(next, window, cx);
             return;

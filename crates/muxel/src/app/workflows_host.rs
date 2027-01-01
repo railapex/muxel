@@ -996,8 +996,8 @@ impl Host for AppHost<'_, '_> {
         let iid = instance.id;
         match &spawn.worktree {
             Some(worktree) => {
-                if self.app.worktrees_going.contains(&worktree.id) {
-                    return Err("the run's worktree is being deleted".into());
+                if self.app.worktrees_going.contains_key(&worktree.id) {
+                    return Err("the run's worktree is busy".into());
                 }
                 let choice = WorktreeChoice::Resume(worktree.id);
                 self.app.apply_worktree_choice(&mut instance, choice);
@@ -1204,6 +1204,9 @@ impl MuxelApp {
     /// remove it or can't tell what is in it, or if work would be left on no branch, it
     /// stays, the feed says so, and this is `false`.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
+        if self.worktree_going(wid, cx) {
+            return false;
+        }
         let Some(made) = self.workspace.worktree(wid).cloned() else {
             return true;
         };
@@ -1216,15 +1219,16 @@ impl MuxelApp {
         {
             // With submodules it stays, and so does what somebody opened in it.
             if !work.submodules {
-                self.close_worktree_panes(wid, true, cx);
+                self.close_worktree_panes(self.workspace.instances_using(wid), true, cx);
                 // An answer waiting on these panes has nothing left to act on.
                 self.take_deferred_worktree_dispose(made.project_id, wid);
             }
             self.remove_landed_worktree_unasked(&made, work.submodules, cx);
-            // Git refuses a locked one.
+            // The engine hears from finish_worktree_removal if Git accepts.
             return self.workspace.worktree(wid).is_none();
         }
-        self.note_worktree_kept(&made.name, &root, work);
+        let target = self.worktree_base(&made);
+        self.note_worktree_kept(&made.name, target.as_deref().unwrap_or("base"), work);
         false
     }
 

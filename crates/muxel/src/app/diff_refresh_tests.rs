@@ -1637,7 +1637,7 @@ fn merge_and_close_refreshes_the_worktrees_tab() {
                 app.review_worktree(wt.wid, cx);
                 let question = app.pending_worktree_dispose.pop_front().unwrap();
                 let merge = super::WorktreeDisposeAction::Merge("saved".into());
-                app.execute_worktree_dispose(question, merge, cx);
+                app.choose_worktree_dispose(question, merge, cx);
             });
             cx.run_until_parked();
         };

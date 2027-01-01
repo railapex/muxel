@@ -2725,6 +2725,11 @@ fn ctl_close_settles_a_shared_worktree_once_after_the_batch_expires() {
                     app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                     assert!(app.workspace.instance(first).is_none());
                     assert!(app.workspace.instance(last).is_none());
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |app, _, cx| {
                     if dirty {
                         assert_eq!(app.pending_worktree_dispose.len(), 1);
                         assert_eq!(app.pending_worktree_dispose[0].wid, wid);
@@ -3528,6 +3533,7 @@ fn discarding_a_worktree_git_keeps_says_so_without_delete_advice() {
         window
             .update(cx, |app, _, cx| app.discard_worktree(wid, cx))
             .unwrap();
+        cx.run_until_parked();
         assert!(
             path.join(".git").is_file(),
             "the locked checkout lost its files"
@@ -4258,6 +4264,11 @@ fn working_clean_last_worktree_asks_and_keeps_undo_until_expiry() {
                 assert!(app.close_groups.is_empty());
                 assert!(app.workspace.instance(pane).is_none());
                 assert!(app.terminal_view(pane).is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
                 assert!(app.workspace.worktree(wid).is_none());
                 assert!(
                     !path.exists(),
@@ -4295,6 +4306,11 @@ fn quiet_clean_last_worktree_counts_down_without_a_prompt() {
                 assert!(app.workspace.worktree(wid).is_some());
                 app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                 assert!(app.workspace.instance(pane).is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
                 assert!(app.workspace.worktree(wid).is_none());
                 assert!(!path.exists());
                 assert!(app.pending_worktree_dispose.is_empty());
@@ -5200,6 +5216,35 @@ fn review_close_worktree_actions_wait_for_expiry_and_cancel_with_undo() {
 }
 
 #[test]
+fn changing_the_same_file_during_undo_withdraws_the_discard() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        let file = path.join("draft.txt");
+        std::fs::write(&file, "first").unwrap();
+        window
+            .update(cx, |app, _, cx| {
+                app.settings.confirm_close_terminal = false;
+                app.request_close_instance(pane, cx);
+                app.dispose_worktree_discard(cx);
+                assert!(app.is_closing(pane));
+                std::fs::write(&file, "later").unwrap();
+                app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "later");
+        assert!(
+            window
+                .read_with(cx, |app, _| app.workspace.worktree(wid).unwrap().detached)
+                .unwrap()
+        );
+        wait_for_exit(cx, &child);
+    });
+}
+
+#[test]
 fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
     for choice in ["discard", "commit", "merge", "keep"] {
         with_app(|cx, window| {
@@ -5215,7 +5260,6 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
             window
                 .update(cx, |app, window, cx| {
                     app._status_timer = gpui::Task::ready(());
-                    let root = app.workspace.project(pid).unwrap().root_path.clone();
                     app.request_close_instance(pane, cx);
                     match choice {
                         "discard" => app.dispose_worktree_discard(cx),
@@ -5233,6 +5277,12 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
                     assert!(app.pending_worktree_dispose.is_empty(), "it asks twice");
                     app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                     assert!(app.workspace.instance(pane).is_none());
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |app, _| {
+                    let root = &app.workspace.project(pid).unwrap().root_path;
                     assert_eq!(path.is_dir(), choice == "keep");
                     assert_eq!(app.workspace.worktree(wid).is_some(), choice == "keep");
                     assert!(app.pending_worktree_dispose.is_empty());
@@ -5243,7 +5293,7 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
                         );
                     } else if choice == "commit" {
                         let output = std::process::Command::new("git")
-                            .current_dir(&root)
+                            .current_dir(root)
                             .args(["show", "muxel/clean-close-fixture:draft.txt"])
                             .output()
                             .unwrap();
@@ -5878,6 +5928,11 @@ fn a_worktree_waits_for_its_last_kill_and_is_then_removed() {
                 );
                 assert!(path.is_dir(), "files went before the last kill confirmed");
                 confirm_local_kill(app, pid, shell, &shell_target, cleanup, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
                 assert!(!path.exists(), "a clean worktree was never removed");
                 assert!(app.workspace.worktree(wid).is_none());
             })
@@ -5902,6 +5957,11 @@ fn a_kill_for_another_pane_does_not_hold_this_worktree() {
                 app.notifications.clear();
                 let cleanup = muxel_core::WorktreeCleanup::Registered(wid);
                 confirm_local_kill(app, pid, member, &member_target, cleanup, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
                 assert!(
                     !path.exists(),
                     "another pane's kill kept this clean worktree"
@@ -5964,6 +6024,11 @@ fn a_discarded_worktrees_kill_does_not_hold_another_worktree() {
                     muxel_core::WorktreeCleanup::Registered(other_wid),
                     cx,
                 );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |app, _| {
                 assert!(
                     app.notifications.is_empty(),
                     "the discarded worktree's kill showed a false notice here"
@@ -5994,12 +6059,13 @@ fn a_pending_kill_for_another_pane_does_not_hold_a_file_answer() {
                 app.request_close_instance(member, cx);
                 app.dispose_worktree_discard(cx);
                 app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
-                assert!(
-                    !path.exists(),
-                    "another pane's kill held this worktree's answer"
-                );
             })
             .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !path.exists(),
+            "another pane's kill held this worktree's answer"
+        );
         wait_for_exit(cx, &member_child);
     });
 }
@@ -6652,6 +6718,11 @@ fn an_ordinary_discard_removes_the_worktree() {
                     }
                     assert!(path.is_dir(), "{way}: the files went before the last kill");
                     confirm_local_kill(app, pid, last, &last_session, cleanup, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |app, _| {
                     assert!(!path.exists(), "{way}: Discard left the folder");
                     assert!(app.workspace.worktree(wid).is_none(), "{way}");
                 })

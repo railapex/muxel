@@ -130,6 +130,159 @@ pub enum RepoLoc {
     Remote(Box<RemoteConn>),
 }
 
+/// Local projects opened through a subdirectory or another linked checkout
+/// still change the same refs. Use the same discovery as the branch poll.
+pub(crate) fn repository_dir(root: &Path) -> PathBuf {
+    match find_git_dir(root) {
+        Ok(Some(GitDir::Dot(dir) | GitDir::Bare(dir))) => {
+            let shared = common_git_dir(&dir);
+            real_dir(&shared).unwrap_or(shared)
+        }
+        _ => root.to_owned(),
+    }
+}
+
+/// What was in a local worktree when its owner answered. The status records
+/// include HEAD, the checked-out branch, index object names and file modes.
+/// A second edit of an already dirty file doesn't change its status letter.
+#[derive(PartialEq, Eq)]
+pub(crate) struct WorktreeState {
+    branch: Option<String>,
+    head: Option<String>,
+    checkout: Option<String>,
+    files: [u8; 32],
+    ignored: [u8; 32],
+}
+
+impl WorktreeState {
+    pub(crate) fn read(root: &Path, path: &Path, branch: &str) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let mut files = Sha256::new();
+        let mut ignored = Sha256::new();
+        let mut head = None;
+        let mut checkout = None;
+        if path.try_exists()? {
+            let here = RepoLoc::Local(path.to_owned());
+            let out = git_output(
+                &here,
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--branch",
+                    "--no-renames",
+                    "--untracked-files=all",
+                    "--ignored=traditional",
+                    "--ignore-submodules=none",
+                ],
+            )?;
+            if !out.status.success() {
+                bail!(
+                    "git status: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            for entry in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+                if let Some(value) = entry.strip_prefix(b"# branch.oid ") {
+                    head = Some(std::str::from_utf8(value)?.to_owned());
+                }
+                if let Some(value) = entry.strip_prefix(b"# branch.head ") {
+                    checkout = Some(std::str::from_utf8(value)?.to_owned());
+                }
+                let digest = if entry[0] == b'!' {
+                    &mut ignored
+                } else {
+                    &mut files
+                };
+                digest.update((entry.len() as u64).to_le_bytes());
+                digest.update(entry);
+                let fields = match entry[0] {
+                    b'#' => continue,
+                    b'1' => 9,
+                    b'u' => 11,
+                    b'?' | b'!' => 2,
+                    _ => bail!("unrecognized worktree status"),
+                };
+                let name = entry
+                    .splitn(fields, |b| *b == b' ')
+                    .last()
+                    .context("missing file name")?;
+                let file = path.join(std::str::from_utf8(name)?);
+                let meta = match file.symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    other => other?,
+                };
+                if meta.is_symlink() {
+                    digest.update(file.read_link()?.as_os_str().as_encoded_bytes());
+                } else if meta.is_file() && entry[0] != b'!' {
+                    std::io::copy(&mut std::fs::File::open(file)?, digest)?;
+                } else {
+                    // Include new or rewritten ignored output without reading
+                    // the contents of every build artifact into the window.
+                    digest.update(meta.len().to_le_bytes());
+                    digest.update(
+                        meta.modified()?
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_nanos()
+                            .to_le_bytes(),
+                    );
+                }
+                digest.update([0]);
+            }
+        }
+        let repo = RepoLoc::Local(root.to_owned());
+        Ok(Self {
+            branch: if branch.is_empty() {
+                None
+            } else {
+                verified_ref(&repo, &[&branch_ref(branch)])?
+            },
+            head,
+            checkout,
+            files: files.finalize().into(),
+            ignored: ignored.finalize().into(),
+        })
+    }
+
+    pub(crate) fn branch_unchanged(&self, loc: &RepoLoc, branch: &str) -> bool {
+        verified_ref(loc, &[&branch_ref(branch)]).is_ok_and(|tip| tip == self.branch)
+    }
+
+    pub(crate) fn check(&self, root: &Path, path: &Path, branch: &str) -> Result<()> {
+        if *self != Self::read(root, path, branch)? {
+            bail!(
+                "{}",
+                crate::i18n::t(
+                    "The files or branch changed after you answered. Review the worktree again."
+                )
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn after_commit(&self, root: &Path, path: &Path, branch: &str) -> Result<Self> {
+        let now = Self::read(root, path, branch)?;
+        let here = RepoLoc::Local(path.to_owned());
+        let expected_branch = if self.checkout.as_deref() == Some(branch) {
+            &now.head
+        } else {
+            &self.branch
+        };
+        if now.ignored != self.ignored
+            || now.checkout != self.checkout
+            || &now.branch != expected_branch
+            || verified_ref(&here, &["HEAD^"])? != self.head
+            || uncommitted_files(&here)? != 0
+        {
+            bail!(
+                "{}",
+                crate::i18n::t("The worktree changed during the commit. Review it again.")
+            );
+        }
+        Ok(now)
+    }
+}
+
 impl RepoLoc {
     pub fn uses_windows_paths(&self) -> bool {
         match self {
@@ -2210,7 +2363,7 @@ pub fn delete_branch(repo: &Path, branch: &str) -> bool {
 
 /// Whether `repo` has a local branch `branch`; yes when git can't say. A missing
 /// ref exits 1, and a repository git can't read exits 128.
-fn branch_exists(repo: &Path, branch: &str) -> bool {
+pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
     let missing = command("git")
         .arg("-C")
         .arg(repo)
@@ -2984,10 +3137,11 @@ fn folder_at(loc: &RepoLoc, path: &Path) -> Result<bool> {
 /// git lists, before and after, and never by its words, which can be in any language. The
 /// branch stays with a worktree that git keeps, and with a folder that it doesn't list.
 /// When the worktree has gone already, it stays unless its commits are [`held_elsewhere`].
-pub fn delete_worktree(
+pub(crate) fn delete_worktree(
     loc: &RepoLoc,
     path: &Path,
     branch: &str,
+    answered: Option<&WorktreeState>,
 ) -> (Result<(), WorktreeLeft>, Result<bool>) {
     let left = |registered, error| {
         Err(WorktreeLeft {
@@ -3005,7 +3159,13 @@ pub fn delete_worktree(
         let listed = lists_worktree(loc, path)?;
         Ok((listed, listed || folder_at(loc, path)?))
     };
-    let removed = match look() {
+    let listed = look();
+    if let (Some(state), RepoLoc::Local(root)) = (answered, loc)
+        && let Err(why) = state.check(root, path, branch)
+    {
+        return (left(Some(true), why.to_string()), Ok(false));
+    }
+    let removed = match listed {
         Err(why) => left(None, format!("{why:#}")),
         // Nobody can say whose folder that is.
         Ok((false, true)) => {
@@ -3033,6 +3193,11 @@ pub fn delete_worktree(
         },
     };
     if removal_refused(&removed) {
+        return (removed, Ok(false));
+    }
+    if let Some(state) = answered
+        && !state.branch_unchanged(loc, branch)
+    {
         return (removed, Ok(false));
     }
     let deleted = delete_branch_loc(loc, branch).map(|_| true);
@@ -9537,14 +9702,14 @@ mod tests {
         let loc = RepoLoc::Local(repo.path().to_path_buf());
         let folder = crate::test_support::short_temp_path();
         std::fs::create_dir_all(&folder).unwrap();
-        let (left, branch_gone) = delete_worktree(&loc, &folder, "topic");
+        let (left, branch_gone) = delete_worktree(&loc, &folder, "topic", None);
         let there = folder.exists();
         let _ = std::fs::remove_dir_all(&folder);
         assert!(there && removal_refused(&left), "{left:?}");
         assert!(!branch_gone.unwrap());
 
         // With no folder there either, it has gone already.
-        let (left, branch_gone) = delete_worktree(&loc, &folder, "topic");
+        let (left, branch_gone) = delete_worktree(&loc, &folder, "topic", None);
         assert!(left.is_ok(), "{left:?}");
         assert!(branch_gone.unwrap());
     }
@@ -9569,7 +9734,7 @@ mod tests {
             repo.git(&holder.split(' ').collect::<Vec<_>>());
             let loc = RepoLoc::Local(repo.path().to_path_buf());
             let gone = crate::test_support::short_temp_path();
-            let (left, branch_gone) = delete_worktree(&loc, &gone, "topic/new");
+            let (left, branch_gone) = delete_worktree(&loc, &gone, "topic/new", None);
             assert!(left.is_ok(), "{holder}: {left:?}");
             assert_eq!(branch_gone.unwrap(), goes, "{holder}");
             assert_eq!(branch_exists(repo.path(), "topic/new"), !goes, "{holder}");
