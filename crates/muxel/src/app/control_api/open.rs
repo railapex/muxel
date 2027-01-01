@@ -106,7 +106,11 @@ impl MuxelApp {
                 if !ctl::place_new_pane(&mut project.layout, target, iid, None, true) {
                     return Err("couldn't add a tab to this project".into());
                 }
-                self.workspace.add_instance(page);
+                let opener = caller
+                    .filter(|id| !self.is_closing(*id))
+                    .and_then(|id| self.resource_opener(pid, ResourceOrigin::Pane(id)));
+                page.record_opener(opener, chrono::Utc::now().timestamp_millis());
+                self.record_opened_instance(page);
                 self.waiting_pages.insert(iid);
                 if target.is_none() {
                     // The first tab may already be in front in the active window.

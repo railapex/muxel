@@ -76,6 +76,7 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
+            ("top_level", GUARDED_SEND_VERSION),
             ("system_prompt", SYSTEM_PROMPT_VERSION),
             ("label", LABEL_VERSION),
         ],
@@ -290,6 +291,7 @@ mod tests {
                     cwd: Some("x".into()),
                     name: text(),
                     label: text(),
+                    top_level: true,
                     placement: NewPlacement::Right,
                     background: true,
                     focus: true,

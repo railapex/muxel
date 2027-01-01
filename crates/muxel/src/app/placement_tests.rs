@@ -130,6 +130,51 @@ pub(super) fn text_file(app: &MuxelApp, pid: Uuid, name: &str) -> PathBuf {
 }
 
 #[test]
+fn a_reopened_file_belongs_to_the_last_session_even_through_an_editor() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let (first, second, notes, next) = main
+            .update(cx, |app, _, _| {
+                let first = pane(app, pid, None);
+                let second = pane(app, pid, Some(first));
+                (
+                    first,
+                    second,
+                    text_file(app, pid, "notes.txt"),
+                    text_file(app, pid, "next.txt"),
+                )
+            })
+            .unwrap();
+        let a = open_file(cx, main, main, pid, &notes, ResourceOrigin::Pane(first));
+        let b = open_file(cx, main, main, pid, &next, ResourceOrigin::Pane(a));
+        let owner = |cx: &mut TestAppContext, iid| {
+            main.update(cx, |app, _, _| {
+                let pane = serde_json::to_value(app.workspace.instance(iid).unwrap()).unwrap();
+                (
+                    pane["opened_by"].as_str().map(str::to_owned),
+                    pane["created_at"].as_i64(),
+                    pane["opened_at"].as_i64(),
+                )
+            })
+            .unwrap()
+        };
+        let (parent, created, opened) = owner(cx, b);
+        assert_eq!(parent, Some(first.to_string()));
+        assert!(created.is_some() && opened.is_some());
+        assert_eq!(
+            open_file(cx, main, main, pid, &next, ResourceOrigin::Pane(second)),
+            b
+        );
+        let updated = owner(cx, b);
+        assert_eq!(updated.0, Some(second.to_string()));
+        assert_eq!(updated.1, created);
+        let sidebar = ResourceOrigin::Chrome { near: Some(first) };
+        assert_eq!(open_file(cx, main, main, pid, &next, sidebar), b);
+        assert_eq!(owner(cx, b), updated);
+    });
+}
+
+#[test]
 fn a_link_opens_beside_the_pane_it_was_clicked_in_not_the_focused_one() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");

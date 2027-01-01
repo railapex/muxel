@@ -313,6 +313,7 @@ struct RuntimeStatusState {
     /// provider binding change, unlike `completion_revision`: the held-close
     /// checkpoint spans that change.
     launch_completion_revision: u64,
+    finished_turn: Option<FinishedTurn>,
     /// The current Working spell began after this launch's first submitted
     /// turn was recorded. A spell already running at that submission (an
     /// agent still starting up) doesn't count until it leaves Working.
@@ -383,6 +384,7 @@ impl RuntimeStatusState {
             done_latch: false,
             completion_armed: false,
             launch_completion_revision: 0,
+            finished_turn: None,
             working_after_submission: false,
             draft_before_question: false,
             provider_settled: false,
@@ -1258,6 +1260,24 @@ impl RuntimeStatusState {
             self.fallback_coverage
         };
         let background = background.filter(|_| !exited);
+        // A held close counts even Codex booting a resumed thread. Only a
+        // completed reply can use that launch count as its identity. Titles
+        // can finish a whole turn between reads when there's no reporter.
+        if exited || matches!(status, AgentStatus::Working | AgentStatus::Blocked) {
+            self.finished_turn = None;
+        } else if self.completion_revision != previous_completion_revision
+            || (program_root.is_none() && raw_attributable && title_completions > 0)
+            || (!binding_changed && status == AgentStatus::Done && self.status != status)
+        {
+            self.finished_turn = Some(FinishedTurn {
+                launch: session.id,
+                binding: binding_rev,
+                completion: self.launch_completion_revision,
+                keys: session.key_input_rev(),
+            });
+        } else if binding_changed {
+            self.finished_turn = None;
+        }
         let public_changed = status != self.status
             || background != self.background
             || reason != self.reason
@@ -2897,6 +2917,15 @@ fn coalesce_pending(
             return;
         }
     }
+}
+
+/// A completion in this conversation, even when two turns finish in one drain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FinishedTurn {
+    launch: Uuid,
+    binding: u64,
+    completion: u64,
+    keys: u64,
 }
 
 pub struct TerminalView {
@@ -5614,6 +5643,14 @@ impl TerminalView {
         );
         self.schedule_runtime_deadline(deadline, previous_binding != self.runtime.binding_rev, cx);
         changed
+    }
+
+    pub fn finished_turn(&self) -> Option<FinishedTurn> {
+        self.runtime.finished_turn.filter(|turn| {
+            self.runtime.attributable
+                && turn.binding == self.session.binding_revision()
+                && turn.keys == self.session.key_input_rev()
+        })
     }
 
     fn schedule_runtime_deadline(

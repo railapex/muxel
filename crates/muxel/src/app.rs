@@ -1205,7 +1205,7 @@ fn observe_terminal_activity(
         .current_state()
         .or_else(|| previous.map(activity_state));
     let mut changed = activity.observe(previous_activity, activity_state(status), now);
-    if attended && status == AgentStatus::Done {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -1221,7 +1221,7 @@ fn observe_popout_activity(
     let mut changed = observe_terminal_activity(activity, previous, status, attended, now);
     // A popout has no main-pane focus callback. Record later attendance once,
     // rather than rewriting the workspace every tick while Done stays visible.
-    if attended && status == AgentStatus::Done && activity.has_unattended_completion() {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -2143,7 +2143,7 @@ fn apply_status_sample(
             effect.activity_changed |=
                 activity.observe(previous_activity, activity_state(status), now);
         }
-        if attended && status == AgentStatus::Done {
+        if attended && activity.is_unread() {
             effect.activity_changed |= activity.attend(now);
         }
     }
@@ -7730,6 +7730,14 @@ impl ReplySource {
     }
 }
 
+/// One slot per finished turn. A slow transcript read can only fill its own
+/// slot, even if another turn has already replaced it.
+struct ReplyQuestion {
+    turn: muxel_terminal::FinishedTurn,
+    session_id: Option<String>,
+    text: Arc<std::sync::OnceLock<String>>,
+}
+
 /// The last `max` bytes of a file, lossily decoded (a torn first line is the
 /// caller's to skip).
 /// Physical store paths are required: a redirected `.claude` uses screen fallback.
@@ -8183,6 +8191,7 @@ pub struct MuxelApp {
     /// Last attributable status per instance and the provider binding it was
     /// seen in, to fire notifications on transitions.
     last_status: HashMap<Uuid, SeenStatus>,
+    reply_questions: HashMap<Uuid, ReplyQuestion>,
     /// Last rendered lifecycle copy per instance. Age labels change at coarse
     /// minute/hour/day boundaries without changing the underlying status.
     last_activity_labels: HashMap<Uuid, String>,
@@ -11893,6 +11902,7 @@ impl MuxelApp {
             dev_log: Vec::new(),
             dev_console_window: None,
             last_status: HashMap::new(),
+            reply_questions: HashMap::new(),
             last_activity_labels: HashMap::new(),
             quiet_ticks: 0,
             feed_changed: false,
@@ -16597,6 +16607,7 @@ impl MuxelApp {
             }
         }
         self.last_status.clear();
+        self.reply_questions.clear();
         // An agent's entry leads to its pane, and that one is gone. What muxel
         // reported stays: some of it is about leaving.
         self.notifications.retain(|n| n.instance.is_none());
@@ -16924,7 +16935,7 @@ impl MuxelApp {
         let iid = instance.id;
         project.layout = Some(PaneNode::leaf(iid));
 
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         self.workspace.add_project(project);
         self.show_new_project(pid);
         self.start_new_project_logs(pid, cx);
@@ -20158,6 +20169,7 @@ impl MuxelApp {
             // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
             // is said below.
             let failed = self.program_failed(iid, cx);
+            self.update_reply_question(iid, failed, cx);
             if effect.completed && !failed {
                 if self.auto_read_wanted(iid, pane_active, cx) {
                     to_read_aloud.push(iid);
@@ -20614,6 +20626,7 @@ impl MuxelApp {
         dirty |= self.settle_new_clients(cx);
         let live: HashSet<Uuid> = self.terminal_views().map(|(iid, _)| *iid).collect();
         self.last_status.retain(|iid, _| live.contains(iid));
+        self.reply_questions.retain(|iid, _| live.contains(iid));
         self.last_activity_labels
             .retain(|iid, _| live.contains(iid));
         self.exit_logged.retain(|iid| live.contains(iid));
@@ -21402,7 +21415,7 @@ impl MuxelApp {
                 None => p.layout = Some(PaneNode::leaf(iid)),
             }
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // This does NOT focus (focus is a separate step we skip here).
         self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
@@ -22219,7 +22232,7 @@ impl MuxelApp {
         }) {
             return;
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -22875,6 +22888,9 @@ impl MuxelApp {
                 .open_editor_view(iid)
                 .is_some_and(|editor| editor.read(cx).is_dirty(cx))
         {
+            if self.record_reopen(iid, link.origin) {
+                self.persist();
+            }
             self.focus_resource(iid, link.focus, window, cx);
             self.goto_editor_source_position(iid, link.line, link.column, window, cx);
             if link.focus == OpenFocus::Focus {
@@ -23123,6 +23139,7 @@ impl MuxelApp {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
+            self.record_reopen(iid, origin);
             if let Some(view) = self.browser_view(iid).cloned() {
                 view.update(cx, |v, cx| {
                     if v.url() == url {
@@ -23229,6 +23246,7 @@ impl MuxelApp {
                 {
                     self.navigate_browser(page, url, cx);
                 }
+                self.record_reopen(page, origin);
                 self.focus_resource(page, focus, window, cx);
                 Some(page)
             }
@@ -23780,6 +23798,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         if let Some(iid) = self.find_open_editor(pid, &path, cx) {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             return Some(iid);
         }
@@ -23836,6 +23857,9 @@ impl MuxelApp {
                         editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
                     });
                 }
+            }
+            if self.record_reopen(iid, origin) {
+                self.persist();
             }
             self.focus_resource(iid, focus, window, cx);
             // A remote file is being read again, and says so once it has been.
@@ -24193,6 +24217,9 @@ impl MuxelApp {
                 .then_some(iid)
         });
         if let Some(iid) = open {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             self.request_diff(iid, cx);
             return open;
@@ -24367,7 +24394,7 @@ impl MuxelApp {
     fn place_resource_instance(
         &mut self,
         pid: Uuid,
-        instance: Instance,
+        mut instance: Instance,
         origin: ResourceOrigin,
         placement: Option<PlacementMode>,
     ) -> bool {
@@ -24402,9 +24429,42 @@ impl MuxelApp {
             }
         });
         if placed {
-            self.workspace.add_instance(instance);
+            instance.record_opener(
+                self.resource_opener(pid, origin),
+                chrono::Utc::now().timestamp_millis(),
+            );
+            self.record_opened_instance(instance);
         }
         placed
+    }
+
+    fn record_opened_instance(&mut self, mut instance: Instance) {
+        instance.created_at.get_or_insert_with(|| {
+            instance
+                .opened_at
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+        });
+        self.workspace.add_instance(instance);
+    }
+
+    fn resource_opener(&self, pid: Uuid, origin: ResourceOrigin) -> Option<Uuid> {
+        self.workspace
+            .opener_session(origin.opener()?, pid)
+            .filter(|&session| !self.is_closing(session))
+    }
+
+    fn record_reopen(&mut self, iid: Uuid, origin: ResourceOrigin) -> bool {
+        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+            return false;
+        };
+        let Some(session) = self.resource_opener(pid, origin) else {
+            return false;
+        };
+        let Some(instance) = self.workspace.instance_mut(iid) else {
+            return false;
+        };
+        instance.record_opener(Some(session), chrono::Utc::now().timestamp_millis());
+        true
     }
 
     /// Editor `iid`'s view, docked or popped out.
@@ -33110,7 +33170,7 @@ impl MuxelApp {
         if !ok {
             return;
         }
-        self.workspace.add_instance(inst);
+        self.record_opened_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
@@ -34287,6 +34347,7 @@ impl MuxelApp {
             // Any exit reads as Done. A crash or a lost connection is no finish,
             // and the tick has said what it was.
             let news = effect.news.filter(|_| !failed);
+            self.update_reply_question(iid, failed, cx);
             if effect.completed && !failed {
                 self.tell_browsers_of_reply(iid, cx);
             }
@@ -34363,27 +34424,25 @@ impl MuxelApp {
         }
     }
 
-    /// What `iid`'s last reply can be found in: the terminal's buffer, the tmux
-    /// session behind it, and — for a local Claude pane — its session transcript.
+    /// Only a local Claude pane has a transcript we can read here.
+    fn reply_transcript_path(&self, inst: &Instance) -> Option<PathBuf> {
+        let project = self.workspace.project(inst.project_id)?;
+        if project.remote.is_some() || !is_claude_program(inst.program.as_deref()) {
+            return None;
+        }
+        claude_reply_transcript(
+            &home_dir()?,
+            inst.session_id.as_deref(),
+            inst.session_path.as_deref(),
+        )
+    }
+
     fn reply_source(&self, iid: Uuid, cx: &App) -> Option<ReplySource> {
         let view = self.terminal_view(iid)?;
         let inst = self.workspace.instance(iid)?;
-        let project = self.workspace.project(inst.project_id)?;
-        let local = project.remote.is_none();
-        let transcript = if local && is_claude_program(inst.program.as_deref()) {
-            home_dir().and_then(|home| {
-                claude_reply_transcript(
-                    &home,
-                    inst.session_id.as_deref(),
-                    inst.session_path.as_deref(),
-                )
-            })
-        } else {
-            None
-        };
         Some(ReplySource {
             screen: view.read(cx).recent_text(READ_ALOUD_LINES),
-            transcript,
+            transcript: self.reply_transcript_path(inst),
             announce: self
                 .settings
                 .read_aloud_announce
@@ -34540,22 +34599,87 @@ impl MuxelApp {
         wanted && self.can_auto_read(iid, cx)
     }
 
+    fn update_reply_question(&mut self, iid: Uuid, failed: bool, cx: &App) {
+        let Some(view) = self.terminal_view(iid) else {
+            return;
+        };
+        let view = view.read(cx);
+        let Some(turn) = view.finished_turn().filter(|_| !failed) else {
+            self.reply_questions.remove(&iid);
+            return;
+        };
+        if self
+            .reply_questions
+            .get(&iid)
+            .is_some_and(|q| q.turn == turn)
+        {
+            return;
+        }
+        let Some(inst) = self.workspace.instance(iid) else {
+            return;
+        };
+        let session = Arc::clone(view.session());
+        let eligible = !session.unsent_text() && Self::can_read_reply(inst, view);
+        let transcript = self.reply_transcript_path(inst);
+        let text = Arc::new(std::sync::OnceLock::new());
+        self.reply_questions.insert(
+            iid,
+            ReplyQuestion {
+                turn,
+                session_id: inst.session_id.clone(),
+                text: text.clone(),
+            },
+        );
+        // Remember even a skipped turn. Uncovering a different screen later
+        // cannot make it evidence of what the agent said at this finish.
+        if !eligible {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let screen = session.recent_text(READ_ALOUD_LINES);
+                let jsonl = transcript
+                    .as_deref()
+                    .and_then(|path| read_file_tail(path, READ_ALOUD_TRANSCRIPT_BYTES));
+                if let Some(question) =
+                    muxel_core::readaloud::question_from_turn(&screen, jsonl.as_deref())
+                {
+                    let _ = text.set(question);
+                }
+            })
+            .detach();
+    }
+
+    fn reply_question(&self, inst: &Instance, cx: &App) -> Option<&str> {
+        let question = self.reply_questions.get(&inst.id)?;
+        let view = self.terminal_view(inst.id)?.read(cx);
+        if view.finished_turn() != Some(question.turn)
+            || inst.session_id != question.session_id
+            || view.reply_out_of_sight()
+        {
+            return None;
+        }
+        question.text.get().map(String::as_str)
+    }
+
     /// Whether what `iid` said last can be read out without anybody asking for it.
     fn can_auto_read(&self, iid: Uuid, cx: &App) -> bool {
-        let program = self
-            .workspace
+        self.workspace
             .instance(iid)
-            .and_then(|inst| inst.program.as_deref());
+            .zip(self.terminal_view(iid))
+            .is_some_and(|(inst, view)| Self::can_read_reply(inst, view.read(cx)))
+    }
+
+    fn can_read_reply(inst: &Instance, view: &TerminalView) -> bool {
+        let program = inst.program.as_deref();
         // A title from tmux tells that Codex finished, and not that the reply is on the screen:
         // if the client shows a session that sends no title, muxel doesn't learn of it. And a
         // provider's voice would send that one's text off.
         let by_tmux_title = program.is_some_and(muxel_core::is_codex_program)
-            && self
-                .terminal_view(iid)
-                .is_some_and(|view| view.read(cx).session().titles_are_passed_on());
+            && view.session().titles_are_passed_on();
         muxel_core::readaloud::is_agent_program(program)
             && !by_tmux_title
-            && !self.reply_out_of_sight(iid, cx)
+            && !view.reply_out_of_sight()
     }
 
     /// Whether tmux has something else in front of the agent, or the agent has left its session.

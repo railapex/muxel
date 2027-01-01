@@ -227,6 +227,168 @@ impl Agent {
     }
 }
 
+#[test]
+fn a_written_question_changes_when_claude_finishes_between_samples() {
+    with_agent("claude", true, |cx, window, agent| {
+        let tick = |cx: &mut TestAppContext| {
+            agent.read_status(cx);
+            window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+            cx.run_until_parked();
+            ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}))["result"]["asks"].clone()
+        };
+        agent.draw_box("");
+        tick(cx);
+        for reply in ["Open the file?", "Publish it?"] {
+            let output = format!(
+                "\x1b]0;⠋ demo\x07\x1b]0;✳ demo\x07\x1b[2J\x1b[H❯ Review\r\n● {reply}\r\n────\r\n❯\r\n────"
+            );
+            agent.session.process_probe_output(output.as_bytes());
+            assert_eq!(tick(cx), reply);
+        }
+    });
+}
+
+#[test]
+fn a_written_question_survives_screen_changes_until_input_or_the_next_turn() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":pane}))["result"]["asks"].clone()
+        };
+        let observe = |cx: &mut TestAppContext, output: &[u8], expected| {
+            agent.session.process_probe_output(output);
+            agent.read_status(cx);
+            poll_app(cx, |cx| {
+                window
+                    .read_with(cx, |app, cx| {
+                        app.terminals[&pane].read(cx).status() == expected
+                    })
+                    .unwrap()
+            });
+            window
+                .update(cx, |app, window, cx| app.tick(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        agent.session.mark_turn_submitted();
+        observe(cx, b"\x1b]7501;state=working\x07", AgentStatus::Working);
+        let done = "\x1b[2J\x1b[H› Review\r\n\r\n• Finished.\r\n\r\n  Keep the file?\x1b]7501;state=done\x07".as_bytes();
+        observe(cx, done, AgentStatus::Done);
+        assert_eq!(status(cx), "Keep the file?");
+        agent
+            .session
+            .process_probe_output(b"\x1b[2J\x1b[HAnother screen.");
+        let show = ask(cx, window, 1, json!({"cmd":"show","agent":pane}));
+        assert_eq!(show["result"]["agent"]["asks"], "Keep the file?", "{show}");
+        assert!(show["result"]["question"].is_null());
+        // The last character can arrive after Done and before the worker reads.
+        observe(cx, b"\x1b]7501;state=working\x07", AgentStatus::Working);
+        agent.session.process_probe_output(
+            "\x1b[2J\x1b[H› Review\r\n\r\n• Publish now\x1b]7501;state=done\x07".as_bytes(),
+        );
+        agent.read_status(cx);
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                agent.session.process_probe_output(b"?");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(status(cx), "Publish now?");
+        observe(cx, b"\x1b]7501;state=working\x07", AgentStatus::Working);
+        observe(
+            cx,
+            "\r\n› Yes\x1b]7501;state=done\x07".as_bytes(),
+            AgentStatus::Done,
+        );
+        assert!(status(cx).is_null());
+        observe(cx, b"\x1b]7501;state=working\x07", AgentStatus::Working);
+        assert!(status(cx).is_null());
+        observe(cx, done, AgentStatus::Done);
+        let panes = ask(cx, window, 1, json!({"cmd":"panes"}));
+        assert_eq!(
+            panes["result"]["projects"][0]["agents"][0]["asks"],
+            "Keep the file?"
+        );
+        agent.session.write_user_input(b"y");
+        assert!(status(cx).is_null());
+    });
+}
+
+#[test]
+fn answering_a_permission_card_does_not_hide_the_next_written_question() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        agent
+            .session
+            .process_probe_output(b"\x1b]0;019f95d7-db31-7db0-904d-9e08330e0011 | Ready\x07");
+        let observe = |cx: &mut TestAppContext, output: &str, expected| {
+            agent.session.process_probe_output(output.as_bytes());
+            agent.read_status(cx);
+            poll_app(cx, |cx| {
+                window
+                    .read_with(cx, |app, cx| {
+                        app.terminals[&pane].read(cx).status() == expected
+                    })
+                    .unwrap()
+            });
+            window
+                .update(cx, |app, window, cx| app.tick(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        agent.session.mark_turn_submitted();
+        observe(cx, "\x1b]7501;state=working\x07", AgentStatus::Working);
+        observe(
+            cx,
+            "\x1b[2J\x1b[HRun tests?\r\n1. Yes\r\n2. No\x1b]7501;state=blocked:kind=permission\x07",
+            AgentStatus::Blocked,
+        );
+        let answer = ask(
+            cx,
+            window,
+            1,
+            json!({"cmd":"answer","agent":pane,"option":"1"}),
+        );
+        assert_eq!(answer["result"]["answered"], "1", "{answer}");
+        observe(
+            cx,
+            "\x1b[2J\x1b[H\x1b]7501;state=working\x07",
+            AgentStatus::Working,
+        );
+        observe(
+            cx,
+            "\x1b[2J\x1b[H› Review\r\n\r\n• Publish the results?\x1b]7501;state=done\x07",
+            AgentStatus::Done,
+        );
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":pane}))["result"]["asks"].clone()
+        };
+        assert_eq!(status(cx), "Publish the results?");
+        // Resuming a different thread reports startup work with the old answer
+        // still visible, even though no turn ran in the new thread.
+        agent.session.process_probe_output(
+            b"\x1b]0;019f95d7-db31-7db0-904d-9e08330e0012 | Ready\x07\x1b]7501;state=working\x07\x1b]7501;state=idle\x07",
+        );
+        agent.read_status(cx);
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        cx.run_until_parked();
+        assert!(status(cx).is_null());
+        // A peer can replace a conversation without replacing its terminal.
+        agent.session.mark_turn_submitted();
+        observe(cx, "\x1b]7501;state=working\x07", AgentStatus::Working);
+        observe(cx, "\x1b]7501;state=done\x07", AgentStatus::Done);
+        assert_eq!(status(cx), "Publish the results?");
+        window
+            .update(cx, |app, _, _| {
+                app.workspace.instance_mut(pane).unwrap().session_id =
+                    Some(Uuid::new_v4().to_string());
+            })
+            .unwrap();
+        assert!(status(cx).is_null());
+    });
+}
+
 /// What the run is told of the fix.
 fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
     poll_app(cx, |cx| {
