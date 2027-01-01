@@ -17386,7 +17386,7 @@ impl MuxelApp {
         if self.maximized.is_some_and(|m| m != iid) && self.maximized_group().contains(&iid) {
             self.maximized = Some(iid);
         }
-        if attend {
+        if attend && self.on_screen(iid) {
             self.attend_instance(iid, cx);
         }
     }
@@ -17397,7 +17397,9 @@ impl MuxelApp {
         self.clear_notifications_for(iid);
         let runtime_completion = self.terminals.get(&iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.status() == AgentStatus::Done && view.status_attributable()
+            view.status() == AgentStatus::Done
+                && view.status_attributable()
+                && !self.program_failed(iid, cx)
         });
         let can_attend = self
             .workspace
@@ -20099,7 +20101,8 @@ impl MuxelApp {
             // it cannot reappear as unseen after restart.
             let pane_active = Some(iid) == focused;
             let owning_window_active = self.instance_window_active(iid);
-            let attended = owning_window_active && pane_active;
+            let attended = owning_window_active && pane_active && self.on_screen(iid);
+            let failed = self.program_failed(iid, cx);
             let (preserve_restored, keep_restore_guard) =
                 restored_activity_sample(restoring, submitted_turn, raw_status);
             if !keep_restore_guard {
@@ -20112,6 +20115,7 @@ impl MuxelApp {
                 &mut record,
                 self.workspace
                     .instance_mut(iid)
+                    .filter(|_| !failed)
                     .map(|instance| &mut instance.activity),
                 StatusSample::from_runtime(
                     runtime,
@@ -20166,9 +20170,6 @@ impl MuxelApp {
             if changed {
                 dirty |= clear_stale_agent_notification(&mut self.notifications, iid, status);
             }
-            // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
-            // is said below.
-            let failed = self.program_failed(iid, cx);
             self.update_reply_question(iid, failed, cx);
             if effect.completed && !failed {
                 if self.auto_read_wanted(iid, pane_active, cx) {
@@ -34170,7 +34171,10 @@ impl MuxelApp {
     fn program_failed(&self, iid: Uuid, cx: &App) -> bool {
         self.terminal_view(iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.exited() && view.exit_code() != Some(0)
+            view.exited()
+                && (view.exit_code() != Some(0)
+                    || view.exit_read_error().is_some()
+                    || view.exit_signal().is_some())
         })
     }
 
@@ -34288,7 +34292,7 @@ impl MuxelApp {
                     (
                         *iid,
                         self.terminal_activity_sample(*iid, view),
-                        view.exited() && view.exit_code() != Some(0),
+                        self.program_failed(*iid, cx),
                         popout.window,
                     )
                 })
@@ -34311,6 +34315,7 @@ impl MuxelApp {
                 &mut record,
                 self.workspace
                     .instance_mut(iid)
+                    .filter(|_| !failed)
                     .map(|instance| &mut instance.activity),
                 StatusSample::from_runtime(
                     sample.runtime,
@@ -34619,8 +34624,10 @@ impl MuxelApp {
             return;
         };
         let session = Arc::clone(view.session());
-        let eligible = !session.unsent_text() && Self::can_read_reply(inst, view);
-        let transcript = self.reply_transcript_path(inst);
+        let eligible = self.settings.control_enabled
+            && turn.printed_reply
+            && !session.unsent_text()
+            && Self::can_read_reply(inst, view);
         let text = Arc::new(std::sync::OnceLock::new());
         self.reply_questions.insert(
             iid,
@@ -34635,6 +34642,7 @@ impl MuxelApp {
         if !eligible {
             return;
         }
+        let transcript = self.reply_transcript_path(inst);
         cx.background_executor()
             .spawn(async move {
                 let screen = session.recent_text(READ_ALOUD_LINES);

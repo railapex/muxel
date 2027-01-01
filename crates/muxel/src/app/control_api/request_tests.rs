@@ -488,7 +488,7 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
             opened["result"]["agent"],
             muxel_core::control::short_id(page)
         );
-        let again = ask(cx, window, 17, command);
+        let again = ask(cx, window, 17, command.clone());
         assert_eq!(again["result"]["uuid"], page.to_string(), "{again}");
         window
             .update(cx, |app, window, _| {
@@ -510,6 +510,23 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
             .unwrap();
         assert_eq!(opened["result"]["waiting"], true, "{opened}");
         assert_eq!(again["result"]["waiting"], true, "{again}");
+        let (other, created) = window
+            .update(cx, |app, _, _| {
+                let other = Instance::shell(pid);
+                let id = other.id;
+                app.workspace.add_instance(other);
+                (id, app.workspace.instance(page).unwrap().created_at)
+            })
+            .unwrap();
+        let reused = ask_from(cx, &app, 17, command, Some(other), |_| {});
+        assert_eq!(reused["result"]["uuid"], page.to_string());
+        window
+            .read_with(cx, |app, _| {
+                let tab = app.workspace.instance(page).unwrap();
+                assert_eq!(tab.opened_by, Some(other));
+                assert_eq!(tab.created_at, created);
+            })
+            .unwrap();
     });
 }
 
@@ -613,7 +630,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new","version":2},
         {"name":"new.model","version":3},
         {"name":"new.effort","version":3},
-        {"name":"new.top_level","version":2},
+        {"name":"new.top_level","version":18},
         {"name":"new.system_prompt","version":4},
         {"name":"new.label","version":14},
         {"name":"new_status","version":2},

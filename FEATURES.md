@@ -2174,13 +2174,13 @@ feature is added or changed, update the matching entry here in the same change**
 - **Written questions** — when a finished reply ends with a question,
   `status`, `panes` and the agent in `show` can include its last paragraph
   as `asks`. Muxel checks the screen for the sent prompt and an assistant
-  reply. A matching Claude transcript can identify the reply after the
-  prompt scrolls away. Typing, starting a turn or changing conversations
-  clears the question. Only a provider's choices accept `ctl answer`.
+  reply in the same turn. Muxel skips this check with outside control off.
+  Typing, starting a turn or changing conversations clears the question.
+  Only a provider's choices accept `ctl answer`.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
   version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
-  `new.top_level` (v2), `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
+  `new.top_level` (v18), `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
   `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
   Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what

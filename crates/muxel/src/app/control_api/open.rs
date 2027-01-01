@@ -84,6 +84,11 @@ impl MuxelApp {
         #[cfg(not(target_os = "linux"))]
         {
             let iid = if let Some(iid) = self.browser_showing(pid, &url, cx) {
+                if let Some(id) = caller.filter(|id| !self.is_closing(*id))
+                    && self.record_reopen(iid, ResourceOrigin::Pane(id))
+                {
+                    self.persist();
+                }
                 iid
             } else {
                 let Some(project) = self.workspace.project_mut(pid) else {
