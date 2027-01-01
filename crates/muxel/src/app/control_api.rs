@@ -1834,6 +1834,10 @@ impl MuxelApp {
             status_since: ctl::status_since(&inst.activity),
             last_spoke_at: inst.activity.last_spoke_at(),
             is_unread: inst.activity.is_unread(),
+            asks: self
+                .terminal_view(inst.id)
+                .filter(|_| muxel_core::readaloud::is_agent_program(inst.program.as_deref()))
+                .and_then(|view| view.read(cx).written_question()),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)

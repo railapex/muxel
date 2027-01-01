@@ -788,6 +788,9 @@ pub struct AgentInfo {
     pub last_spoke_at: Option<i64>,
     #[serde(default)]
     pub is_unread: bool,
+    /// Last reply's closing question. Separate from a provider's option card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
     /// This run of the pane's terminal: a new id each time muxel opens a terminal
     /// for the pane (starting or restarting its program, reconnecting or
     /// recovering its session, reopening its workspace), so a caller can tell
@@ -1990,7 +1993,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
         }
         "projects" => "usage: muxel ctl projects\nList every project and its agent counts.",
         "panes" => {
-            "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
+            "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project. An agent's asks is a written question. Use ctl show to inspect a provider card."
         }
         "new" => {
             "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --top-level leaves the pane without a recorded parent. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply. The --top-level option requires protocol v18."
@@ -2002,10 +2005,10 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl label AGENT [TEXT]\nSet a saved label of up to 100 characters on one line. Omit TEXT to clear it. Labels cannot start with '-' or contain '/'. IDs, `pane<ID>`, `active`, `focused` and `.` are reserved. Returns id, uuid, name and label. Requires protocol v14."
         }
         "status" => {
-            "usage: muxel ctl status [AGENT]\nShow one agent's status or every agent's status. A terminal's `send` says whether a send without options would be admitted now, or else its refusal's code, with a reason if it has one. It doesn't ask tmux whether another muxel has claimed the agent; `send` does."
+            "usage: muxel ctl status [AGENT]\nShow one agent's status or every agent's status. A terminal's `send` says whether a send without options would be admitted now, or else its refusal's code, with a reason if it has one. It doesn't ask tmux whether another muxel has claimed the agent; `send` does. The optional asks field is a written question for ctl send. Look in ctl show for a card with choices for ctl answer."
         }
         "show" => {
-            "usage: muxel ctl show AGENT [--full]\nShow the last prompt, reply and pending question; --full includes the whole reply. The agent's session_id is the conversation the prompt and the reply are from, and the one to pin a send to that answers them. It doesn't say which one the question is from. Without a session_id, don't pin a send to this text: it can be from a conversation the agent has left."
+            "usage: muxel ctl show AGENT [--full]\nShow the last prompt, reply and pending question; --full includes the whole reply. The agent's session_id is the conversation the prompt and the reply are from, and the one to pin a send to that answers them. It doesn't say which one the question is from. Without a session_id, don't pin a send to this text: it can be from a conversation the agent has left. Use ctl send for a written question in agent.asks. Only a provider card with choices in question accepts ctl answer."
         }
         "screen" => {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
@@ -3878,6 +3881,7 @@ mod tests {
             status_since: None,
             last_spoke_at: None,
             is_unread: false,
+            asks: None,
             launch_id: None,
             session_id: None,
             send: None,

@@ -2171,6 +2171,15 @@ feature is added or changed, update the matching entry here in the same change**
 - **Unread activity** — `last_spoke_at` is the last finish or request for
   input in Unix milliseconds. `is_unread` stays true through a subsequent
   turn until you visit the pane.
+- **Written questions** — for an idle or done agent without a card,
+  `status`, `panes` and the agent in `show` include `asks` when the visible
+  reply above the input ends in a question. A submission hides it until
+  the next finish. A silent turn can leave the old question visible.
+  Only the visible end of a long question is shown, including in tmux.
+  Claude, Codex, Grok and Antigravity have recognized reply layouts.
+  A draft in Antigravity can hide the reply marker. If `ctl wait` returns
+  before the final line appears, read `status` again after it arrives.
+  Use `ctl send` to reply. Only a provider's choices accept `ctl answer`.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
   version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
