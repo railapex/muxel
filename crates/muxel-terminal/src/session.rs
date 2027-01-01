@@ -4432,6 +4432,10 @@ impl TerminalSession {
         self.runtime_evidence_at(cursor, SystemTime::now())
     }
 
+    pub(crate) fn submission_seq(&self) -> u64 {
+        self.evidence.lock().submission_seq()
+    }
+
     /// Lifecycle evidence for the runtime reducer at wall-clock time `now`:
     /// title edges after `cursor` (`None`: from the current binding's start)
     /// and whether a turn was submitted in the current binding.
