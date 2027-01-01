@@ -99,6 +99,12 @@ const COMMANDS: &[CommandSpec] = &[
         fields: &["agent", "text"],
         versioned: &[],
     },
+    CommandSpec {
+        name: "stopped",
+        version: super::STOPPED_VERSION,
+        fields: &["agent", "session_id", "kind", "text"],
+        versioned: &[],
+    },
     plain("status", &["agent"]),
     plain("show", &["agent", "full"]),
     plain("screen", &["agent", "lines"]),
@@ -321,6 +327,12 @@ mod tests {
             },
             Command::Label {
                 agent: "x".into(),
+                text: "example".into(),
+            },
+            Command::Stopped {
+                agent: "x".into(),
+                session_id: "session".into(),
+                kind: crate::control::StopKind::Review,
                 text: "example".into(),
             },
             Command::Status { agent: text() },

@@ -751,6 +751,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new.label","version":14},
         {"name":"new_status","version":2},
         {"name":"label","version":14},
+        {"name":"stopped","version":19},
         {"name":"send.launch_id","version":2},
         {"name":"send.session_id","version":5},
         {"name":"close","version":9},

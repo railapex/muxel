@@ -101,21 +101,44 @@ impl MuxelApp {
         live
     }
 
-    /// Called as each terminal's activity is committed. The app observer will
-    /// publish changed rows together, after the tick has finished.
-    pub(super) fn record_sidebar(&mut self, id: Uuid, now: i64, cx: &App) -> bool {
+    /// The tick has just recorded activity. A report between ticks instead
+    /// reads the live decision for the named pane alone.
+    pub(super) fn record_sidebar(&mut self, id: Uuid, now: i64, cx: &App, recorded: bool) -> bool {
+        if !recorded
+            && self
+                .sidebar_order
+                .position(&self.workspace.instances, id)
+                .is_none()
+        {
+            self.sidebar_order.reindex(&self.workspace.instances);
+        }
         let Some(pane) = self.sidebar_instance(id) else {
             return false;
         };
         let Some(view) = self.terminals.get(&id) else {
             return false;
         };
-        let decision = self.resolved_attention(pane, now, cx, true);
-        let entry = Entry::new(pane, !view.read(cx).exited(), decision.map(|d| d.since));
+        let view = view.read(cx);
+        let decision = self.resolved_attention(pane, now, cx, recorded);
+        let shown = decision.as_ref().is_some_and(|d| d.reported.is_some());
+        let waiting = decision.filter(|d| d.your_move()).map(|d| d.since);
+        let entry = Entry::new(pane, !view.exited(), waiting);
+        let expired = !shown
+            && self
+                .reports
+                .get(&id)
+                .is_some_and(|r| !r.current(pane, view));
+        let changed = if expired {
+            self.reports.remove(&id).is_some_and(|r| r.shown)
+        } else {
+            self.reports
+                .get_mut(&id)
+                .is_some_and(|r| super::set_changed(&mut r.shown, shown))
+        };
         let Some(slot) = self.sidebar_order.index.get_mut(&id) else {
             return true;
         };
-        super::set_changed(&mut slot.entry, Some(entry))
+        super::set_changed(&mut slot.entry, Some(entry)) || changed
     }
 
     /// Called after an app change, including changes in a secondary window.
@@ -190,6 +213,10 @@ impl MuxelApp {
         if projects.len() != self.workspace.projects.len() {
             let live: HashSet<_> = self.workspace.projects.iter().map(|p| p.id).collect();
             projects.retain(|id, _| live.contains(id));
+        }
+        if reindexed {
+            self.reports
+                .retain(|id, _| self.sidebar_order.index.contains_key(id));
         }
         self.sidebar_order.projects = projects;
         changed

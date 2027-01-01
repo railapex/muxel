@@ -71,6 +71,7 @@ pub(super) struct ShellPrompt {
 
 #[derive(Default)]
 struct PromptState {
+    accepted_keys: u64,
     reading: ShellCloseReading,
     partial: bool,
     typed: bool,
@@ -133,6 +134,10 @@ impl ShellPrompt {
         self.screen_reading().1
     }
 
+    pub fn accepted_keys(&self) -> u64 {
+        self.state.lock().accepted_keys
+    }
+
     /// Queue input and record its boundary without racing an output mark.
     /// `send` must queue bytes without doing PTY I/O.
     pub fn write(
@@ -162,6 +167,7 @@ impl ShellPrompt {
         state.read_at_input = read;
         Self::record_observation(&mut state.reading);
         if let Some(bytes) = bytes {
+            state.accepted_keys = state.accepted_keys.wrapping_add(1);
             let enter = if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
                 None
             } else {

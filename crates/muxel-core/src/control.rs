@@ -35,6 +35,8 @@ impl BackgroundWork {
 }
 
 mod request;
+#[cfg(test)]
+mod stopped_tests;
 pub use request::{capabilities, read_request, request_version};
 pub mod theme;
 pub use theme::{ThemeChoice, ThemeRequest};
@@ -76,6 +78,48 @@ pub const LABEL_VERSION: u32 = 14;
 pub const OPEN_VERSION: u32 = 17;
 /// Refuse to silently attach a parent on a host that predates --top-level.
 pub const TOP_LEVEL_VERSION: u32 = 18;
+pub const STOPPED_VERSION: u32 = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopKind {
+    Question,
+    Review,
+    Waiting,
+    Done,
+    Clear,
+}
+
+impl StopKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Review => "review",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+            Self::Clear => "clear",
+        }
+    }
+
+    pub fn check_text(self, text: &str) -> Result<&str, String> {
+        if self == Self::Clear && !text.is_empty() {
+            return Err("--clear takes no text".into());
+        }
+        if text.chars().any(is_hidden_char) || text.chars().count() > 200 {
+            return Err("stopped takes one line of up to 200 visible characters".into());
+        }
+        Ok(text.trim())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub kind: String,
+    pub source: String,
+    pub text: Option<String>,
+    /// Unix milliseconds.
+    pub since: i64,
+}
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -209,6 +253,14 @@ pub enum Command {
     /// Change a saved routing label without renaming the pane.
     Label {
         agent: String,
+        #[serde(default)]
+        text: String,
+    },
+    /// Report why this conversation stopped, without sending input.
+    Stopped {
+        agent: String,
+        session_id: String,
+        kind: StopKind,
         #[serde(default)]
         text: String,
     },
@@ -797,6 +849,10 @@ pub struct AgentInfo {
     /// Last reply's closing question. Separate from a provider's option card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<String>,
+    #[serde(default)]
+    pub your_move: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
     /// This run of the pane's terminal: a new id each time muxel opens a terminal
     /// for the pane (starting or restarting its program, reconnecting or
     /// recovering its session, reopening its workspace), so a caller can tell
@@ -1910,7 +1966,7 @@ usage: muxel ctl <command> [args]
   theme [NAME | --file PATH [NAME] | --clear]
                                  show, follow or clear a local desktop theme
   projects                       list projects
-  attention                      list questions and pending creation approvals
+  attention                      list questions, reviews and pending creation approvals
   focus AGENT                    show or mark a pane without taking the keyboard
   panes [PROJECT]                pane layout and agents (all projects, or one)
   new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down]
@@ -1921,6 +1977,8 @@ usage: muxel ctl <command> [args]
                                  --background is a compatibility no-op; --prompt - reads stdin
   new-status REQUEST_ID          poll a pending creation's final reply
   label AGENT [TEXT]             set a saved label or clear it without TEXT
+  stopped AGENT question|review|waiting|done [TEXT] --session-id ID
+  stopped AGENT --clear --session-id ID
   open PROJECT URL               add an http or https page to a project
   status [AGENT]                 an agent's status (or every agent's)
   show AGENT [--full]            last prompt, last reply, pending question
@@ -2015,7 +2073,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
         }
         "projects" => "usage: muxel ctl projects\nList every project and its agent counts.",
         "attention" => {
-            "usage: muxel ctl attention\nList questions, trust, sign-in and update cards and pending terminal creation approvals, oldest first. Written questions include asks. Requires protocol v12. Use ctl show to inspect a provider card. A written question in asks takes a reply through ctl send."
+            "usage: muxel ctl attention\nList questions, reviews, trust, sign-in and update cards and pending terminal creation approvals, oldest first. Written questions include asks. Requires protocol v12. Use ctl show to inspect a provider card. A written question in asks takes a reply through ctl send."
         }
         "focus" => {
             "usage: muxel ctl focus AGENT\nShow a pane without taking the keyboard or raising its window. Returns shown, marked and, when hidden, reason (same_group, hidden, other_project)."
@@ -2028,6 +2086,9 @@ pub fn command_help(command: &str) -> Option<&'static str> {
         }
         "new-status" => {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
+        }
+        "stopped" => {
+            "usage: muxel ctl stopped AGENT question|review|waiting|done [TEXT] --session-id ID\n       muxel ctl stopped AGENT --clear --session-id ID\nReport why this conversation stopped. Use one line of up to 200 characters. Put --session-id ID before -- TEXT for literal text starting with a dash. Requires protocol v19."
         }
         "label" => {
             "usage: muxel ctl label AGENT [TEXT]\nSet a saved label of up to 100 characters on one line. Omit TEXT to clear it. Labels cannot start with '-' or contain '/'. IDs, `pane<ID>`, `active`, `focused` and `.` are reserved. Returns id, uuid, name and label. Requires protocol v14."
@@ -2087,6 +2148,7 @@ fn unknown_command_error(command: &str) -> String {
             "new",
             "new-status",
             "label",
+            "stopped",
             "open",
             "status",
             "show",
@@ -2210,6 +2272,10 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             flag if matches!(cmd.as_str(), "label" | "focus") && flag.starts_with("--") => {
                 return Err(format!("unknown {cmd} option {flag}"));
             }
+            "--clear" if cmd == "stopped" && words.len() == 1 => words.push(arg.clone()),
+            flag if cmd == "stopped" && flag.starts_with("--") && flag != "--session-id" => {
+                return Err(format!("unknown stopped option {flag}"));
+            }
             "--full" => full = true,
             "--turn" => turn = true,
             "--force" => force = true,
@@ -2236,8 +2302,8 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     if launch_id.is_some() && cmd != "send" {
         return Err("--launch-id is only valid with send".into());
     }
-    if session_id.is_some() && cmd != "send" {
-        return Err("--session-id is only valid with send".into());
+    if session_id.is_some() && !matches!(cmd.as_str(), "send" | "stopped") {
+        return Err("--session-id is only valid with send or stopped".into());
     }
     let agent = |words: &[String]| -> Result<String, String> {
         words
@@ -2284,6 +2350,26 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             Command::Label {
                 agent,
                 text: pane_label(words.get(1).map_or("", String::as_str))?.into(),
+            }
+        }
+        "stopped" => {
+            at_most(3)?;
+            let agent = agent(&words)?;
+            let kind = match words.get(1).map(String::as_str) {
+                Some("--clear") => StopKind::Clear,
+                Some("question") => StopKind::Question,
+                Some("review") => StopKind::Review,
+                Some("waiting") => StopKind::Waiting,
+                Some("done") => StopKind::Done,
+                _ => return Err("stopped needs question, review, waiting, done or --clear".into()),
+            };
+            Command::Stopped {
+                agent,
+                session_id: session_id.ok_or("stopped needs --session-id ID")?,
+                kind,
+                text: kind
+                    .check_text(words.get(2).map_or("", String::as_str))?
+                    .into(),
             }
         }
         "status" => {
@@ -2647,10 +2733,19 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   rely on an option you haven't seen listed.
 - `muxel ctl projects` - every project: id, name, folder, git branch, and how
   many agents are working / blocked / done / idle.
-- `muxel ctl attention` lists cards, written questions and creation approvals
+- `muxel ctl attention` lists cards, questions, reviews and creation approvals
   by descending `age_ms`. The `asks` text is a written question without options.
   A question from a finish ahead of the timer has `is_unread` true and age zero.
   Without a recorded finish, an idle question ages from its first reading.
+- `muxel ctl stopped AGENT question|review|waiting|done [TEXT] --session-id ID`
+  reports why a turn ended in a confirmed local Claude or Codex conversation.
+  Use the conversation ID of the turn you are reporting. A question or review
+  calls for the person's attention. Waiting and done leave it off the list.
+  In `attention` these reports have kind `reported_question` or
+  `reported_review`. Only a provider card can have kind `question`.
+  A card still takes priority. Use one line up to 200 characters or omit it.
+  `muxel ctl stopped AGENT --clear --session-id ID` removes the report.
+  See `your_move` and `decision` in status, panes and show.
 - `muxel ctl focus AGENT` shows the pane if that leaves the user's tab in view.
   It marks an unseen pane and never takes the keyboard or raises a window.
 - `muxel ctl panes [PROJECT]` - the pane layout and every agent in it: id, name,
@@ -3932,6 +4027,8 @@ mod tests {
             last_spoke_at: None,
             is_unread: false,
             asks: None,
+            your_move: false,
+            decision: None,
             launch_id: None,
             session_id: None,
             send: None,
