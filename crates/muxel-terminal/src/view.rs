@@ -15,7 +15,7 @@ use crate::startup::{AntigravityFooter, StartupQuestion, TaskNotStarted};
 use alacritty_terminal::term::ClipboardType;
 use anyhow::Context as _;
 use gpui::*;
-use muxel_core::control::BackgroundWork;
+use muxel_core::control::{BackgroundWork, StartupBlockerKind};
 use muxel_core::tmux::PanePlace;
 use std::borrow::Cow;
 use std::rc::{Rc, Weak};
@@ -272,9 +272,37 @@ impl TerminalRuntimeSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionKind {
+    Startup(StartupBlockerKind),
+    Blocked(ProgramStatusKind),
+}
+
+/// One uninterrupted appearance of a decision. A queued write can finish
+/// after the provider has already replaced the card it answered.
+pub struct DecisionCard {
+    pub kind: DecisionKind,
+    pub since: i64,
+    identity: String,
+    answered_at: std::cell::Cell<Option<i64>>,
+}
+
+impl DecisionCard {
+    pub fn answered(&self, at: i64) {
+        self.answered_at.set(Some(at));
+    }
+
+    pub fn just_answered(&self, now: i64) -> bool {
+        self.answered_at
+            .get()
+            .is_some_and(|at| now < at.saturating_add(muxel_core::control::ANSWER_GRACE_MS))
+    }
+}
+
 struct RuntimeStatusState {
     status: AgentStatus,
     reason: TerminalStatusReason,
+    decision: Option<Rc<DecisionCard>>,
     /// See [`status_is_attributable`].
     attributable: bool,
     /// See [`screen_hold_after`].
@@ -357,6 +385,7 @@ impl RuntimeStatusState {
         Self {
             status: AgentStatus::Idle,
             reason: TerminalStatusReason::Quiet,
+            decision: None,
             attributable: true,
             screen_held: false,
             coverage,
@@ -454,6 +483,8 @@ impl RuntimeStatusState {
         let program_root = (!exited).then_some(program_status.root.as_ref()).flatten();
         let previous_report = self.program_status_revision;
         let program_status_cleared = program_status.clear_revision > previous_report;
+        let mut decision_ended =
+            program_status_cleared || program_status.resumed_revision > previous_report;
         let program_status_changed_source =
             program_root.is_some() != self.program_status_active || program_status_cleared;
         self.program_status_revision = program_status.revision;
@@ -468,6 +499,7 @@ impl RuntimeStatusState {
             self.done_latch = false;
             self.completion_armed = false;
             self.provider_settled = false;
+            self.decision = None;
             self.grok_blocked_at = None;
             self.grok_screen_working_at = None;
             self.last_screen_capture = None;
@@ -585,6 +617,11 @@ impl RuntimeStatusState {
                 let statuses = title_status_trace(title_provider, muse_cwd_label, run);
                 working_to_nonworking = has_working_to_nonworking_edge(&statuses);
                 for status in statuses {
+                    // Without a root report the title can be the only
+                    // evidence of work between two identical questions.
+                    decision_ended |= program_root.is_none()
+                        && status == AgentStatus::Working
+                        && self.semantic_title_status != Some(AgentStatus::Working);
                     // Observe the existing latch rules over each ordered edge,
                     // without changing the reducer's level/debounce decisions.
                     let (_, next_latch, next_armed) = latch_done_after_readiness(
@@ -685,6 +722,10 @@ impl RuntimeStatusState {
         let content_generation = session.content_generation();
         let has_visible_sources = !working_markers.is_empty()
             || !blocked_markers.is_empty()
+            // An agent can stay Blocked across different questions.
+            || program_root.map_or(self.status == AgentStatus::Blocked, |root| {
+                root.state == ProgramState::Blocked
+            })
             || needs_provider_screen_scan;
         let mut next_deadline = session.program_status_sync_deadline();
         let mut claude_frame = None;
@@ -709,6 +750,7 @@ impl RuntimeStatusState {
                 now,
             )
         };
+        let mut card_screen = None;
         match plan {
             StatusScreenCapture::Now => {
                 self.content_generation = content_generation;
@@ -722,10 +764,12 @@ impl RuntimeStatusState {
                 // Codex and Grok report nothing while they ask this, so an
                 // unread question would leave the pane reading Idle. Claude's is
                 // read above by its key hints, unless a narrow pane wraps them.
-                if matches!(
-                    title_provider,
-                    TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
-                ) && folder_trust_card(title_provider, &captured)
+                let trust = folder_trust_card(title_provider, &captured);
+                if trust
+                    && matches!(
+                        title_provider,
+                        TitleProvider::Claude | TitleProvider::Codex | TitleProvider::Grok
+                    )
                 {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
@@ -758,15 +802,18 @@ impl RuntimeStatusState {
                     }
                     self.antigravity_ui |= footer.is_some();
                 }
+                // A recognized input box rules out a login or update card.
+                let composer = matches!(screen, Cow::Owned(_));
                 if title_provider == TitleProvider::Claude
                     && program_root.is_some_and(|root| root.state == ProgramState::Working)
-                    && matches!(screen, Cow::Owned(_))
+                    && composer
                     && session.launch_work() != muxel_core::pane_work::LaunchWork::Client
                     && !session.delivers_through_tmux()
                     && session.grid_metrics().1 == 0
                 {
                     claude_frame = claude_prompt_status(&captured);
                 }
+                card_screen = Some((captured, trust, composer));
             }
             StatusScreenCapture::At(deadline) => next_deadline = Some(deadline),
             StatusScreenCapture::None if !has_visible_sources => {
@@ -1243,6 +1290,16 @@ impl RuntimeStatusState {
         // record a new turn in the gap and ring again on the same finish.
         let attributable =
             !prompt_gap && status_is_attributable(settling, self.screen_held, reason);
+        // A report can arrive after the screen it refers to. Only
+        // that edge needs a capture if the status reader didn't take one.
+        if decision_ended {
+            self.decision = None;
+        }
+        let new_block = status == AgentStatus::Blocked
+            && (self.status != status
+                || self.reason != reason
+                || !self.attributable
+                || decision_ended);
         if exited {
             next_deadline = None;
         }
@@ -1306,6 +1363,41 @@ impl RuntimeStatusState {
         let own_card = self.choice_card && matches!(session.agent_place(), PanePlace::Here(_));
         self.asks_out_of_sight =
             status == AgentStatus::Blocked && (away || ((by_title || by_card) && !own_card));
+        if exited
+            || !attributable
+            || away
+            || gone
+            || self.asks_out_of_sight
+            || !matches!(status, AgentStatus::Idle | AgentStatus::Blocked)
+        {
+            self.decision = None;
+        } else if let Some((screen, trust, composer)) = card_screen.or_else(|| {
+            new_block.then(|| {
+                let screen = session.startup_screen();
+                let trust = folder_trust_card(title_provider, &screen);
+                let composer = matches!(
+                    status_screen_context(title_provider, &screen),
+                    Cow::Owned(_)
+                );
+                (screen, trust, composer)
+            })
+        }) {
+            let startup = if trust {
+                Some(StartupBlockerKind::FolderTrust)
+            } else if composer {
+                None
+            } else {
+                startup_card_kind(title_provider, &screen)
+            };
+            self.observe_decision(title_provider, &screen, startup);
+        } else if status == AgentStatus::Idle
+            && self
+                .decision
+                .as_ref()
+                .is_some_and(|card| matches!(card.kind, DecisionKind::Blocked(_)))
+        {
+            self.decision = None;
+        }
         self.coverage = coverage;
         self.attributable = attributable;
         self.binding_rev = binding_rev;
@@ -1321,6 +1413,109 @@ impl RuntimeStatusState {
         }
         (public_changed, next_deadline)
     }
+
+    fn observe_decision(
+        &mut self,
+        provider: TitleProvider,
+        screen: &crate::startup::Screen,
+        startup: Option<StartupBlockerKind>,
+    ) {
+        if startup.is_none() && self.status != AgentStatus::Blocked {
+            self.decision = None;
+            return;
+        }
+        let identity = decision_identity(provider, &screen.text);
+        let kind = match (startup, self.reason) {
+            (Some(kind), _) => DecisionKind::Startup(kind),
+            (_, TerminalStatusReason::ProgramStatus(Some(kind))) => DecisionKind::Blocked(kind),
+            _ if !identity.is_empty() => DecisionKind::Blocked(ProgramStatusKind::Question),
+            _ => {
+                self.decision = None;
+                return;
+            }
+        };
+        if self
+            .decision
+            .as_ref()
+            .is_some_and(|card| card.kind == kind && card.identity == identity)
+        {
+            return;
+        }
+        self.decision = Some(Rc::new(DecisionCard {
+            kind,
+            since: startup_now_ms(),
+            identity,
+            answered_at: std::cell::Cell::new(None),
+        }));
+    }
+}
+
+/// The short question in ctl show can omit the command or file edit.
+/// Keep the whole card, ignoring all whitespace because a provider can
+/// wrap even inside a path. Two requests differing only in spacing share
+/// age and answer grace until we see work resume or the card disappear.
+fn decision_identity(provider: TitleProvider, text: &str) -> String {
+    let mut identity = String::new();
+    let mut preview = false;
+    let mut after_rule = false;
+    for line in text.lines() {
+        let row = line.trim();
+        if row.is_empty() {
+            continue;
+        }
+        // Claude draws the proposed change between dashed rules. Even a
+        // leading '>' in that block can be part of a command.
+        if provider == TitleProvider::Claude
+            && row.starts_with("╌╌╌")
+            && row.chars().all(|c| c == '╌')
+        {
+            preview = !preview;
+            continue;
+        }
+        if !preview && crate::send_check::rule(row) {
+            after_rule = true;
+            continue;
+        }
+        // Only the outer rule of a known form separates the transcript
+        // from the card. Claude also draws one between two of its options.
+        if provider == TitleProvider::Claude
+            && after_rule
+            && !preview
+            && (matches!(row, "Create file" | "Edit file" | "Bash command")
+                || row.starts_with("☐ "))
+        {
+            identity.clear();
+        }
+        after_rule = false;
+        // The running timer above Grok's card and the model beside
+        // Antigravity's key hints belong to the terminal, not the decision.
+        if provider == TitleProvider::Grok && row.starts_with("♦ Waiting on answers for ") {
+            identity.clear();
+            continue;
+        }
+        let row = if preview {
+            row
+        } else if provider == TitleProvider::Antigravity
+            && row
+                .strip_prefix("esc to cancel")
+                .is_some_and(crate::startup::antigravity_model_footer)
+        {
+            "esc to cancel"
+        } else {
+            muxel_core::control::question_row(row)
+        };
+        let hints = provider == TitleProvider::Antigravity && row.starts_with("↑/↓ Navigate");
+        for (index, word) in row.split_whitespace().enumerate() {
+            if provider == TitleProvider::Grok && index == 1 && matches!(word, "(○)" | "(●)") {
+                continue;
+            }
+            if hints && word == "·" {
+                continue;
+            }
+            identity.push_str(word);
+        }
+    }
+    identity
 }
 
 fn program_status_state(root: &RootStatus) -> AgentStatus {
@@ -1664,6 +1859,21 @@ fn folder_trust_card(provider: TitleProvider, screen: &crate::startup::Screen) -
     }
 }
 
+fn startup_card_kind(
+    provider: TitleProvider,
+    screen: &crate::startup::Screen,
+) -> Option<StartupBlockerKind> {
+    if !matches!(provider, TitleProvider::Claude | TitleProvider::Codex) {
+        return None;
+    }
+    let kind = screen.startup_blocker()?.kind;
+    match kind {
+        StartupBlockerKind::Login => Some(kind),
+        StartupBlockerKind::CodexUpdate if provider == TitleProvider::Codex => Some(kind),
+        _ => None,
+    }
+}
+
 /// The question on `screen` that a startup task must not be typed into. Any of
 /// Claude's counts, told by the key hints under it, so one it rewords still does.
 fn startup_question(
@@ -1774,7 +1984,7 @@ fn antigravity_screen_fixture(name: &str) -> String {
 }
 
 #[cfg(test)]
-fn paint_antigravity_card(session: &TerminalSession, screen: &str) {
+fn paint_card(session: &TerminalSession, screen: &str) {
     session
         .process_probe_output(format!("\x1b[2J\x1b[H{}", screen.replace('\n', "\r\n")).as_bytes());
     session.set_idle_for_test(Duration::from_secs(5));
@@ -5557,6 +5767,11 @@ impl TerminalView {
         folder_trust_card(self.title_provider, &self.session.startup_screen())
     }
 
+    /// Hold this particular card across a key write, even if another appears.
+    pub fn decision_card(&self) -> Option<&Rc<DecisionCard>> {
+        self.runtime.decision.as_ref()
+    }
+
     /// Record that the window behind `epoch` displays this terminal in the
     /// render now running. Every render that displays it must call this.
     pub fn mark_displayed(&self, epoch: &DisplayEpoch) {
@@ -7352,10 +7567,7 @@ mod working_report_receipt_tests {
                     .skip(1);
                 let session = view.session().clone();
                 session.process_output(wire.next().unwrap());
-                super::paint_antigravity_card(
-                    &session,
-                    &super::antigravity_card_fixture("permission"),
-                );
+                super::paint_card(&session, &super::antigravity_card_fixture("permission"));
                 view.update_runtime(cx);
                 let mut submission = view
                     .begin_prompt_submission("Reply exactly OK. Do not use tools or write files.")
@@ -10865,9 +11077,9 @@ mod provider_switch_tests {
         let (session, _receiver) = fixture();
         let provider = TitleProvider::from_program("agy");
         let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
-        super::paint_antigravity_card(&session, &super::antigravity_screen_fixture("working"));
+        super::paint_card(&session, &super::antigravity_screen_fixture("working"));
         runtime.reconcile(&session, provider, &[], &[], false, Instant::now());
-        super::paint_antigravity_card(&session, &super::antigravity_card_fixture("permission"));
+        super::paint_card(&session, &super::antigravity_card_fixture("permission"));
         let later = Instant::now() + Duration::from_secs(1);
         runtime.reconcile(&session, provider, &[], &[], false, later);
         assert_eq!(runtime.snapshot(&session).status, AgentStatus::Blocked);
@@ -10878,7 +11090,7 @@ mod provider_switch_tests {
         let (session, _receiver) = fixture();
         let provider = TitleProvider::from_program("agy");
         let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
-        super::paint_antigravity_card(&session, screen);
+        super::paint_card(&session, screen);
         runtime.reconcile(&session, provider, &[], &[], false, Instant::now());
         let status = runtime.snapshot(&session).status;
         session.kill();
@@ -10944,6 +11156,113 @@ mod provider_switch_tests {
             antigravity_card_status(&format!("{narrow}\n[>_>] · demo")),
             AgentStatus::Blocked
         );
+    }
+
+    #[test]
+    fn decision_survives_a_reflow_but_changes_with_an_edit_continuation() {
+        let (session, _receiver) = fixture_sized(26, 24);
+        let mut read = card_reader(&session, TitleProvider::Antigravity);
+        let narrow = super::antigravity_card_fixture("wrapped_edit_option");
+        let first = read(&narrow);
+        first.answered(first.since);
+        session.apply_test_resize(100, 24);
+        let wide = read(&super::antigravity_card_fixture("edit"));
+        assert_eq!(wide.since, first.since);
+        assert!(wide.just_answered(first.since + 1000));
+        session.apply_test_resize(26, 24);
+        let again = read(&narrow);
+        assert!(again.just_answered(first.since + 2000));
+        let changed = read(&narrow.replacen("\nchange", "\nfile", 1));
+        assert!(!changed.just_answered(first.since + 3000));
+        session.kill();
+    }
+
+    fn claude_bash_card() -> String {
+        include_str!("../../muxel-core/src/control/fixtures/claude-2.1.358-bash.txt")
+            .trim_end()
+            .replace("\r\n", "\n")
+    }
+
+    fn card_reader(
+        session: &TerminalSession,
+        provider: TitleProvider,
+    ) -> impl FnMut(&str) -> std::rc::Rc<super::DecisionCard> + '_ {
+        let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
+        let mut at = Instant::now();
+        move |screen| {
+            super::paint_card(session, screen);
+            session.test_program_status(b"\x1b]7501;state=blocked:kind=permission\x07");
+            runtime.reconcile(session, provider, &[], &[], false, at);
+            at += Duration::from_secs(1);
+            runtime.decision.clone().expect("permission card")
+        }
+    }
+
+    #[test]
+    fn decision_survives_a_path_claude_wraps_inside_a_word() {
+        let (session, _receiver) = fixture_sized(46, 24);
+        let mut read = card_reader(&session, TitleProvider::Claude);
+        let narrow = claude_bash_card();
+        let first = read(&narrow);
+        first.answered(first.since);
+
+        // Claude itself draws these rows, including the break inside /on/.
+        let wide = narrow
+            .replace("/me\n      /projects", "/me/projects")
+            .replace("/o\n      n/", "/on/");
+        assert!(wide.contains("/home/me/projects/a-long-name/that/goes/on/and/on/Demo_70d30091"));
+        session.apply_test_resize(120, 24);
+        let resized = read(&wide);
+        assert_eq!(resized.since, first.since);
+        assert!(resized.just_answered(first.since + 1000));
+        session.apply_test_resize(46, 24);
+        assert!(read(&narrow).just_answered(first.since + 2000));
+        session.kill();
+    }
+
+    #[test]
+    fn decision_ignores_only_spacing_changes_in_consecutive_claude_requests() {
+        let (session, _receiver) = fixture_sized(120, 24);
+        let mut read = card_reader(&session, TitleProvider::Claude);
+        let card = claude_bash_card()
+            .replace("made-by-claude.txt", "\"a b\"")
+            .replace("1. Yes", "1. Yes (default)");
+        let first = read(&card);
+        first.answered(first.since);
+        // Known ambiguity without intervening work or a missing card. Even
+        // spaces inside quoted arguments are indistinguishable from wrapping.
+        for argument in ["a  b", "ab", "a\u{a0}b"] {
+            let again = read(&card.replace("\"a b\"", &format!("\"{argument}\"")));
+            assert_eq!(again.since, first.since);
+            assert!(again.just_answered(first.since + 1000));
+        }
+        for changed in [
+            card.replace("ls -la", "ls -l"),
+            card.replace("/projects/", "/archive/"),
+            card.replace("70d30091", "70d30092"),
+            card.replace(" (default)", "")
+                .replace("3. No", "3. No (default)"),
+        ] {
+            let before = read(&card);
+            before.answered(before.since);
+            assert!(
+                !read(&changed).just_answered(before.since + 1000),
+                "{changed}"
+            );
+        }
+        session.kill();
+    }
+
+    #[test]
+    fn decision_survives_terminal_soft_wraps_inside_a_word() {
+        let (session, _receiver) = fixture_sized(31, 24);
+        let mut read = card_reader(&session, TitleProvider::Codex);
+        let narrow = read(CODEX_APPROVAL);
+        narrow.answered(narrow.since);
+        session.apply_test_resize(100, 24);
+        let wide = read(CODEX_APPROVAL);
+        assert!(wide.just_answered(narrow.since + 1000));
+        session.kill();
     }
 
     #[test]
@@ -11028,7 +11347,7 @@ mod provider_switch_tests {
     ) -> [bool; 2] {
         let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], markers));
         let blocked = [card, "Ready"].map(|screen| {
-            super::paint_antigravity_card(&session, screen);
+            super::paint_card(&session, screen);
             // Past the pause between two screen reads.
             std::thread::sleep(Duration::from_millis(60));
             runtime.reconcile(&session, provider, &[], markers, false, Instant::now());
@@ -11082,7 +11401,11 @@ mod provider_switch_tests {
     const CODEX_QUESTION: &str = "› Ask me which one comes first.\n\n\n\n  Question 1/1 (1 unanswered)\n  Which one comes first?\n\n  › 1. Alpha (Recommended)  Do Alpha.\n    2. Beta                 Do Beta.\n    3. None of the above    Optionally, add details in notes (tab)\n\n  tab to add notes | enter to submit answer | esc to interrupt";
 
     /// Claude 2.1.322 asks to write a file.
-    const CLAUDE_PERMISSION: &str = "● Write(note.txt)\n\n────────────────────────────────────────\n Create file\n note.txt\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n  1 hi\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n Do you want to create note.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits\n   3. No\n\n Esc to cancel · Tab to amend";
+    fn claude_permission() -> String {
+        include_str!("fixtures/claude-2.1.322-write.txt")
+            .trim_end()
+            .replace("\r\n", "\n")
+    }
 
     /// In a tmux session that muxel didn't make, neither the agent's report nor its title gets
     /// here. Outside tmux they do, and a menu that somebody opened looks the same as a card.
@@ -11091,7 +11414,8 @@ mod provider_switch_tests {
         // What the app looks for in a Claude pane, and a preset's own in place of it.
         let builtin = ["❯ 1.", "Do you want to proceed"].map(String::from);
         let own = ["Shall I go on?"].map(String::from);
-        let second = CLAUDE_PERMISSION.replace(" ❯ 1. Yes\n   2.", "   1. Yes\n ❯ 2.");
+        let permission = claude_permission();
+        let second = permission.replace(" ❯ 1. Yes\n   2.", "   1. Yes\n ❯ 2.");
         // Wrapped by hand, as a pane of 30 columns would.
         let narrow = second.replace(
             "2. Yes, and switch to accept edits",
@@ -11104,7 +11428,7 @@ mod provider_switch_tests {
             ("second choice", claude, &second, &builtin, true),
             // A tmux split's rows could be beside it there, so no choice is read past two rows.
             ("narrow", claude, &narrow, &builtin, false),
-            ("own markers", claude, CLAUDE_PERMISSION, &own, true),
+            ("own markers", claude, &permission, &own, true),
         ];
         for (name, provider, card, markers, under_tmux) in cards {
             let rows = card.lines().count() as u16 + 2;
@@ -11389,7 +11713,7 @@ mod provider_switch_tests {
         let mut runtime = RuntimeStatusState::new(super::status_coverage(provider, &[], &[]));
         let screen = super::antigravity_card_fixture("permission");
         let now = Instant::now();
-        super::paint_antigravity_card(&session, &screen);
+        super::paint_card(&session, &screen);
         runtime.reconcile(&session, provider, &[], &[], false, now);
         assert_eq!(runtime.snapshot(&session).status, AgentStatus::Blocked);
 
@@ -11405,7 +11729,7 @@ mod provider_switch_tests {
         assert_eq!(runtime.snapshot(&session).status, AgentStatus::Working);
 
         session.test_program_status(b"\x1b]7501;state=clear\x07");
-        super::paint_antigravity_card(&session, &screen);
+        super::paint_card(&session, &screen);
         runtime.reconcile(
             &session,
             provider,
@@ -12745,10 +13069,11 @@ mod provider_switch_tests {
         /// (`markers_match_as_written_outside_the_input_box`), a card's choices don't.
         #[test]
         fn a_card_quoted_above_a_prompt_is_not_live() {
-            use super::{CLAUDE_PERMISSION, CODEX_APPROVAL};
+            use super::{CODEX_APPROVAL, claude_permission};
             let edge = "─".repeat(40);
-            let claude = format!("{CLAUDE_PERMISSION}\n\n{edge}\n❯ \n{edge}\n? for shortcuts");
-            let row = CLAUDE_PERMISSION.lines().count() + 2;
+            let permission = claude_permission();
+            let claude = format!("{permission}\n\n{edge}\n❯ \n{edge}\n? for shortcuts");
+            let row = permission.lines().count() + 2;
             let own = markers(&["Shall I go on?"]);
             // With tmux's bar turned off, the agent's footer is on the last row, where the bar
             // would be. Then only the prompt tells that the card is quoted.

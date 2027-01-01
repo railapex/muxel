@@ -550,6 +550,9 @@ pub(crate) struct ProgramStatusSnapshot {
     /// [`Self::launch_facts`]. One newer than a read taken as Enter went in
     /// shows a turn began after that Enter, even one over before it's sampled.
     pub working_revision: u64,
+    /// A return to Working after a decision is still part of the same
+    /// turn. Remember the edge even when another Blocked follows in one read.
+    pub resumed_revision: u64,
     /// Whether this launch's program has sent any root report, `clear`
     /// included. Nothing retires it before the launch ends: a reporter stays
     /// one through `/clear`, RIS and binding switches.
@@ -637,6 +640,13 @@ impl ProgramStatusSnapshot {
         }
         match report.state {
             ProgramState::Working => {
+                if self
+                    .root
+                    .as_ref()
+                    .is_none_or(|root| root.state != ProgramState::Working)
+                {
+                    self.resumed_revision = self.revision;
+                }
                 if !self.working_active {
                     self.working_revision = self.revision;
                 }
