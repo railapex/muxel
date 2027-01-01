@@ -1634,6 +1634,33 @@ impl Workspace {
         self.instances.iter().find(|i| i.id == id)
     }
 
+    /// Files, diffs and pages last opened by the selected sessions, in workspace
+    /// order. A terminal can itself have an opener but never follows it out.
+    pub fn opened_for_close(&self, ids: &[Uuid]) -> Vec<(Uuid, Uuid)> {
+        use std::collections::HashSet;
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let sessions: HashSet<_> = self
+            .instances
+            .iter()
+            .filter(|i| i.kind == InstanceKind::Terminal && selected.contains(&i.id))
+            .map(|i| i.id)
+            .collect();
+        self.instances
+            .iter()
+            .filter_map(|pane| {
+                let owner = pane.opened_by?;
+                (matches!(
+                    pane.kind,
+                    InstanceKind::Editor | InstanceKind::Diff | InstanceKind::Browser
+                ) && sessions.contains(&owner))
+                .then_some((pane.id, owner))
+            })
+            .collect()
+    }
+
     /// Links followed from a file or page still belong to the terminal that opened it.
     pub fn opener_session(&self, pane: Uuid, project: Uuid) -> Option<Uuid> {
         let source = self.instance(pane)?;

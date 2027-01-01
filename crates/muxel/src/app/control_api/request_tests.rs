@@ -638,6 +638,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"send.launch_id","version":2},
         {"name":"send.session_id","version":5},
         {"name":"close","version":9},
+        {"name":"close.keep_opened","version":19},
         {"name":"open","version":17},
     ]}});
     let capabilities = || json!({"cmd":"capabilities"});

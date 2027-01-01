@@ -238,7 +238,7 @@ fn all_that_was_noted_about_a_pane_is_about_the_editor_that_stayed() {
                 let Some(ConfirmAction::SaveEditorBeforeClose { iid: asked, rest }) = asked else {
                     panic!("the question is gone");
                 };
-                assert_eq!(rest[..], [kept]);
+                assert_eq!(rest.ids[..], [kept]);
                 assert!(app.rename == Some(RenameTarget::Instance(kept)));
                 let RedockAnchor::Tab { sibling, .. } = app.pending_editor_redock[0].2 else {
                     panic!("it has no place to dock");
@@ -322,7 +322,7 @@ fn an_editor_that_is_saved_and_closed_closes_after_it_was_closed_elsewhere_too()
         shared.save_elsewhere(first, &[notes], 2);
         window
             .update(cx, |app, window, cx| {
-                app.save_editor_before_close(notes, vec![notes], cx);
+                app.save_editor_before_close(notes, vec![notes].into(), cx);
                 shared.comes_in(app, window, cx);
                 assert!(shared.kept(app).is_some(), "it has unsaved text until then");
             })

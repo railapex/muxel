@@ -165,7 +165,7 @@ fn save_before_close_refuses_an_unloaded_remote_editor() {
         window
             .update(cx, |app, _, cx| {
                 app.notifications.clear();
-                app.save_editor_before_close(iid, Vec::new(), cx);
+                app.save_editor_before_close(iid, Vec::new().into(), cx);
                 assert!(
                     app.workspace.instance(iid).is_some(),
                     "unloaded remote editor must stay open when save-before-close is refused"

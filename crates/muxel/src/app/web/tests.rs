@@ -312,7 +312,7 @@ fn a_question_goes_to_the_browser_that_asked() {
         let (_, [one, two], browser, mut said) = beside_each_other(app, window, cx);
         let (other, mut heard_by_other) = join(app);
         let ask = |app: &mut MuxelApp, pane, cx: &mut Context<MuxelApp>| {
-            let action = ConfirmAction::CloseBatch(vec![pane]);
+            let action = ConfirmAction::CloseBatch(vec![pane].into());
             app.request_confirm("Close terminals?", "busy", "Close", action, cx);
         };
         ask(app, one, cx);
@@ -348,7 +348,7 @@ fn the_same_question_about_something_else_needs_a_new_answer() {
         let (_, panes, browser, mut said) = beside_each_other(app, window, cx);
         let ids = panes.map(|pane| {
             app.on_behalf_of(Some(browser), cx, |app, cx| {
-                let action = ConfirmAction::CloseBatch(vec![pane]);
+                let action = ConfirmAction::CloseBatch(vec![pane].into());
                 app.request_confirm("Close terminals?", "busy", "Close", action, cx);
             });
             said.question().expect("it was asked").id
@@ -362,7 +362,7 @@ fn a_question_goes_with_the_browser() {
     with_app(&Settings::default(), |app, window, cx| {
         let (_, [one, _], browser, _said) = beside_each_other(app, window, cx);
         app.on_behalf_of(Some(browser), cx, |app, cx| {
-            let action = ConfirmAction::CloseBatch(vec![one]);
+            let action = ConfirmAction::CloseBatch(vec![one].into());
             app.request_confirm("Close terminals?", "busy", "Close", action, cx);
         });
         app.web.browsers.remove(&browser);
@@ -519,7 +519,8 @@ fn a_worktree_with_work_stays_when_a_browser_closes_its_last_pane() {
             let (browser, _said) = join(app);
             let close = |app: &mut MuxelApp, asker, cx: &mut Context<MuxelApp>| {
                 app.on_behalf_of(asker, cx, |app, cx| {
-                    app.preflight_close_worktrees(vec![iid], cx)
+                    app.preflight_close_worktrees(vec![iid].into(), cx)
+                        .map(|selection| selection.ids)
                 })
             };
             assert_eq!(close(app, Some(browser), cx), Some(vec![iid]));

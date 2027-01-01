@@ -558,7 +558,7 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
                     message: "Running".into(),
                     confirm_label: "Close".into(),
                     details: Vec::new(),
-                    action: super::ConfirmAction::CloseBatch(vec![pane]),
+                    action: super::ConfirmAction::CloseBatch(vec![pane].into()),
                 });
                 cx.notify();
             })
@@ -577,10 +577,10 @@ fn popout_renders_its_title_status_close_confirmation_and_theme_updates() {
         assert!(count(pane) > 0);
         assert_eq!(count(other), 0);
         for action in [
-            super::ConfirmAction::CloseBatch(vec![pane, other]),
+            super::ConfirmAction::CloseBatch(vec![pane, other].into()),
             super::ConfirmAction::SaveEditorBeforeClose {
                 iid: pane,
-                rest: vec![other],
+                rest: vec![other].into(),
             },
         ] {
             reset();
@@ -1224,7 +1224,7 @@ fn a_dialog_in_a_project_window_keeps_keys_from_its_terminal() {
 
         window
             .update(cx, |app, _, cx| {
-                let action = super::ConfirmAction::CloseBatch(vec![pane]);
+                let action = super::ConfirmAction::CloseBatch(vec![pane].into());
                 app.request_confirm("Close pane?", "", "Close", action, cx);
             })
             .unwrap();
@@ -1267,7 +1267,7 @@ fn a_popouts_close_confirm_keeps_keys_from_its_terminal() {
 
         window
             .update(cx, |app, _, cx| {
-                let action = super::ConfirmAction::CloseBatch(vec![pane]);
+                let action = super::ConfirmAction::CloseBatch(vec![pane].into());
                 app.request_confirm("Close pane?", "", "Close", action, cx);
             })
             .unwrap();
@@ -1642,7 +1642,9 @@ fn no_key_binding_acts_under_a_dialog() {
                 window: secondary,
                 pane: other_pane,
                 view: &other_view,
-                show: Box::new(confirm(super::ConfirmAction::CloseBatch(vec![other_pane]))),
+                show: Box::new(confirm(super::ConfirmAction::CloseBatch(
+                    vec![other_pane].into(),
+                ))),
                 focused: true,
             },
             Case {
@@ -1650,7 +1652,9 @@ fn no_key_binding_acts_under_a_dialog() {
                 window: popout,
                 pane: popped,
                 view: &popped_view,
-                show: Box::new(confirm(super::ConfirmAction::CloseBatch(vec![popped]))),
+                show: Box::new(confirm(super::ConfirmAction::CloseBatch(
+                    vec![popped].into(),
+                ))),
                 focused: true,
             },
         ];
@@ -1914,13 +1918,13 @@ fn text_without_a_key_stays_out_of_the_pane_behind_a_question() {
                 "project window",
                 secondary,
                 &other_view,
-                Some(super::ConfirmAction::CloseBatch(vec![other_pane])),
+                Some(super::ConfirmAction::CloseBatch(vec![other_pane].into())),
             ),
             (
                 "pop-out",
                 popout.into(),
                 &popped_view,
-                Some(super::ConfirmAction::CloseBatch(vec![popped])),
+                Some(super::ConfirmAction::CloseBatch(vec![popped].into())),
             ),
         ];
         for (name, handle, view, action) in questions {

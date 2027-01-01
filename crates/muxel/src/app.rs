@@ -246,7 +246,7 @@ use front_dialog::{ByYou, FrontDialog};
 use pending_quit::Dropped;
 use popout_lifecycle::loop_heartbeat;
 use question_text::question_backdrop;
-use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, HeldClose};
+use recoverable_close::{ClientCount, CloseDeparture, CloseGroup, CloseSelection, HeldClose};
 use restart_guard::{PendingRestarts, RemoteRestartCompletion, RestartLease};
 use strip_button::StripIconButton;
 
@@ -9450,10 +9450,10 @@ enum ConfirmAction {
     },
     DeleteRemote(Uuid),
     DeleteIdentity(Uuid),
-    CloseBatch(Vec<Uuid>),
+    CloseBatch(CloseSelection),
     SaveEditorBeforeClose {
         iid: Uuid,
-        rest: Vec<Uuid>,
+        rest: CloseSelection,
     },
     /// Nothing to confirm: says that this pane's file is too large to edit.
     FileTooLarge(Uuid),
@@ -9533,7 +9533,7 @@ impl ConfirmAction {
     /// git-panel, host-key dialogs) is main-window chrome and stays there.
     fn pane_instance(&self) -> Option<Uuid> {
         match self {
-            Self::CloseBatch(ids) => ids.first().copied(),
+            Self::CloseBatch(selection) => selection.ids.first().copied(),
             Self::SaveEditorBeforeClose { iid, .. } => Some(*iid),
             Self::FileTooLarge(iid) => Some(*iid),
             _ => None,
@@ -9839,7 +9839,7 @@ impl WorktreeAnswer {
 struct WorktreeDispose {
     project_id: Uuid,
     close_after: Vec<Uuid>,
-    close_rest: Vec<Uuid>,
+    close_rest: CloseSelection,
     wid: Uuid,
     name: String,
     color: u8,
@@ -16291,7 +16291,7 @@ impl MuxelApp {
             return;
         };
         // Popped out since the queue was made: its window has the pane.
-        if self.popouts.contains_key(&iid) {
+        if self.popouts.contains_key(&iid) || self.is_closing(iid) {
             return;
         }
         match kind {
@@ -24483,9 +24483,11 @@ impl MuxelApp {
 
     /// Whether pane `iid` belongs to a project whose files are on `host`.
     fn shows_files_of(&self, iid: Uuid, host: Option<Uuid>) -> bool {
-        self.workspace
-            .instance(iid)
-            .is_some_and(|instance| self.files_host(instance.project_id) == host)
+        !self.is_closing(iid)
+            && self
+                .workspace
+                .instance(iid)
+                .is_some_and(|instance| self.files_host(instance.project_id) == host)
     }
 
     /// Every editor view, docked or popped out.
@@ -27001,7 +27003,7 @@ impl MuxelApp {
         let question = WorktreeDispose {
             project_id: w.project_id,
             close_after: Vec::new(),
-            close_rest: Vec::new(),
+            close_rest: CloseSelection::default(),
             wid: w.id,
             name: w.name.clone(),
             color: w.color,
@@ -27188,7 +27190,7 @@ impl MuxelApp {
             self.continue_close_request(rest, cx);
             return;
         }
-        let ids = d.close_after.iter().chain(&d.close_rest).copied().collect();
+        let selection = d.close_selection();
         // With nothing left for this close to take, there's nothing to accept.
         let accepted = d
             .close_after
@@ -27199,7 +27201,7 @@ impl MuxelApp {
             .entry(d.project_id)
             .or_default()
             .insert(d.wid, WorktreeAnswer::new(d, action, accepted));
-        self.continue_close_request(ids, cx);
+        self.continue_close_request(selection, cx);
     }
 
     /// The answers these panes were counted in, if no close has taken them yet.
@@ -32007,8 +32009,8 @@ impl MuxelApp {
     fn cancel_close_prompt_answers(&mut self) {
         if let Some(pending) = &self.confirm {
             let ids = match &pending.action {
-                ConfirmAction::CloseBatch(ids) => ids.clone(),
-                ConfirmAction::SaveEditorBeforeClose { rest, .. } => rest.clone(),
+                ConfirmAction::CloseBatch(rest)
+                | ConfirmAction::SaveEditorBeforeClose { rest, .. } => rest.ids.clone(),
                 _ => Vec::new(),
             };
             self.cancel_deferred_worktree_closes(&ids);

@@ -36,7 +36,9 @@ fn countdown_label(group: &CloseGroup) -> SharedString {
 
 pub(super) fn close_alternative_label(action: &ConfirmAction) -> Option<SharedString> {
     match action {
-        ConfirmAction::CloseBatch(ids) if ids.len() > 1 => Some(t("Close only the idle ones")),
+        ConfirmAction::CloseBatch(selection) if selection.ids.len() > 1 => {
+            Some(t("Close only the idle ones"))
+        }
         ConfirmAction::SaveEditorBeforeClose { .. } => Some(t("Don't Save")),
         _ => None,
     }
@@ -495,20 +497,15 @@ impl MuxelApp {
             return;
         };
         match action {
-            ConfirmAction::CloseBatch(ids) if ids.len() > 1 => {
+            ConfirmAction::CloseBatch(selection) if selection.ids.len() > 1 => {
                 self.confirm = None;
                 self.stop_asking_if_chosen();
-                self.accept_close_request(ids, true, cx);
+                self.accept_close_request(selection, true, cx);
             }
-            ConfirmAction::SaveEditorBeforeClose { iid, rest } => {
+            ConfirmAction::SaveEditorBeforeClose { iid, mut rest } => {
                 self.confirm = None;
-                let typing = self.windows_typing_in(&[iid]);
-                self.close_instance_inner(iid, "close (without saving)", cx);
-                self.go_on_in_the_next_pane(typing);
-                self.continue_close_request(
-                    rest.into_iter().filter(|&other| other != iid).collect(),
-                    cx,
-                );
+                self.discard_editor_before_close(iid, &mut rest, cx);
+                self.continue_close_request(rest, cx);
             }
             _ => return,
         }

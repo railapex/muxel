@@ -156,7 +156,7 @@ fn it_doesnt_take_the_place_of_another_question() {
         });
         secondary_window(cx, main, other);
         main.update(cx, |app, _, cx| {
-            let action = ConfirmAction::CloseBatch(vec![pane]);
+            let action = ConfirmAction::CloseBatch(vec![pane].into());
             app.request_confirm(
                 "Close terminal?",
                 "It is still working.",
@@ -199,7 +199,7 @@ fn a_yes_is_only_for_the_worktree_it_was_asked_about() {
             let first = WorktreeDispose {
                 project_id: behind.project_id,
                 close_after: Vec::new(),
-                close_rest: Vec::new(),
+                close_rest: Default::default(),
                 wid: Uuid::new_v4(),
                 name: "another".into(),
                 color: 0,

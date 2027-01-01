@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod opened;
+
 use super::control_api::request_tests::ask;
 use super::pending_quit_tests::wait_for_enter;
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
@@ -530,7 +532,7 @@ fn assert_powershell_close_asks(
             app.request_close_instance(iid, cx);
             assert!(matches!(
                 app.confirm.as_ref().map(|pending| &pending.action),
-                Some(ConfirmAction::CloseBatch(ids)) if ids == &[iid]
+                Some(ConfirmAction::CloseBatch(selection)) if selection.ids == [iid]
             ));
             assert!(!app.is_closing(iid));
         })
@@ -1363,7 +1365,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
             wait_prompt(cx, "Write-Output MUXEL_UNSENT");
             window
                 .update(cx, |app, _, cx| {
-                    app.accept_close_request(vec![iid], true, cx);
+                    app.accept_close_request(vec![iid].into(), true, cx);
                     assert!(!app.is_closing(iid), "idle-only must keep the draft open");
                     app.request_close_instance(iid, cx);
                     assert!(app.confirm.is_none());
@@ -1399,7 +1401,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                     app.request_close_instance(iid, cx);
                     let pending = app.confirm.as_ref().expect("a shell with work asks");
                     assert!(
-                        matches!(&pending.action, ConfirmAction::CloseBatch(ids) if ids == &[iid])
+                        matches!(&pending.action, ConfirmAction::CloseBatch(selection) if selection.ids == [iid])
                     );
                     assert!(
                         pending.message.contains(" · shell is running a command"),
@@ -1452,7 +1454,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                         assert_eq!(decide(current, true), CloseDecision::Ask);
                         current
                     });
-                    assert!(matches!(app.confirm.as_ref().map(|p| &p.action), Some(ConfirmAction::CloseBatch(ids)) if ids == &[iid]));
+                    assert!(matches!(app.confirm.as_ref().map(|p| &p.action), Some(ConfirmAction::CloseBatch(selection)) if selection.ids == [iid]));
                     assert!(!app.is_closing(iid));
                     assert_eq!(reads, 1, "one admission reading");
                     assert!(!child.exited());
@@ -3057,7 +3059,7 @@ fn working_workflow_author_and_reviewer_use_the_normal_close_question() {
                     app.request_close_instance(iid, cx);
                     let question = app.confirm.as_ref().expect("mid-step workflow pane asks");
                     assert!(
-                        matches!(&question.action, ConfirmAction::CloseBatch(ids) if ids == &[iid])
+                        matches!(&question.action, ConfirmAction::CloseBatch(selection) if selection.ids == [iid])
                     );
                     assert!(!app.is_closing(iid));
                     assert!(!child.exited());
@@ -3126,7 +3128,7 @@ fn close_account_restoring_provider_title_working_still_asks() {
                 assert!(!child.session.has_submitted_turn());
                 app.request_close_instance(iid, cx);
                 let pending = app.confirm.as_ref().expect("a restored active turn asks");
-                assert!(matches!(&pending.action, ConfirmAction::CloseBatch(ids) if ids == &[iid]));
+                assert!(matches!(&pending.action, ConfirmAction::CloseBatch(selection) if selection.ids == [iid]));
                 assert!(!app.is_closing(iid));
                 assert!(!child.exited());
             })
@@ -3272,7 +3274,7 @@ fn batch_close_splits_quiet_and_active_members() {
         window.update(cx, |app, window, cx| {
             app.close_other_tabs(anchor, window, cx);
             let pending = app.confirm.as_ref().expect("mixed batch prompts once");
-            assert!(matches!(&pending.action, ConfirmAction::CloseBatch(ids) if ids.as_slice() == [quiet, busy, uncertain]));
+            assert!(matches!(&pending.action, ConfirmAction::CloseBatch(selection) if selection.ids.as_slice() == [quiet, busy, uncertain]));
             assert!(pending.message.contains("busy fixture"));
             assert!(!pending.message.contains("quiet fixture"));
             assert!(!app.is_closing(quiet));
@@ -4463,18 +4465,18 @@ fn pending_dispose_merges_unrelated_close_requests_without_duplicates() {
                 app.request_recoverable_close(vec![pane, first], cx);
                 assert_eq!(app.pending_worktree_dispose.len(), 1);
                 assert_eq!(app.pending_worktree_dispose[0].wid, wid);
-                assert_eq!(app.pending_worktree_dispose[0].close_rest, vec![first]);
+                assert_eq!(app.pending_worktree_dispose[0].close_rest.ids, vec![first]);
                 app.request_recoverable_close(vec![pane, second, first, second], cx);
                 assert_eq!(app.pending_worktree_dispose.len(), 1);
                 let pending = &app.pending_worktree_dispose[0];
                 assert_eq!(pending.close_after, vec![pane]);
                 assert_eq!(
-                    pending.close_rest.len(),
+                    pending.close_rest.ids.len(),
                     2,
                     "pending dispose dropped or duplicated requested panes"
                 );
-                assert!(pending.close_rest.contains(&first));
-                assert!(pending.close_rest.contains(&second));
+                assert!(pending.close_rest.ids.contains(&first));
+                assert!(pending.close_rest.ids.contains(&second));
                 assert!(app.close_groups.is_empty());
                 assert!(!child.exited());
                 assert!(!first_child.exited());
@@ -4552,9 +4554,9 @@ fn new_worktree_member_survives_dispose_choice(choice: &str) {
                 );
                 assert!(!app.is_closing(uncaptured));
                 if let Some(pending) = app.confirm.as_ref()
-                    && let ConfirmAction::CloseBatch(ids) = &pending.action
+                    && let ConfirmAction::CloseBatch(selection) = &pending.action
                 {
-                    assert!(!ids.contains(&uncaptured));
+                    assert!(!selection.ids.contains(&uncaptured));
                 }
                 assert!(
                     !captured_child.exited(),
@@ -4823,7 +4825,7 @@ fn probe_batch_still_decides_after_one_member_closes_another_way() {
                     .expect("the remaining member was dropped with its batch");
                 assert!(matches!(
                     &pending.action,
-                    ConfirmAction::CloseBatch(ids) if ids.as_slice() == [probed]
+                    ConfirmAction::CloseBatch(selection) if selection.ids.as_slice() == [probed]
                 ));
                 assert!(!app.is_closing(probed));
                 assert!(!probed_child.exited());
@@ -5005,14 +5007,14 @@ fn pane_opened_during_a_worktree_question_gets_its_own_prompt_and_undo() {
                     vec![captured],
                     "a pane opened after the question joined its answer"
                 );
-                assert!(pending.close_rest.is_empty());
+                assert!(pending.close_rest.ids.is_empty());
                 let prompt = app
                     .confirm
                     .as_ref()
                     .expect("the new pane gets its own prompt");
                 assert!(matches!(
                     &prompt.action,
-                    ConfirmAction::CloseBatch(ids) if ids.as_slice() == [fresh]
+                    ConfirmAction::CloseBatch(selection) if selection.ids.as_slice() == [fresh]
                 ));
                 app.run_confirm(window, cx);
                 assert!(app.is_closing(fresh));
@@ -5131,7 +5133,7 @@ fn undo_during_a_worktree_question_keeps_the_pane_out_of_its_answer() {
                     .expect("the remaining pane is asked about normally");
                 assert!(matches!(
                     &prompt.action,
-                    ConfirmAction::CloseBatch(ids) if ids.as_slice() == [second]
+                    ConfirmAction::CloseBatch(selection) if selection.ids.as_slice() == [second]
                 ));
                 assert!(!second_child.exited());
                 app.cancel_confirm(cx);

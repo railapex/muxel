@@ -163,7 +163,7 @@ pub(super) fn answer(
     let choice = WorktreeDispose {
         project_id: fx.pid,
         close_after: Vec::new(),
-        close_rest: Vec::new(),
+        close_rest: Default::default(),
         wid: wt.wid,
         name: "fixture".into(),
         color: 0,

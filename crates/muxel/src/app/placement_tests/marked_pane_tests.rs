@@ -1308,7 +1308,7 @@ fn tab_and_enter_snooze_a_reminder_that_opened_over_a_worktrees_question() {
             app.pending_worktree_dispose.push_back(WorktreeDispose {
                 project_id: pid,
                 close_after: Vec::new(),
-                close_rest: Vec::new(),
+                close_rest: Default::default(),
                 wid: Uuid::new_v4(),
                 name: "kept".into(),
                 color: 0,
@@ -1740,7 +1740,7 @@ fn closing_again_after_the_first_close_asked_stays_in_that_window() {
         let four = panes.get("four").iid;
         let app = panes.app.clone();
         app.update(cx, |app, cx| {
-            let close = ConfirmAction::CloseBatch(vec![four]);
+            let close = ConfirmAction::CloseBatch(vec![four].into());
             app.request_confirm("Close terminals?", "", "Close", close, cx);
         });
         cx.run_until_parked();
@@ -2943,7 +2943,7 @@ fn a_question_in_a_popped_out_window_keeps_the_keyboard_from_no_other_pane() {
         let (app, two) = (panes.app.clone(), panes.get("two").iid);
         pop_out(cx, &app, main, two);
         app.update(cx, |app, cx| {
-            let close = ConfirmAction::CloseBatch(vec![two]);
+            let close = ConfirmAction::CloseBatch(vec![two].into());
             app.request_confirm("Close terminals?", "", "Close", close, cx);
         });
         to_front(cx, main);
@@ -3220,7 +3220,7 @@ fn behind_a_dialog(cx: &mut TestAppContext, panes: &Panes, goes: &str, stays: &s
     let app = panes.app.clone();
     app.update(cx, |app, cx| {
         app.request_close_instance(goes, cx);
-        let close = ConfirmAction::CloseBatch(vec![stays]);
+        let close = ConfirmAction::CloseBatch(vec![stays].into());
         app.request_confirm("Close terminals?", "", "Close", close, cx);
     });
     cx.run_until_parked();

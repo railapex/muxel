@@ -85,10 +85,10 @@ impl MuxelApp {
         }
         for confirm in self.confirm.iter_mut().chain(self.web.questions()) {
             match &mut confirm.action {
-                ConfirmAction::CloseBatch(panes) => noted.extend(panes),
+                ConfirmAction::CloseBatch(selection) => noted.extend(&mut selection.ids),
                 ConfirmAction::SaveEditorBeforeClose { iid: pane, rest } => {
                     noted.push(pane);
-                    noted.extend(rest);
+                    noted.extend(&mut rest.ids);
                 }
                 ConfirmAction::FileTooLarge(pane) => noted.push(pane),
                 _ => {}
@@ -131,10 +131,10 @@ impl MuxelApp {
     pub(super) fn close_now(
         &self,
         iid: Uuid,
-        mut rest: Vec<Uuid>,
+        mut rest: super::CloseSelection,
         since: usize,
-    ) -> (Uuid, Vec<Uuid>) {
-        for pane in &mut rest {
+    ) -> (Uuid, super::CloseSelection) {
+        for pane in &mut rest.ids {
             *pane = self.pane_now(*pane, since);
         }
         (self.pane_now(iid, since), rest)

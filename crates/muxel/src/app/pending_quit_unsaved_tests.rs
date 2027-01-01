@@ -402,7 +402,7 @@ fn all_three_answers_about_closing_terminals_show_in_full() {
         open_a_note(&app, false, cx);
         let ask = |cx: &mut VisualTestContext| {
             app.update(cx, |app, cx| {
-                let two = ConfirmAction::CloseBatch(vec![Uuid::new_v4(), Uuid::new_v4()]);
+                let two = ConfirmAction::CloseBatch(vec![Uuid::new_v4(), Uuid::new_v4()].into());
                 app.request_confirm("Close terminals?", "one is busy", "Close all", two, cx);
             });
             draw(cx);

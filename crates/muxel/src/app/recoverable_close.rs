@@ -13,6 +13,32 @@ use std::borrow::Cow;
 
 pub(super) const CLOSE_GRACE: Duration = Duration::from_secs(15);
 
+/// Only carry the original targets through questions and probes. A file can
+/// acquire a different opener while we wait. Don't Save covers just the text
+/// the person chose to discard, and only for this request.
+#[derive(Clone, Default)]
+pub(super) struct CloseSelection {
+    pub ids: Vec<Uuid>,
+    discarded: HashMap<Uuid, (Uuid, gpui_component::input::Rope)>,
+}
+
+impl From<Vec<Uuid>> for CloseSelection {
+    fn from(ids: Vec<Uuid>) -> Self {
+        Self {
+            ids,
+            ..Self::default()
+        }
+    }
+}
+
+impl WorktreeDispose {
+    pub(super) fn close_selection(&self) -> CloseSelection {
+        let mut selection = self.close_rest.clone();
+        selection.ids.splice(..0, self.close_after.iter().copied());
+        selection
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CloseDeparture {
     Quit,
@@ -22,8 +48,12 @@ pub(super) enum CloseDeparture {
 pub(super) struct HeldClose {
     pub group: Uuid,
     pub project: Uuid,
-    /// Pages reopen from the saved address and have no launch to check.
-    page: bool,
+    kind: InstanceKind,
+    /// These members wait for their own session's last work check.
+    opened_by: Option<Uuid>,
+    /// A deferred input event must not extend a Don't Save answer to later text.
+    discarded_text: Option<gpui_component::input::Rope>,
+    reopen_window: bool,
     pub facts: CloseFacts,
     pub forced: bool,
     from_control: bool,
@@ -307,25 +337,28 @@ impl MuxelApp {
     /// part of, and a file answer given for that request no longer counts.
     pub(super) fn request_recoverable_close(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
         self.outdate_unaccepted_worktree_answers(&ids);
-        self.continue_close_request(ids, cx);
+        self.continue_close_request(ids.into(), cx);
     }
 
     /// The next step of a request already under way, such as after a file answer.
     /// Query real client counts off the UI thread. A failed probe is busy/unknown.
-    pub(super) fn continue_close_request(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
-        let ids: Vec<_> = ids
-            .into_iter()
-            .filter(|id| !self.is_closing(*id) && self.workspace.instance(*id).is_some())
-            .collect();
-        if ids.is_empty() {
+    pub(super) fn continue_close_request(
+        &mut self,
+        mut selection: CloseSelection,
+        cx: &mut Context<Self>,
+    ) {
+        selection
+            .ids
+            .retain(|id| !self.is_closing(*id) && self.workspace.instance(*id).is_some());
+        if selection.ids.is_empty() {
             return;
         }
-        let Some(probe) = self.close_client_probe(&ids, cx) else {
-            self.plan_close_request(ids, cx);
+        let Some(probe) = self.close_client_probe(&selection.ids, cx) else {
+            self.plan_close_request(selection, cx);
             return;
         };
         let token = Uuid::new_v4();
-        for &iid in &ids {
+        for &iid in &selection.ids {
             self.close_requests.insert(iid, token);
         }
         cx.notify();
@@ -336,19 +369,18 @@ impl MuxelApp {
                 // A member closed another way, or taken over by a newer request,
                 // leaves this batch; the others still get their decision. Cancel
                 // and workspace switch clear every token, so nothing remains.
-                let current: Vec<_> = ids
-                    .into_iter()
-                    .filter(|iid| this.close_requests.get(iid) == Some(&token))
-                    .collect();
-                for iid in &current {
+                selection
+                    .ids
+                    .retain(|iid| this.close_requests.get(iid) == Some(&token));
+                for iid in &selection.ids {
                     this.close_requests.remove(iid);
                 }
                 cx.notify();
-                if this.current_workspace != workspace || current.is_empty() {
+                if this.current_workspace != workspace || selection.ids.is_empty() {
                     return;
                 }
                 this.close_client_counts.extend(counts);
-                this.on_behalf_of(asker, cx, |this, cx| this.plan_close_request(current, cx));
+                this.on_behalf_of(asker, cx, |this, cx| this.plan_close_request(selection, cx));
             });
         })
         .detach();
@@ -381,29 +413,122 @@ impl MuxelApp {
         ))
     }
 
-    fn plan_close_request(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
-        if let Some(&iid) = ids.iter().find(|&&iid| {
-            self.close_editor(iid)
-                .is_some_and(|editor| editor.read(cx).is_dirty(cx))
-        }) {
+    pub(super) fn opened_for_close(&self, ids: &[Uuid]) -> Vec<(Uuid, Uuid)> {
+        self.workspace
+            .opened_for_close(ids)
+            .into_iter()
+            .filter(|&(iid, owner)| !self.is_closing(iid) && !self.is_closing(owner))
+            .collect()
+    }
+
+    pub(super) fn moving_resource(&self, iid: Uuid) -> bool {
+        self.pending_editor_redock.iter().any(|(id, ..)| *id == iid)
+            || self.pending_editor_rebuild.iter().any(|(id, _)| *id == iid)
+            || self
+                .pending_browser_redock
+                .iter()
+                .any(|(id, ..)| *id == iid)
+    }
+
+    fn check_close_editors(
+        &mut self,
+        selection: &CloseSelection,
+        opened: &[(Uuid, Uuid)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if opened.iter().any(|&(iid, _)| self.moving_resource(iid)) {
+            self.add_event(
+                NotifKind::Error,
+                t("Pane moving"),
+                t("Wait for the pane to finish moving between windows, then close again."),
+            );
+            cx.notify();
+            return false;
+        }
+        let panes = selection
+            .ids
+            .iter()
+            .copied()
+            .chain(opened.iter().map(|&(iid, _)| iid));
+        for iid in panes {
+            let Some(text) = self
+                .close_editor(iid)
+                .and_then(|e| e.read(cx).unsaved_text(cx))
+            else {
+                continue;
+            };
+            if selection
+                .discarded
+                .get(&iid)
+                .is_some_and(|(owner, before)| *before == text && opened.contains(&(iid, *owner)))
+            {
+                continue;
+            }
+            let message = if let Some(editor) = self.close_editor(iid)
+                && opened.iter().any(|&(id, _)| id == iid)
+            {
+                tf(
+                    "Save changes to {name}, or close without saving.",
+                    &[("name", &editor.read(cx).title())],
+                )
+            } else {
+                t("Save your changes, or close without saving.").to_string()
+            };
             self.request_confirm(
                 t("Save changes before closing?"),
-                t("Save your changes, or close without saving."),
+                message,
                 t("Save"),
-                ConfirmAction::SaveEditorBeforeClose { iid, rest: ids },
+                ConfirmAction::SaveEditorBeforeClose {
+                    iid,
+                    rest: selection.clone(),
+                },
                 cx,
             );
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn discard_editor_before_close(
+        &mut self,
+        iid: Uuid,
+        selection: &mut CloseSelection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, owner)) = self
+            .opened_for_close(&selection.ids)
+            .into_iter()
+            .find(|&(id, _)| id == iid)
+        {
+            // A later Cancel must leave the editor intact. Undo needs the buffer too.
+            if let Some(text) = self
+                .close_editor(iid)
+                .and_then(|e| e.read(cx).unsaved_text(cx))
+            {
+                selection.discarded.insert(iid, (owner, text));
+            }
+        } else if selection.ids.contains(&iid) {
+            let typing = self.windows_typing_in(&[iid]);
+            self.close_instance_inner(iid, "close (without saving)", cx);
+            self.go_on_in_the_next_pane(typing);
+            selection.ids.retain(|&id| id != iid);
+        }
+    }
+
+    fn plan_close_request(&mut self, selection: CloseSelection, cx: &mut Context<Self>) {
+        let opened = self.opened_for_close(&selection.ids);
+        if !self.check_close_editors(&selection, &opened, cx) {
             return;
         }
-        let Some(ids) = self.preflight_close_worktrees(ids, cx) else {
+        let Some(selection) = self.preflight_close_worktrees(selection, cx) else {
             return;
         };
-        self.admit_close_request(ids, CloseAdmission::Requested, cx);
+        self.admit_close_request(selection, CloseAdmission::Requested, cx);
     }
 
     fn ask_close_request(
         &mut self,
-        ids: Vec<Uuid>,
+        selection: CloseSelection,
         reasons: &[(Uuid, CloseReason)],
         cx: &mut Context<Self>,
     ) {
@@ -437,7 +562,7 @@ impl MuxelApp {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let label = if ids.len() > 1 {
+        let label = if selection.ids.len() > 1 {
             t("Close all")
         } else {
             t("Close")
@@ -446,7 +571,7 @@ impl MuxelApp {
             t("Close terminals?"),
             message,
             label,
-            ConfirmAction::CloseBatch(ids),
+            ConfirmAction::CloseBatch(selection),
             cx,
         );
     }
@@ -454,7 +579,7 @@ impl MuxelApp {
     /// Only the dialog's Close and Close only idle buttons enter here.
     pub(super) fn accept_close_request(
         &mut self,
-        ids: Vec<Uuid>,
+        selection: CloseSelection,
         idle_only: bool,
         cx: &mut Context<Self>,
     ) {
@@ -463,34 +588,35 @@ impl MuxelApp {
         } else {
             CloseAdmission::Confirmed
         };
-        self.admit_close_request(ids, admission, cx);
+        self.admit_close_request(selection, admission, cx);
     }
 
     fn admit_close_request(
         &mut self,
-        ids: Vec<Uuid>,
+        selection: CloseSelection,
         admission: CloseAdmission,
         cx: &mut Context<Self>,
     ) {
         let shell_check = ShellCloseCheck::default();
-        self.admit_close_with_facts(ids, admission, cx, |app, iid, cx| {
+        self.admit_close_with_facts(selection, admission, cx, |app, iid, cx| {
             app.close_facts_in(iid, cx, &shell_check)
         });
     }
 
     pub(super) fn admit_close_with_facts(
         &mut self,
-        ids: Vec<Uuid>,
+        selection: impl Into<CloseSelection>,
         admission: CloseAdmission,
         cx: &mut Context<Self>,
         mut read: impl FnMut(&Self, Uuid, &App) -> CloseFacts,
     ) {
         // Decide every pane first. Closing one can finish its worktree, and a file
         // answer has to know by then whether this close takes all its panes.
+        let selection = selection.into();
         let mut steps = Vec::new();
         let mut reasons = Vec::new();
         let mut needs_confirmation = false;
-        for &iid in &ids {
+        for &iid in &selection.ids {
             let Some(inst) = self.workspace.instance(iid) else {
                 continue;
             };
@@ -539,15 +665,60 @@ impl MuxelApp {
             steps.push((iid, step));
         }
         if admission == CloseAdmission::Requested && needs_confirmation {
-            self.ask_close_request(ids, &reasons, cx);
+            self.ask_close_request(selection, &reasons, cx);
             return;
         }
+        let accepted: Vec<_> = steps
+            .iter()
+            .filter(|(_, step)| *step != AcceptedClose::Stays)
+            .map(|&(id, _)| id)
+            .collect();
+        let opened = self.opened_for_close(&accepted);
+        if admission != CloseAdmission::Requested
+            && !self.check_close_editors(&selection, &opened, cx)
+        {
+            return;
+        }
+        self.hold_opened_with_sessions(&mut steps, &opened, cx);
         self.settle_worktree_answers(&steps);
         let going = steps.iter().filter(|(_, s)| *s != AcceptedClose::Stays);
         let going: Vec<_> = going.map(|(iid, _)| *iid).collect();
         let typing = self.windows_typing_in(&going);
-        self.apply_close_steps(steps, None, cx);
+        self.apply_close_steps(steps, &opened, None, cx);
         self.go_on_in_the_next_pane(typing);
+    }
+
+    /// A saved file or an exited session normally closes immediately. When
+    /// they belong together neither can go before the other's Undo runs out.
+    pub(super) fn hold_opened_with_sessions(
+        &self,
+        steps: &mut Vec<(Uuid, AcceptedClose)>,
+        opened: &[(Uuid, Uuid)],
+        cx: &App,
+    ) {
+        if opened.is_empty() {
+            return;
+        }
+        let mut positions: HashMap<_, _> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| (id, i))
+            .collect();
+        let check = ShellCloseCheck::default();
+        for &(iid, owner) in opened {
+            for id in [owner, iid] {
+                let index = *positions.entry(id).or_insert_with(|| {
+                    steps.push((id, AcceptedClose::Now));
+                    steps.len() - 1
+                });
+                if !matches!(steps[index].1, AcceptedClose::Hold { .. }) {
+                    steps[index].1 = AcceptedClose::Hold {
+                        forced: false,
+                        facts: self.close_facts_in(id, cx, &check),
+                    };
+                }
+            }
+        }
     }
 
     /// This is a new close, so a file answer from a different close cannot
@@ -555,6 +726,7 @@ impl MuxelApp {
     pub(super) fn accept_control_close(
         &mut self,
         steps: Vec<(Uuid, AcceptedClose)>,
+        opened: &[(Uuid, Uuid)],
         caller: String,
         cx: &mut Context<Self>,
     ) -> Vec<Uuid> {
@@ -567,13 +739,14 @@ impl MuxelApp {
             }
             self.guard_popout_handoff(iid, cx);
         }
-        self.apply_close_steps(steps, Some(caller), cx);
+        self.apply_close_steps(steps, opened, Some(caller), cx);
         ids
     }
 
     fn apply_close_steps(
         &mut self,
         steps: Vec<(Uuid, AcceptedClose)>,
+        opened: &[(Uuid, Uuid)],
         caller: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -586,7 +759,7 @@ impl MuxelApp {
             }
         }
         if !holds.is_empty() {
-            self.hold_closes_with_facts(holds, caller, cx);
+            self.hold_closes_with_facts(holds, opened, caller, cx);
         }
     }
 
@@ -658,12 +831,13 @@ impl MuxelApp {
             .filter(|(iid, _)| !self.is_closing(*iid) && self.workspace.instance(*iid).is_some())
             .map(|(iid, forced)| (iid, forced, self.close_facts_in(iid, cx, &shell_check)))
             .collect();
-        self.hold_closes_with_facts(holds, caller, cx)
+        self.hold_closes_with_facts(holds, &[], caller, cx)
     }
 
     fn hold_closes_with_facts(
         &mut self,
         ids: Vec<(Uuid, bool, CloseFacts)>,
+        opened: &[(Uuid, Uuid)],
         caller: Option<String>,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
@@ -690,6 +864,8 @@ impl MuxelApp {
         if self.restart_preparing {
             group.pause_countdown(now, wall_now);
         }
+        let owners: HashMap<_, _> = opened.iter().copied().collect();
+        let sessions: HashSet<_> = owners.values().copied().collect();
         for (iid, forced, facts) in ids {
             if self.is_closing(iid) {
                 continue;
@@ -722,7 +898,7 @@ impl MuxelApp {
                 }
             });
             if let Some(popout) = self.popouts.get(&iid) {
-                // Undo docks it where it would redock.
+                // Even a pop-out needs a docked position if opening its window fails.
                 Self::restore_popout_layout(&mut hide.before, iid, popout.redock);
                 Self::restore_popout_layout(
                     group.layouts.get_mut(&pid).unwrap(),
@@ -730,6 +906,9 @@ impl MuxelApp {
                     popout.redock,
                 );
             }
+            let discarded_text = self
+                .close_editor(iid)
+                .and_then(|e| e.read(cx).unsaved_text(cx));
             // Publish inert membership before removing any layout/window ownership.
             self.closing.insert(
                 iid,
@@ -737,7 +916,11 @@ impl MuxelApp {
                     group: group.id,
                     from_control: group.caller.is_some(),
                     project: pid,
-                    page: inst.kind == InstanceKind::Browser,
+                    kind: inst.kind,
+                    opened_by: owners.get(&iid).copied(),
+                    discarded_text,
+                    reopen_window: self.popouts.contains_key(&iid)
+                        && (owners.contains_key(&iid) || sessions.contains(&iid)),
                     facts,
                     forced,
                     launch,
@@ -792,8 +975,14 @@ impl MuxelApp {
                 remove(&mut project.layout, iid);
             }
             if let Some(popout) = self.popouts.remove(&iid) {
-                if let PaneView::Terminal(view) = popout.view {
-                    self.terminals.insert(iid, view);
+                match popout.view {
+                    PaneView::Terminal(view) => {
+                        self.terminals.insert(iid, view);
+                    }
+                    PaneView::Editor(view) => {
+                        self.editors.insert(iid, view);
+                    }
+                    PaneView::Browser(_) => {}
                 }
                 let handle = popout.window;
                 cx.defer(move |cx| {
@@ -1057,12 +1246,13 @@ impl MuxelApp {
         }
         let (focus, restored) = self.release_close_group(index, cx);
         self.show_close_list = false;
-        // Recreate pages before focusing one. A batch can span project windows.
+        // Restore window-bound views before focusing one. A batch can span projects.
         for (iid, held) in &restored {
-            if !held.page {
+            if held.kind != InstanceKind::Browser && !held.reopen_window {
                 continue;
             }
             let (iid, pid) = (*iid, held.project);
+            let pop = held.reopen_window;
             if self
                 .project_window(pid)
                 .is_some_and(|owner| owner.window_id() != window.window_handle().window_id())
@@ -1070,18 +1260,11 @@ impl MuxelApp {
                 let app = cx.weak_entity();
                 cx.defer(move |cx| {
                     Self::in_project_or_main(&app, Some(pid), cx, |app, window, cx| {
-                        if app
-                            .workspace
-                            .instance(iid)
-                            .is_some_and(|inst| inst.kind == InstanceKind::Browser)
-                        {
-                            app.spawn_project_pane(iid, window, cx);
-                            cx.notify();
-                        }
+                        app.restore_close_view(iid, pop, window, cx);
                     });
                 });
             } else {
-                self.spawn_project_pane(iid, window, cx);
+                self.restore_close_view(iid, pop, window, cx);
             }
         }
         if let Some(iid) = focus
@@ -1095,7 +1278,7 @@ impl MuxelApp {
             self.focus_instance_with_attendance(iid, true, window, cx);
         }
         for (iid, held) in restored {
-            if held.page {
+            if held.kind != InstanceKind::Terminal {
                 continue;
             }
             let view = match self.terminal_view(iid) {
@@ -1124,6 +1307,33 @@ impl MuxelApp {
         cx.notify();
     }
 
+    fn restore_close_view(
+        &mut self,
+        iid: Uuid,
+        pop: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_closing(iid) || self.popouts.contains_key(&iid) {
+            return;
+        }
+        let Some(inst) = self.workspace.instance(iid) else {
+            return;
+        };
+        if inst.kind == InstanceKind::Browser {
+            if pop {
+                // Build the native child in its own window, never twice.
+                self.waiting_pages.insert(iid);
+            } else {
+                self.spawn_project_pane(iid, window, cx);
+            }
+        }
+        if pop {
+            self.pop_out_instance(iid, window, cx);
+        }
+        cx.notify();
+    }
+
     /// The project whose window brings close `gid` back.
     pub(super) fn close_group_project(&self, gid: Uuid) -> Option<Uuid> {
         let group = self.close_groups.iter().find(|group| group.id == gid)?;
@@ -1142,6 +1352,23 @@ impl MuxelApp {
             .or_else(|| group.members.iter().copied().find(returns))
     }
 
+    fn restore_close_layout(&mut self, index: usize, ids: &HashSet<Uuid>) {
+        let group = &self.close_groups[index];
+        for (&pid, original) in &group.layouts {
+            if let Some(project) = self.workspace.project_mut(pid) {
+                recoverable_layout::restore_hidden(
+                    &mut project.layout,
+                    group.hides.get(&pid),
+                    original,
+                    ids,
+                    &self.close_history,
+                );
+            }
+        }
+        // Back in their layouts, so no longer closed.
+        self.close_history.retain(|iid| !ids.contains(iid));
+    }
+
     /// End a group's hold: its panes go back where they were, take input again,
     /// and are no longer closing. Returns the pane to focus and what each held.
     fn release_close_group(
@@ -1149,27 +1376,15 @@ impl MuxelApp {
         index: usize,
         cx: &mut Context<Self>,
     ) -> (Option<Uuid>, Vec<(Uuid, HeldClose)>) {
-        let group = self.close_groups.remove(index);
-        let ids: HashSet<_> = group
+        let ids: HashSet<_> = self.close_groups[index]
             .members
             .iter()
             .filter(|iid| self.workspace.instance(**iid).is_some())
             .copied()
             .collect();
+        self.restore_close_layout(index, &ids);
+        let group = self.close_groups.remove(index);
         let focus = self.close_group_focus(&group);
-        for (&pid, original) in &group.layouts {
-            if let Some(project) = self.workspace.project_mut(pid) {
-                recoverable_layout::restore_hidden(
-                    &mut project.layout,
-                    group.hides.get(&pid),
-                    original,
-                    &ids,
-                    &self.close_history,
-                );
-            }
-        }
-        // Back in their layouts, so no longer closed.
-        self.close_history.retain(|iid| !ids.contains(iid));
         self.prune_close_history();
         let mut restored = Vec::new();
         for iid in group.members {
@@ -1231,24 +1446,11 @@ impl MuxelApp {
                 self.finish_close_group(gid, cx);
                 continue;
             }
-            // Pages have no terminal work to recheck. Like confirmed closes,
-            // they needn't wait for another member's remote probe.
-            let ready: Vec<_> = self
-                .close_groups
-                .iter()
-                .find(|g| g.id == gid)
-                .into_iter()
-                .flat_map(|g| &g.members)
-                .copied()
-                .filter(|iid| {
-                    self.closing
-                        .get(iid)
-                        .is_some_and(|held| held.forced || held.page)
-                })
-                .collect();
-            for iid in ready {
-                self.close_instance_inner(iid, "close (confirmed countdown)", cx);
-            }
+            // A directly named page needn't wait for another member's remote
+            // probe. A session's own pages wait for its decision.
+            self.finish_held_members(gid, cx, |_, _, held, _| {
+                held.forced || held.kind != InstanceKind::Terminal
+            });
             let jobs: Vec<_> = self
                 .close_groups
                 .iter()
@@ -1418,20 +1620,10 @@ impl MuxelApp {
         if group.undoing {
             return;
         }
-        // Closing a member prunes this list and saves the workspace. That save
-        // can outlast another member's snapshot or overlap a new shell mark.
-        for iid in group.members.clone() {
-            let Some(held) = self.closing.get(&iid).filter(|held| held.group == gid) else {
-                continue;
-            };
-            if self.workspace.instance(iid).is_some() {
-                let now = read(self, iid, cx);
-                if !self.held_close_can_finish(iid, held, now, cx) {
-                    continue;
-                }
-            }
-            self.close_instance_inner(iid, "close (countdown)", cx);
-        }
+        self.finish_held_members(gid, cx, |app, iid, held, cx| {
+            app.workspace.instance(iid).is_none()
+                || app.held_close_can_finish(iid, held, read(app, iid, cx), cx)
+        });
         if let Some(group) = self.close_groups.iter_mut().find(|g| g.id == gid) {
             group.needs_decision = true;
             group.checking = false;
@@ -1467,14 +1659,84 @@ impl MuxelApp {
         self.finish_close_group(gid, cx);
     }
 
-    fn finish_close_group(&mut self, gid: Uuid, cx: &mut Context<Self>) {
-        let Some(index) = self.close_groups.iter().position(|group| group.id == gid) else {
+    /// Finish each session and its own panes together. Do not read the next
+    /// session's work until the previous close (which can save to disk) is done.
+    fn finish_held_members(
+        &mut self,
+        gid: Uuid,
+        cx: &mut Context<Self>,
+        mut ready: impl FnMut(&Self, Uuid, &HeldClose, &App) -> bool,
+    ) {
+        let Some(index) = self.close_groups.iter().position(|g| g.id == gid) else {
             return;
         };
-        let members = self.close_groups[index].members.clone();
-        for iid in members {
-            self.close_instance_inner(iid, "close (countdown)", cx);
+        let mut roots = Vec::new();
+        let mut opened: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        let mut keep = HashSet::new();
+        let members = &self.close_groups[index].members;
+        let owners: HashMap<_, _> = self
+            .workspace
+            .opened_for_close(members)
+            .into_iter()
+            .collect();
+        for &iid in members {
+            let Some(held) = self.closing.get(&iid) else {
+                continue;
+            };
+            let Some(owner) = held.opened_by else {
+                roots.push(iid);
+                continue;
+            };
+            let changed = self
+                .close_editor(iid)
+                .and_then(|e| e.read(cx).unsaved_text(cx))
+                .is_some_and(|text| held.discarded_text.as_ref() != Some(&text));
+            if !changed && owners.get(&iid) == Some(&owner) {
+                opened.entry(owner).or_default().push(iid);
+            } else {
+                keep.insert(iid);
+            }
         }
+        // A new opener, newer text or a session removed by a peer during the
+        // wait invalidates the close. Restore just those layout slots.
+        if !keep.is_empty() {
+            self.restore_close_layout(index, &keep);
+            self.close_groups[index]
+                .members
+                .retain(|member| !keep.contains(member));
+            for iid in keep {
+                let held = self.closing.remove(&iid).unwrap();
+                self.cancel_deferred_worktree_closes(&[iid]);
+                let app = cx.weak_entity();
+                cx.defer(move |cx| {
+                    Self::in_project_or_main(&app, Some(held.project), cx, |app, window, cx| {
+                        app.restore_close_view(iid, held.reopen_window, window, cx);
+                    });
+                });
+            }
+            self.close_groups.retain(|g| !g.members.is_empty());
+            self.prune_close_history();
+            self.project_panes_changed(cx);
+            self.persist();
+            cx.notify();
+        }
+        for iid in roots {
+            let Some(held) = self.closing.get(&iid).filter(|h| h.group == gid) else {
+                continue;
+            };
+            if ready(self, iid, held, cx) {
+                self.close_instance_inner(iid, "close (countdown)", cx);
+                for pane in opened.remove(&iid).into_iter().flatten() {
+                    if self.closing.get(&pane).is_some_and(|h| h.group == gid) {
+                        self.close_instance_inner(pane, "close (countdown)", cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_close_group(&mut self, gid: Uuid, cx: &mut Context<Self>) {
+        self.finish_held_members(gid, cx, |_, _, _, _| true);
         if self.close_groups.is_empty() {
             self.show_close_list = false;
         }
@@ -1490,14 +1752,14 @@ impl MuxelApp {
         cx: &App,
     ) -> bool {
         held.forced
-            || held.page
+            || held.kind != InstanceKind::Terminal
             || exit_proves_closed(now)
             || (may_finalize(held.facts, now, false)
                 && (!held.from_control || self.close_input_refusal(iid, cx).is_none()))
     }
 
     pub(super) fn departure_can_finish(&self, iid: Uuid, held: &HeldClose, cx: &App) -> bool {
-        if held.forced || held.page {
+        if held.forced || held.kind != InstanceKind::Terminal {
             return true;
         }
         let before = held.facts;
@@ -1531,14 +1793,10 @@ impl MuxelApp {
             }
             let finalize =
                 finalize && self.close_layout_sync(gid, Instant::now()) == ExpiredCloseSync::Finish;
-            if finalize && let Some(group) = self.close_groups.iter().find(|g| g.id == gid) {
-                for iid in group.members.clone() {
-                    if self.closing.get(&iid).is_some_and(|held| {
-                        held.group == gid && self.departure_can_finish(iid, held, cx)
-                    }) {
-                        self.close_instance_inner(iid, "close (countdown)", cx);
-                    }
-                }
+            if finalize {
+                self.finish_held_members(gid, cx, |app, iid, held, cx| {
+                    app.departure_can_finish(iid, held, cx)
+                });
             }
             if let Some(index) = self.close_groups.iter().position(|g| g.id == gid) {
                 for (iid, _) in self.release_close_group(index, cx).1 {
@@ -1706,9 +1964,10 @@ impl MuxelApp {
     /// Returns the ids to plan here, or `None` once a disposal question owns them.
     pub(super) fn preflight_close_worktrees(
         &mut self,
-        ids: Vec<Uuid>,
+        mut selection: CloseSelection,
         cx: &mut Context<Self>,
-    ) -> Option<Vec<Uuid>> {
+    ) -> Option<CloseSelection> {
+        let ids = &selection.ids;
         // A pane opened in a worktree after its question was shown is not part
         // of that answer. It gets its own prompt and countdown instead.
         let uncaptured: HashSet<_> = ids
@@ -1732,20 +1991,21 @@ impl MuxelApp {
             .iter_mut()
             .find(|d| ids.iter().any(|iid| d.close_after.contains(iid)))
         {
-            for &iid in &ids {
+            for &iid in ids {
                 if !uncaptured.contains(&iid)
                     && !pending.close_after.contains(&iid)
-                    && !pending.close_rest.contains(&iid)
+                    && !pending.close_rest.ids.contains(&iid)
                 {
-                    pending.close_rest.push(iid);
+                    pending.close_rest.ids.push(iid);
                 }
             }
+            pending
+                .close_rest
+                .discarded
+                .extend(selection.discarded.clone());
             cx.notify();
-            let now: Vec<_> = ids
-                .into_iter()
-                .filter(|iid| uncaptured.contains(iid))
-                .collect();
-            return (!now.is_empty()).then_some(now);
+            selection.ids.retain(|iid| uncaptured.contains(iid));
+            return (!selection.ids.is_empty()).then_some(selection);
         }
         let selected: HashSet<_> = ids.iter().copied().collect();
         let worktrees: Vec<_> = ids
@@ -1783,12 +2043,9 @@ impl MuxelApp {
             if self.keeps_for_browser(wid) {
                 continue;
             }
+            selection.ids.retain(|iid| !member_ids.contains(iid));
             self.ask_about_worktree(WorktreeDispose {
-                close_rest: ids
-                    .iter()
-                    .copied()
-                    .filter(|iid| !member_ids.contains(iid))
-                    .collect(),
+                close_rest: selection,
                 close_after: members,
                 ..question
             });
@@ -1798,7 +2055,7 @@ impl MuxelApp {
             cx.notify();
             return None;
         }
-        Some(ids)
+        Some(selection)
     }
 
     /// A pane opened after the question was shown was never part of its answer.
@@ -1816,13 +2073,12 @@ impl MuxelApp {
             .iter()
             .any(|iid| !captured.contains(iid))
         {
-            let ids = choice.close_after.iter().chain(&choice.close_rest);
-            let ids = ids.copied().collect();
+            let selection = choice.close_selection();
             let answers = self.deferred_worktree_dispose.entry(choice.project_id);
             answers
                 .or_default()
                 .insert(choice.wid, WorktreeAnswer::outdated(choice));
-            self.continue_close_request(ids, cx);
+            self.continue_close_request(selection, cx);
             cx.notify();
             return None;
         }
@@ -1832,9 +2088,19 @@ impl MuxelApp {
     pub(super) fn save_editor_before_close(
         &mut self,
         iid: Uuid,
-        rest: Vec<Uuid>,
+        rest: CloseSelection,
         cx: &mut Context<Self>,
     ) {
+        if !rest.ids.is_empty()
+            && !rest.ids.contains(&iid)
+            && !self
+                .opened_for_close(&rest.ids)
+                .iter()
+                .any(|&(id, _)| id == iid)
+        {
+            self.continue_close_request(rest, cx);
+            return;
+        }
         let Some(editor) = self.close_editor(iid).cloned() else {
             return;
         };
@@ -1883,7 +2149,7 @@ impl MuxelApp {
     fn save_close_editor_path(
         &mut self,
         iid: Uuid,
-        rest: Vec<Uuid>,
+        rest: CloseSelection,
         path: PathBuf,
         in_project: bool,
         cx: &mut Context<Self>,
