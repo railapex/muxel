@@ -997,8 +997,8 @@ fn status_hsla(status: AgentStatus, cx: &App) -> Hsla {
 /// enough that unread finishes stand out.
 const READ_DONE_OPACITY: f32 = 0.45;
 
-/// Whether a shown Done is one the user has already seen. It mirrors attention
-/// navigation: a Done that `attention_rank` would still visit is unread.
+/// Whether a shown Done is one the user has already seen. A separate
+/// request to visit the pane doesn't change the finish.
 fn done_is_read(status: AgentStatus, activity: Option<&AgentActivity>) -> bool {
     status == AgentStatus::Done && attention_rank(Some(status), activity).is_none()
 }
@@ -1205,7 +1205,7 @@ fn observe_terminal_activity(
         .current_state()
         .or_else(|| previous.map(activity_state));
     let mut changed = activity.observe(previous_activity, activity_state(status), now);
-    if attended && activity.is_unread() {
+    if attended && (activity.is_unread() || activity.summoned()) {
         changed |= activity.attend(now);
     }
     changed
@@ -1221,7 +1221,7 @@ fn observe_popout_activity(
     let mut changed = observe_terminal_activity(activity, previous, status, attended, now);
     // A popout has no main-pane focus callback. Record later attendance once,
     // rather than rewriting the workspace every tick while Done stays visible.
-    if attended && activity.is_unread() {
+    if attended && (activity.is_unread() || activity.summoned()) {
         changed |= activity.attend(now);
     }
     changed
@@ -1740,7 +1740,9 @@ mod restored_activity_tests {
 
     #[test]
     fn only_an_attended_done_reads_as_read() {
-        let read = attended_completion();
+        let mut read = attended_completion();
+        assert!(done_is_read(AgentStatus::Done, Some(&read.activity)));
+        read.activity.summon(400);
         assert!(done_is_read(AgentStatus::Done, Some(&read.activity)));
 
         // A finish after the last focus is unread again.
@@ -2046,6 +2048,78 @@ struct SampleEffect {
     program_completion: bool,
 }
 
+enum StatusTransition {
+    Skip,
+    CarriedDone,
+    Record {
+        new_binding: bool,
+        completion_pulse: bool,
+        effect: SampleEffect,
+    },
+}
+
+/// What the tick would record. Attention can check for a finish without
+/// consuming the transition or its notifications.
+fn status_transition(
+    record: Option<SeenStatus>,
+    restored_state: Option<AgentActivityState>,
+    sample: StatusSample,
+) -> StatusTransition {
+    let StatusSample {
+        status,
+        binding,
+        completion_revision,
+        attributable,
+        attended,
+        preserve_restored,
+        carried_done,
+        ..
+    } = sample;
+    let (changed, notify, new_binding) =
+        match status_attention(record, binding, status, attributable) {
+            StatusAttention::Skip => return StatusTransition::Skip,
+            StatusAttention::Unchanged => (false, None, false),
+            StatusAttention::Changed {
+                notify,
+                new_binding,
+            } => (true, notify, new_binding),
+        };
+    // After /new or /clear, the old Done can outlast the conversation.
+    // Leave the record alone until the new one has a status of its own.
+    // A completion revision counts even if the agent is already idle again.
+    if new_binding && carried_done && completion_revision == 0 {
+        return StatusTransition::CarriedDone;
+    }
+    let completion_pulse = record
+        .filter(|seen| seen.binding == binding)
+        .map_or(completion_revision > 0, |seen| {
+            completion_revision > seen.completion_revision
+        });
+    // The first live sample after restore describes durable state, not a new
+    // event; a new binding's never does.
+    let restored = preserve_restored
+        || (!completion_pulse
+            && !new_binding
+            && is_restored_transition(false, status, restored_state));
+    let news = if completion_pulse && status == AgentStatus::Done && !restored {
+        Some(NotifKind::Done)
+    } else {
+        notify.filter(|_| !restored)
+    };
+    StatusTransition::Record {
+        new_binding,
+        completion_pulse,
+        effect: SampleEffect {
+            changed,
+            activity_changed: false,
+            program_completion: completion_pulse && !restored,
+            completed: (changed && status == AgentStatus::Done || completion_pulse) && !restored,
+            news,
+            notify: news.filter(|_| !attended),
+        },
+    }
+}
+
 /// Apply one status sample to a pane's attention: the status recorded for it,
 /// its durable activity (completion and unread state), and the notification.
 fn apply_status_sample(
@@ -2059,41 +2133,32 @@ fn apply_status_sample(
         binding,
         coverage,
         completion_revision,
-        attributable,
         attended,
         held,
         preserve_restored,
-        carried_done,
+        ..
     } = sample;
-    let (changed, notify, new_binding) =
-        match status_attention(*record, binding, status, attributable) {
-            StatusAttention::Skip => return SampleEffect::default(),
-            StatusAttention::Unchanged => (false, None, false),
-            StatusAttention::Changed {
-                notify,
+    let restored_state = activity.as_deref().and_then(AgentActivity::current_state);
+    let (new_binding, completion_pulse, mut effect) =
+        match status_transition(*record, restored_state, sample) {
+            StatusTransition::Skip => return SampleEffect::default(),
+            StatusTransition::CarriedDone => {
+                // Starting a conversation while looking at the pane marks the old reply read.
+                let activity_changed = attended
+                    && !preserve_restored
+                    && activity.is_some_and(|a| a.has_unattended_completion() && a.attend(now));
+                return SampleEffect {
+                    activity_changed,
+                    ..SampleEffect::default()
+                };
+            }
+            StatusTransition::Record {
                 new_binding,
-            } => (true, notify, new_binding),
+                completion_pulse,
+                effect,
+            } => (new_binding, completion_pulse, effect),
         };
-    // After /new or /clear, the old Done can outlast the conversation.
-    // Leave the record alone until the new one has a status of its own.
-    // A completion revision counts even if the agent is already idle again.
-    if new_binding && carried_done && completion_revision == 0 {
-        // Alt+Tab didn't mark the reply read. Starting a new conversation
-        // while looking at the pane does, once, even if Done stays on screen.
-        let activity_changed = attended
-            && !preserve_restored
-            && activity.is_some_and(|a| a.has_unattended_completion() && a.attend(now));
-        return SampleEffect {
-            activity_changed,
-            ..SampleEffect::default()
-        };
-    }
     let previous = record.filter(|_| !new_binding).map(|seen| seen.status);
-    let completion_pulse = record
-        .filter(|seen| seen.binding == binding)
-        .map_or(completion_revision > 0, |seen| {
-            completion_revision > seen.completion_revision
-        });
     // A new turn on a held pane stays Working, so the hold ending is the only sign
     // that it began.
     let resumed = status == AgentStatus::Working
@@ -2106,11 +2171,6 @@ fn apply_status_sample(
         completion_revision,
         held,
     });
-    let mut effect = SampleEffect {
-        changed,
-        ..SampleEffect::default()
-    };
-    let restored_state = activity.as_deref().and_then(AgentActivity::current_state);
     if !preserve_restored
         && let Some(activity) = activity
         && (new_binding
@@ -2143,24 +2203,10 @@ fn apply_status_sample(
             effect.activity_changed |=
                 activity.observe(previous_activity, activity_state(status), now);
         }
-        if attended && activity.is_unread() {
+        if attended && (activity.is_unread() || activity.summoned()) {
             effect.activity_changed |= activity.attend(now);
         }
     }
-    // The first live sample after restore describes durable state, not a new
-    // event; a new binding's never does.
-    let restored = preserve_restored
-        || (!completion_pulse
-            && !new_binding
-            && is_restored_transition(false, status, restored_state));
-    effect.program_completion = completion_pulse && !restored;
-    effect.completed = (changed && status == AgentStatus::Done || completion_pulse) && !restored;
-    effect.news = if completion_pulse && status == AgentStatus::Done && !restored {
-        Some(NotifKind::Done)
-    } else {
-        notify.filter(|_| !restored)
-    };
-    effect.notify = effect.news.filter(|_| !attended);
     effect
 }
 
@@ -3935,6 +3981,17 @@ mod launch_instruction_transport_tests {
 /// An agent's icon (per-program SVG), tinted `color` and sized `size`.
 fn agent_icon(program: Option<&str>, size: Pixels, color: Hsla) -> Svg {
     instance_icon(InstanceKind::Terminal, program, size, color)
+}
+
+/// A steady mark. Only a focus request and a visit change it.
+fn summon_mark(instance: Option<&Instance>, cx: &App) -> Option<Div> {
+    instance.filter(|i| i.activity.summoned()).map(|_| {
+        div()
+            .size(px(6.0))
+            .rounded_full()
+            .flex_none()
+            .bg(cx.theme().primary)
+    })
 }
 
 /// A pane's icon (see [`instance_icon_path`]), tinted `color` and sized `size`.
@@ -7728,6 +7785,13 @@ impl ReplySource {
             .map(|(_, reply)| reply)
             .or_else(|| muxel_core::readaloud::reply_from_screen(&self.screen, scope))
     }
+}
+
+struct PaneAttention {
+    kind: &'static str,
+    since: i64,
+    is_unread: bool,
+    asks: Option<String>,
 }
 
 /// The last `max` bytes of a file, lossily decoded (a torn first line is the
@@ -17386,14 +17450,14 @@ impl MuxelApp {
                 && view.status_attributable()
                 && !self.program_failed(iid, cx)
         });
-        let can_attend = self
-            .workspace
-            .instance(iid)
-            .is_some_and(|instance| instance.kind == InstanceKind::Terminal)
-            && self
-                .terminals
-                .get(&iid)
-                .is_some_and(|view| view.read(cx).has_visible_content());
+        let can_attend = self.workspace.instance(iid).is_some_and(|instance| {
+            instance.activity.summoned()
+                || instance.kind == InstanceKind::Terminal
+                    && self
+                        .terminals
+                        .get(&iid)
+                        .is_some_and(|view| view.read(cx).has_visible_content())
+        });
         if can_attend && let Some(instance) = self.workspace.instance_mut(iid) {
             let now = chrono::Utc::now().timestamp_millis();
             if attend_agent_activity(
@@ -20118,6 +20182,7 @@ impl MuxelApp {
                 self.last_status.insert(iid, record);
             }
             activity_changed |= effect.activity_changed;
+            activity_changed |= self.record_card(iid, attended, cx);
             let changed = effect.changed;
             if should_refresh_accomplishments_after_status(
                 previous_record,
@@ -34316,6 +34381,7 @@ impl MuxelApp {
                 self.last_status.insert(iid, record);
             }
             updates.persist |= effect.activity_changed;
+            updates.persist |= self.record_card(iid, attended, cx);
             if let Some(instance) = self.workspace.instance(iid) {
                 // The key redraws the row when what runs beside the turn changes.
                 let label = format!(
@@ -34589,6 +34655,98 @@ impl MuxelApp {
             muxel_core::ReadAloudAuto::All => true,
         };
         wanted && self.can_auto_read(iid, cx)
+    }
+
+    // A replacement can leave the status Blocked. The card owns its age.
+    fn record_card(&mut self, iid: Uuid, attended: bool, cx: &App) -> bool {
+        let Some(card) = self
+            .terminal_view(iid)
+            .map(|view| view.read(cx))
+            .and_then(|view| {
+                view.decision_card()
+                    .filter(|_| !view.exited() && view.status_attributable())
+            })
+        else {
+            return false;
+        };
+        let since = card.since;
+        let Some(inst) = self.workspace.instance_mut(iid) else {
+            return false;
+        };
+        if inst.activity.blocked_at == Some(since) {
+            return false;
+        }
+        inst.activity.blocked_at = Some(since);
+        if attended && inst.activity.is_unread() {
+            inst.activity.attend(since);
+        }
+        true
+    }
+
+    /// Report the decision without consuming the tick's completion or alerts.
+    fn pane_attention(&self, inst: &Instance, now: i64, cx: &App) -> Option<PaneAttention> {
+        use muxel_core::control::StartupBlockerKind;
+        use muxel_terminal::{DecisionKind, ProgramStatusKind};
+
+        let view = self.terminal_view(inst.id)?.read(cx);
+        if view.exited()
+            || !view.status_attributable()
+            || view.reply_out_of_sight()
+            || self.is_closing(inst.id)
+        {
+            return None;
+        }
+        if let Some(card) = view.decision_card() {
+            if card.is_answered() {
+                return None;
+            }
+            let kind = match card.kind {
+                DecisionKind::Startup(StartupBlockerKind::FolderTrust) => "trust",
+                DecisionKind::Startup(StartupBlockerKind::Login)
+                | DecisionKind::Blocked(ProgramStatusKind::Auth) => "login",
+                DecisionKind::Startup(StartupBlockerKind::CodexUpdate) => "update",
+                DecisionKind::Blocked(_) => "question",
+            };
+            return Some(PaneAttention {
+                kind,
+                since: card.since,
+                is_unread: inst
+                    .activity
+                    .last_attended_at
+                    .is_none_or(|seen| card.since > seen),
+                asks: None,
+            });
+        }
+        if !muxel_core::readaloud::is_agent_program(inst.program.as_deref()) {
+            return None;
+        }
+        let (asks, first_seen) = view.written_question(now)?;
+        let live = self.terminal_activity_sample(inst.id, view);
+        let (preserve, _) =
+            restored_activity_sample(live.restoring, live.submitted_turn, live.raw_status);
+        let transition = status_transition(
+            self.last_status.get(&inst.id).copied(),
+            inst.activity.current_state(),
+            StatusSample::from_runtime(
+                live.runtime,
+                live.binding_rev,
+                live.status,
+                false,
+                preserve,
+            ),
+        );
+        let pending =
+            matches!(transition, StatusTransition::Record { effect, .. } if effect.completed);
+        Some(PaneAttention {
+            kind: "asks",
+            since: if pending {
+                now
+            } else {
+                inst.activity.completed_at.unwrap_or(first_seen)
+            },
+            is_unread: pending || inst.activity.is_unread(),
+            asks: Some(asks),
+        })
     }
 
     /// Whether what `iid` said last can be read out without anybody asking for it.
@@ -35089,13 +35247,25 @@ impl MuxelApp {
             .projects
             .iter()
             .flat_map(|p| p.instances())
+            .chain(
+                self.workspace
+                    .instances
+                    .iter()
+                    .filter(|i| i.activity.summoned() && self.popouts.contains_key(&i.id))
+                    .map(|i| i.id),
+            )
             .collect();
         let rank = |iid: &Uuid| -> Option<u8> {
+            let activity = self
+                .workspace
+                .instance(*iid)
+                .map(|instance| &instance.activity);
+            if activity.is_some_and(AgentActivity::summoned) {
+                return Some(0);
+            }
             attention_rank(
                 self.terminals.get(iid).map(|v| v.read(cx).status()),
-                self.workspace
-                    .instance(*iid)
-                    .map(|instance| &instance.activity),
+                activity,
             )
         };
         // Rotate the list so the search starts just after the active instance,
@@ -35119,6 +35289,10 @@ impl MuxelApp {
             .map(|(_, i)| i);
         if let Some(iid) = target {
             self.show_agent(iid, window, cx);
+            // A pop-out bypasses bring_tab_forward on the way to its window.
+            if self.popouts.contains_key(&iid) {
+                self.attend_instance(iid, cx);
+            }
         }
     }
 
@@ -37546,22 +37720,15 @@ impl MuxelApp {
                     .enumerate()
                     .map(|(i, &tab)| {
                         let tab_title = self.instance_title(tab, cx);
-                        let tab_program =
-                            self.workspace.instance(tab).and_then(|i| i.program.clone());
-                        let tab_kind = self
-                            .workspace
-                            .instance(tab)
-                            .map_or(InstanceKind::Terminal, |i| i.kind);
+                        let instance = self.workspace.instance(tab);
+                        let tab_program = instance.and_then(|i| i.program.clone());
+                        let tab_kind = instance.map_or(InstanceKind::Terminal, |i| i.kind);
                         let tab_active = tab == iid;
-                        let tab_wt_id = self.workspace.instance(tab).and_then(|i| i.worktree_id);
-                        let tab_is_terminal = self.workspace.instance(tab).map(|i| i.kind)
-                            == Some(InstanceKind::Terminal);
+                        let tab_wt_id = instance.and_then(|i| i.worktree_id);
+                        let tab_is_terminal =
+                            instance.is_some_and(|i| i.kind == InstanceKind::Terminal);
                         let tab_resumable = tab_is_terminal && self.resume_capable(tab);
-                        let tab_pinned = self
-                            .workspace
-                            .instance(tab)
-                            .map(|i| i.pinned)
-                            .unwrap_or(false);
+                        let tab_pinned = instance.is_some_and(|i| i.pinned);
                         let pill_bg = if tab_active {
                             cx.theme().background
                         } else {
@@ -37836,6 +38003,7 @@ impl MuxelApp {
                                         )
                                 }
                             })
+                            .children(summon_mark(instance, cx))
                             .child(instance_icon(
                                 tab_kind,
                                 label.program.as_deref(),
@@ -40468,6 +40636,7 @@ impl MuxelApp {
                         } else {
                             cx.theme().sidebar
                         })
+                        .children(summon_mark(inst, cx))
                         .child(instance_icon(
                             kind,
                             program.as_deref(),
