@@ -1052,6 +1052,10 @@ feature is added or changed, update the matching entry here in the same change**
   project on the branch it names and the worktree on its own, and keeps a worktree that
   still holds other work. Commit & close needs a branch checked out in the worktree, to
   hold the commit. Neither commits a conflict that isn't marked resolved.
+  Commits, merges and removals run in the background, one at a time per
+  repository. The sidebar shows what Git is doing. Quit lists the worktrees
+  still busy and becomes available when Git finishes. Before removing a
+  worktree after a merge, muxel checks again for work the merge didn't include.
   A merge that a hook refuses is undone, here
   and in the Changes panel, and what was staged in the project meanwhile stays. If
   undoing it would lose any of that, the merge stays open and the feed names the

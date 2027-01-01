@@ -1610,7 +1610,10 @@ impl MuxelApp {
             self.save_closes_for_quit(cx);
         }
         self.close_tmux_kills.retain(|task| !task.is_ready());
-        if self.close_tmux_kills.is_empty() && !self.pending_inputs.writing_replies() {
+        if self.close_tmux_kills.is_empty()
+            && self.worktrees_going.is_empty()
+            && !self.pending_inputs.writing_replies()
+        {
             // Not right here: on X11, gpui holds its client borrowed while it asks
             // whether the window may close, and quitting borrows it again.
             cx.spawn(async move |_, cx| cx.update(|cx| cx.quit()))
@@ -1632,6 +1635,7 @@ impl MuxelApp {
                 let Ok(ready) = this.update(cx, |app, _| {
                     app.close_tmux_kills.retain(|task| !task.is_ready());
                     if !app.close_tmux_kills.is_empty()
+                        || !app.worktrees_going.is_empty()
                         || (matches!(app.close_departure, Some(CloseDeparture::Quit))
                             && app.pending_inputs.writing_replies())
                     {
@@ -1754,6 +1758,9 @@ impl MuxelApp {
             .filter_map(|iid| self.workspace.instance(*iid)?.worktree_id)
             .collect();
         for wid in worktrees {
+            if self.worktrees_going.contains_key(&wid) {
+                continue;
+            }
             let members = self.workspace.instances_using(wid);
             let member_ids: HashSet<_> = members.iter().copied().collect();
             if !members

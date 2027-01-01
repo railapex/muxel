@@ -150,7 +150,12 @@ impl MuxelApp {
         Ok(users)
     }
 
-    fn keep_for_user(&mut self, wid: Option<Uuid>, pane: Option<Uuid>, cx: &mut Context<Self>) {
+    pub(super) fn keep_for_user(
+        &mut self,
+        wid: Option<Uuid>,
+        pane: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
         let why = match pane.and_then(|id| self.workspace.instance(id)) {
             Some(pane) => tf(
                 "{pane} uses this worktree.",
@@ -166,93 +171,44 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// No pane of the worktree remains. Check the other local terminals before
-    /// removing the folder. Resolve paths and transcripts together off the UI thread.
-    pub(super) fn when_unused(
-        &mut self,
-        wid: Option<Uuid>,
-        folder: PathBuf,
-        cx: &mut Context<Self>,
-        remove: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
-    ) {
-        if wid.is_some_and(|wid| self.worktree_going(wid, cx)) {
-            return;
+    /// Check other local terminals after our turn comes up. A terminal can
+    /// move or open while we resolve paths and transcripts off the UI thread.
+    pub(super) async fn check_worktree_users(
+        this: &gpui::WeakEntity<Self>,
+        folder: &Path,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<(), Option<Uuid>> {
+        let mut checked = HashSet::<Resume>::new();
+        for scan in 0..=3 {
+            let current = this
+                .update(cx, |app, cx| app.worktree_users(folder, cx))
+                .map_err(|_| None)?
+                .map_err(Some)?;
+            let unseen: Vec<_> = current
+                .into_iter()
+                .filter(|pane| !checked.contains(pane))
+                .collect();
+            if unseen.is_empty() {
+                return Ok(());
+            }
+            if scan == 3 {
+                break;
+            }
+            let folder = folder.to_owned();
+            let home = home_dir();
+            let data = muxel_store::data_dir();
+            let (scanned, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = resumes_inside(home.as_deref(), data.as_deref(), &unseen, &folder);
+                    (unseen, result)
+                })
+                .await;
+            if let Some(pane) = result.map_err(|_| None)? {
+                return Err(Some(pane));
+            }
+            checked.extend(scanned);
         }
-        let panes = match self.worktree_users(&folder, cx) {
-            Err(pane) => return self.keep_for_user(wid, Some(pane), cx),
-            Ok(panes) if panes.is_empty() => return remove(self, cx),
-            Ok(panes) => panes,
-        };
-        self.when_unused_step(wid, folder, panes, HashSet::new(), 2, cx, remove);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn when_unused_step(
-        &mut self,
-        wid: Option<Uuid>,
-        folder: PathBuf,
-        to_check: Vec<Resume>,
-        mut checked: HashSet<Resume>,
-        retries_left: u8,
-        cx: &mut Context<Self>,
-        remove: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
-    ) {
-        let home = home_dir();
-        let data_dir = muxel_store::data_dir();
-        self.worktrees_going.extend(wid);
-        let workspace = self.current_workspace;
-        let done = self.when_done();
-        let check = cx.background_executor().spawn(async move {
-            let result = resumes_inside(home.as_deref(), data_dir.as_deref(), &to_check, &folder);
-            (folder, to_check, result)
-        });
-        cx.spawn(async move |this, cx| {
-            let (folder, scanned, result) = check.await;
-            done.say(&this, cx, |app, cx| {
-                if let Some(wid) = wid {
-                    app.worktrees_going.remove(&wid);
-                    if app.workspace.worktree(wid).is_none_or(|w| w.path != folder)
-                        || !app.workspace.instances_using(wid).is_empty()
-                    {
-                        return;
-                    }
-                }
-                if workspace != app.current_workspace {
-                    return;
-                }
-                match result {
-                    Ok(None) => {
-                        checked.extend(scanned);
-                        match app.worktree_users(&folder, cx) {
-                            Err(pane) => app.keep_for_user(wid, Some(pane), cx),
-                            Ok(current) => {
-                                let unseen: Vec<Resume> = current
-                                    .into_iter()
-                                    .filter(|pane| !checked.contains(pane))
-                                    .collect();
-                                if unseen.is_empty() {
-                                    remove(app, cx);
-                                } else if retries_left > 0 {
-                                    app.when_unused_step(
-                                        wid,
-                                        folder,
-                                        unseen,
-                                        checked,
-                                        retries_left - 1,
-                                        cx,
-                                        remove,
-                                    );
-                                } else {
-                                    app.keep_for_user(wid, None, cx);
-                                }
-                            }
-                        }
-                    }
-                    Ok(Some(pane)) => app.keep_for_user(wid, Some(pane), cx),
-                    Err(_) => app.keep_for_user(wid, None, cx),
-                }
-            });
-        })
-        .detach();
+        Err(None)
     }
 }

@@ -12,11 +12,13 @@ fn close_last_pane(
     main: &Main,
     wt: &WorktreeOfA,
 ) -> Option<(usize, usize)> {
-    main.update(cx, |app, _, cx| {
+    let result = main.update(cx, |app, _, cx| {
         app.dispose_worktree_if_orphaned(wt.wid, cx);
         let asked = app.pending_worktree_dispose.front();
         asked.map(|d| (d.changed, d.unmerged))
-    })
+    });
+    cx.run_until_parked();
+    result
 }
 
 /// Whether the feed has an event called `title`.
@@ -149,6 +151,7 @@ fn discard_a_locked_worktree(discard: fn(&mut TestAppContext, &Main, &Fixture, &
         git_out(&wt.path, &["switch", "-q", "--detach"]);
         fx.a.git(&["worktree", "lock", &path]);
         discard(cx, main, fx, &wt);
+        cx.run_until_parked();
         let kept = there(cx, main, fx, &wt);
         let listed = main.update(cx, |app, _, _| {
             app.workspace.worktree(wt.wid).is_some_and(|w| w.detached)
@@ -158,6 +161,7 @@ fn discard_a_locked_worktree(discard: fn(&mut TestAppContext, &Main, &Fixture, &
         assert_eq!(kept, [true; 3]);
         assert!(listed);
         discard(cx, main, fx, &wt);
+        cx.run_until_parked();
         assert_eq!(there(cx, main, fx, &wt), [false; 3]);
     });
 }
@@ -224,6 +228,7 @@ fn a_worktree_that_a_session_may_still_use_is_kept() {
                 app.session_left.extend(left.map(|left| (iid, left)));
                 app.close_pane(iid, "test", false, cx);
             });
+            cx.run_until_parked();
             assert_eq!(there(cx, main, fx, &wt), [left.is_none(); 3]);
         });
     }

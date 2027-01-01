@@ -61,6 +61,15 @@ impl MuxelApp {
             return;
         };
         let plan = plan.clone();
+        if !self.worktrees_going.is_empty() {
+            self.show_restart_error(
+                plan,
+                t("Wait for Git to finish, then restart again.").to_string(),
+                &[],
+                cx,
+            );
+            return;
+        }
         if self.open_file_dialogs.get() > 0 {
             self.show_restart_error(
                 plan,

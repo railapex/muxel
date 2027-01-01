@@ -38,10 +38,12 @@ fn last_pane_closed(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| {
         app.dispose_worktree_if_orphaned(wt.wid, cx)
     });
+    cx.run_until_parked();
 }
 
 fn review(cx: &mut TestAppContext, main: &Main, wt: &WorktreeOfA) {
     main.update(cx, |app, _, cx| app.review_worktree(wt.wid, cx));
+    cx.run_until_parked();
 }
 
 /// Choose **Delete worktree** on its row in the Changes panel, and let muxel look in it.
@@ -68,6 +70,7 @@ fn answer(cx: &mut TestAppContext, main: &Main, answer: WorktreeDisposeAction) {
         let question: WorktreeDispose = app.pending_worktree_dispose.pop_front().unwrap();
         app.execute_worktree_dispose(question, answer, cx);
     });
+    cx.run_until_parked();
 }
 
 /// Answer the question that is showing with **Commit & close**.
@@ -90,6 +93,136 @@ const BY_FORCE: [Step; 2] = [
         cx.run_until_parked();
     },
 ];
+
+/// The window gets control back before a hook or a removal can run.
+#[test]
+fn answering_a_worktree_question_leaves_git_to_the_worker() {
+    for choice in ["commit", "merge", "discard"] {
+        with_app(|cx, main, fx| {
+            let wt = worktree_of_a(cx, main, fx, Some("main"));
+            std::fs::write(wt.path.join("draft.txt"), "to save\n").unwrap();
+            last_pane_closed(cx, main, &wt);
+            main.update(cx, |app, window, cx| {
+                match choice {
+                    "commit" => app.dispose_worktree_commit(cx),
+                    "merge" => app.dispose_worktree_merge(window, cx),
+                    _ => app.dispose_worktree_discard(cx),
+                }
+                assert!(app.pending_worktree_dispose.is_empty());
+                assert!(wt.path.exists(), "{choice} ran in the window");
+                assert_eq!(
+                    fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]).trim(),
+                    "worktree work"
+                );
+                app.review_worktree(wt.wid, cx);
+                assert!(app.pending_worktree_dispose.is_empty(), "asked twice");
+                app.open_quit_dialog(cx);
+                app.confirm_quit_dialog(cx);
+                assert!(!app.confirm_quit, "quit cut off {choice}");
+                app.cancel_quit_dialog();
+            });
+            cx.run_until_parked();
+            assert_eq!(there(cx, main, fx, &wt), [false, choice == "commit", false]);
+            if choice == "merge" {
+                assert_eq!(fx.a.git(&["show", "main:draft.txt"]).trim(), "to save");
+            }
+        });
+    }
+}
+
+#[test]
+fn work_arriving_before_automatic_removal_keeps_the_worktree() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        main.update(cx, |app, _, cx| {
+            app.dispose_worktree_if_orphaned(wt.wid, cx);
+            assert!(wt.path.exists(), "removed in the window");
+            std::fs::write(wt.path.join("more.txt"), "still working").unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(wt.path.join("more.txt").is_file());
+        main.update(cx, |app, _, _| {
+            assert!(app.workspace.worktree(wt.wid).unwrap().detached)
+        });
+    });
+}
+
+/// Hold a turn through another checkout of the same repository. The window
+/// can still handle other projects, and work arriving during the wait stays.
+#[test]
+fn removal_waits_for_other_worktrees_of_the_same_repository() {
+    use crate::integrations::{RepoLoc, worktree_turn};
+    use futures::FutureExt as _;
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
+        let subdir = wt.path.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let other = worktree_turn(&RepoLoc::Local(subdir))
+            .now_or_never()
+            .unwrap();
+        last_pane_closed(cx, main, &wt);
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(
+            worktree_turn(&RepoLoc::Local(fx.b.path().to_owned()))
+                .now_or_never()
+                .is_some()
+        );
+        assert!(main.update(cx, |app, _, _| app.worktrees_going.contains_key(&wt.wid)));
+        std::fs::write(wt.path.join("later.txt"), "new work").unwrap();
+        drop(other);
+        cx.run_until_parked();
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert!(main.update(cx, |app, _, _| app.worktrees_going.is_empty()));
+        assert!(wt.path.join("later.txt").is_file());
+    });
+}
+
+#[test]
+fn merge_and_close_rechecks_the_target_after_the_commit_hook() {
+    with_app(|cx, main, fx| {
+        let wt = worktree_of_a(cx, main, fx, Some("main"));
+        let hooks = fx.a.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        fx.a.git(&[
+            "config",
+            "core.hooksPath",
+            &hooks.to_string_lossy().replace('\\', "/"),
+        ]);
+        let hook = hooks.join("post-commit");
+        std::fs::write(
+            &hook,
+            r#"#!/bin/sh
+common=$(git rev-parse --git-common-dir)
+unset $(git rev-parse --local-env-vars)
+git -C "$common/.." switch -q -c other
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(wt.path.join("draft.txt"), "to save\n").unwrap();
+        last_pane_closed(cx, main, &wt);
+        write_message(cx, main, "the chosen message");
+        merge_and_close(cx, main);
+        cx.run_until_parked();
+        assert_eq!(fx.a.git(&["branch", "--show-current"]).trim(), "other");
+        assert_eq!(
+            fx.a.git(&["rev-parse", "other"]),
+            fx.a.git(&["rev-parse", "main"])
+        );
+        assert_eq!(there(cx, main, fx, &wt), [true; 3]);
+        assert_eq!(
+            fx.a.git(&["log", "-1", "--format=%s", "muxel/wt"]).trim(),
+            "the chosen message"
+        );
+    });
+}
 
 #[test]
 fn a_landed_worktree_goes_by_itself() {
@@ -460,6 +593,7 @@ fn work_the_project_has_checked_out_on_no_branch_is_asked_about() {
 fn a_branch_that_git_spells_another_way_does_not_hold_its_own_commits() {
     let after_a_run: Step = |cx, main, wt| {
         main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+        cx.run_until_parked();
     };
     let [closed, reviewed] = LOOKS;
     let ways = [
@@ -489,6 +623,7 @@ fn a_branch_that_the_project_has_under_another_spelling_stays() {
     use crate::integrations::{RepoLoc, checkout_branch, list_branches};
     let discard: Step = |cx, main, wt| {
         main.update(cx, |app, _, cx| app.discard_worktree(wt.wid, cx));
+        cx.run_until_parked();
     };
     let [closed, reviewed] = LOOKS;
     let ways = [
@@ -557,6 +692,7 @@ fn a_worktree_made_from_a_commit_on_no_branch_goes_by_itself() {
                 git_out(&wt.path, &["reset", "-q", "--hard", commit.trim()]);
                 if by_run {
                     main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+                    cx.run_until_parked();
                 } else {
                     last_pane_closed(cx, main, &wt);
                 }
@@ -646,8 +782,9 @@ fn a_run_keeps_a_worktree_whose_branch_has_the_authors_commits() {
             } else {
                 git_out(&wt.path, switch);
             }
-            let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
-            assert_eq!(gone, switch.is_empty());
+            main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+            cx.run_until_parked();
+            let gone = switch.is_empty();
             assert_eq!(there(cx, main, fx, &wt), [!gone; 3]);
             let notice = last_notice(cx, main);
             assert_eq!(notice.starts_with("Worktree kept: "), !gone, "{notice}");
@@ -731,7 +868,8 @@ fn a_run_removes_a_worktree_whose_submodule_is_not_set_up() {
         fx.a.git(&["merge", "-q", "--ff-only", "muxel/wt"]);
 
         let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
-        assert!(gone, "{}", last_notice(cx, main));
+        assert!(!gone, "the run still owns the worktree until Git finishes");
+        cx.run_until_parked();
         assert_eq!(there(cx, main, fx, &wt), [false; 3]);
     });
 }
@@ -760,6 +898,7 @@ fn a_run_keeps_a_worktree_that_is_locked() {
         let path = wt.path.to_string_lossy().into_owned();
         fx.a.git(&["worktree", "lock", &path]);
         let gone = main.update(cx, |app, _, cx| app.discard_run_worktree(wt.wid, cx));
+        cx.run_until_parked();
         let found = there(cx, main, fx, &wt);
         // Before a check can fail: the fixture couldn't clean up a locked one.
         fx.a.git(&["worktree", "unlock", &path]);
@@ -1101,6 +1240,7 @@ fn keep(cx: &mut TestAppContext, main: &Main) {
 
 fn merge_and_close(cx: &mut TestAppContext, main: &Main) {
     main.update(cx, |app, window, cx| app.dispose_worktree_merge(window, cx));
+    cx.run_until_parked();
 }
 
 /// What you wrote for one worktree was there as the message for the next one, and
@@ -1252,6 +1392,7 @@ fn a_commit_message_is_kept_when_nothing_was_committed() {
         last_pane_closed(cx, main, &wt);
         write_message(cx, main, "fix the login");
         main.update(cx, |app, _, cx| app.dispose_worktree_commit(cx));
+        cx.run_until_parked();
         let notice = last_notice(cx, main);
         assert!(notice.contains("Nothing was committed"), "{notice}");
         review(cx, main, &wt);

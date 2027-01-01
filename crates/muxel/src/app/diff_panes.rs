@@ -503,11 +503,37 @@ impl MuxelApp {
         });
     }
 
+    /// Pick up diff requests deferred while Git needed exclusive access to a folder.
+    pub(super) fn resume_worktree_diffs(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let mut requested = false;
+        for (&id, source) in &self.diff_panes.sources {
+            if source.dir.starts_with(folder) {
+                self.diff_panes.schedule.request(id);
+                requested = true;
+            }
+        }
+        if requested {
+            self.pump_diffs(cx);
+        }
+    }
+
     /// Run `git diff` for `panes` on a background thread, then show each
     /// result in its pane, in whichever window holds it.
     fn refresh_diffs(&mut self, panes: Vec<Uuid>, cx: &mut Context<Self>) {
         let mut jobs = Vec::with_capacity(panes.len());
         for pane in panes {
+            // On Windows a git process reading the folder can prevent its removal.
+            if let Some(source) = self.diff_panes.sources.get(&pane)
+                && self
+                    .worktrees_going
+                    .values()
+                    .any(|job| job.removing_in(&source.dir))
+            {
+                self.diff_panes
+                    .schedule
+                    .landed(pane, cx.background_executor().now());
+                continue;
+            }
             let base = self
                 .diff_panes
                 .sources

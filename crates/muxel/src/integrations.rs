@@ -130,6 +130,43 @@ pub enum RepoLoc {
     Remote(Box<RemoteConn>),
 }
 
+/// Take a turn at changing a repository's worktrees. Resolve the common
+/// directory on a worker so even projects opened through different worktrees
+/// or subdirectories share a turn. Waiting never occupies a worker thread.
+pub(crate) async fn worktree_turn(loc: &RepoLoc) -> futures::lock::OwnedMutexGuard<()> {
+    use std::sync::{LazyLock, Weak};
+    type Turns = HashMap<(Option<uuid::Uuid>, PathBuf), Weak<futures::lock::Mutex<()>>>;
+    static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
+
+    let common = git_name(
+        loc,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let key = match loc {
+        RepoLoc::Local(root) => {
+            let dir = common.map_or_else(|| root.clone(), |dir| root.join(dir));
+            (None, dir.canonicalize().unwrap_or(dir))
+        }
+        RepoLoc::Remote(c) => (
+            Some(c.host.id),
+            PathBuf::from(common.as_deref().unwrap_or(&c.remote_path)),
+        ),
+    };
+    let turn = {
+        let mut turns = TURNS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        let entry = turns.entry(key).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let turn = Arc::new(futures::lock::Mutex::new(()));
+            *entry = Arc::downgrade(&turn);
+            turn
+        })
+    };
+    turn.lock_owned().await
+}
+
 impl RepoLoc {
     pub fn uses_windows_paths(&self) -> bool {
         match self {
