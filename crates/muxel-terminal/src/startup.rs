@@ -470,7 +470,7 @@ struct CodexCtlDraft {
 }
 
 /// The task count follows the effort in Antigravity 1.6.4.
-fn antigravity_model_footer(row: &str) -> Option<u32> {
+pub(crate) fn antigravity_model_footer(row: &str) -> Option<u32> {
     let (row, tasks) = if let Some(summary) = row.strip_suffix(" task(s) · /tasks") {
         let (model, count) = summary.rsplit_once(" · ")?;
         (model, count.parse::<u32>().ok()?)
