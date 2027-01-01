@@ -227,6 +227,68 @@ impl Agent {
     }
 }
 
+#[test]
+fn control_reads_leave_the_finish_for_the_tick() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        agent.session.mark_turn_submitted();
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        for query in [
+            json!({"cmd":"status","agent":pane}),
+            json!({"cmd":"status"}),
+            json!({"cmd":"show","agent":pane}),
+            json!({"cmd":"panes"}),
+        ] {
+            let reply = ask(cx, window, 1, query);
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        window
+            .update(cx, |app, w, cx| {
+                assert!(!app.last_status.contains_key(&pane));
+                assert!(app.notifications.iter().all(|n| n.instance != Some(pane)));
+                assert_eq!(
+                    app.workspace.instance(pane).unwrap().activity.completed_at,
+                    None
+                );
+                app.tick(w, cx);
+                assert!(
+                    app.workspace
+                        .instance(pane)
+                        .unwrap()
+                        .activity
+                        .completed_at
+                        .is_some()
+                );
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_failed_exit_is_not_an_unread_reply() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        session.write_input(b"exit 7\r");
+        poll_app(cx, |cx| {
+            window
+                .read_with(cx, |app, cx| app.program_failed(pane, cx))
+                .unwrap()
+        });
+        window
+            .update(cx, |app, w, cx| {
+                app.tick(w, cx);
+                app.focus_instance(pane, w, cx);
+                let activity = &app.workspace.instance(pane).unwrap().activity;
+                assert_eq!(activity.last_spoke_at(), None);
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+    });
+}
+
 /// What the run is told of the fix.
 fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
     poll_app(cx, |cx| {
