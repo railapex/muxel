@@ -11,7 +11,7 @@ use crate::program_status::{ProgramState, ProgramStatusKind, ProgramStatusSnapsh
 use crate::session::{
     CommandSpec, ProfiledPtyChunk, ProfiledPtyReceiver, PtyOutput, StartupKey, TerminalSession,
 };
-use crate::startup::{AntigravityFooter, StartupQuestion, TaskNotStarted};
+use crate::startup::{StartupQuestion, TaskNotStarted};
 use alacritty_terminal::term::ClipboardType;
 use anyhow::Context as _;
 use gpui::*;
@@ -290,7 +290,7 @@ struct RuntimeStatusState {
     program_status_active: bool,
     program_explicit_completions: u64,
     program_idle_completions: u64,
-    claude_turn_end: ClaudeTurnEnd,
+    screen_turn_end: ScreenTurnEnd,
     completion_revision: u64,
     codex_idle_done: bool,
     snapshot_seq: u64,
@@ -368,7 +368,7 @@ impl RuntimeStatusState {
             program_status_active: false,
             program_explicit_completions: 0,
             program_idle_completions: 0,
-            claude_turn_end: ClaudeTurnEnd::default(),
+            screen_turn_end: ScreenTurnEnd::default(),
             completion_revision: 0,
             codex_idle_done: false,
             snapshot_seq: 0,
@@ -481,7 +481,7 @@ impl RuntimeStatusState {
             self.background_hold = BackgroundHold::default();
             self.program_explicit_completions = 0;
             self.program_idle_completions = 0;
-            self.claude_turn_end = ClaudeTurnEnd::default();
+            self.screen_turn_end = ScreenTurnEnd::default();
             self.completion_revision = 0;
             self.codex_idle_done = false;
             // Read the new binding's title edges from its start: from the
@@ -671,14 +671,19 @@ impl RuntimeStatusState {
         }
         let mut title = sticky_title_status(self.semantic_title_status, observed_title);
 
-        let antigravity_cards =
-            title_provider == TitleProvider::Antigravity && !program_status.reported;
-        if title_provider == TitleProvider::Antigravity && program_status.reported {
+        let antigravity = title_provider == TitleProvider::Antigravity;
+        if antigravity && program_status.reported {
             self.provider_screen = None;
         }
+        // A clear retires the report without handing status back to cards.
+        // Between reports only a task already seen needs another look.
+        let scan_antigravity = antigravity
+            && (!program_status.reported
+                || program_root.is_some()
+                || self.provider_background.is_some());
         // Codex's own title covers its turns. Its questions are read from the
         // screen too, and none can be up under a title that says Working.
-        let needs_provider_screen_scan = antigravity_cards
+        let needs_provider_screen_scan = scan_antigravity
             || matches!(
                 title_provider,
                 TitleProvider::Claude | TitleProvider::Grok | TitleProvider::Muse
@@ -689,7 +694,7 @@ impl RuntimeStatusState {
             || !blocked_markers.is_empty()
             || needs_provider_screen_scan;
         let mut next_deadline = session.program_status_sync_deadline();
-        let mut claude_frame = None;
+        let mut turn_frame = None;
         let away = session.agent_place() == PanePlace::Away;
         if away {
             // tmux shows something else, so what the agent's screen said last still holds,
@@ -719,8 +724,10 @@ impl RuntimeStatusState {
                 let screen = status_screen_context(title_provider, &captured);
                 self.working_marker = working_markers.iter().any(|marker| screen.contains(marker));
                 self.blocked_marker = blocked_markers.iter().any(|marker| screen.contains(marker));
-                (self.provider_screen, self.provider_background) =
-                    provider_screen_read(title_provider, &screen);
+                if !antigravity {
+                    (self.provider_screen, self.provider_background) =
+                        provider_screen_read(title_provider, &screen);
+                }
                 // Codex and Grok report nothing while they ask this, so an
                 // unread question would leave the pane reading Idle. Claude's is
                 // read above by its key hints, unless a narrow pane wraps them.
@@ -751,23 +758,50 @@ impl RuntimeStatusState {
                 if self.choice_card {
                     self.provider_screen = Some(AgentStatus::Blocked);
                 }
-                if antigravity_cards {
-                    let footer = captured.antigravity_footer();
+                let local_prompt = || {
+                    session.launch_work() != muxel_core::pane_work::LaunchWork::Client
+                        && !session.delivers_through_tmux()
+                        && session.grid_metrics().1 == 0
+                };
+                if scan_antigravity {
+                    // In tmux a partial redraw mustn't turn a busy task into
+                    // Done. A draft also hides the hint until the box is free.
+                    let busy_task = self.provider_background.is_some()
+                        && self.provider_screen == Some(AgentStatus::Working);
                     if captured.antigravity_waiting_for_answer() {
-                        self.provider_screen = Some(AgentStatus::Blocked);
-                    } else if footer == Some(AntigravityFooter::Working) {
-                        self.provider_screen = Some(AgentStatus::Working);
+                        if !program_status.reported {
+                            self.provider_screen = Some(AgentStatus::Blocked);
+                        }
+                    } else if let Some(footer) = captured.antigravity_footer()
+                        && (!busy_task || footer.hint_visible)
+                    {
+                        self.antigravity_ui = true;
+                        if let Some(shells) = footer.tasks {
+                            self.provider_background = (shells > 0).then_some(BackgroundWork {
+                                shells,
+                                ..Default::default()
+                            });
+                        } else if footer.narrow_prompt
+                            && program_root.is_some_and(|root| root.state == ProgramState::Done)
+                        {
+                            self.provider_background = None;
+                        }
+                        self.provider_screen = (footer.working && !program_status.reported)
+                            .then_some(AgentStatus::Working);
+                        if footer.working {
+                            turn_frame = Some(AgentStatus::Working);
+                        } else if footer.empty_task_prompt && local_prompt() {
+                            turn_frame = Some(AgentStatus::Done);
+                        }
+                    } else if self.provider_background.is_none() {
+                        self.provider_screen = None;
                     }
-                    self.antigravity_ui |= footer.is_some();
-                }
-                if title_provider == TitleProvider::Claude
+                } else if title_provider == TitleProvider::Claude
                     && program_root.is_some_and(|root| root.state == ProgramState::Working)
                     && matches!(screen, Cow::Owned(_))
-                    && session.launch_work() != muxel_core::pane_work::LaunchWork::Client
-                    && !session.delivers_through_tmux()
-                    && session.grid_metrics().1 == 0
+                    && local_prompt()
                 {
-                    claude_frame = claude_prompt_status(&captured);
+                    turn_frame = claude_prompt_status(&captured);
                 }
             }
             StatusScreenCapture::At(deadline) => next_deadline = Some(deadline),
@@ -830,14 +864,14 @@ impl RuntimeStatusState {
         let mut new_idle = program_status
             .idle_completions
             .saturating_sub(self.program_idle_completions);
-        // Claude can leave its root Working until a background shell exits.
-        // A new report or Enter restarts the timer even on a quiet screen.
+        // Claude and Antigravity can leave the root Working until a shell exits.
+        // A new report or Enter invalidates the previous prompt's deadline.
         let mut screen_done = false;
         let mut prompt_gap = false;
-        if title_provider == TitleProvider::Claude {
-            let end = &mut self.claude_turn_end;
+        if antigravity || title_provider == TitleProvider::Claude {
+            let end = &mut self.screen_turn_end;
             if program_status_cleared || program_root.is_none() {
-                *end = ClaudeTurnEnd::default();
+                *end = ScreenTurnEnd::default();
             }
             // The first native end acknowledges the screen count. Any
             // subsequent Working starts fresh, even in this same read.
@@ -849,7 +883,7 @@ impl RuntimeStatusState {
                 }
                 end.counted = false;
             }
-            if claude_frame == Some(AgentStatus::Working) {
+            if turn_frame == Some(AgentStatus::Working) {
                 end.counted = false;
             }
             if program_root.is_some_and(|root| root.state == ProgramState::Working)
@@ -864,13 +898,18 @@ impl RuntimeStatusState {
                     || end.submission != evidence.submission_seq;
                 end.submission = evidence.submission_seq;
                 let finished = match plan {
-                    StatusScreenCapture::Now => claude_frame == Some(AgentStatus::Done),
+                    StatusScreenCapture::Now => turn_frame == Some(AgentStatus::Done),
                     _ => end.deadline.is_some(),
                 };
-                if !finished {
+                if antigravity && restart && end.counted {
+                    // The old prompt can outlast a new submission or Working report.
+                    // Wait for another frame before timing it again.
+                    end.counted = false;
+                    end.deadline = None;
+                } else if !finished {
                     end.deadline = None;
                 } else if restart || end.deadline.is_none() {
-                    end.deadline = Some(now + CLAUDE_DONE_SETTLE);
+                    end.deadline = Some(now + SCREEN_DONE_SETTLE);
                 }
                 if let Some(deadline) = end.deadline {
                     if now < deadline {
@@ -1963,11 +2002,11 @@ fn is_grok_question(screen: &str) -> bool {
             >= 2
 }
 
-/// A redraw between tools can briefly leave Claude without an interrupt hint.
-const CLAUDE_DONE_SETTLE: Duration = Duration::from_secs(3);
+/// A redraw between tools can briefly leave the prompt without a busy hint.
+const SCREEN_DONE_SETTLE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
-struct ClaudeTurnEnd {
+struct ScreenTurnEnd {
     submission: u64,
     deadline: Option<Instant>,
     /// A finish has already counted and no new work has been seen.
@@ -5375,12 +5414,66 @@ impl TerminalView {
         self.send_agent().is_some()
     }
 
-    /// Why an unforced `muxel ctl send` would type nothing here. Always `None`
-    /// for an agent other than Claude and Codex, and for a shell. Not to be asked
+    /// A task can wake Antigravity without a new program report. Remember
+    /// which foreground turn freed its prompt until we press Enter.
+    pub fn antigravity_task_turn(&self) -> Option<u64> {
+        (self.title_provider == TitleProvider::Antigravity && self.runtime.background.is_some())
+            .then_some(self.runtime.launch_completion_revision)
+    }
+
+    /// Check the live screen even between status scans. After paste, the text
+    /// can wrap or still be waiting for its echo. The prompt revision guards
+    /// intervening keystrokes, so only the footer must still be ready then.
+    fn task_prompt_ready(&self, pasted: bool) -> bool {
+        let session = &self.session;
+        let report = session.program_status_snapshot();
+        if report.revision != self.runtime.program_status_revision
+            || session.output_unparsed()
+            || session.grid_metrics().1 != 0
+        {
+            return false;
+        }
+        match report.root.map(|root| root.state) {
+            Some(ProgramState::Blocked) => return false,
+            Some(ProgramState::Working) => {
+                let end = &self.runtime.screen_turn_end;
+                let evidence =
+                    session.runtime_evidence_at(self.runtime.title_cursor, SystemTime::now());
+                if !end.counted || end.submission != evidence.submission_seq {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        let screen = session.startup_screen();
+        screen.antigravity_footer().is_some_and(|footer| {
+            footer.tasks.is_some_and(|n| n > 0)
+                && !footer.working
+                && (pasted || footer.empty_task_prompt)
+        }) && !screen.antigravity_waiting_for_answer()
+    }
+
+    /// A task, a new turn or a question may have taken the prompt since paste.
+    pub fn antigravity_task_woke(&self, turn: Option<u64>) -> bool {
+        turn.is_some() && (turn != self.antigravity_task_turn() || !self.task_prompt_ready(true))
+    }
+
+    /// Why an unforced `muxel ctl send` would type nothing here. Not to be asked
     /// while a send is under way: it can forget a prompt that is still to be drawn.
     pub fn send_refusal(&self) -> Option<crate::SendRefusal> {
+        if self.antigravity_task_turn().is_some() {
+            if !self.task_prompt_ready(false) {
+                return Some(crate::SendRefusal::Working);
+            }
+            if self.session.since_enter().unsettled() {
+                return Some(crate::SendRefusal::RecentInput);
+            }
+            self.session.leftover_gone();
+            return None;
+        }
+        let agent = self.send_agent()?;
         let refusal = self.session.send_screen().refusal(
-            self.send_agent()?,
+            agent,
             self.session.delivers_through_tmux(),
             self.session.since_enter(),
         );
@@ -10728,6 +10821,169 @@ mod provider_switch_tests {
             .with_titles_of(Some("codex".into()))
             .with_tmux_input(route);
         TerminalSession::spawn(spec, columns, rows).expect("spawn fixture")
+    }
+
+    // Antigravity CLI 1.6.4. The same task is listed both before and after
+    // the reply. The last line is a custom status line.
+    fn antigravity_task(hint: &str) -> String {
+        let rule = "─".repeat(80);
+        format!(
+            "  ok\n\n{rule}\n>\n{rule}\n  ● [12:34:28] sleep 180 running\n{rule}\n\
+             {hint:<34}auto · Gemini Neon · high · 1 task(s) · /tasks\n[project] · context"
+        )
+    }
+
+    fn antigravity_reader(
+        session: &TerminalSession,
+    ) -> impl FnMut(u64, Option<&str>) -> super::TerminalRuntimeSnapshot + '_ {
+        let mut runtime = RuntimeStatusState::new(TerminalStatusCoverage::ActivityOnly);
+        let start = Instant::now();
+        move |ms, screen| {
+            if let Some(screen) = screen {
+                let screen = screen.replace('\n', "\r\n");
+                session.process_probe_output(
+                    format!("\x1b[?2004h\x1b[?25h\x1b[2J\x1b[H{screen}\x1b[4;3H").as_bytes(),
+                );
+            }
+            let now = start + Duration::from_millis(ms);
+            runtime.reconcile(session, TitleProvider::Antigravity, &[], &[], false, now);
+            runtime.snapshot(session)
+        }
+    }
+
+    #[test]
+    fn antigravity_task_finishes_beside_the_shell_then_wakes_without_a_report() {
+        let (session, _receiver) = fixture();
+        let mut read = antigravity_reader(&session);
+        session.test_program_status(b"\x1b]7501;state=working\x07");
+        let busy = antigravity_task("esc to cancel");
+        let ready = antigravity_task("? for shortcuts");
+        read(0, Some(&busy));
+        assert_eq!(read(4000, None).status, AgentStatus::Working);
+        read(5000, Some(&ready));
+        assert_eq!(read(7999, None).status, AgentStatus::Working);
+        let first = read(8000, None);
+        assert_eq!(first.status, AgentStatus::Done);
+        assert_eq!(first.reason, TerminalStatusReason::ProviderScreen);
+        assert_eq!(first.background.unwrap().shells, 1);
+        assert_eq!(first.completion_revision, 1);
+        assert!(first.attributable);
+
+        // A redraw and another listed shell aren't another reply.
+        let more = ready.replace("1 task(s)", "2 task(s)");
+        let redraw = read(9000, Some(&more));
+        assert_eq!(redraw.background.unwrap().shells, 2);
+        assert_eq!(redraw.completion_revision, 1);
+        let wake = super::antigravity_screen_fixture("working");
+        let second = read(10000, Some(&wake));
+        assert_eq!(second.status, AgentStatus::Working);
+        assert!(second.attributable);
+        assert!(second.background.is_none());
+        session.test_program_status(b"\x1b]7501;state=done\x07");
+        let done = read(11000, Some(&super::antigravity_screen_fixture("idle")));
+        assert_eq!(done.status, AgentStatus::Done);
+        assert_eq!(done.completion_revision, 2);
+        session.kill();
+    }
+
+    #[test]
+    fn antigravity_task_needs_a_live_empty_prompt_and_counts_the_answer_once() {
+        let (session, _receiver) = fixture();
+        let mut read = antigravity_reader(&session);
+        session.test_program_status(b"\x1b]7501;state=working\x07");
+        let ready = antigravity_task("? for shortcuts");
+        let draft = ready.replace("\n>\n", "\n> next\n");
+        for (i, screen) in [
+            draft.clone(),
+            antigravity_task(""),
+            ready.replace(" · 1 task(s) · /tasks", ""),
+            ready.replace("1 task(s)", "0 task(s)"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ms = i as u64 * 5000;
+            read(ms, Some(screen));
+            assert_eq!(read(ms + 4000, None).status, AgentStatus::Working);
+        }
+        read(20000, Some(&ready));
+        session.process_probe_output(b"\x1b[?25l");
+        assert_eq!(read(24000, None).status, AgentStatus::Working);
+        read(25000, Some(&ready));
+        assert_eq!(read(28000, None).completion_revision, 1);
+        assert!(!read(29000, Some(&draft)).attributable);
+        read(30000, Some(&ready));
+        assert_eq!(read(33000, None).completion_revision, 1);
+        session.test_program_status(b"\x1b]7501;state=done\x07");
+        assert_eq!(read(34000, None).completion_revision, 1);
+        session.kill();
+    }
+
+    #[test]
+    fn antigravity_task_ends_while_the_count_is_hidden() {
+        let rule = "─".repeat(40);
+        let prompt = format!("  ok\n\n{rule}\n>\n{rule}");
+        let running =
+            format!("{prompt}\n  ● [12:34:28] sleep 180 running\n{rule}\n? for shortcuts");
+        let finished = format!("{prompt}\n? for shortcuts");
+        for report_first in [true, false] {
+            let (session, _receiver) = fixture();
+            let mut read = antigravity_reader(&session);
+            session.test_program_status(b"\x1b]7501;state=working\x07");
+            read(0, Some(&antigravity_task("? for shortcuts")));
+            assert_eq!(read(3000, None).status, AgentStatus::Done);
+            session.hold_size(uuid::Uuid::new_v4(), 40, 24);
+            assert_eq!(read(4000, Some(&running)).background.unwrap().shells, 1);
+
+            // Neither a missing panel nor a report alone clears a listed task.
+            let done = b"\x1b]7501;state=done\x07";
+            let halfway = if report_first {
+                session.test_program_status(done);
+                read(5000, None)
+            } else {
+                read(5000, Some(&finished))
+            };
+            assert_eq!(halfway.background.unwrap().shells, 1);
+            let end = if report_first {
+                read(6000, Some(&finished))
+            } else {
+                session.test_program_status(done);
+                read(6000, None)
+            };
+            assert_eq!(session.size().0, 40);
+            assert_eq!(end.status, AgentStatus::Done);
+            assert!(end.background.is_none());
+            assert_eq!(end.completion_revision, 1);
+            session.kill();
+        }
+    }
+
+    #[test]
+    fn antigravity_task_footer_also_reads_turns_without_reports() {
+        let (session, _receiver) = fixture();
+        let mut read = antigravity_reader(&session);
+        read(0, Some(&super::antigravity_screen_fixture("idle")));
+        let running = read(500, Some(&antigravity_task("esc to cancel")));
+        assert_eq!(running.status, AgentStatus::Working);
+        assert_eq!(running.reason, TerminalStatusReason::ProviderScreen);
+        let partial = antigravity_task("? for shortcuts").replace("/tasks", "/ta");
+        let unknown = read(750, Some(&partial));
+        assert_eq!(unknown.status, AgentStatus::Working);
+        assert_eq!(unknown.background.unwrap().shells, 1);
+        let no_hint = read(875, Some(&antigravity_task("")));
+        assert_eq!(no_hint.status, AgentStatus::Working);
+        let done = read(1000, Some(&antigravity_task("? for shortcuts")));
+        assert_eq!(done.status, AgentStatus::Done);
+        assert_eq!(done.background.unwrap().shells, 1);
+        let narrow = antigravity_task("? for shortcuts")
+            .replace("auto · Gemini Neon · high · 1 task(s) · /tasks", "");
+        assert_eq!(read(1250, Some(&narrow)).background.unwrap().shells, 1);
+        assert!(
+            read(1500, Some(&super::antigravity_screen_fixture("idle")))
+                .background
+                .is_none()
+        );
+        session.kill();
     }
 
     #[test]
