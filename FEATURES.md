@@ -2200,6 +2200,16 @@ feature is added or changed, update the matching entry here in the same change**
   input in Unix milliseconds. `is_unread` stays true through a subsequent
   turn until you visit the pane. The app records activity once a second,
   so these fields can lag the terminal by a second.
+- **Written questions** — for an idle or done agent without a card,
+  `status`, `panes` and the agent in `show` include `asks` when the reply
+  above the input ends in a question. Scrolling up doesn’t change `asks`.
+  Only the part still on the agent's live screen is available,
+  including in tmux. A submission hides it until the next finish.
+  A silent turn can leave the old question visible.
+  Claude, Codex, Grok and Antigravity have recognized reply layouts.
+  A draft in Antigravity can hide the reply marker. If `ctl wait` returns
+  before the final line appears, read `status` again after it arrives.
+  Use `ctl send` to reply. Only a provider's choices accept `ctl answer`.
 - **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
   commands and options that need a request version above 1, each with that
   version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
