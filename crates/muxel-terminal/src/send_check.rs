@@ -26,7 +26,7 @@ const QUESTION_ROWS: usize = 12;
 /// Why an unforced `muxel ctl send` withholds the paste or its Enter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendRefusal {
-    /// Claude's live footer still offers to interrupt the current turn.
+    /// The live prompt shows the agent is still working.
     Working,
     /// The input box can't be read: the agent isn't ready, or is asking something, and
     /// Enter would pick an answer.
@@ -72,7 +72,7 @@ impl SinceEnter {
     }
 
     /// Whether an input box that looks empty may be the one from before the last input.
-    fn unsettled(&self) -> bool {
+    pub(crate) fn unsettled(&self) -> bool {
         self.recent() || self.undrawn && self.typed.is_some()
     }
 }

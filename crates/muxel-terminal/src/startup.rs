@@ -468,53 +468,58 @@ struct CodexCtlDraft {
     end_row: usize,
 }
 
-fn antigravity_model_footer(row: &str) -> bool {
+/// The task count follows the effort in Antigravity 1.6.4.
+fn antigravity_model_footer(row: &str) -> Option<u32> {
+    let (row, tasks) = if let Some(summary) = row.strip_suffix(" task(s) · /tasks") {
+        let (model, count) = summary.rsplit_once(" · ")?;
+        (model, count.parse::<u32>().ok()?)
+    } else {
+        (row, 0)
+    };
     // The CLI separates the model from the left edge by a column gap.
     let content = row.trim_start_matches(' ');
-    row.len() - content.len() >= 8
-        && content.rsplit_once(" · ").is_some_and(|(label, effort)| {
-            !label.trim().is_empty()
-                && matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
-        })
+    let (label, effort) = content.rsplit_once(" · ")?;
+    (row.len() - content.len() >= 8
+        && !label.trim().is_empty()
+        && matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"))
+    .then_some(tasks)
 }
 
-/// What Antigravity's footer says about its turn. Read when its status reports
-/// don't arrive (under tmux): `esc to cancel` right below the composer's lower
-/// border runs only while a turn does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AntigravityFooter {
-    /// A turn is running.
-    Working,
-    /// The composer is waiting: `? for shortcuts`, or only the model while a
-    /// draft is typed.
-    Ready,
+pub(crate) struct AntigravityFooter {
+    pub working: bool,
+    pub ready: bool,
+    /// A narrow pane can hide the whole model column, including its count.
+    pub tasks: Option<u32>,
+    pub panel: bool,
 }
 
-/// Antigravity's screen down to its own footer: a hint, the model or both. A
+/// The screen above Antigravity's own footer, its hint and its task count. A
 /// narrow pane shows the hint alone. A custom status line draws under that
 /// footer, and would otherwise pass for the last row of a card or composer. A
 /// composer between the two is no status line.
-fn antigravity_screen(screen: &str) -> &str {
+fn antigravity_screen(screen: &str) -> Option<(&str, &str, Option<u32>)> {
     const STATUS_LINE_ROWS: usize = 3;
     let screen = screen.trim_end();
     let mut own = screen;
     for _ in 0..=STATUS_LINE_ROWS {
         let (above, row) = own.rsplit_once('\n').unwrap_or(("", own));
         let row = row.trim_end();
-        let after_hint = ["esc to cancel", "? for shortcuts"]
-            .iter()
-            .find_map(|hint| row.trim_start().strip_prefix(hint));
-        if after_hint.is_some_and(str::is_empty)
-            || antigravity_model_footer(after_hint.unwrap_or(row))
-        {
-            return own;
+        let (hint, model) = ["esc to cancel", "? for shortcuts"]
+            .into_iter()
+            .find_map(|hint| row.trim_start().strip_prefix(hint).map(|rest| (hint, rest)))
+            .unwrap_or(("", row));
+        if !hint.is_empty() && model.is_empty() {
+            return Some((above, hint, None));
+        }
+        if let Some(tasks) = antigravity_model_footer(model) {
+            return Some((above, hint, Some(tasks)));
         }
         if antigravity_rule(row) || row == ">" {
             break;
         }
         own = above;
     }
-    screen
+    None
 }
 
 /// `text` in lower case and without its spaces and line breaks, so that where a
@@ -537,9 +542,10 @@ fn antigravity_option(row: &str) -> Option<(u8, bool, &str)> {
 }
 
 fn antigravity_numbered_card(screen: &str) -> Option<()> {
-    let mut rows = antigravity_screen(screen).lines().rev().map(str::trim_end);
-    let footer = rows.next()?.trim_start().strip_prefix("esc to cancel")?;
-    (footer.is_empty() || antigravity_model_footer(footer)).then_some(())?;
+    let (above, "esc to cancel", _) = antigravity_screen(screen)? else {
+        return None;
+    };
+    let mut rows = above.lines().rev().map(str::trim_end);
     let edit = (Some("Accept this file edit?"), "No, reject this change");
     let (heading, mut last_label) = match rows.next()?.trim() {
         "↑/↓ Navigate · enter Select · esc Skip" => (None, "Write-in..."),
@@ -585,29 +591,35 @@ impl Screen {
         self.antigravity_trust_card() || antigravity_numbered_card(&self.text).is_some()
     }
 
-    /// Antigravity's footer, when it sits right below the composer. A card or a
-    /// menu puts its navigation controls there instead, over the same
-    /// `esc to cancel`, so neither reads as a turn.
-    pub(crate) fn antigravity_footer(&self) -> Option<AntigravityFooter> {
-        let mut rows = antigravity_screen(&self.text)
-            .lines()
-            .rev()
-            .map(str::trim_end);
-        let footer = rows.next()?;
+    /// A card or menu puts its controls above the footer in place of the rule.
+    pub(crate) fn antigravity_footer(&self, allow_mode_help: bool) -> Option<AntigravityFooter> {
+        let (above, hint, tasks) = antigravity_screen(&self.text)?;
+        let mut rows = above.lines().rev();
         antigravity_rule(rows.next()?).then_some(())?;
-        let content = footer.trim_start();
-        let after = |label: &str| {
-            content
-                .strip_prefix(label)
-                .is_some_and(|rest| rest.is_empty() || antigravity_model_footer(rest))
-        };
-        if after("esc to cancel") {
-            Some(AntigravityFooter::Working)
-        } else if after("? for shortcuts") || antigravity_model_footer(footer) {
-            Some(AntigravityFooter::Ready)
-        } else {
-            None
+        // One task panel may sit between the box and the hint. Look for its
+        // first row above any wrapped lines, up to the next rule only.
+        let mut input = rows.next()?;
+        let panel = !input.starts_with('>') && hint == "? for shortcuts";
+        if panel {
+            for row in rows.by_ref().take_while(|row| !antigravity_rule(row)) {
+                input = row;
+            }
+            input.trim_start().starts_with("● [").then_some(())?;
+            input = rows.next()?;
         }
+        // At launch the empty box can show mode help. It cannot end a turn.
+        let ready = hint == "? for shortcuts"
+            && (input.trim_end() == ">" || allow_mode_help && input.starts_with("> Auto mode: "))
+            && self.cursor_visible
+            && self.cursor_column == 2
+            && rows.next().is_some_and(antigravity_rule)
+            && self.cursor_row == rows.count() as i32 + 1;
+        Some(AntigravityFooter {
+            working: hint == "esc to cancel",
+            ready,
+            tasks,
+            panel,
+        })
     }
 
     /// A folder-trust question drawn as the last thing on screen: `closing`

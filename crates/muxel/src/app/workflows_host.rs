@@ -703,7 +703,11 @@ impl AppHost<'_, '_> {
     }
 
     /// The session a fix instruction may be typed into, or why it may not be.
-    fn fix_target(&self, pane: Uuid, text: &str) -> Result<Arc<TerminalSession>, FixRefusal> {
+    fn fix_target(
+        &self,
+        pane: Uuid,
+        text: &str,
+    ) -> Result<(Arc<TerminalSession>, Option<u64>), FixRefusal> {
         let cx: &App = &*self.cx;
         let nothing_to_type_into = FixRefusal::Never;
         if self.app.is_closing(pane) {
@@ -719,6 +723,10 @@ impl AppHost<'_, '_> {
             .terminal_view(pane)
             .ok_or(nothing_to_type_into)?
             .read(cx);
+        let task_turn = view.antigravity_turn();
+        if task_turn.is_some() && view.send_refusal().is_some() {
+            return Err(FixRefusal::Busy);
+        }
         let (reads_box, input_box) = (view.checks_sends(), view.input_box());
         // A run types without being asked, so only a box that is empty for sure will do.
         let drafting = match reads_box {
@@ -735,7 +743,7 @@ impl AppHost<'_, '_> {
             !text.contains(['\n', '\r']),
         ) {
             Some(refusal) => Err(refusal),
-            None => Ok(view.session().clone()),
+            None => Ok((view.session().clone(), task_turn)),
         }
     }
 
@@ -891,7 +899,7 @@ impl Host for AppHost<'_, '_> {
     /// [`SUBMIT_DELAY_MS`] later, as `ctl send` does but with guards of its own
     /// (see [`fix_send_refusal`]). It takes no focus.
     fn send_fix(&mut self, ticket: Ticket, pane: Uuid, text: String) {
-        let session = match self.fix_target(pane, &text) {
+        let (session, task_turn) = match self.fix_target(pane, &text) {
             Ok(session) => session,
             Err(refusal) => {
                 let delivery = match refusal {
@@ -931,7 +939,7 @@ impl Host for AppHost<'_, '_> {
                     } else if session.prompt_input_rev() != pasted {
                         Err(DeliveryFailure::Busy)
                     } else {
-                        app.submit_fix(pane, launch, &text, cx)
+                        app.submit_fix(pane, launch, &text, task_turn, cx)
                     };
                     app.workflow_inbox.push(WorkflowResult::Delivery {
                         ticket,
@@ -1172,6 +1180,7 @@ impl MuxelApp {
         pane: Uuid,
         launch: Uuid,
         text: &str,
+        task_turn: Option<u64>,
         cx: &App,
     ) -> Result<i64, DeliveryFailure> {
         let failed = DeliveryFailure::WriteFailed;
@@ -1184,7 +1193,10 @@ impl MuxelApp {
             return Err(failed);
         }
         // A question that came up since would take the Enter.
-        if self.control_enter_guard(pane, text, false, cx).is_err() {
+        if self
+            .control_enter_guard(pane, text, false, task_turn, cx)
+            .is_err()
+        {
             return Err(DeliveryFailure::Busy);
         }
         session.mark_prompt_submitted();

@@ -20789,12 +20789,14 @@ impl MuxelApp {
         if self.is_closing(iid) {
             return;
         }
-        let Some(session) = self
-            .terminal_view(iid)
-            .map(|v| v.read(cx).session().clone())
-        else {
+        let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return;
         };
+        let task_turn = view.antigravity_turn();
+        if task_turn.is_some() && view.send_refusal().is_some() {
+            return;
+        }
+        let session = view.session().clone();
         let Ok(pending) = self
             .pending_inputs
             .begin(pending_input::PendingKind::AutoContinue, Some(iid))
@@ -20817,6 +20819,13 @@ impl MuxelApp {
                     return;
                 }
                 let look = this.update(cx, |app, cx| {
+                    if task_turn.is_some()
+                        && app
+                            .terminal_view(iid)
+                            .is_none_or(|view| view.read(cx).antigravity_resumed(task_turn))
+                    {
+                        return false;
+                    }
                     app.press_continue_enter(iid, &session, typed, &message, cx)
                 });
                 if !look.is_ok_and(|again| again) {
