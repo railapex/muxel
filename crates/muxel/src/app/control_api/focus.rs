@@ -35,7 +35,7 @@ impl MuxelApp {
                 .and_then(|p| p.layout.as_ref())
                 .ok_or_else(just_closed)?;
             let group = layout.tab_group(iid).ok_or_else(just_closed)?;
-            if (self.is_main_window(window) && self.main_view != hotbar::MainView::Panes)
+            if (self.is_main_window(window) && self.main_panes_covered())
                 || self.maximized.is_some_and(|max| {
                     layout.leaf_containing(max).is_some() && !group.contains(&max)
                 })

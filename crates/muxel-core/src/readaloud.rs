@@ -279,9 +279,9 @@ fn strip_link_targets(text: &str) -> String {
 
 /// Glyphs that open a prompt line — the composer, and every prompt already sent:
 /// `❯`/`>` Claude, `›` Codex, `▌` older Codex, `>` Gemini (inside its box).
-const PROMPT_GLYPHS: &[char] = &['❯', '>', '›', '▌'];
+pub const PROMPT_GLYPHS: &[char] = &['❯', '>', '›', '▌'];
 /// Glyphs agent TUIs put in front of each message and each tool call.
-const BULLETS: &[char] = &['⏺', '●', '•', '✦', '◆'];
+pub const BULLETS: &[char] = &['⏺', '●', '•', '✦', '◆'];
 /// Spinner and status glyphs: a block that opens with one is agent chrome
 /// (`✻ Worked for 1m 3s`, `✶ Thinking…`, `※ Tip: …`).
 const STATUS_GLYPHS: &[char] = &['✻', '✶', '✳', '✢', '✽', '·', '※', '∗'];
@@ -350,8 +350,8 @@ fn screen_reply(screen: &str, scope: ReadAloudScope, require_bullet: bool) -> Op
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// A current Claude transcript can identify a reply whose prompt has scrolled
-/// away. Without it, require a sent prompt and an assistant marker on screen.
+/// Require a sent prompt even with a matching Claude transcript. A pane
+/// can retain another conversation's last reply after a switch.
 /// Read Aloud can use earlier text during a silent turn or a tool call. Here
 /// that would bring back a question that the user has already answered.
 pub fn question_from_turn(screen: &str, claude: Option<&str>) -> Option<String> {
@@ -365,11 +365,14 @@ pub fn question_from_turn(screen: &str, claude: Option<&str>) -> Option<String> 
             return None;
         }
     }
-    let start = match lines[..end].iter().rposition(|line| prompt_line(line)) {
-        Some(prompt) => prompt + 1,
-        None if claude.is_some() => 0,
-        None => return None,
-    };
+    let prompt = lines[..end].iter().rposition(|line| prompt_line(line))?;
+    if lines[prompt]
+        .trim_matches(|c: char| c.is_whitespace() || is_box_char(c) || PROMPT_GLYPHS.contains(&c))
+        .is_empty()
+    {
+        return None;
+    }
+    let start = prompt + 1;
     let blocks = split_blocks(&lines[start..end]);
     let block = blocks.iter().rev().find(|b| kind(b) != Kind::Chrome)?;
     if kind(block) != Kind::Message {
@@ -1649,28 +1652,13 @@ mod tests {
     }
 
     #[test]
-    fn current_claude_prose_can_outlast_the_prompt_on_a_short_screen() {
-        use super::question_from_turn;
-
-        let transcript = jsonl(&[
-            prompt("Review"),
-            tool(),
-            result(),
-            said("Both checks passed.\n\nPublish both?"),
-        ]);
-        let screen = "  ⎿  Tests passed\n\n⏺ Both checks passed.\n\n  Publish both?\n\n✻ Worked for 1m\n────\n❯\n────";
+    fn a_matching_transcript_cannot_replace_a_missing_prompt() {
+        let transcript = jsonl(&[prompt("Review"), said("Publish both?")]);
+        let reply = "⏺ Publish both?\n\n✻ Worked for 1m\n────\n❯\n────";
+        assert_eq!(super::question_from_turn(reply, Some(&transcript)), None);
         assert_eq!(
-            question_from_turn(screen, Some(&transcript)).as_deref(),
+            super::question_from_turn(&format!("❯ Review\n{reply}"), Some(&transcript)).as_deref(),
             Some("Publish both?")
-        );
-        assert_eq!(question_from_turn(screen, None), None);
-        assert_eq!(
-            question_from_turn("⏺ Publish one?", Some(&transcript)),
-            None
-        );
-        assert_eq!(
-            question_from_turn("⏺ Publish both?\n  Already sent.", Some(&transcript)),
-            None
         );
     }
 

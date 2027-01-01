@@ -54,7 +54,6 @@ impl MuxelApp {
         waiting.extend(self.control_approvals.pending().map(|entry| {
             json!({
                 "kind": "creation_approval",
-                "request_id": entry.id,
                 "name": entry.payload.preview.display_name(),
                 "age_ms": now.saturating_sub(entry.admitted_at),
             })

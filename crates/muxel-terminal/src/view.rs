@@ -1230,11 +1230,13 @@ impl RuntimeStatusState {
             completions = completions.max(1);
         }
         self.launch_completion_revision = self.launch_completion_revision.wrapping_add(completions);
-        // Codex reports a finished turn, but tmux doesn't pass that on. There its titles tell,
-        // and a whole turn can run between two looks of the app.
-        if title_provider == TitleProvider::Codex
-            && session.titles_are_passed_on()
-            && raw_attributable
+        // A whole title-only turn can fit between two looks. Advance the
+        // same completion signal that dates replies and marks them unread.
+        if raw_attributable
+            && !background_held
+            && new_completions == 0
+            && (program_root.is_none()
+                || (title_provider == TitleProvider::Codex && session.titles_are_passed_on()))
         {
             self.completion_revision = self.completion_revision.wrapping_add(title_completions);
         }
@@ -1323,7 +1325,6 @@ impl RuntimeStatusState {
         if exited || matches!(status, AgentStatus::Working | AgentStatus::Blocked) {
             self.finished_turn = None;
         } else if self.completion_revision != previous_completion_revision
-            || (program_root.is_none() && raw_attributable && title_completions > 0)
             || (!binding_changed && status == AgentStatus::Done && self.status != status)
         {
             self.finished_turn = Some(FinishedTurn {
@@ -1331,6 +1332,7 @@ impl RuntimeStatusState {
                 binding: binding_rev,
                 completion: self.launch_completion_revision,
                 keys: session.key_input_rev(),
+                printed_reply: session.take_printed_reply(),
             });
         } else if binding_changed {
             self.finished_turn = None;
@@ -3136,6 +3138,7 @@ pub struct FinishedTurn {
     binding: u64,
     completion: u64,
     keys: u64,
+    pub printed_reply: bool,
 }
 
 pub struct TerminalView {

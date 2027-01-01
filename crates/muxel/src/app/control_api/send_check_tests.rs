@@ -234,17 +234,84 @@ fn a_written_question_changes_when_claude_finishes_between_samples() {
             agent.read_status(cx);
             window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
             cx.run_until_parked();
-            ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}))["result"]["asks"].clone()
+            ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}))["result"].clone()
         };
         agent.draw_box("");
         tick(cx);
+        let mut last = 0;
         for reply in ["Open the file?", "Publish it?"] {
             let output = format!(
                 "\x1b]0;⠋ demo\x07\x1b]0;✳ demo\x07\x1b[2J\x1b[H❯ Review\r\n● {reply}\r\n────\r\n❯\r\n────"
             );
             agent.session.process_probe_output(output.as_bytes());
-            assert_eq!(tick(cx), reply);
+            let status = tick(cx);
+            assert_eq!(status["asks"], reply);
+            assert_eq!(status["is_unread"], true, "{status}");
+            let at = status["last_spoke_at"].as_i64().unwrap();
+            assert!(at > last, "{status}");
+            last = at;
+            window
+                .update(cx, |app, _, _| {
+                    app.workspace
+                        .instance_mut(agent.pane)
+                        .unwrap()
+                        .activity
+                        .attend(at);
+                })
+                .unwrap();
         }
+    });
+}
+
+#[test]
+fn a_written_question_while_control_is_off_stays_private_and_unread_under_dashboard() {
+    with_agent("codex", true, |cx, window, agent| {
+        window
+            .update(cx, |app, w, cx| {
+                app.focus_instance(agent.pane, w, cx);
+                app.toggle_dashboard(cx);
+                app.settings.control_enabled = false;
+            })
+            .unwrap();
+        agent.session.mark_turn_submitted();
+        agent.session.process_probe_output(
+            "\x1b[2J\x1b[H\x1b]7501;state=working\x07› Review\r\n• Publish?\x1b]7501;state=done\x07".as_bytes(),
+        );
+        agent.read_status(cx);
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, w, cx| {
+                app.settings.control_enabled = true;
+                app.tick(w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let state = ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}));
+        assert!(state["result"]["asks"].is_null(), "{state}");
+        assert_eq!(state["result"]["is_unread"], true, "{state}");
+    });
+}
+
+#[test]
+fn a_failed_exit_is_not_an_unread_reply() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        session.write_input(b"exit 7\r");
+        poll_app(cx, |cx| {
+            window
+                .read_with(cx, |app, cx| app.program_failed(pane, cx))
+                .unwrap()
+        });
+        window
+            .update(cx, |app, w, cx| {
+                app.tick(w, cx);
+                app.focus_instance(pane, w, cx);
+                let activity = &app.workspace.instance(pane).unwrap().activity;
+                assert_eq!(activity.last_spoke_at(), None);
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
     });
 }
 
@@ -429,6 +496,7 @@ fn attention_keeps_age_on_navigation_and_replaces_an_answered_question() {
                 .session
                 .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
             agent.read_status(cx);
+            window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
             attention_at(cx, window, at)
         };
         let menu = include_str!("../../../../muxel-terminal/src/fixtures/codex-0.167.2-menu.txt");
@@ -449,8 +517,26 @@ fn attention_keeps_age_on_navigation_and_replaces_an_answered_question() {
         let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
         assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
         assert_eq!(attention_at(cx, window, at), json!([]));
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}))["result"].clone()
+        };
+        let before = status(cx)["last_spoke_at"].as_i64().unwrap();
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(agent.pane)
+                    .unwrap()
+                    .activity
+                    .attend(before);
+            })
+            .unwrap();
         let next = draw(cx, "Publish now?\n  1. Yes\n› 2. No");
         assert_eq!(next[0]["kind"], "question");
+        let state = status(cx);
+        assert_eq!(state["is_unread"], true, "{state}");
+        let spoken = state["last_spoke_at"].as_i64().unwrap();
+        assert!(spoken > before, "{state}");
+        assert_eq!(attention_at(cx, window, spoken + 1000)[0]["age_ms"], 1000);
     });
 }
 
@@ -519,11 +605,20 @@ fn answering_a_permission_card_does_not_hide_the_next_written_question() {
         window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
         cx.run_until_parked();
         assert!(status(cx).is_null());
-        // A peer can replace a conversation without replacing its terminal.
+        // A silent turn in this thread cannot claim the old prompt and reply.
         agent.session.mark_turn_submitted();
         observe(cx, "\x1b]7501;state=working\x07", AgentStatus::Working);
         observe(cx, "\x1b]7501;state=done\x07", AgentStatus::Done);
-        assert_eq!(status(cx), "Publish the results?");
+        assert!(status(cx).is_null());
+        // A peer can replace a conversation without replacing its terminal.
+        agent.session.mark_turn_submitted();
+        observe(cx, "\x1b]7501;state=working\x07", AgentStatus::Working);
+        observe(
+            cx,
+            "\x1b[2J\x1b[H› Check\r\n• Keep it?\x1b]7501;state=done\x07",
+            AgentStatus::Done,
+        );
+        assert_eq!(status(cx), "Keep it?");
         window
             .update(cx, |app, _, _| {
                 app.workspace.instance_mut(pane).unwrap().session_id =

@@ -488,7 +488,7 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
             opened["result"]["agent"],
             muxel_core::control::short_id(page)
         );
-        let again = ask(cx, window, 17, command);
+        let again = ask(cx, window, 17, command.clone());
         assert_eq!(again["result"]["uuid"], page.to_string(), "{again}");
         window
             .update(cx, |app, window, _| {
@@ -510,6 +510,23 @@ fn ctl_open_reuses_a_waiting_tab_behind_the_caller_and_leaves_the_keyboard_alone
             .unwrap();
         assert_eq!(opened["result"]["waiting"], true, "{opened}");
         assert_eq!(again["result"]["waiting"], true, "{again}");
+        let (other, created) = window
+            .update(cx, |app, _, _| {
+                let other = Instance::shell(pid);
+                let id = other.id;
+                app.workspace.add_instance(other);
+                (id, app.workspace.instance(page).unwrap().created_at)
+            })
+            .unwrap();
+        let reused = ask_from(cx, &app, 17, command, Some(other), |_| {});
+        assert_eq!(reused["result"]["uuid"], page.to_string());
+        window
+            .read_with(cx, |app, _| {
+                let tab = app.workspace.instance(page).unwrap();
+                assert_eq!(tab.opened_by, Some(other));
+                assert_eq!(tab.created_at, created);
+            })
+            .unwrap();
     });
 }
 
@@ -638,6 +655,16 @@ fn focus_keeps_the_users_tab_and_only_reveals_a_tab_in_another_group() {
         let focus = |cx: &mut TestAppContext, pane: Uuid| {
             ask(cx, window, 1, json!({"cmd":"focus","agent":pane}))["result"].clone()
         };
+        window
+            .update(cx, |app, _, _| app.show_workspace_selector = true)
+            .unwrap();
+        let covered = focus(cx, here);
+        assert_eq!(covered["reason"], "hidden", "{covered}");
+        assert_eq!(covered["shown"], false);
+        assert_eq!(covered["marked"], true);
+        window
+            .update(cx, |app, _, _| app.show_workspace_selector = false)
+            .unwrap();
         let same = focus(cx, behind);
         assert_eq!(same["reason"], "same_group", "{same}");
         assert_eq!(same["shown"], false);
@@ -682,7 +709,6 @@ fn attention_lists_each_pending_creation_without_deciding_it() {
                 app.presets = vec![muxel_core::AgentPreset::codex()];
             })
             .unwrap();
-        let mut ids = Vec::new();
         for name in ["first", "second"] {
             let reply = ask(
                 cx,
@@ -692,16 +718,15 @@ fn attention_lists_each_pending_creation_without_deciding_it() {
                     "cmd":"new","project":"control","preset":"Codex","name":name
                 }),
             );
-            let id = reply["result"]["request_id"].clone();
-            assert!(id.is_string(), "{reply}");
-            ids.push(id);
+            assert!(reply["result"]["request_id"].is_string(), "{reply}");
         }
         let response = ask(cx, window, 12, json!({"cmd":"attention"}));
         let waiting = response["result"]["attention"].as_array().unwrap();
         assert_eq!(waiting.len(), 2, "{response}");
-        for (entry, id) in waiting.iter().zip(ids) {
+        for (entry, name) in waiting.iter().zip(["first", "second"]) {
             assert_eq!(entry["kind"], "creation_approval");
-            assert_eq!(entry["request_id"], id);
+            assert_eq!(entry["name"], name);
+            assert!(entry.get("request_id").is_none(), "{entry}");
         }
         assert_eq!(
             window
@@ -721,7 +746,7 @@ fn capabilities_needs_outside_control_but_no_workspace_and_no_pane() {
         {"name":"new","version":2},
         {"name":"new.model","version":3},
         {"name":"new.effort","version":3},
-        {"name":"new.top_level","version":2},
+        {"name":"new.top_level","version":18},
         {"name":"new.system_prompt","version":4},
         {"name":"new.label","version":14},
         {"name":"new_status","version":2},
