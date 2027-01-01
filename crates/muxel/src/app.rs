@@ -261,7 +261,7 @@ struct InstanceTmux {
 
 impl InstanceTmux {
     fn capture(instance: &Instance) -> Option<Self> {
-        (!instance.literal_argv).then(|| Self {
+        (instance.kind == InstanceKind::Terminal && !instance.literal_argv).then(|| Self {
             instance_id: instance.id,
             recorded_session: instance.tmux_session.clone(),
             socket: instance.tmux_socket.clone(),
@@ -7883,6 +7883,8 @@ pub struct MuxelApp {
     /// pane inherits a closed one's size can depend on it.
     close_history: Vec<Uuid>,
     close_requests: HashMap<Uuid, Uuid>,
+    /// Tabs a directional close or Close Others left out, by requested session.
+    kept_tabs: HashMap<Uuid, Arc<HashSet<Uuid>>>,
     close_client_counts: HashMap<Uuid, ClientCount>,
     show_close_list: bool,
     preserve_close_worktrees: bool,
@@ -11625,6 +11627,7 @@ impl MuxelApp {
             close_groups: Vec::new(),
             close_history: Vec::new(),
             close_requests: HashMap::new(),
+            kept_tabs: HashMap::new(),
             close_client_counts: HashMap::new(),
             show_close_list: false,
             preserve_close_worktrees: false,
@@ -16290,8 +16293,8 @@ impl MuxelApp {
         let Some((kind, pid)) = self.workspace.instance(iid).map(|i| (i.kind, i.project_id)) else {
             return;
         };
-        // Popped out since the queue was made: its window has the pane.
-        if self.popouts.contains_key(&iid) {
+        // A pop-out or a held close took the pane since the queue was made.
+        if self.popouts.contains_key(&iid) || self.is_closing(iid) {
             return;
         }
         match kind {
@@ -16536,6 +16539,7 @@ impl MuxelApp {
         self.close_persist_pending = false;
         self.close_flush_warned = false;
         self.close_requests.clear();
+        self.kept_tabs.clear();
         self.close_client_counts.clear();
         self.deferred_worktree_dispose.clear();
         self.show_close_list = false;
@@ -23768,8 +23772,10 @@ impl MuxelApp {
         let os = self.workspace.project(pid).and_then(|p| self.host_os(p));
         self.editor_views().find_map(|(iid, ed)| {
             let shown = ed.read(cx).path()?;
-            (crate::filetree::same_file(shown, path, os) && self.shows_files_of(iid, host))
-                .then_some(iid)
+            (!self.is_closing(iid)
+                && crate::filetree::same_file(shown, path, os)
+                && self.shows_files_of(iid, host))
+            .then_some(iid)
         })
     }
 
@@ -24200,8 +24206,10 @@ impl MuxelApp {
         // machine, docked or popped out: refresh + focus.
         let host = self.files_host(pid);
         let open = self.editor_views().find_map(|(iid, ed)| {
-            (ed.read(cx).diff_dir() == Some(dir.as_path()) && self.shows_files_of(iid, host))
-                .then_some(iid)
+            (!self.is_closing(iid)
+                && ed.read(cx).diff_dir() == Some(dir.as_path())
+                && self.shows_files_of(iid, host))
+            .then_some(iid)
         });
         if let Some(iid) = open {
             if self.record_reopen(iid, origin) {
@@ -24441,7 +24449,11 @@ impl MuxelApp {
     }
 
     fn record_reopen(&mut self, iid: Uuid, origin: ResourceOrigin) -> bool {
-        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+        let Some(pid) = origin
+            .opener()
+            .and_then(|id| self.workspace.instance(id))
+            .map(|i| i.project_id)
+        else {
             return false;
         };
         let Some(session) = self.resource_opener(pid, origin) else {
@@ -24450,6 +24462,15 @@ impl MuxelApp {
         let Some(instance) = self.workspace.instance_mut(iid) else {
             return false;
         };
+        // Resources can be reused across projects on the same host. We can
+        // only store a session from the resource's own project.
+        if instance.project_id != pid {
+            let changed = instance.opened_by.take().is_some();
+            if changed {
+                instance.opened_at = None;
+            }
+            return changed;
+        }
         instance.record_opener(Some(session), chrono::Utc::now().timestamp_millis());
         true
     }
@@ -31424,6 +31445,10 @@ impl MuxelApp {
     /// brings it back ([`Self::redock_popout`]), and closing that window closes
     /// the pane.
     fn pop_out_instance(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_popout(iid, true, window, cx);
+    }
+
+    fn open_popout(&mut self, iid: Uuid, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
             return;
         };
@@ -31485,6 +31510,7 @@ impl MuxelApp {
             std::rc::Rc::new(std::cell::RefCell::new(None));
         let opened = cx.open_window(
             gpui::WindowOptions {
+                focus,
                 window_min_size: Some(size(px(360.0), px(240.0))),
                 ..crate::window_options()
             },
@@ -33187,7 +33213,7 @@ impl MuxelApp {
     /// Close every other tab in `keep`'s pane (pinned included), leaving only
     /// `keep`. Asks once (batch) if any closed tab's kind confirms-on-close.
     fn close_other_tabs(&mut self, keep: Uuid, _window: &mut Window, cx: &mut Context<Self>) {
-        self.request_recoverable_close(self.other_tabs_in_pane(keep), cx);
+        self.request_tab_close(self.other_tabs_in_pane(keep), vec![keep], cx);
     }
 
     /// Tabs to the left (`right=false`) or right (`right=true`) of `anchor` in its
@@ -33221,7 +33247,9 @@ impl MuxelApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_recoverable_close(self.tabs_to_side(anchor, right), cx);
+        let mut kept = self.tabs_to_side(anchor, !right);
+        kept.push(anchor);
+        self.request_tab_close(self.tabs_to_side(anchor, right), kept, cx);
     }
 
     /// Clear terminal `iid`'s scrollback history.

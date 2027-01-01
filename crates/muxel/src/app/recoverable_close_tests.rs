@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod opened;
+
 use super::control_api::request_tests::ask;
 use super::pending_quit_tests::wait_for_enter;
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};

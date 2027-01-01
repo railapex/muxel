@@ -8,6 +8,7 @@ pub(in crate::app) struct CloseRequest {
     panes: Vec<Result<(String, Uuid), ctl::Refusal>>,
     focused: Option<Uuid>,
     force: bool,
+    keep_opened: bool,
     caller: Option<Uuid>,
 }
 
@@ -19,6 +20,20 @@ fn refusal(agent: String, uuid: Option<Uuid>, error: ctl::Error) -> ctl::Refusal
         reason: error.reason,
         error: error.message,
     }
+}
+
+fn unsaved_file(inst: &Instance) -> ctl::Error {
+    let name = inst
+        .editor_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|file| file.to_str())
+        .unwrap_or_else(|| inst.display_name());
+    ctl::Error::new(
+        ErrorCode::Busy,
+        format!("'{name}' has unsaved text, save it in muxel first"),
+    )
+    .with_reason("unsaved_text")
 }
 
 fn close_refused(refused: Vec<ctl::Refusal>) -> ctl::Error {
@@ -102,6 +117,7 @@ impl MuxelApp {
         &mut self,
         agents: Vec<String>,
         force: bool,
+        keep_opened: bool,
         caller: Option<Uuid>,
         cx: &mut App,
     ) -> Answer {
@@ -147,6 +163,7 @@ impl MuxelApp {
             panes,
             focused,
             force,
+            keep_opened,
             caller,
         })
     }
@@ -205,28 +222,8 @@ impl MuxelApp {
                 return Ok(());
             }
             InstanceKind::Editor => {
-                // Layout adoption handles docked editors only. An explicit
-                // close can also name a pop-out or a pane between windows.
-                if self
-                    .close_editor(iid)
-                    .is_some_and(|view| view.read(cx).is_dirty(cx))
-                    || self
-                        .pending_editor_rebuild
-                        .iter()
-                        .any(|(id, editor)| *id == iid && editor.dirty)
-                    || self
-                        .pending_editor_redock
-                        .iter()
-                        .any(|(id, editor, _)| *id == iid && editor.dirty)
-                {
-                    return Err(ctl::Error::new(
-                        ErrorCode::Busy,
-                        format!(
-                            "'{}' has unsaved text, save it in muxel first",
-                            inst.display_name()
-                        ),
-                    )
-                    .with_reason("unsaved_text"));
+                if self.close_editor_dirty(iid, cx) {
+                    return Err(unsaved_file(inst));
                 }
                 return Ok(());
             }
@@ -339,7 +336,7 @@ impl MuxelApp {
     ) -> CtlResult<Value> {
         let mut steps = Vec::new();
         let mut refused = Vec::new();
-        let pending = self.pending_close_panes();
+        let mut pending = self.pending_close_panes();
         let check = muxel_terminal::ShellCloseCheck::default();
         let lost_focus = request
             .focused
@@ -365,14 +362,43 @@ impl MuxelApp {
             }
             // Keep the original identities. Permissions and work can both
             // change while a remote host is answering.
-            let step = self
-                .control_closable(iid, &pending, cx)
-                .and_then(|()| self.control_close_step(iid, request.force, &check, cx));
-            match step {
+            if let Err(error) = self.control_closable(iid, &pending, cx) {
+                refused.push(refusal(agent, Some(iid), error));
+                continue;
+            }
+            match self.control_close_step(iid, request.force, &check, cx) {
                 Ok(step) => steps.push((iid, step)),
-                Err(error) => refused.push(refusal(agent, Some(iid), error)),
+                Err(error) => {
+                    // Report a busy session's dirty files too, only after permissions passed.
+                    steps.push((iid, AcceptedClose::Stays));
+                    refused.push(refusal(agent, Some(iid), error));
+                }
             }
         }
+        // The probe can outlive a change of opener. Inspect the current files
+        // before recording or applying a single step, even with --force.
+        let opened = if request.keep_opened {
+            HashMap::new()
+        } else {
+            // A click in the address bar may precede the next focus record.
+            pending.extend(self.close_keyboard_pane(cx));
+            let named: HashSet<_> = refused.iter().filter_map(|r| r.uuid).collect();
+            self.take_opened(
+                &mut steps,
+                Some(&pending),
+                |file| {
+                    if named.contains(&file.id) {
+                        return;
+                    }
+                    refused.push(refusal(
+                        ctl::short_id(file.id),
+                        Some(file.id),
+                        unsaved_file(file),
+                    ));
+                },
+                cx,
+            )
+        };
         if !refused.is_empty() {
             return Err(close_refused(refused));
         }
@@ -382,10 +408,14 @@ impl MuxelApp {
             .map_or("muxel ctl", Instance::display_name)
             .to_owned();
         self.record_control_close(&caller, &steps);
-        let ids = self.accept_control_close(steps, caller, cx);
+        let ids = self.accept_control_close(steps, &opened, caller, cx);
         let until = ids.iter().find_map(|id| self.closing_until(*id));
         let panes: Vec<_> = ids.into_iter().map(|iid| {
-            json!({"agent": ctl::short_id(iid), "uuid": iid, "undo_until": self.closing_until(iid)})
+            let mut pane = json!({"agent": ctl::short_id(iid), "uuid": iid, "undo_until": self.closing_until(iid)});
+            if let Some(owner) = opened.get(&iid) {
+                pane["opened_by"] = json!(owner);
+            }
+            pane
         }).collect();
         Ok(json!({"closed":true,"undo_until":until,"panes":panes}))
     }

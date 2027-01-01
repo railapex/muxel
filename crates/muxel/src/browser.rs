@@ -1000,6 +1000,49 @@ mod imp {
             focused
         }
 
+        /// A page can have the OS keyboard before the next tick processes its
+        /// focus event. Leave the event for the normal handoff.
+        pub(crate) fn has_native_keyboard(&self, cx: &App) -> bool {
+            let Some(child) = &self.webview else {
+                return false;
+            };
+            let webview = child.read(cx).raw();
+            #[cfg(target_os = "windows")]
+            {
+                use windows_webview::Win32::Foundation::HWND;
+                use windows_webview::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+                use windows_webview::Win32::UI::WindowsAndMessaging::IsChild;
+                // SAFETY: the controller is live and we're on its UI thread.
+                unsafe {
+                    let mut host = HWND::default();
+                    let focus = GetFocus();
+                    focus != HWND::default()
+                        && webview.controller().ParentWindow(&mut host).is_ok()
+                        && (focus == host || IsChild(host, focus).as_bool())
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use objc2::rc::Retained;
+                use wry::WebViewExtMacOS as _;
+                let page = webview.webview();
+                let Some(window) = page.window().filter(|w| w.isKeyWindow()) else {
+                    return false;
+                };
+                // SAFETY: the live page and its superview are on the main thread.
+                let Some(parent) = (unsafe { page.superview() }) else {
+                    return false;
+                };
+                window
+                    .firstResponder()
+                    .and_then(|r| r.downcast().ok())
+                    .is_some_and(|focus| {
+                        Retained::as_ptr(&parent) != Retained::as_ptr(&focus)
+                            && focus.isDescendantOf(&page)
+                    })
+            }
+        }
+
         /// GPUI may keep the wrapper alive past removal from the layout.
         /// Observe its actual release. Deferred effects run after the drop,
         /// before the UI thread returns to the event loop.

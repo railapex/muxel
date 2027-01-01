@@ -96,7 +96,6 @@ impl MuxelApp {
                 Dropped::All => true,
                 Dropped::OfProject(project) => pane.project_id == project,
             })
-            .filter(|pane| !self.is_closing(pane.id))
             .filter_map(|pane| {
                 let text = unsaved(pane.id)?;
                 let project = self.workspace.project(pane.project_id);

@@ -203,6 +203,14 @@ feature is added or changed, update the matching entry here in the same change**
 - **Auto-continue and read-aloud** — a pane keeps its **Auto** setting and a
   paused reading when it moves to its own window and back. The window's title
   bar also has an **Auto** switch.
+- **Close a session with its files, diffs and pages** — once you accept the
+  close, a session takes the saved files, diffs and pages it last opened.
+  Other terminals, unsaved files, the pane with the keyboard, panes moving
+  between windows and tabs you chose to keep stay open. A file that stays
+  open this way needs no Save decision. If the session has Undo, one Undo
+  restores the group, including pop-outs. A page gets only its address back.
+  A pane that no longer qualifies at expiry comes back on its own.
+  Automatic exits, cleanup, moves and workspace switches take no other panes.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
@@ -1733,16 +1741,21 @@ feature is added or changed, update the matching entry here in the same change**
   On Linux a separate browser window opens. Both IDs are null and
   `waiting` is false. If the helper fails to start,
   `ctl open` returns an error and leaves the system browser alone.
-- **Close panes from another tool** — `muxel ctl close AGENT... [--force]`
-  closes only the named terminals, pages and editors. If one refuses, all
-  stay open. A file closes immediately unless it has unsaved text, which
-  refuses even with `--force`. Undo reopens a page at its last address, as
+- **Close panes from another tool** — `muxel ctl close AGENT... [--force] [--keep-opened]`
+  takes the same files, diffs and pages as a window close. Use `--keep-opened` to
+  close only named panes. The reply lists every pane in `panes`, with its
+  session’s UUID in `opened_by` when it went with one. An unsaved file
+  refuses the whole request by name even with `--force`. The CLI sends
+  `close.keep_opened` at request version 19 for either choice. Older
+  version 9 requests still close only named panes.
+  Undo reopens a page at its last address, as
   when moving a page between windows. Page history and form entries are lost.
   Closing a background page leaves the keyboard with the current page.
   Terminals require the same permissions as typing.
-  Running terminals and pages share one 15-second Undo
-  countdown that names the caller. An exited pane with no session left closes
-  immediately. Busy or uncertain panes require `--force`, which skips the final
+  Running terminals and pages share a 15-second Undo that names the caller.
+  A saved file closed alone or an exited terminal with no session left closes
+  immediately. Panes taken along follow the session's timing.
+  Busy or uncertain panes require `--force`, which skips the final
   work check for those panes. Quiet panes still get checked. Without `--force`,
   an agent needs a visibly empty input box at admission and expiry. `focused`,
   `active` and `.` require a pane with the keyboard in an active muxel window,
