@@ -2181,7 +2181,25 @@ feature is added or changed, update the matching entry here in the same change**
   A draft in Antigravity can hide the reply marker. If `ctl wait` returns
   before the final line appears, read `status` again after it arrives.
   Use `ctl send` to reply. Only a provider's choices accept `ctl answer`.
-- **Waiting for a person** — `muxel ctl attention` lists written questions,
+- **Report why a turn ended** — With Outside control enabled, a local Claude
+  or Codex agent or its hook can run
+  `muxel ctl stopped AGENT question|review|waiting|done [TEXT] --session-id ID`.
+  Use the ID of the conversation that just stopped. The same checks apply as
+  for `send --session-id`. For example, a shell hook that has the turn's ID in
+  `SESSION_ID` can run
+  `muxel ctl stopped "$MUXEL_INSTANCE_ID" review "Check the diff" --session-id "$SESSION_ID"`.
+  Use one line of up to 200 characters. For text starting with a dash, put
+  `--session-id ID --` before the text.
+
+  The latest report shows beside the pane when the turn ends. A question
+  or review needs you. Waiting or done puts the pane back among the others
+  even if the reply ends in a question. A provider card takes priority.
+  `status`, `panes` and `show` give `your_move` and, where known, a `decision`
+  with its kind, source, text and start time (`since` in Unix milliseconds).
+  The report lasts until input goes through, another turn starts, the
+  conversation changes or the terminal closes. It stays in memory only.
+  `muxel ctl stopped AGENT --clear --session-id ID` clears it early.
+- **Waiting for a person** — `muxel ctl attention` lists questions, reviews,
   provider cards and pending terminal creation approvals, oldest first.
   Until the next tick records a new finish, attention shows its question
   with `is_unread` true and `age_ms` zero. For an already idle pane with no
@@ -2197,7 +2215,7 @@ feature is added or changed, update the matching entry here in the same change**
   commands and options with their request versions. These include `theme` (v16),
   `attention` (v12), `focus` (v1), `new`, `new.model`, `new.effort`,
   `new.top_level` (v18), `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
-  `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
+  `stopped` (v19), `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
   Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,

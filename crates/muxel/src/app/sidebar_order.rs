@@ -58,17 +58,38 @@ impl Order {
 
 impl MuxelApp {
     pub(super) fn sample_sidebar(&mut self, now: i64, cx: &App) -> bool {
+        let mut changed = false;
         let mut waiting = std::mem::take(&mut self.sidebar_order.waiting);
         waiting.clear();
         for pane in &self.workspace.instances {
-            if self.terminals.contains_key(&pane.id)
-                && let Some(ask) = self.pane_attention(pane, now, cx)
-            {
+            if !self.terminals.contains_key(&pane.id) {
+                continue;
+            }
+            let decision = self.pane_attention(pane, now, cx);
+            let shown = decision.as_ref().is_some_and(|d| d.reported.is_some());
+            if let Some(ask) = decision.filter(|d| d.your_move()) {
                 waiting.insert(pane.id, ask.since);
+            }
+            if let Some(report) = self.reports.get_mut(&pane.id) {
+                changed |= report.shown != shown;
+                report.shown = shown;
             }
         }
         self.sidebar_order.waiting = waiting;
-        self.refresh_sidebar(cx)
+        // The resolver already checked every visible report. Keep a hidden one
+        // only while the same turn is still running or a card takes priority.
+        if !self.reports.is_empty() {
+            let mut reports = std::mem::take(&mut self.reports);
+            reports.retain(|id, report| {
+                (report.shown && self.terminals.contains_key(id))
+                    || self.terminal_view(*id).is_some_and(|view| {
+                        self.sidebar_instance(*id)
+                            .is_some_and(|inst| report.current(inst, view.read(cx)))
+                    })
+            });
+            self.reports = reports;
+        }
+        self.refresh_sidebar(cx) || changed
     }
 
     /// Called after an app change, including changes in a secondary window.

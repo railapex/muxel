@@ -7788,11 +7788,28 @@ impl ReplySource {
     }
 }
 
-struct PaneAttention {
+struct PaneAttention<'a> {
     kind: &'static str,
     since: i64,
     is_unread: bool,
     asks: Option<String>,
+    reported: Option<&'a str>,
+}
+
+impl PaneAttention<'_> {
+    fn your_move(&self) -> bool {
+        !matches!(self.kind, "waiting" | "done")
+    }
+
+    fn source(&self) -> &'static str {
+        if self.reported.is_some() {
+            "agent"
+        } else if self.asks.is_some() {
+            "reply"
+        } else {
+            "card"
+        }
+    }
 }
 
 /// The last `max` bytes of a file, lossily decoded (a torn first line is the
@@ -8747,6 +8764,7 @@ pub struct MuxelApp {
     control_failed: bool,
     /// Prompts typed through `muxel ctl`, per pane, for `show` and `wait`.
     control_turns: HashMap<Uuid, control_api::ControlTurn>,
+    reports: HashMap<Uuid, control_api::Report>,
     /// Runtime-only click approvals; no connection waits for the human.
     control_approvals: muxel_core::control::ApprovalQueue<control_api::PreparedCreation>,
     control_approval_notified: Option<Uuid>,
@@ -12042,6 +12060,7 @@ impl MuxelApp {
             web: web::Web::default(),
             control_failed: false,
             control_turns: HashMap::new(),
+            reports: HashMap::new(),
             control_approvals: Default::default(),
             control_approval_notified: None,
             issue_repos: HashMap::new(),
@@ -16671,6 +16690,7 @@ impl MuxelApp {
         self.failed_launches.clear();
         self.unstarted_ssh.clear();
         self.control_turns.clear();
+        self.reports.clear();
         // Invalidate background launches from the old workspace before ids from
         // the new document can be admitted.
         self.terminal_launching.clear();
@@ -34764,7 +34784,7 @@ impl MuxelApp {
     }
 
     /// Report the decision without consuming the tick's completion or alerts.
-    fn pane_attention(&self, inst: &Instance, now: i64, cx: &App) -> Option<PaneAttention> {
+    fn pane_attention(&self, inst: &Instance, now: i64, cx: &App) -> Option<PaneAttention<'_>> {
         use muxel_core::control::StartupBlockerKind;
         use muxel_terminal::{DecisionKind, ProgramStatusKind};
 
@@ -34795,12 +34815,19 @@ impl MuxelApp {
                     .last_attended_at
                     .is_none_or(|seen| card.since > seen),
                 asks: None,
+                reported: None,
             });
         }
         if !muxel_core::readaloud::is_agent_program(inst.program.as_deref()) {
             return None;
         }
-        let (asks, first_seen) = view.written_question(now)?;
+        let written = view.written_question(now);
+        let report = self.reports.get(&inst.id).filter(|r| {
+            matches!(view.status(), AgentStatus::Idle | AgentStatus::Done) && r.current(inst, view)
+        });
+        if report.is_none() && written.is_none() {
+            return None;
+        }
         let live = self.terminal_activity_sample(inst.id, view);
         let (preserve, _) =
             restored_activity_sample(live.restoring, live.submitted_turn, live.raw_status);
@@ -34817,8 +34844,29 @@ impl MuxelApp {
         );
         let pending =
             matches!(transition, StatusTransition::Record { effect, .. } if effect.completed);
+        if let Some(report) = report {
+            let since = if pending {
+                now
+            } else {
+                report
+                    .at
+                    .max(inst.activity.completed_at.unwrap_or_default())
+            };
+            return Some(PaneAttention {
+                kind: report.kind.as_str(),
+                since,
+                is_unread: inst
+                    .activity
+                    .last_attended_at
+                    .is_none_or(|seen| since > seen),
+                asks: written.map(|(asks, _)| asks),
+                reported: Some(&report.text),
+            });
+        }
+        let (asks, first_seen) = written?;
         Some(PaneAttention {
             kind: "asks",
+            reported: None,
             since: if pending {
                 now
             } else {
@@ -35344,6 +35392,9 @@ impl MuxelApp {
                 .map(|instance| &instance.activity);
             if self.sidebar_waiting(*iid) || activity.is_some_and(AgentActivity::summoned) {
                 return Some(0);
+            }
+            if self.reports.get(iid).is_some_and(|r| r.shown) {
+                return None;
             }
             attention_rank(
                 self.terminals.get(iid).map(|v| v.read(cx).status()),
@@ -40769,6 +40820,24 @@ impl MuxelApp {
                                     .text_color(cx.theme().sidebar_foreground)
                                     .child(display),
                             )
+                            // Keep the same row height when a report arrives under the pointer.
+                            .children(self.reports.get(&iid).filter(|r| r.shown).map(|report| {
+                                let line = report.line.clone();
+                                div()
+                                    .id("stopped")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(line.clone())
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(line.clone())
+                                            .build(window, cx)
+                                    })
+                            }))
                             .child(div().flex_none().child(if loading {
                                 status_tag(AgentStatus::Working, t("loading").to_string())
                             } else if stopped {

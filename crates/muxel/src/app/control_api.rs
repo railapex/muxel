@@ -31,8 +31,10 @@ mod conversation;
 mod focus;
 mod new;
 mod open;
+mod stopped;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
+pub(super) use stopped::Report;
 #[cfg(all(test, windows))]
 mod conversation_tests;
 #[cfg(test)]
@@ -363,6 +365,7 @@ pub(super) enum Answer {
     /// Like `Later`, then back on the UI thread to see which conversation each
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
+    Stopped(Report),
     Focus(Uuid),
     Type(Box<Typing>),
     Close(close::CloseRequest),
@@ -1302,6 +1305,16 @@ impl MuxelApp {
             Answer::Open { project, options } => {
                 self.admit_control_new(project, *options, reply, cx);
             }
+            Answer::Stopped(report) => {
+                cx.spawn(async move |this, cx| {
+                    let read = read_hook(&this, report.pane, cx).await;
+                    let result = this
+                        .update(cx, |app, cx| app.control_stopped(report, read, cx))
+                        .unwrap_or_else(|_| Err("the workspace closed".into()));
+                    let _ = reply.send(respond(result));
+                })
+                .detach();
+            }
             Answer::Focus(iid) => {
                 let app = cx.weak_entity();
                 let workspace = self.current_workspace;
@@ -1515,6 +1528,14 @@ impl MuxelApp {
             },
             Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
             Command::Label { agent, text } => Answer::Now(self.control_label(&agent, &text, cx)),
+            Command::Stopped {
+                agent,
+                session_id,
+                kind,
+                text,
+            } => self
+                .prepare_report(&agent, session_id, kind, &text, cx)
+                .unwrap_or_else(|err| Answer::Now(Err(err))),
             Command::Status { agent: None } => {
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
@@ -1850,6 +1871,7 @@ impl MuxelApp {
             .working_directory()
             .map(|p| p.to_string_lossy().into_owned())
             .or(root);
+        let decision = self.pane_attention(inst, now, cx);
         AgentInfo {
             id: ctl::short_id(inst.id),
             uuid: inst.id,
@@ -1875,9 +1897,18 @@ impl MuxelApp {
             status_since: ctl::status_since(&inst.activity),
             last_spoke_at: inst.activity.last_spoke_at(),
             is_unread: inst.activity.is_unread(),
-            asks: self
-                .pane_attention(inst, now, cx)
-                .and_then(|decision| decision.asks),
+            your_move: decision.as_ref().is_some_and(PaneAttention::your_move),
+            decision: decision.as_ref().map(|d| ctl::Decision {
+                kind: d.kind.into(),
+                source: d.source().into(),
+                text: d
+                    .reported
+                    .or(d.asks.as_deref())
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned),
+                since: d.since,
+            }),
+            asks: decision.and_then(|d| d.asks),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)

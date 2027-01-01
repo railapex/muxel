@@ -38,14 +38,22 @@ impl MuxelApp {
             let Some(decision) = self.pane_attention(inst, now, cx) else {
                 continue;
             };
+            if !decision.your_move() {
+                continue;
+            }
             let mut row = json!({
                 "kind": decision.kind,
+                "source": decision.source(),
+                "since": decision.since,
                 "agent": ctl::short_id(inst.id),
                 "uuid": inst.id,
                 "name": inst.display_name(),
                 "is_unread": decision.is_unread,
                 "age_ms": now.saturating_sub(decision.since).max(0),
             });
+            if let Some(text) = decision.reported {
+                row["text"] = json!(text);
+            }
             if let Some(asks) = decision.asks {
                 row["asks"] = json!(asks);
             }
