@@ -1205,7 +1205,7 @@ fn observe_terminal_activity(
         .current_state()
         .or_else(|| previous.map(activity_state));
     let mut changed = activity.observe(previous_activity, activity_state(status), now);
-    if attended && status == AgentStatus::Done {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -1221,7 +1221,7 @@ fn observe_popout_activity(
     let mut changed = observe_terminal_activity(activity, previous, status, attended, now);
     // A popout has no main-pane focus callback. Record later attendance once,
     // rather than rewriting the workspace every tick while Done stays visible.
-    if attended && status == AgentStatus::Done && activity.has_unattended_completion() {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -1240,6 +1240,11 @@ struct TerminalActivitySample {
 struct ActivityUpdates {
     persist: bool,
     redraw: bool,
+    read_aloud: Vec<Uuid>,
+    turns_finished: Vec<Uuid>,
+    alerts: HashMap<Uuid, Option<AlertSound>>,
+    generation: Option<u64>,
+    transitions: usize,
 }
 
 /// Record a visible runtime completion before marking its notification read.
@@ -2003,6 +2008,15 @@ struct StatusSample {
 }
 
 impl StatusSample {
+    fn seen(self) -> SeenStatus {
+        SeenStatus {
+            status: self.status,
+            binding: self.binding,
+            coverage: self.coverage,
+            completion_revision: self.completion_revision,
+            held: self.held,
+        }
+    }
     fn from_runtime(
         runtime: muxel_terminal::TerminalRuntimeSnapshot,
         binding_rev: u64,
@@ -2057,13 +2071,13 @@ fn apply_status_sample(
     let StatusSample {
         status,
         binding,
-        coverage,
         completion_revision,
         attributable,
         attended,
         held,
         preserve_restored,
         carried_done,
+        ..
     } = sample;
     let (changed, notify, new_binding) =
         match status_attention(*record, binding, status, attributable) {
@@ -2099,13 +2113,7 @@ fn apply_status_sample(
     let resumed = status == AgentStatus::Working
         && !held
         && record.is_some_and(|seen| seen.held && seen.binding == binding);
-    *record = Some(SeenStatus {
-        status,
-        binding,
-        coverage,
-        completion_revision,
-        held,
-    });
+    *record = Some(sample.seen());
     let mut effect = SampleEffect {
         changed,
         ..SampleEffect::default()
@@ -2143,7 +2151,7 @@ fn apply_status_sample(
             effect.activity_changed |=
                 activity.observe(previous_activity, activity_state(status), now);
         }
-        if attended && status == AgentStatus::Done {
+        if attended && activity.is_unread() {
             effect.activity_changed |= activity.attend(now);
         }
     }
@@ -16924,7 +16932,7 @@ impl MuxelApp {
         let iid = instance.id;
         project.layout = Some(PaneNode::leaf(iid));
 
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         self.workspace.add_project(project);
         self.show_new_project(pid);
         self.start_new_project_logs(pid, cx);
@@ -17337,8 +17345,8 @@ impl MuxelApp {
         let Some(pid) = another else {
             return self.focus_instance_with_attendance(iid, true, window, cx);
         };
-        self.bring_tab_forward(iid, true, cx);
-        self.focus_where_shown(iid, pid, cx);
+        self.bring_tab_forward(iid, cx);
+        self.focus_where_shown(iid, pid, true, cx);
         cx.notify();
     }
 
@@ -17360,9 +17368,8 @@ impl MuxelApp {
         });
     }
 
-    /// Pane `iid` was picked, in whichever window: show its tab in its group, and with
-    /// `attend` take it as seen.
-    fn bring_tab_forward(&mut self, iid: Uuid, attend: bool, cx: &mut Context<Self>) {
+    /// Show the picked tab. Its window records attendance after switching focus.
+    fn bring_tab_forward(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         // Make `iid` the active tab of its pane, so the right tab is shown.
         self.workspace.show_tab(iid);
@@ -17375,9 +17382,6 @@ impl MuxelApp {
         if self.maximized.is_some_and(|m| m != iid) && self.maximized_group().contains(&iid) {
             self.maximized = Some(iid);
         }
-        if attend {
-            self.attend_instance(iid, cx);
-        }
     }
 
     /// Someone looked at pane `iid`, here or in a browser.
@@ -17386,7 +17390,9 @@ impl MuxelApp {
         self.clear_notifications_for(iid);
         let runtime_completion = self.terminals.get(&iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.status() == AgentStatus::Done && view.status_attributable()
+            view.status() == AgentStatus::Done
+                && view.status_attributable()
+                && !self.program_failed(iid, cx)
         });
         let can_attend = self
             .workspace
@@ -17427,12 +17433,12 @@ impl MuxelApp {
         }
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
-        self.bring_tab_forward(iid, attend, cx);
+        self.bring_tab_forward(iid, cx);
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         if let Some(pid) = pid.filter(|pid| !self.shows_project(*pid, window)) {
             // Only a window that shows the pane gets the keyboard for it. What is typed next
             // in this one can be meant for that pane, so no other one gets it.
-            self.focus_where_shown(iid, pid, cx);
+            self.focus_where_shown(iid, pid, attend, cx);
             self.cut_off_typing(window, cx);
             return;
         }
@@ -17445,6 +17451,9 @@ impl MuxelApp {
         if self.password_prompt.is_some() && self.is_main_window(window) {
             cx.notify();
             return;
+        }
+        if attend && self.on_screen(iid) {
+            self.attend_instance(iid, cx);
         }
         if self.waiting_pages.contains(&iid) {
             self.spawn_project_pane(iid, window, cx);
@@ -20013,49 +20022,17 @@ impl MuxelApp {
             self.refuse_ended_pane(iid, why.clone(), window, cx);
             self.say_not_started(&title, why, cx);
         }
-        let focused = self.active_instance;
-        // A `--resume` launch has this long to prove its saved session is valid;
-        // past that we stop watching it for recovery signals.
+        // A `--resume` launch has this long to prove its saved session is valid.
         const RECOVER_WITHIN_SECS: u64 = 10;
-        struct Snap {
-            iid: Uuid,
-            status: AgentStatus,
-            raw_status: AgentStatus,
-            submitted_turn: bool,
-            restoring: bool,
-            runtime: muxel_terminal::TerminalRuntimeSnapshot,
-            binding_rev: u64,
-        }
-        let snapshot: Vec<Snap> = self
+        let docked: Vec<_> = self
             .terminals
-            .iter()
-            .filter(|(iid, _)| !self.is_closing(**iid))
-            .map(|(iid, view)| {
-                let v = view.read(cx);
-                let TerminalActivitySample {
-                    status,
-                    raw_status,
-                    submitted_turn,
-                    restoring,
-                    runtime,
-                    binding_rev,
-                } = self.terminal_activity_sample(*iid, v);
-                Snap {
-                    iid: *iid,
-                    status,
-                    raw_status,
-                    submitted_turn,
-                    restoring,
-                    runtime,
-                    binding_rev,
-                }
-            })
+            .keys()
+            .copied()
+            .filter(|iid| !self.is_closing(*iid))
             .collect();
 
         let mut to_close = Vec::new();
         let mut to_recover: Vec<(Uuid, String)> = Vec::new();
-        // Agents that just finished, whose replies auto-read should speak.
-        let mut to_read_aloud: Vec<Uuid> = Vec::new();
         // (instance, title, signal name) — panes to reattach to a live tmux session.
         let mut to_reattach: Vec<(Uuid, String, SessionTarget)> = Vec::new();
         // Only re-render when something visible actually changed. Re-rendering
@@ -20063,115 +20040,11 @@ impl MuxelApp {
         // tooltips: a repaint landing as the cursor leaves a button drops the
         // hover-out event, leaving the tooltip stuck until another one shows.
         let mut dirty = self.report_pane_notices(cx);
-        let mut status_notify_generation = None;
-        let mut status_transition_count = 0;
-        let mut activity_changed = false;
-        // Projects where an agent just finished a turn — when agents append to the
-        // accomplishment log.
-        let mut turns_finished: Vec<Uuid> = Vec::new();
-        // Each agent pane's present alert state, for the sound gate.
-        let mut alert_states: HashMap<Uuid, Option<AlertSound>> = HashMap::new();
+        let mut updates = ActivityUpdates::default();
         let alert_now = Instant::now();
         let now_epoch = chrono::Utc::now().timestamp_millis();
-        for Snap {
-            iid,
-            status,
-            raw_status,
-            submitted_turn,
-            restoring,
-            runtime,
-            binding_rev,
-        } in snapshot
-        {
-            // A completion that happens in the pane the user is actively watching
-            // is already attended. Record that at the same transition timestamp so
-            // it cannot reappear as unseen after restart.
-            let pane_active = Some(iid) == focused;
-            let owning_window_active = self.instance_window_active(iid);
-            let attended = owning_window_active && pane_active;
-            let (preserve_restored, keep_restore_guard) =
-                restored_activity_sample(restoring, submitted_turn, raw_status);
-            if !keep_restore_guard {
-                self.restoring_activity.remove(&iid);
-            }
-            let mut record = self.last_status.get(&iid).copied();
-            let previous_record = record;
-            let previous = record.map(|seen| seen.status);
-            let effect = apply_status_sample(
-                &mut record,
-                self.workspace
-                    .instance_mut(iid)
-                    .map(|instance| &mut instance.activity),
-                StatusSample::from_runtime(
-                    runtime,
-                    binding_rev,
-                    status,
-                    attended,
-                    preserve_restored,
-                ),
-                now_epoch,
-            );
-            if let Some(record) = record {
-                self.last_status.insert(iid, record);
-            }
-            activity_changed |= effect.activity_changed;
-            let changed = effect.changed;
-            if should_refresh_accomplishments_after_status(
-                previous_record,
-                effect,
-                runtime.coverage,
-            ) && let Some(instance) = self.workspace.instance(iid)
-            {
-                turns_finished.push(instance.project_id);
-            }
-            if changed {
-                if status_notify_generation.is_none() {
-                    status_notify_generation = ui_profile::begin_status_dirty();
-                }
-                if let Some(generation) = status_notify_generation {
-                    ui_profile::lifecycle_status_transition(
-                        iid,
-                        previous,
-                        status,
-                        raw_status,
-                        pane_active,
-                        owning_window_active,
-                        generation,
-                    );
-                    status_transition_count += 1;
-                }
-            }
-            if let Some(instance) = self.workspace.instance(iid) {
-                // The key redraws the row when what runs beside the turn changes.
-                let label = format!(
-                    "{}{:?}",
-                    agent_activity_label(activity_state(status), &instance.activity, now_epoch),
-                    runtime.background
-                );
-                let previous_label = self.last_activity_labels.insert(iid, label.clone());
-                dirty |= previous_label.as_ref() != Some(&label);
-            }
-            dirty |= changed;
-            if changed {
-                dirty |= clear_stale_agent_notification(&mut self.notifications, iid, status);
-            }
-            // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
-            // is said below.
-            let failed = self.program_failed(iid, cx);
-            if effect.completed && !failed {
-                if self.auto_read_wanted(iid, pane_active, cx) {
-                    to_read_aloud.push(iid);
-                }
-                self.tell_browsers_of_reply(iid, cx);
-            }
-            self.raise_alert(
-                iid,
-                status,
-                effect.news.filter(|_| !failed),
-                attended,
-                &mut alert_states,
-                alert_now,
-            );
+        for iid in docked {
+            self.observe_pane(iid, now_epoch, Some(alert_now), &mut updates, cx);
         }
 
         // A program can end in whichever window its pane is. The loop above is for
@@ -20473,18 +20346,21 @@ impl MuxelApp {
                 dirty = true;
             }
         }
-        let popout_activity =
-            self.sync_popout_activity(now_epoch, &mut alert_states, alert_now, cx);
-        activity_changed |= popout_activity.persist;
-        dirty |= popout_activity.redraw;
-        if let Some(sound) = self
-            .alert_gate
-            .due(|pane| alert_states.get(&pane).copied().flatten(), alert_now)
-            && sound.enabled(&self.settings)
+        let popped: Vec<_> =
+            popout_terminal_views(&self.terminals, &self.popouts, PopOut::terminal_view)
+                .map(|(iid, _, _)| *iid)
+                .collect();
+        for iid in popped {
+            self.observe_pane(iid, now_epoch, Some(alert_now), &mut updates, cx);
+        }
+        if let Some(sound) = self.alert_gate.due(
+            |pane| updates.alerts.get(&pane).copied().flatten(),
+            alert_now,
+        ) && sound.enabled(&self.settings)
         {
             self.ring_alert(sound);
         }
-        self.ring_browsers(&alert_states, alert_now);
+        self.ring_browsers(&updates.alerts, alert_now);
         dirty |= self.attend_what_browsers_saw(cx);
         // Read at most once per tick, and only when a remote pane wants back in.
         let mut lid_shut = None;
@@ -20592,22 +20468,12 @@ impl MuxelApp {
             self.close_ended_pane(iid, "auto-close (exit)", cx); // re-renders on its own
         }
 
-        for iid in to_read_aloud {
-            self.enqueue_read_aloud(iid, cx);
-        }
-        self.note_memory_turns(&turns_finished);
-        self.refresh_reminders_after_turns(&turns_finished, cx);
-        self.refresh_accomplishments_after_turns(turns_finished, cx);
+        let status_notify_generation = updates.generation;
+        let status_transition_count = updates.transitions;
+        dirty |= self.finish_activity_updates(updates, cx);
         self.poll_accomplishments(cx);
         self.poll_memory(cx);
         self.poll_reminders(window, cx);
-
-        if activity_changed {
-            // A new turn can end in the state it began in. What a pane needs of a
-            // person has changed all the same.
-            dirty = true;
-            self.persist();
-        }
 
         // What a terminal leaves behind goes with it, not with its place: a pane
         // that is popped out keeps its outage.
@@ -21402,7 +21268,7 @@ impl MuxelApp {
                 None => p.layout = Some(PaneNode::leaf(iid)),
             }
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // This does NOT focus (focus is a separate step we skip here).
         self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
@@ -22219,7 +22085,7 @@ impl MuxelApp {
         }) {
             return;
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -22378,8 +22244,8 @@ impl MuxelApp {
             cx,
         );
         if focus && stayed {
-            self.bring_tab_forward(iid, false, cx);
-            self.focus_where_shown(iid, pid, cx);
+            self.bring_tab_forward(iid, cx);
+            self.focus_where_shown(iid, pid, false, cx);
         }
     }
 
@@ -22875,6 +22741,9 @@ impl MuxelApp {
                 .open_editor_view(iid)
                 .is_some_and(|editor| editor.read(cx).is_dirty(cx))
         {
+            if self.record_reopen(iid, link.origin) {
+                self.persist();
+            }
             self.focus_resource(iid, link.focus, window, cx);
             self.goto_editor_source_position(iid, link.line, link.column, window, cx);
             if link.focus == OpenFocus::Focus {
@@ -23123,6 +22992,7 @@ impl MuxelApp {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
+            self.record_reopen(iid, origin);
             if let Some(view) = self.browser_view(iid).cloned() {
                 view.update(cx, |v, cx| {
                     if v.url() == url {
@@ -23229,6 +23099,7 @@ impl MuxelApp {
                 {
                     self.navigate_browser(page, url, cx);
                 }
+                self.record_reopen(page, origin);
                 self.focus_resource(page, focus, window, cx);
                 Some(page)
             }
@@ -23780,6 +23651,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         if let Some(iid) = self.find_open_editor(pid, &path, cx) {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             return Some(iid);
         }
@@ -23836,6 +23710,9 @@ impl MuxelApp {
                         editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
                     });
                 }
+            }
+            if self.record_reopen(iid, origin) {
+                self.persist();
             }
             self.focus_resource(iid, focus, window, cx);
             // A remote file is being read again, and says so once it has been.
@@ -24193,6 +24070,9 @@ impl MuxelApp {
                 .then_some(iid)
         });
         if let Some(iid) = open {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             self.request_diff(iid, cx);
             return open;
@@ -24367,7 +24247,7 @@ impl MuxelApp {
     fn place_resource_instance(
         &mut self,
         pid: Uuid,
-        instance: Instance,
+        mut instance: Instance,
         origin: ResourceOrigin,
         placement: Option<PlacementMode>,
     ) -> bool {
@@ -24402,9 +24282,42 @@ impl MuxelApp {
             }
         });
         if placed {
-            self.workspace.add_instance(instance);
+            instance.record_opener(
+                self.resource_opener(pid, origin),
+                chrono::Utc::now().timestamp_millis(),
+            );
+            self.record_opened_instance(instance);
         }
         placed
+    }
+
+    fn record_opened_instance(&mut self, mut instance: Instance) {
+        instance.created_at.get_or_insert_with(|| {
+            instance
+                .opened_at
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+        });
+        self.workspace.add_instance(instance);
+    }
+
+    fn resource_opener(&self, pid: Uuid, origin: ResourceOrigin) -> Option<Uuid> {
+        self.workspace
+            .opener_session(origin.opener()?, pid)
+            .filter(|&session| !self.is_closing(session))
+    }
+
+    fn record_reopen(&mut self, iid: Uuid, origin: ResourceOrigin) -> bool {
+        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+            return false;
+        };
+        let Some(session) = self.resource_opener(pid, origin) else {
+            return false;
+        };
+        let Some(instance) = self.workspace.instance_mut(iid) else {
+            return false;
+        };
+        instance.record_opener(Some(session), chrono::Utc::now().timestamp_millis());
+        true
     }
 
     /// Editor `iid`'s view, docked or popped out.
@@ -31576,7 +31489,7 @@ impl MuxelApp {
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
                     if typing {
-                        self.focus_where_shown(iid, pid, cx);
+                        self.focus_where_shown(iid, pid, false, cx);
                     }
                 }
             }
@@ -31618,7 +31531,7 @@ impl MuxelApp {
             self.editors.insert(iid, ed);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
         true
@@ -31635,7 +31548,7 @@ impl MuxelApp {
                 let bv = rebuilt_page(iid, pid, url, requested, window, cx);
                 self.browsers.insert(iid, bv);
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
     }
@@ -31645,7 +31558,7 @@ impl MuxelApp {
     /// is. A box that has the keyboard keeps it, and so does every pane while the active
     /// one is dictated to or a palette acts on it. Then it only gets a keyboard that is on
     /// nothing, and isn't the active one.
-    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, attend: bool, cx: &mut Context<Self>) {
         if self.asker().is_some() {
             return;
         }
@@ -31681,7 +31594,7 @@ impl MuxelApp {
                 if this.typing_in_a_box(window, cx) {
                     return;
                 }
-                this.focus_instance_with_attendance(iid, false, window, cx);
+                this.focus_instance_with_attendance(iid, attend, window, cx);
                 // Behind another window, it's the active one when that comes forward.
                 if others || this.window_in_front().is_some_and(|front| front != target) {
                     this.active_instance = active;
@@ -33110,7 +33023,7 @@ impl MuxelApp {
         if !ok {
             return;
         }
-        self.workspace.add_instance(inst);
+        self.record_opened_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
@@ -34110,7 +34023,10 @@ impl MuxelApp {
     fn program_failed(&self, iid: Uuid, cx: &App) -> bool {
         self.terminal_view(iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.exited() && view.exit_code() != Some(0)
+            view.exited()
+                && (view.exit_code() != Some(0)
+                    || view.exit_read_error().is_some()
+                    || view.exit_signal().is_some())
         })
     }
 
@@ -34210,90 +34126,161 @@ impl MuxelApp {
         }
     }
 
-    /// Follow the popped-out terminals: their status for ctl, their durable
-    /// activity and their alerts. How a program ended is for the tick, which sees to
-    /// it in all windows. Auto-read and what follows a finished turn are for docked
-    /// ones only.
-    fn sync_popout_activity(
+    /// Both the timer and ctl consume a transition here. A command can be
+    /// first to see it, so it also owes the notification and the auto-read.
+    /// Only the timer needs unchanged rows for elapsed labels and chimes.
+    fn observe_pane(
         &mut self,
+        iid: Uuid,
         now: i64,
-        alert_states: &mut HashMap<Uuid, Option<AlertSound>>,
-        alert_now: Instant,
+        tick: Option<Instant>,
+        updates: &mut ActivityUpdates,
         cx: &mut Context<Self>,
-    ) -> ActivityUpdates {
-        let samples: Vec<_> =
-            popout_terminal_views(&self.terminals, &self.popouts, PopOut::terminal_view)
-                .map(|(iid, popout, view)| {
-                    let view = view.read(cx);
-                    (
-                        *iid,
-                        self.terminal_activity_sample(*iid, view),
-                        view.exited() && view.exit_code() != Some(0),
-                        popout.window,
-                    )
-                })
-                .collect();
-        let mut updates = ActivityUpdates::default();
-        for (iid, sample, failed, window) in samples {
-            let attended = window
-                .update(cx, |_, window, _| window.is_window_active())
-                .unwrap_or(false);
-            let mut record = self.last_status.get(&iid).copied();
-            let (preserve, keep_guard) = restored_activity_sample(
-                sample.restoring,
-                sample.submitted_turn,
-                sample.raw_status,
-            );
-            if !keep_guard {
-                self.restoring_activity.remove(&iid);
-            }
-            let effect = apply_popout_status_sample(
-                &mut record,
-                self.workspace
-                    .instance_mut(iid)
-                    .map(|instance| &mut instance.activity),
-                StatusSample::from_runtime(
-                    sample.runtime,
-                    sample.binding_rev,
-                    sample.status,
-                    attended,
-                    preserve,
-                ),
-                now,
-            );
-            if let Some(record) = record {
-                self.last_status.insert(iid, record);
-            }
-            updates.persist |= effect.activity_changed;
-            if let Some(instance) = self.workspace.instance(iid) {
-                // The key redraws the row when what runs beside the turn changes.
-                let label = format!(
-                    "{}{:?}",
-                    agent_activity_label(activity_state(sample.status), &instance.activity, now),
-                    sample.runtime.background
-                );
-                let previous_label = self.last_activity_labels.insert(iid, label.clone());
-                updates.redraw |= previous_label.as_ref() != Some(&label);
-            }
-            updates.redraw |= effect.changed;
-            let status = sample.status;
-            if attended && self.notifications.iter().any(|n| n.instance == Some(iid)) {
-                // It's all there is in that window, so in front it has been seen.
-                self.clear_notifications_for(iid);
-                updates.redraw = true;
-            } else if effect.changed {
-                clear_stale_agent_notification(&mut self.notifications, iid, status);
-            }
-            // Any exit reads as Done. A crash or a lost connection is no finish,
-            // and the tick has said what it was.
-            let news = effect.news.filter(|_| !failed);
-            if effect.completed && !failed {
-                self.tell_browsers_of_reply(iid, cx);
-            }
-            self.raise_alert(iid, status, news, attended, alert_states, alert_now);
+    ) {
+        let Some(view) = self.terminal_view(iid) else {
+            return;
+        };
+        let TerminalActivitySample {
+            status,
+            raw_status,
+            submitted_turn,
+            restoring,
+            runtime,
+            binding_rev,
+        } = self.terminal_activity_sample(iid, view.read(cx));
+        let (preserve, keep_guard) =
+            restored_activity_sample(restoring, submitted_turn, raw_status);
+        let mut sample = StatusSample::from_runtime(runtime, binding_rev, status, false, preserve);
+        let previous = self.last_status.get(&iid).copied();
+        if tick.is_none()
+            && previous == Some(sample.seen())
+            && !self.restoring_activity.contains(&iid)
+        {
+            return;
         }
-        updates.redraw |= updates.persist;
-        updates
+        if !keep_guard {
+            self.restoring_activity.remove(&iid);
+        }
+        let docked = self.terminals.contains_key(&iid);
+        let active = self.active_instance == Some(iid);
+        let window_active = self.instance_window_active(iid);
+        sample.attended = if docked {
+            active && window_active && self.on_screen(iid)
+        } else {
+            self.popouts.get(&iid).is_some_and(|popout| {
+                popout
+                    .window
+                    .update(cx, |_, window, _| window.is_window_active())
+                    .unwrap_or(false)
+            })
+        };
+        let failed = self.program_failed(iid, cx);
+        let mut record = previous;
+        let activity = self
+            .workspace
+            .instance_mut(iid)
+            .filter(|_| !failed)
+            .map(|instance| &mut instance.activity);
+        let effect = if docked {
+            apply_status_sample(&mut record, activity, sample, now)
+        } else {
+            apply_popout_status_sample(&mut record, activity, sample, now)
+        };
+        if let Some(record) = record {
+            self.last_status.insert(iid, record);
+        }
+        updates.persist |= effect.activity_changed;
+        if let Some(instance) = self.workspace.instance(iid) {
+            if docked
+                && should_refresh_accomplishments_after_status(previous, effect, runtime.coverage)
+            {
+                updates.turns_finished.push(instance.project_id);
+            }
+            let label = format!(
+                "{}{:?}",
+                agent_activity_label(activity_state(status), &instance.activity, now),
+                runtime.background
+            );
+            let old = self.last_activity_labels.insert(iid, label.clone());
+            updates.redraw |= old.as_ref() != Some(&label);
+        }
+        if docked && effect.changed {
+            if updates.generation.is_none() {
+                updates.generation = ui_profile::begin_status_dirty();
+            }
+            if let Some(generation) = updates.generation {
+                ui_profile::lifecycle_status_transition(
+                    iid,
+                    previous.map(|s| s.status),
+                    status,
+                    raw_status,
+                    active,
+                    window_active,
+                    generation,
+                );
+                updates.transitions += 1;
+            }
+        }
+        updates.redraw |= effect.changed;
+        if !docked && sample.attended && self.notifications.iter().any(|n| n.instance == Some(iid))
+        {
+            self.clear_notifications_for(iid);
+            updates.redraw = true;
+        } else if effect.changed {
+            clear_stale_agent_notification(&mut self.notifications, iid, status);
+        }
+        if effect.completed && !failed {
+            if docked && self.auto_read_wanted(iid, active, cx) {
+                updates.read_aloud.push(iid);
+            }
+            self.tell_browsers_of_reply(iid, cx);
+        }
+        self.raise_alert(
+            iid,
+            status,
+            effect.news.filter(|_| !failed),
+            sample.attended,
+            &mut updates.alerts,
+            tick.unwrap_or_else(Instant::now),
+        );
+    }
+
+    fn finish_activity_updates(
+        &mut self,
+        updates: ActivityUpdates,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for iid in updates.read_aloud {
+            self.enqueue_read_aloud(iid, cx);
+        }
+        if !updates.turns_finished.is_empty() {
+            self.note_memory_turns(&updates.turns_finished);
+            self.refresh_reminders_after_turns(&updates.turns_finished, cx);
+            self.refresh_accomplishments_after_turns(updates.turns_finished, cx);
+        }
+        if updates.persist {
+            self.persist();
+        }
+        updates.persist || updates.redraw
+    }
+
+    fn observe_for_control(
+        &mut self,
+        panes: impl IntoIterator<Item = Uuid>,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updates = ActivityUpdates::default();
+        for iid in panes {
+            self.observe_pane(iid, now, None, &mut updates, cx);
+        }
+        let profile = (updates.generation, updates.transitions);
+        if self.finish_activity_updates(updates, cx) {
+            if let (Some(generation), transitions) = profile {
+                ui_profile::status_dirty_root_notify(generation, transitions);
+            }
+            cx.notify();
+        }
     }
 
     /// Alert about one status sample of pane `iid`, docked or popped out: its card,

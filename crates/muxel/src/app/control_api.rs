@@ -1470,6 +1470,7 @@ impl MuxelApp {
             Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
             Command::Label { agent, text } => Answer::Now(self.control_label(&agent, &text, cx)),
             Command::Status { agent: None } => {
+                self.observe_control_terminals(None, now, cx);
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
                     .into_iter()
@@ -1480,6 +1481,7 @@ impl MuxelApp {
             Command::Status { agent: Some(agent) } => {
                 let info = self
                     .control_resolve(&agent)
+                    .inspect(|iid| self.observe_for_control([*iid], now, cx))
                     .and_then(|iid| self.workspace.instance(iid).ok_or_else(just_closed))
                     .map(|inst| self.control_status(inst, caller_instance_id, now, cx));
                 match info {
@@ -1490,7 +1492,10 @@ impl MuxelApp {
                 }
             }
             Command::Show { agent, full } => match self.control_resolve(&agent) {
-                Ok(iid) => self.control_show(iid, full, now, cx),
+                Ok(iid) => {
+                    self.observe_for_control([iid], now, cx);
+                    self.control_show(iid, full, now, cx)
+                }
                 Err(error) => Answer::Now(Err(error)),
             },
             Command::Screen { agent, lines } => match self.control_resolve(&agent) {
@@ -1593,6 +1598,15 @@ impl MuxelApp {
             }
         }
         out
+    }
+
+    // An ended terminal can still have a view in the layout while its last
+    // screen is on display. It cannot have just requested a new session.
+    fn caller_running(&self, pane: Uuid, cx: &App) -> bool {
+        !self.is_closing(pane)
+            && self
+                .terminal_view(pane)
+                .is_some_and(|view| !view.read(cx).exited())
     }
 
     fn control_label(
@@ -1800,6 +1814,9 @@ impl MuxelApp {
             uuid: inst.id,
             name: inst.display_name().to_string(),
             label: inst.label.clone(),
+            opened_by: inst.opened_by,
+            opened_at: inst.opened_at,
+            created_at: inst.created_at,
             project: project.map(|p| p.name.clone()).unwrap_or_default(),
             project_id: ctl::short_id(inst.project_id),
             kind: kind_name(inst.kind).to_string(),
@@ -1815,6 +1832,8 @@ impl MuxelApp {
                     .is_some_and(|view| view.read(cx).folder_trust_card()))
             .then_some(ctl::StartupBlockerKind::FolderTrust),
             status_since: ctl::status_since(&inst.activity),
+            last_spoke_at: inst.activity.last_spoke_at(),
+            is_unread: inst.activity.is_unread(),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)
@@ -1902,8 +1921,29 @@ impl MuxelApp {
         json!({ "projects": projects })
     }
 
-    fn control_panes(&self, project: Option<&str>, now: i64, cx: &App) -> Answer {
-        let pids: Vec<Uuid> = match project {
+    fn observe_control_terminals(
+        &mut self,
+        project: Option<Uuid>,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let panes: Vec<_> = self
+            .terminal_views()
+            .map(|(iid, _)| *iid)
+            .filter(|iid| {
+                !self.is_closing(*iid)
+                    && project.is_none_or(|pid| {
+                        self.workspace
+                            .instance(*iid)
+                            .is_some_and(|inst| inst.project_id == pid)
+                    })
+            })
+            .collect();
+        self.observe_for_control(panes, now, cx);
+    }
+
+    fn control_panes(&mut self, project: Option<&str>, now: i64, cx: &mut Context<Self>) -> Answer {
+        let selected = match project {
             Some(query) => {
                 let named: Vec<(Uuid, &str)> = self
                     .workspace
@@ -1912,19 +1952,21 @@ impl MuxelApp {
                     .map(|p| (p.id, p.name.as_str()))
                     .collect();
                 match ctl::resolve_project(query, &named, self.workspace.active_project) {
-                    Ok(pid) => vec![pid],
+                    Ok(pid) => Some(pid),
                     Err(error) => return Answer::Now(Err(error)),
                 }
             }
-            None => self.workspace.projects.iter().map(|p| p.id).collect(),
+            None => None,
         };
+        self.observe_control_terminals(selected, now, cx);
         let instances = self.control_instances();
         let mut projects = Vec::new();
         let mut agents: Vec<AgentInfo> = Vec::new();
-        for pid in pids {
-            let Some(project) = self.workspace.project(pid) else {
+        for project in &self.workspace.projects {
+            let pid = project.id;
+            if selected.is_some_and(|id| id != pid) {
                 continue;
-            };
+            }
             let (layout, panes) = project
                 .layout
                 .as_ref()
@@ -2326,6 +2368,7 @@ impl MuxelApp {
         // Before anything else about the pane: until the other send's Enter is in,
         // its prompt in the input box is no leftover.
         let in_flight = in_flight.map_or_else(|| SendInFlight::begin(iid, force), Ok)?;
+        self.observe_for_control([iid], now_ms(), cx);
         check_send_state(self.control_send_admission(iid, force, cx))?;
         let turn = Turn {
             prompt: Some(SentPrompt::to(session.id, text.clone())),
@@ -2517,6 +2560,7 @@ impl MuxelApp {
                 {
                     return Task::ready(Err(error));
                 }
+                self.observe_for_control([iid], now_ms(), cx);
                 let admission = self.control_send_admission(iid, force, cx);
                 if let Err(error) = self.control_trust_guard(iid, force, cx) {
                     return Task::ready(Err(error));

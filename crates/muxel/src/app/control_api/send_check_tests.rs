@@ -227,6 +227,94 @@ impl Agent {
     }
 }
 
+#[test]
+fn ctl_observes_a_short_turn_once_before_the_tick() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        agent.draw_box("");
+        for first in ["status", "show", "panes", "send"] {
+            let sent = super::now_ms();
+            let turn = super::ControlTurn::startup("review".into());
+            let owner = turn.startup.as_ref().unwrap().claim().unwrap();
+            owner.submitted(sent, agent.session.id);
+            window
+                .update(cx, |app, _, _| {
+                    app.control_turns.insert(pane, turn);
+                })
+                .unwrap();
+            agent.session.mark_turn_submitted();
+            agent
+                .session
+                .process_probe_output(b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07");
+            agent.read_status(cx);
+
+            // The first command has to record the finish even when the
+            // previous sample was also Done. A tmux claim uses this copy.
+            if first == "send" {
+                window
+                    .update(cx, |app, _, cx| {
+                        let typing = app
+                            .control_send(pane, "next".into(), false, None, None, cx)
+                            .unwrap();
+                        assert!(typing.activity.completed_at.is_some_and(|at| at >= sent));
+                    })
+                    .unwrap();
+            } else {
+                let command = if first == "panes" {
+                    json!({"cmd":"panes"})
+                } else {
+                    json!({"cmd":first,"agent":pane})
+                };
+                let reply = ask(cx, window, 1, command);
+                assert_eq!(reply["ok"], true, "{reply}");
+            }
+            let finish = window
+                .read_with(cx, |app, _| {
+                    app.workspace.instance(pane).unwrap().activity.completed_at
+                })
+                .unwrap()
+                .expect(first);
+            assert!(finish >= sent, "{first}");
+            let status = ask(cx, window, 1, json!({"cmd":"status","agent":pane}));
+            let info = &status["result"];
+            assert_eq!(info["awaiting_reply"], false, "{status}");
+            assert_eq!(info["send"]["admitted"], true, "{status}");
+            assert_eq!(info["last_spoke_at"], finish);
+            window
+                .update(cx, |app, w, cx| {
+                    app.tick(w, cx);
+                    assert_eq!(
+                        app.workspace.instance(pane).unwrap().activity.completed_at,
+                        Some(finish)
+                    );
+                })
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_failed_exit_is_not_an_unread_reply() {
+    with_app_drawing(false, |cx, window| {
+        let (pane, session) = add_shell(cx, window);
+        session.write_input(b"exit 7\r");
+        poll_app(cx, |cx| {
+            window
+                .read_with(cx, |app, cx| app.program_failed(pane, cx))
+                .unwrap()
+        });
+        window
+            .update(cx, |app, w, cx| {
+                app.tick(w, cx);
+                app.focus_instance(pane, w, cx);
+                let activity = &app.workspace.instance(pane).unwrap().activity;
+                assert_eq!(activity.last_spoke_at(), None);
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+    });
+}
+
 /// What the run is told of the fix.
 fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
     poll_app(cx, |cx| {
