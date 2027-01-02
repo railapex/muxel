@@ -703,19 +703,21 @@ fn a_run_keeps_a_worktree_with_a_submodule_set_up() {
         assert_eq!(there(cx, main, fx, &wt), [true; 3]);
         let notice = last_notice(cx, main);
         assert!(notice.contains("Discard worktree"), "{notice}");
-        main.update(cx, |app, _, _| {
+        main.update(cx, |app, _, cx| {
             assert!(
                 app.workspace.instance(pane).is_some(),
                 "the pane in it closed"
             );
-            let project = app.workspace.project(fx.pid).unwrap();
-            assert!(
-                app.kept_without_panes(project).is_empty(),
+            app.refresh_sidebar(cx);
+            assert_eq!(
+                app.sidebar_project(fx.pid).worktrees,
+                [wt.wid],
                 "it's there twice"
             );
             app.workspace.project_mut(fx.pid).unwrap().layout = None;
-            let project = app.workspace.project(fx.pid).unwrap();
-            assert_eq!(app.kept_without_panes(project), [wt.wid]);
+            app.sidebar_order.project_changed(fx.pid);
+            app.refresh_sidebar(cx);
+            assert_eq!(app.sidebar_project(fx.pid).worktrees, [wt.wid]);
         });
     });
 }
