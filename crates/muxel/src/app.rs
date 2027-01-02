@@ -13473,6 +13473,7 @@ impl MuxelApp {
                         .map(|permit| (crate::control::exe_path(), permit));
                     let launch = if attach_only {
                         if session_running() != Some(true) {
+                            self.failed_launches.waiting.entry(instance_id).or_default();
                             anyhow::bail!(peer_pane_not_started());
                         }
                         crate::session_binding::tmux_attach_args(
@@ -14647,7 +14648,7 @@ impl MuxelApp {
             launch.interrupt_pending_input();
         }
         muxel_terminal::startup_event(instance_id, &program, "pty-spawn", started.elapsed(), 0);
-        self.failed_launches.remove(&instance_id);
+        self.failed_launches.clear_error(&instance_id);
         self.unstarted_ssh.remove(&instance_id);
         self.session_left.remove(&instance_id);
         let task_launch_hash = if let Some(error) = launch.launch_error().map(str::to_string) {
@@ -19461,7 +19462,14 @@ impl MuxelApp {
         if jobs.is_empty() {
             return;
         }
-        let waiting: HashSet<_> = self.failed_launches.waiting.values().copied().collect();
+        let mut waiting = HashSet::new();
+        if !self.failed_launches.waiting.is_empty() {
+            for pane in &self.workspace.instances {
+                if self.waiting_for_session(pane) {
+                    waiting.insert(pane.project_id);
+                }
+            }
+        }
         self.remote_layout_poll_inflight = true;
         cx.spawn_in(window, async move |this, cx| {
             let results = cx
@@ -19494,12 +19502,21 @@ impl MuxelApp {
                         .is_none_or(|json| this.poll_peer_layout(pid, json, window, cx));
                     if reached && compared {
                         this.layout_reads.entry(pid).or_default().applied(read);
-                        this.attach_waiting_panes(pid, &sessions, window, cx);
+                        if let Some(sessions) = sessions {
+                            this.attach_waiting_panes(pid, &sessions, window, cx);
+                        }
                     }
                 }
             });
         })
         .detach();
+    }
+
+    fn waiting_for_session(&self, pane: &Instance) -> bool {
+        self.failed_launches.waiting.contains_key(&pane.id)
+            && pane.attaches_only()
+            && !pane.literal_argv
+            && !self.is_closing(pane.id)
     }
 
     /// A phone can save its pane before tmux starts it. The layout needn't change again.
@@ -19510,28 +19527,31 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if sessions.is_empty() || self.failed_launches.waiting.is_empty() {
+        if self.failed_launches.waiting.is_empty() {
             return;
         }
-        let Some(host) = self.remote_host_for_project(pid) else {
+        let Some(project) = self.workspace.project(pid) else {
             return;
         };
+        let host = self.remote_host_for_project(pid);
+        let slug = host.as_ref().map_or(&project.name, |h| &h.name);
         let live: HashSet<_> = sessions.iter().map(|s| s.target()).collect();
         let mut ready = Vec::new();
         for pane in &self.workspace.instances {
             let iid = pane.id;
-            if pane.project_id == pid
-                && self.failed_launches.waiting.contains_key(&iid)
-                && pane.attaches_only()
-                && !pane.literal_argv
-                && !self.is_closing(iid)
+            if pane.project_id != pid || !self.waiting_for_session(pane) {
+                continue;
+            }
+            let target = integrations::profile_tmux_target(&pane.tmux_target(slug));
+            if !live.contains(&target) {
+                self.failed_launches.waiting.insert(iid, false);
+            } else if !self.failed_launches.waiting[&iid]
                 && !self.terminal_launching.contains_key(&iid)
-                && self.starts_in_tmux(pane, &host)
+                && self.terminal_view(iid).is_none()
+                && host.as_ref().is_none_or(|h| self.starts_in_tmux(pane, h))
             {
-                let target = integrations::profile_tmux_target(&pane.tmux_target(&host.name));
-                if live.contains(&target) {
-                    ready.push(iid);
-                }
+                self.failed_launches.waiting.insert(iid, true);
+                ready.push(iid);
             }
         }
         for iid in ready {
@@ -20621,19 +20641,29 @@ impl MuxelApp {
             if launching {
                 continue;
             }
-            // A pane this machine has from the shared layout file found no session
-            // on its host to attach to. Only try again when the host lists it.
-            if exited
-                && exit_code == Some(muxel_core::ssh::PANE_NOT_STARTED_EXIT)
-                && let Some(pane) = self.workspace.instance(iid).filter(|p| p.attaches_only())
+            // Keep the card until tmux takes over, even while the SSH client starts.
+            let joining = self.failed_launches.waiting.contains_key(&iid);
+            if joining
+                && !exited
+                && let Some(view) = self.terminal_view(iid)
+                && (view.read(cx).session().has_set_modes() || self.new_client_is_there(iid, cx))
             {
-                let pid = pane.project_id;
+                self.failed_launches.waiting.remove(&iid);
+                dirty = true;
+            }
+            if exited
+                && (joining || exit_code == Some(muxel_core::ssh::PANE_NOT_STARTED_EXIT))
+                && self
+                    .workspace
+                    .instance(iid)
+                    .is_some_and(Instance::attaches_only)
+            {
                 self.unmark_terminal_session_started(iid);
                 self.persist();
                 self.forget_connection(iid);
                 self.show_failed_launch(iid, peer_pane_not_started(), cx);
                 if in_tmux {
-                    self.failed_launches.waiting.insert(iid, pid);
+                    self.failed_launches.waiting.entry(iid).or_default();
                 }
                 dirty = true;
                 continue;
@@ -29213,10 +29243,16 @@ impl MuxelApp {
             self.workspace.put_back_only_here(pid, before);
         }
         // A pull replaces even panes it keeps. Forget only those actually gone.
-        if !self.unstarted_ssh.is_empty() || !self.waiting_pages.is_empty() {
+        if !self.unstarted_ssh.is_empty()
+            || !self.waiting_pages.is_empty()
+            || !self.failed_launches.waiting.is_empty()
+        {
             let present: HashSet<_> = self.workspace.instances.iter().map(|i| i.id).collect();
             self.unstarted_ssh.retain(|iid| present.contains(iid));
             self.waiting_pages.retain(|iid| present.contains(iid));
+            self.failed_launches
+                .waiting
+                .retain(|iid, _| present.contains(iid));
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
@@ -33085,10 +33121,18 @@ impl MuxelApp {
         if self.is_closing(iid) {
             return;
         }
+        if let Some(pane) = self.workspace.instance(iid).filter(|p| p.literal_argv) {
+            let how = if pane.from_peer {
+                t("Choose Start it here in the pane to run it.")
+            } else {
+                t("Choose Run again after the command stops.")
+            };
+            let why = t("Restart doesn't replay a saved command");
+            self.add_event(NotifKind::Blocked, why, how);
+            cx.notify();
+            return;
+        }
         if let Some(pane) = self.workspace.instance(iid).filter(|p| p.attaches_only()) {
-            if pane.literal_argv {
-                return;
-            }
             let (command, folder, prompt) = Self::peer_start_details(Some(pane));
             let mut details = vec![(t("Command"), command.into())];
             details.extend(folder.map(|dir| (t("Folder"), dir.into())));
@@ -37498,6 +37542,9 @@ impl MuxelApp {
     /// Whether pane `iid` shows its command and waits to be started: this machine
     /// has it from the shared layout file and found no session of it to attach to.
     fn waits_for_its_user(&self, iid: Uuid) -> bool {
+        if self.failed_launches.waiting.contains_key(&iid) {
+            return true;
+        }
         !self.terminal_launching.contains_key(&iid)
             && self.workspace.instance(iid).is_some_and(|pane| {
                 pane.attaches_only()
@@ -37536,7 +37583,10 @@ impl MuxelApp {
     }
 
     fn look_for_peer(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        self.failed_launches.remove(&iid);
+        if self.terminal_launching.contains_key(&iid) || self.terminal_view(iid).is_some() {
+            return;
+        }
+        self.failed_launches.clear_error(&iid);
         self.spawn_terminal_deferred(iid, muxel_core::TerminalLaunchReason::Restore, window, cx);
         cx.notify();
     }
@@ -37794,6 +37844,8 @@ impl MuxelApp {
                         .text_color(cx.theme().muted_foreground)
                         .child(t("This pane is open in its own window"))
                         .into_any_element()
+                } else if self.failed_launches.waiting.contains_key(&iid) {
+                    self.peer_pane_waiting(iid, cx)
                 } else if let Some(view) = self.terminals.get(&iid) {
                     let v = view.read(cx);
                     if v.exited() {

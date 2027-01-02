@@ -13,7 +13,7 @@ use muxel_core::library::resync::LocalChanges;
 use muxel_core::memory::{self, MemoryEntry};
 use muxel_core::reminders::{self, Reminder};
 use muxel_core::remote_ops::TextReply;
-use muxel_core::tmux::{ClaimWrite, ServerOrigin, SessionTarget, Socket};
+use muxel_core::tmux::{ClaimWrite, RemoteSession, ServerOrigin, SessionTarget, Socket};
 use muxel_core::worktree::{NewWorktree, NoWorktree};
 use muxel_core::{
     ACCOMPLISHMENTS_FILE, MEMORY_DIR, MEMORY_FILE, REMINDERS_FILE, RemoteHost, RemoteOs, SshAuth,
@@ -1197,7 +1197,7 @@ pub fn fetch_remote_layout(loc: &RepoLoc) -> Option<String> {
 pub fn poll_layout_and_sessions(
     loc: &RepoLoc,
     waiting: bool,
-) -> (bool, Option<String>, Vec<muxel_core::tmux::RemoteSession>) {
+) -> (bool, Option<String>, Option<Vec<RemoteSession>>) {
     if waiting
         && let RepoLoc::Remote(c) = loc
         && !c.host.os.is_windows()
@@ -1206,19 +1206,24 @@ pub fn poll_layout_and_sessions(
         let names = ssh::list_session_names_command_on(&sockets);
         let path = remote_layout_abs(&c.remote_path);
         let read = remote_ops::read_file(c.host.os, &path, MAX_REMOTE_BYTES);
-        let cmd = format!("({names}); printf '\\0'; {read}");
+        let cmd = format!("({names}) || :; printf '\\0'; {read}");
         if let Ok(out) = remote_ssh_command(c, cmd).output()
             && out.status.success()
             && let Some((listing, json)) = String::from_utf8_lossy(&out.stdout).split_once('\0')
         {
-            let replies = ssh::checked_session_listings_on(listing, &sockets);
-            let live = replies.into_iter().flatten().flatten().collect();
+            // Only a complete answer can tell us a session went away.
+            let live = ssh::parse_session_listings_for_migration_on(listing, &sockets);
             return (true, Some(json.to_owned()), live);
         }
-        return (false, None, Vec::new());
+        return (false, None, None);
     }
     let (reached, json) = fetch_layout_for_poll(loc);
-    (reached, json, Vec::new())
+    let live = if waiting && matches!(loc, RepoLoc::Local(_)) {
+        list_local_tmux_sessions()
+    } else {
+        None
+    };
+    (reached, json, live)
 }
 
 /// A poll distinguishes a missing local layout from a failed/oversized read.

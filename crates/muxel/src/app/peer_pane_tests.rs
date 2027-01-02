@@ -69,6 +69,54 @@ fn a_local_pane_from_the_layout_file_is_not_started_without_its_session() {
 }
 
 #[test]
+fn a_joined_pane_on_this_computer_retries_when_its_session_appears() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let pid = local_project(app);
+        let mut pane = Instance::shell(pid);
+        let iid = pane.id;
+        let session = muxel_core::tmux::RemoteSession {
+            name: format!("muxel_late_{}", iid.simple()),
+            socket: crate::integrations::profile_tmux_socket(),
+            path: String::new(),
+            command: String::new(),
+            title: String::new(),
+        };
+        pane.from_peer = true;
+        pane.use_tmux = true;
+        pane.tmux_session = Some(session.name.clone());
+        pane.tmux_socket = Some(session.socket.clone());
+        app.workspace.add_instance(pane);
+        app.spawn_project_pane(iid, window, cx);
+        assert!(app.waits_for_its_user(iid));
+
+        // Supply the list before the deferred client runs. The fixture has no server.
+        app.adopt_remote_sessions(pid, &[session], window, cx);
+        assert!(app.terminal_launching.contains_key(&iid));
+        assert!(app.waits_for_its_user(iid), "still connecting");
+        assert!(app.workspace.instance(iid).unwrap().attaches_only());
+    });
+}
+
+#[test]
+fn restart_explains_why_a_literal_command_stays_stopped() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let pid = local_project(app);
+        let mut pane = Instance::shell(pid);
+        pane.literal_argv = true;
+        pane.from_peer = true;
+        let iid = pane.id;
+        app.workspace.add_instance(pane);
+        let before = app.notifications.len();
+        app.restart_agent(iid, window, cx);
+        assert!(app.notifications.len() > before);
+        let item = app.notifications.last().unwrap();
+        assert!(item.subtitle.contains("Start it here"));
+        assert!(app.workspace.instance(iid).unwrap().from_peer);
+        assert!(!app.terminal_launching.contains_key(&iid));
+    });
+}
+
+#[test]
 fn a_literal_pane_from_the_layout_file_shows_its_command_first() {
     with_app(&Settings::default(), |app, _, _| {
         let project = local_project(app);

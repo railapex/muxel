@@ -3146,8 +3146,9 @@ feature is added or changed, update the matching entry here in the same change**
   its session isn't running, the pane shows the command, its folder and any
   instructions for its agent, with **Start it here** (from then on it is a pane of
   this computer like any other) and **Look for it again** (another computer may have
-  started it since). If the host starts the session a little later, muxel joins it
-  on the next layout check. **Restart** shows the command and asks before ending a
+  started it since). If the session starts a little later, here or on a remote
+  host, muxel tries to join it once when it appears. The pane keeps its buttons
+  until it connects. **Restart** shows the command and asks before ending a
   shared session for everyone using it. Accepting makes the pane yours here.
   A pane you opened here stays yours unless the file changes what
   starting it would run. A diff pane from the file only runs git in the project's
