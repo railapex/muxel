@@ -704,13 +704,13 @@ mod tests {
         assert!(
             links
                 .iter()
-                .any(|t| t.contains(r#"href="https://example.com/a""#) && t.contains("1 < 2")),
+                .any(|t| t.contains(r#"href="https://example.com/a""#) && t.contains("1 &lt; 2")),
             "{out}"
         );
         assert!(
             links
                 .iter()
-                .any(|t| t.contains(r#"href="https://example.com/b""#) && t.contains("a < b")),
+                .any(|t| t.contains(r#"href="https://example.com/b""#) && t.contains("a &lt; b")),
             "{out}"
         );
         assert!(
@@ -718,7 +718,9 @@ mod tests {
             "{out}"
         );
         assert!(
-            open_tags(&out, "img").iter().any(|t| t.contains("x < y")),
+            open_tags(&out, "img")
+                .iter()
+                .any(|t| t.contains("x &lt; y")),
             "{out}"
         );
     }
