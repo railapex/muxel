@@ -5,6 +5,7 @@
 
 mod dictation_tests;
 mod editor_owner_window_tests;
+mod last_move_tests;
 mod marked_pane_tests;
 
 use super::hotbar::MainView;
@@ -2536,6 +2537,36 @@ fn a_popped_out_agent_whose_notification_is_clicked_takes_focus_in_its_window() 
         main.read_with(cx, |app, _| {
             let mut left = app.notifications.iter().filter_map(|n| n.instance);
             assert_eq!(left.next(), None, "its notice is still there");
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn next_attention_reaches_a_marked_popout() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let (agent, _) = waiting_agent(cx, main, pid, None);
+        main.update(cx, |app, w, cx| app.pop_out_instance(agent, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let popout: AnyWindowHandle = main
+            .read_with(cx, |app, _| app.popouts[&agent].window.into())
+            .unwrap();
+        main.update(cx, |app, w, _| {
+            w.activate_window();
+            app.workspace
+                .instance_mut(agent)
+                .unwrap()
+                .activity
+                .summon(3);
+        })
+        .unwrap();
+        assert_ne!(cx.update(|cx| cx.active_window()), Some(popout));
+        pick_in(cx, main, main, MuxelApp::focus_attention);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
+        main.read_with(cx, |app, _| {
+            assert!(!app.workspace.instance(agent).unwrap().activity.summoned());
         })
         .unwrap();
     });

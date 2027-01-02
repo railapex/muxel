@@ -1128,6 +1128,7 @@ impl Host for AppHost<'_, '_> {
         // worktree, and closing its panes later does not ask what to do with it.
         if let Some(kept) = self.app.workspace.worktree_mut(worktree.id) {
             kept.detached = true;
+            self.app.sidebar_order.project_changed(kept.project_id);
             self.app.persist();
             self.cx.notify();
         }

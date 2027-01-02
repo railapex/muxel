@@ -42,6 +42,7 @@ pub mod rich_copy;
 mod saved_item;
 pub mod session_discovery;
 mod shell;
+pub mod sidebar;
 pub mod skills;
 pub mod sound_alert;
 pub mod ssh;
@@ -82,7 +83,7 @@ pub use pane::{
     FocusDir, LeafData, PaneNode, SplitDirection, add_tab, add_tab_at, focus_in_direction,
     move_into_split, move_into_tabs, move_pane_beside, move_tab_to, move_tab_to_gap,
     place_peer_panes, remove, set_active_tab, set_split_sizes, set_tab_order, split, split_beside,
-    swap_instances, swap_panes,
+    swap_panes,
 };
 pub use readaloud::{ReadAloudAuto, ReadAloudScope};
 pub use saved_item::{SavedItem, SavedKind};
@@ -130,6 +131,9 @@ pub struct AgentActivity {
     pub blocked_at: Option<i64>,
     #[serde(default)]
     pub last_attended_at: Option<i64>,
+    /// A local request to look at this pane. It isn't a new agent reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summoned_at: Option<i64>,
     /// Latest lifecycle state, independent from whether its notification was read.
     /// Older workspaces infer it from their existing transition timestamps.
     #[serde(default)]
@@ -167,6 +171,18 @@ impl AgentActivity {
     pub fn is_unread(&self) -> bool {
         self.last_spoke_at()
             .is_some_and(|at| self.last_attended_at.is_none_or(|seen| at > seen))
+    }
+
+    pub fn summoned(&self) -> bool {
+        self.summoned_at
+            .is_some_and(|at| self.last_attended_at.is_none_or(|seen| at > seen))
+    }
+
+    pub fn summon(&mut self, now: i64) {
+        self.summoned_at = Some(
+            self.last_attended_at
+                .map_or(now, |seen| now.max(seen.saturating_add(1))),
+        );
     }
 
     fn last_lifecycle_at(&self) -> Option<i64> {
@@ -245,7 +261,7 @@ impl AgentActivity {
     /// Record deliberate attendance. This clears unattended completion by
     /// ordering rather than by maintaining a second persisted boolean.
     pub fn attend(&mut self, now: i64) -> bool {
-        let now = now.max(0);
+        let now = now.max(0).max(self.summoned_at.unwrap_or_default());
         if self.last_attended_at == Some(now) {
             return false;
         }
@@ -611,6 +627,10 @@ pub struct Instance {
     /// Durable lifecycle/attention timestamps for terminal instances.
     #[serde(default)]
     pub activity: AgentActivity,
+    /// Unix milliseconds of the last start, wake or input by a person here.
+    /// New panes start with their creation time. Restoring a pane leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_move_at: Option<i64>,
     /// Run inside a persistent tmux session (Unix only).
     #[serde(default)]
     pub use_tmux: bool,
@@ -975,6 +995,7 @@ impl Instance {
 
     /// A duplicated pane copies launch settings, not the source conversation.
     pub fn reset_conversation_for_duplicate(&mut self) {
+        self.last_move_at = None;
         self.session_id = None;
         self.session_path = None;
         self.claude_hook_record = None;
@@ -1039,6 +1060,7 @@ impl Instance {
             preset_id: Some(preset.id),
             env: preset.env.clone(),
             activity: AgentActivity::default(),
+            last_move_at: None,
             use_tmux: false,
             use_worktree: false,
             tmux_session: None,
@@ -1145,6 +1167,7 @@ impl Instance {
             preset_id: None,
             env: Vec::new(),
             activity: AgentActivity::default(),
+            last_move_at: None,
             use_tmux: false,
             use_worktree: false,
             tmux_session: None,
@@ -1981,7 +2004,10 @@ impl Workspace {
     /// lists a pane-less worktree only when detached, so one left attached can't
     /// be reached. Instances held for close still count as using theirs. Returns
     /// whether anything changed.
-    pub fn detach_unused_worktrees(&mut self, candidate: impl Fn(&Worktree) -> bool) -> bool {
+    pub fn detach_unused_worktrees(
+        &mut self,
+        mut candidate: impl FnMut(&Worktree) -> bool,
+    ) -> bool {
         let used: std::collections::HashSet<Uuid> = self
             .instances
             .iter()
@@ -2071,6 +2097,8 @@ fn serialize_shared_instances<S: serde::Serializer>(
         if instance.claude_hook_record.is_some()
             || instance.opened_by.is_some()
             || instance.opened_at.is_some()
+            || instance.activity.summoned_at.is_some()
+            || instance.last_move_at.is_some()
             || antigravity
             || local_page
             || instance.from_peer
@@ -2078,8 +2106,10 @@ fn serialize_shared_instances<S: serde::Serializer>(
             let mut shared = instance.clone();
             shared.opened_by = None;
             shared.opened_at = None;
+            shared.activity.summoned_at = None;
             shared.claude_hook_record = None;
             shared.from_peer = false;
+            shared.last_move_at = None;
             if local_page {
                 shared.browser_url = None;
             }
@@ -2116,7 +2146,11 @@ impl RemoteLayout {
         let mut instances: Vec<Instance> = panes
             .unwrap_or_default()
             .iter()
-            .filter_map(|id| workspace.instance(*id).cloned())
+            .filter_map(|id| {
+                let mut pane = workspace.instance(*id)?.clone();
+                pane.last_move_at = None;
+                Some(pane)
+            })
             .collect();
         instances.sort_by_key(|i| i.id);
 
@@ -2215,6 +2249,7 @@ impl RemoteLayout {
                 instance.created_at = None;
                 instance.auto_name = None;
                 instance.claude_hook_record = None;
+                instance.last_move_at = None;
                 instance.grid = None;
                 instance.activity = AgentActivity::default();
                 instance.from_peer = false;
@@ -2433,6 +2468,8 @@ pub fn merge_peer_instances(
             instance.opened_by = mine.and_then(|i| i.opened_by);
             instance.opened_at = mine.and_then(|i| i.opened_at);
             instance.created_at = mine.and_then(|i| i.created_at).or(instance.created_at);
+            instance.activity.summoned_at = None;
+            instance.last_move_at = mine.and_then(|pane| pane.last_move_at);
             let antigravity = is_antigravity_program(instance.program.as_deref());
             let local_antigravity =
                 mine.filter(|local| is_antigravity_program(local.program.as_deref()));
@@ -5704,6 +5741,7 @@ mod remote_layout_tests {
         let original = RemoteLayout::capture(&project, &ws, 1);
         ws.instances[0].record_opener(Some(Uuid::new_v4()), 42);
         ws.instances[0].created_at = Some(30);
+        ws.instances[0].activity.summon(43);
         let reopened = RemoteLayout::capture(&project, &ws, 2);
         assert_eq!(original.content_key(), reopened.content_key());
         assert_eq!(original.edit_key(), reopened.edit_key());
@@ -5713,6 +5751,7 @@ mod remote_layout_tests {
         assert!(pane.get("opened_by").is_none());
         assert!(pane.get("opened_at").is_none());
         assert_eq!(pane["created_at"], 30);
+        assert!(pane["activity"].get("summoned_at").is_none());
     }
 
     #[test]
@@ -5742,6 +5781,47 @@ mod remote_layout_tests {
         ws.instances[0].custom_name = Some("Shared rename".into());
         let renamed = RemoteLayout::capture(&project, &ws, 1);
         assert_ne!(renamed.content_key(), original.content_key());
+    }
+
+    #[test]
+    fn last_move_stays_in_the_local_workspace_across_layout_sync() {
+        let mut project = remote_project("/srv/app");
+        let pane = Instance::shell(project.id);
+        project.layout = Some(PaneNode::leaf(pane.id));
+        let mut ws = Workspace::default();
+        ws.add_instance(pane);
+        let mut file = serde_json::to_value(&ws).unwrap();
+        let record = &mut file["instances"][0];
+        record.as_object_mut().unwrap().remove("last_move_at");
+        let old: Workspace = serde_json::from_value(file.clone()).unwrap();
+        let before = RemoteLayout::capture(&project, &old, 1);
+        file["instances"][0]["last_move_at"] = 123.into();
+        let local: Workspace = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&local).unwrap()["instances"][0]["last_move_at"],
+            123
+        );
+        let shared = RemoteLayout::capture(&project, &local, 1);
+        assert_eq!(shared.content_key(), before.content_key());
+        assert!(
+            serde_json::to_value(&shared).unwrap()["instances"][0]
+                .get("last_move_at")
+                .is_none()
+        );
+
+        file["instances"][0]["last_move_at"] = 456.into();
+        let peer: Workspace = serde_json::from_value(file).unwrap();
+        let merged = merge_peer_instances(&local.instances, peer.instances.clone(), project.id);
+        assert_eq!(
+            serde_json::to_value(merged).unwrap()[0]["last_move_at"],
+            123
+        );
+        let new = merge_peer_instances(&[], peer.instances, project.id);
+        assert!(
+            serde_json::to_value(new).unwrap()[0]
+                .get("last_move_at")
+                .is_none()
+        );
     }
 
     #[test]

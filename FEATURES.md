@@ -1059,8 +1059,8 @@ feature is added or changed, update the matching entry here in the same change**
   inherits the source's; otherwise a fresh worktree is created (toggle on).
 - **Visual coding** — the pane outline + glow tint to the worktree color, a name
   badge on a uniform pane, a per-tab color dot, and a matching dot in the sidebar.
-- **Sidebar grouping** — panes are grouped under colored worktree subheaders;
-  rename a worktree inline or from the context menu.
+- **Worktrees in the desktop sidebar** — the color dot stays with each pane.
+  Worktrees are listed below the panes for renaming and other actions.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently unless another local pane uses its folder.
   This includes a Claude conversation that will resume there, even after a move.
@@ -2219,11 +2219,53 @@ feature is added or changed, update the matching entry here in the same change**
   input in Unix milliseconds. `is_unread` stays true through a subsequent
   turn until you visit the pane. The app records activity once a second,
   so these fields can lag the terminal by a second.
-- **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
-  commands and options that need a request version above 1, each with that
-  version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
+- **Written questions** — for an idle or done agent without a card,
+  `status`, `panes` and the agent in `show` include `asks` when the reply
+  above the input ends in a question. Scrolling up doesn’t change `asks`.
+  Only the part still on the agent's live screen is available,
+  including in tmux. A submission hides it until the next finish.
+  A silent turn can leave the old question visible.
+  Claude, Codex, Grok and Antigravity have recognized reply layouts.
+  A draft in Antigravity can hide the reply marker. If `ctl wait` returns
+  before the final line appears, read `status` again after it arrives.
+  Use `ctl send` to reply. Only a provider's choices accept `ctl answer`.
+- **Report why a turn ended** — With Outside control enabled, a local Claude
+  or Codex agent or its hook can run
+  `muxel ctl stopped AGENT question|review|waiting|done [TEXT] --session-id ID`.
+  Use the ID of the conversation that just stopped. The same checks apply as
+  for `send --session-id`. For example, a shell hook that has the turn's ID in
+  `SESSION_ID` can run
+  `muxel ctl stopped "$MUXEL_INSTANCE_ID" review "Check the diff" --session-id "$SESSION_ID"`.
+  Use one line of up to 200 characters. For text starting with a dash, put
+  `--session-id ID --` before the text.
+
+  The latest report shows beside the pane when the turn ends. A question
+  or review needs you. Waiting or done puts the pane back among the others
+  even if the reply ends in a question. A provider card takes priority.
+  `status`, `panes` and `show` give `your_move` and, where known, a `decision`
+  with its kind, source, text and start time (`since` in Unix milliseconds).
+  The report lasts until input goes through, another turn starts, the
+  conversation changes or the terminal closes. It stays in memory only.
+  `muxel ctl stopped AGENT --clear --session-id ID` clears it early.
+- **Waiting for a person** — `muxel ctl attention` lists questions, reviews,
+  provider cards and pending terminal creation approvals, oldest first.
+  A report uses `reported_question` or `reported_review`. Only a provider
+  card can have kind `question` and take an answer through `ctl answer`.
+  Until the next tick records a new finish, attention shows its question
+  with `is_unread` true and `age_ms` zero. For an already idle pane with no
+  recorded finish, age starts when muxel first reads the question.
+  After `ctl answer` or Enter in `ctl keys`, a card stays answered until
+  it changes, disappears, the agent reports Blocked again or the turn
+  ends. Comparison ignores highlighting and whitespace, including spaces
+  in quoted paths.
+- **Point out a pane** — `muxel ctl focus AGENT` marks the pane for a visit
+  and shows its tab where that leaves the current tab in view. It keeps
+  the keyboard in place and leaves read replies read.
+- **Ask what the running muxel supports** — `muxel ctl capabilities` lists newer
+  commands and options with their request versions. These include `theme` (v16),
+  `attention` (v12), `focus` (v1), `new`, `new.model`, `new.effort`,
   `new.top_level` (v18), `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
-  `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
+  `stopped` (v20), `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
   Check for a versioned option in this list before using it. A request that uses
   several carries the highest of their versions. The list says nothing of what
   the settings allow or whether an agent is ready. It needs outside control on,
@@ -2872,10 +2914,18 @@ feature is added or changed, update the matching entry here in the same change**
   the Changes panel commits a file that git lists as in conflict while git still finds
   conflict markers in it. When **Commit all** fails, you get your message back if the
   same project is open and the message box is empty.
+- **Desktop sidebar order** — In each project the agents waiting for you come
+  first, longest wait first. Other running terminals follow, most recently
+  started, woken or typed into first. Stopped terminals follow by last work.
+  Workers follow the same order under the agent that started them. Its count
+  shows how many workers are waiting for you. Files and pages follow the
+  terminals. Rows keep their order and height under the pointer or an open
+  menu. Renaming also holds the order. New and closed panes appear or
+  disappear immediately. Next and Previous Pane follow the list.
 - **Reorder & rearrange** — reorder projects by dragging a row, or right-click a
   project → **Move up** / **Move down** (disabled at the ends) for an explicit,
-  discoverable alternative; the order persists. Swap/move instances between panes
-  from the sidebar.
+  discoverable alternative; the order persists. Drag a row or tab onto a pane
+  to dock it. Dropping onto a session row no longer swaps tabs.
 - **Instance names** — muxel persists each program's changing auto-title after a
   short debounce, so restored panes and resume views keep their useful names.
   Custom inline names remain a separate override; clearing one falls back to the
@@ -3395,6 +3445,11 @@ feature is added or changed, update the matching entry here in the same change**
   selector. Closing the window there, or its Quit button, quits at once when no
   workspace is open and nothing is running. Otherwise muxel asks first, back in
   the open workspace if there is one.
+- **Last move in a terminal** — The workspace remembers when you last started
+  or woke a terminal, typed in it or pasted into it. Scrolling, automatic work,
+  recovery and `ctl` sends leave the time alone. It stays on this computer
+  and goes to disk with the next workspace save or at quit. A crash can
+  lose recent moves.
 - **Multiple windows** — **New Window** (`Ctrl+Shift+N`, rebindable; also `Cmd+N`
   on macOS, the macOS **File** and Dock menus, the command palette and the
   workspace selector) opens another muxel window, so two workspaces can be worked
@@ -3515,7 +3570,8 @@ feature is added or changed, update the matching entry here in the same change**
   on `Ctrl+<`: Ctrl with the keys that type that character, if they need no
   `AltGr`. Also: a cheat-sheet overlay (`Ctrl+?`), `Ctrl+Shift+G` to toggle the
   "new agents get a git worktree" switch, `Ctrl+Shift+A` to focus the next agent
-  needing attention (blocked, then done) in whichever project it's in, even
+  needing attention in sidebar order (questions and requests, then unread
+  finishes) in whichever project it's in, even
   behind a full view such as the Dashboard, and `Cmd+Q` (`Ctrl+Q` elsewhere) to
   quit from any focus.
 - **Behavior** — immediate-save appearance, confirm destructive actions, quit

@@ -1,5 +1,6 @@
 //! Guards for a startup turn. PTY silence is not an application's input-ready signal.
 
+pub(crate) use muxel_core::readaloud::{CODEX_MARKERS, codex_footer};
 use std::{
     io,
     sync::{
@@ -469,7 +470,7 @@ struct CodexCtlDraft {
 }
 
 /// The task count follows the effort in Antigravity 1.6.4.
-fn antigravity_model_footer(row: &str) -> Option<u32> {
+pub(crate) fn antigravity_model_footer(row: &str) -> Option<u32> {
     let (row, tasks) = if let Some(summary) = row.strip_suffix(" task(s) · /tasks") {
         let (model, count) = summary.rsplit_once(" · ")?;
         (model, count.parse::<u32>().ok()?)
@@ -1419,92 +1420,9 @@ fn claude_box_top(rows: &[&str], bottom: usize) -> Option<usize> {
     (run >= 8 && end <= width && (whole == end || whole == width)).then_some(top)
 }
 
-/// Codex's reasoning efforts, which its status line prints after the model;
-/// `default` shows while a fresh session hasn't settled on one.
-const CODEX_EFFORTS: &[&str] = &[
-    "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-
-/// The marker of Codex's prompt. It's the second one at its highest effort.
-pub(crate) const CODEX_MARKERS: [char; 2] = ['›', '»'];
-
 /// What Claude and Codex draw in place of their prompt mark in shell mode, where Enter runs
 /// the input as a command. A `!` as the first character typed or pasted starts it.
 pub(crate) const SHELL_MARK: char = '!';
-
-/// The hint Codex 0.167 adds to the end of its status line while the box is
-/// empty.
-const CODEX_AGENTS_HINT: &str = "← for agents";
-
-/// A row Codex draws below its live editor: its own shortcut hint or context
-/// meter (`? for shortcuts … 98% context left`), or a passive status line that
-/// opens with a model id (`gpt-5.4 high fast · scratch`, `o4-mini · …`, a custom
-/// provider's `llama3.1:8b · …`) or with a model's display name and its
-/// reasoning effort (`Daybreak Blue low · …`, `GPT-6.1-Sol high · …`). A
-/// display name with no digit and no effort after it is not recognised without
-/// one of the other two footers.
-/// Menus separate key hints with ` · ` as well (`enter continue · esc quit`),
-/// so a status line must open with a model-like token and no later segment may
-/// read as a key hint, except Codex's own trailing `← for agents`. A segment
-/// that merely is such a word (a project folder named `continue`) is not one.
-pub(crate) fn codex_footer(row: &str) -> bool {
-    let row = row.trim();
-    if row.starts_with("? for shortcuts") || row.contains("% context left") {
-        return true;
-    }
-    let segments: Vec<&str> = row.split(" · ").collect();
-    let Some((head, rest)) = segments.split_first() else {
-        return false;
-    };
-    let words: Vec<&str> = head.split_whitespace().collect();
-    let Some(&id) = words.first() else {
-        return false;
-    };
-    let token = |word: &str| {
-        word.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && word
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
-    };
-    let openai = ["gpt-", "codex-"].iter().any(|prefix| {
-        id.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    });
-    let model_like =
-        id.len() >= 2 && token(id) && (openai || id.bytes().any(|b| b.is_ascii_digit()));
-    // `Daybreak Blue low`, `GPT-6.1-Sol high fast`: a name of up to four
-    // words, then an effort, then perhaps `fast`.
-    let words = words.strip_suffix(&["fast"]).unwrap_or(&words[..]);
-    let named = words.split_last().is_some_and(|(effort, name)| {
-        CODEX_EFFORTS.contains(effort)
-            && (1..=4).contains(&name.len())
-            && name.iter().copied().all(token)
-    });
-    let hinted = match rest.split_last() {
-        Some((last, before)) if last.trim() == CODEX_AGENTS_HINT => before,
-        _ => rest,
-    };
-    (model_like || named) && !rest.is_empty() && !hinted.iter().copied().any(key_hint)
-}
-
-/// `enter to confirm`, `esc quit`, `press enter …`, `ctrl+t transcript`,
-/// `↑/↓ select`: a key (or `press`) followed by what it does.
-fn key_hint(segment: &str) -> bool {
-    const KEYS: &[&str] = &[
-        "enter", "esc", "escape", "tab", "space", "ctrl", "shift", "alt", "press", "⏎", "↵", "↑",
-        "↓", "←", "→", "↑/↓",
-    ];
-    let mut words = segment.split_whitespace();
-    let Some(first) = words.next() else {
-        return false;
-    };
-    let first = first.to_ascii_lowercase();
-    let key = KEYS.contains(&first.as_str())
-        || ["ctrl+", "shift+", "alt+", "ctrl-", "^"]
-            .iter()
-            .any(|prefix| first.starts_with(prefix) && first.len() > prefix.len());
-    key && words.next().is_some()
-}
 
 pub(crate) fn normalized(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

@@ -842,6 +842,7 @@ impl MuxelApp {
                 let layout = project.layout.as_ref();
                 survivor = layout.and_then(|l| l.surviving_active_after_remove(iid));
                 remove(&mut project.layout, iid);
+                self.sidebar_order.project_changed(project.id);
             }
             if let Some(popout) = self.popouts.remove(&iid) {
                 if let PaneView::Terminal(view) = popout.view {
@@ -1212,6 +1213,7 @@ impl MuxelApp {
         let focus = self.close_group_focus(&group);
         for (&pid, original) in &group.layouts {
             if let Some(project) = self.workspace.project_mut(pid) {
+                self.sidebar_order.project_changed(pid);
                 recoverable_layout::restore_hidden(
                     &mut project.layout,
                     group.hides.get(&pid),
@@ -1616,8 +1618,7 @@ impl MuxelApp {
             .drain()
             .flat_map(|(_, choices)| choices.into_keys())
             .collect();
-        self.workspace
-            .detach_unused_worktrees(|worktree| abandoned.contains(&worktree.id));
+        self.detach_unused_worktrees(|worktree| abandoned.contains(&worktree.id));
         had_closes
     }
 

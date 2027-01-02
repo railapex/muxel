@@ -6685,10 +6685,8 @@ fn discard_keeps_an_edit_inside_a_clone_during_undo() {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "later");
         window
             .update(cx, |app, _, cx| {
-                assert!(
-                    app.kept_without_panes(app.workspace.project(pid).unwrap())
-                        .contains(&wid)
-                );
+                app.refresh_sidebar(cx);
+                assert!(app.sidebar_project(pid).worktrees.contains(&wid));
                 assert!(
                     app.notifications
                         .iter()

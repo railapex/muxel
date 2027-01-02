@@ -28,10 +28,13 @@ type CtlResult<T> = Result<T, ctl::Error>;
 mod approval;
 mod close;
 mod conversation;
+mod focus;
 mod new;
 mod open;
+mod stopped;
 pub(super) use approval::PreparedCreation;
 use conversation::{HookRead, Pin, Sessions, read_hook};
+pub(super) use stopped::Report;
 #[cfg(all(test, windows))]
 mod conversation_tests;
 #[cfg(test)]
@@ -362,6 +365,8 @@ pub(super) enum Answer {
     /// Like `Later`, then back on the UI thread to see which conversation each
     /// agent is in as the answer goes out.
     Sessions(Box<dyn FnOnce() -> Sessions + Send>),
+    Stopped(Report),
+    Focus(Uuid),
     Type(Box<Typing>),
     Close(close::CloseRequest),
     Page {
@@ -1300,6 +1305,52 @@ impl MuxelApp {
             Answer::Open { project, options } => {
                 self.admit_control_new(project, *options, reply, cx);
             }
+            Answer::Stopped(report) => {
+                cx.spawn(async move |this, cx| {
+                    let read = read_hook(&this, report.pane, cx).await;
+                    let result = this
+                        .update(cx, |app, cx| app.control_stopped(report, read, cx))
+                        .unwrap_or_else(|_| Err("the workspace closed".into()));
+                    let _ = reply.send(respond(result));
+                })
+                .detach();
+            }
+            Answer::Focus(iid) => {
+                let app = cx.weak_entity();
+                let workspace = self.current_workspace;
+                let handle = self.focus_window(iid);
+                cx.defer(move |cx| {
+                    let result = handle
+                        .and_then(|handle| {
+                            Self::update_in_window(&app, handle, cx, |this, window, cx| {
+                                if this.current_workspace != workspace
+                                    || this.focus_window(iid).map(|w| w.window_id())
+                                        != Some(handle.window_id())
+                                {
+                                    return Err(
+                                        "the pane moved to another window or workspace".into()
+                                    );
+                                }
+                                if !this.settings.control_enabled {
+                                    return Err(ctl::creation_refusal(ErrorCode::ControlDisabled));
+                                }
+                                if this.pending_inputs.departing()
+                                    || this.restart_in_progress()
+                                    || this.confirm_quit
+                                    || this.show_quit_confirm
+                                {
+                                    return Err(departing());
+                                }
+                                if let Some(error) = this.closing_control_error(iid) {
+                                    return Err(error);
+                                }
+                                this.summon(iid, window, cx)
+                            })
+                        })
+                        .unwrap_or_else(|| Err("the pane's window is gone".into()));
+                    let _ = reply.send(respond(result));
+                });
+            }
             Answer::Now(result) => {
                 let _ = reply.send(respond(result));
             }
@@ -1475,8 +1526,24 @@ impl MuxelApp {
                 unreachable!("handled before workspace lookup")
             }
             Command::Projects => Answer::Now(Ok(self.control_projects(cx))),
+            Command::Attention => Answer::Now(Ok(self.control_attention(now, cx))),
+            Command::Focus { agent } => match self.control_resolve(&agent) {
+                Ok(iid) => match self.closing_control_error(iid) {
+                    Some(error) => Answer::Now(Err(error)),
+                    None => Answer::Focus(iid),
+                },
+                Err(error) => Answer::Now(Err(error)),
+            },
             Command::Panes { project } => self.control_panes(project.as_deref(), now, cx),
             Command::Label { agent, text } => Answer::Now(self.control_label(&agent, &text, cx)),
+            Command::Stopped {
+                agent,
+                session_id,
+                kind,
+                text,
+            } => self
+                .prepare_report(&agent, session_id, kind, &text, cx)
+                .unwrap_or_else(|err| Answer::Now(Err(err))),
             Command::Status { agent: None } => {
                 let agents: Vec<AgentInfo> = self
                     .control_instances()
@@ -1812,6 +1879,7 @@ impl MuxelApp {
             .working_directory()
             .map(|p| p.to_string_lossy().into_owned())
             .or(root);
+        let decision = self.pane_attention(inst, now, cx);
         AgentInfo {
             id: ctl::short_id(inst.id),
             uuid: inst.id,
@@ -1837,6 +1905,18 @@ impl MuxelApp {
             status_since: ctl::status_since(&inst.activity),
             last_spoke_at: inst.activity.last_spoke_at(),
             is_unread: inst.activity.is_unread(),
+            your_move: decision.as_ref().is_some_and(PaneAttention::your_move),
+            decision: decision.as_ref().map(|d| ctl::Decision {
+                kind: d.kind.into(),
+                source: d.source().into(),
+                text: d
+                    .reported
+                    .or(d.asks.as_deref())
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned),
+                since: d.since,
+            }),
+            asks: decision.and_then(|d| d.asks),
             launch_id: ctl::launch_id(
                 self.control_program_state(inst, cx),
                 self.terminal_view(inst.id)
@@ -2770,6 +2850,7 @@ impl MuxelApp {
                         }
                         // Recheck each key after its delay. A restarted pane
                         // must not receive input meant for its previous session.
+                        let mut decision = None;
                         let write = this
                             .update(cx, |app, cx| -> CtlResult<ControlWrite> {
                                 if pending.interrupted() {
@@ -2801,6 +2882,14 @@ impl MuxelApp {
                                 } else {
                                     ControlInput::Keys { keys, app_cursor }
                                 };
+                                // Capture the decision at the submitting press. It
+                                // can change between Down and Enter, or while tmux
+                                // acknowledges a write. Navigation alone answers none.
+                                if answers || submit {
+                                    decision = app
+                                        .terminal_view(iid)
+                                        .and_then(|view| view.read(cx).decision_card().cloned());
+                                }
                                 let write = session.control_write_tracked(input);
                                 if let Some(progress) = write.queued_progress() {
                                     let receipt = receipt.clone();
@@ -2839,6 +2928,9 @@ impl MuxelApp {
                         };
                         if let Err(error) = written {
                             return Err(keys_stopped(error, i, total));
+                        }
+                        if let Some(card) = decision {
+                            card.mark_answered();
                         }
                         pending.on_interrupt(|| after_key_press(&receipt, i + 1, total));
                     }
