@@ -227,6 +227,73 @@ impl Agent {
     }
 }
 
+#[test]
+fn control_reads_leave_the_finish_for_the_tick() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        agent.session.mark_turn_submitted();
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        for query in [
+            json!({"cmd":"status","agent":pane}),
+            json!({"cmd":"status"}),
+            json!({"cmd":"show","agent":pane}),
+            json!({"cmd":"panes"}),
+        ] {
+            let reply = ask(cx, window, 1, query);
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        window
+            .update(cx, |app, w, cx| {
+                assert!(!app.last_status.contains_key(&pane));
+                assert!(app.notifications.iter().all(|n| n.instance != Some(pane)));
+                assert_eq!(
+                    app.workspace.instance(pane).unwrap().activity.completed_at,
+                    None
+                );
+                app.tick(w, cx);
+                assert!(
+                    app.workspace
+                        .instance(pane)
+                        .unwrap()
+                        .activity
+                        .completed_at
+                        .is_some()
+                );
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_failed_exit_is_not_an_unread_reply() {
+    with_app_drawing(false, |cx, window| {
+        // Leave visible output for the focus check without waiting for a prompt.
+        let args = ["/D", "/Q", "/C", "echo failed & exit 7"];
+        let spec = CommandSpec::program("cmd.exe", args.map(String::from).to_vec());
+        let (pane, _session) = add_terminal(cx, window, spec);
+        poll_app(cx, |cx| {
+            // The background output batch can be waiting on GPUI's clock ahead of Exit.
+            cx.executor().advance_clock(Duration::from_millis(250));
+            window
+                .read_with(cx, |app, cx| app.terminals[&pane].read(cx).exited())
+                .unwrap()
+        });
+        window
+            .update(cx, |app, w, cx| {
+                assert_eq!(app.terminals[&pane].read(cx).exit_code(), Some(7));
+                app.tick(w, cx);
+                app.focus_instance(pane, w, cx);
+                let activity = &app.workspace.instance(pane).unwrap().activity;
+                assert_eq!(activity.last_spoke_at(), None);
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+    });
+}
+
 /// What the run is told of the fix.
 fn fix_delivery(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Delivery {
     poll_app(cx, |cx| {
@@ -665,6 +732,31 @@ fn a_workflows_fix_is_not_added_to_what_may_be_a_draft() {
     });
 }
 
+#[test]
+fn a_workflows_fix_does_not_submit_a_key_typed_after_paste() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        let before = agent.session.prompt_input_rev();
+        agent.type_fix(cx, window);
+        assert!(
+            agent.session.prompt_input_rev() > before,
+            "the fix was not pasted"
+        );
+        agent.session.write_user_input(b"x");
+        let typed = agent.session.prompt_input_rev();
+        agent.draw_box("Fix what the review found.x");
+        assert_eq!(
+            fix_delivery(cx, window),
+            Delivery::FixSent(Err(DeliveryFailure::Busy))
+        );
+        assert_eq!(
+            agent.session.prompt_input_rev(),
+            typed,
+            "Enter submitted the edit"
+        );
+    });
+}
+
 /// A run closes its panes when it is done with them, or removes its worktree with the
 /// panes in it.
 #[test]
@@ -682,9 +774,9 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
                     let instance = app.workspace.instance_mut(agent.pane).unwrap();
                     instance.worktree_id = Some(worktree.id);
                     app.with_workflow_engine(window, cx, |_, host, _| {
-                        let draft = host.holds_draft(agent.pane);
+                        let keep = host.keep_pane(agent.pane);
                         (
-                            draft,
+                            keep,
                             host.discard_worktree(&worktree, [Some(agent.pane), None]),
                         )
                     })
@@ -694,6 +786,19 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
         };
         agent.draw_box("");
         assert_eq!(look(cx), (false, true), "{}", agent.program);
+        if agent.program == "claude" {
+            let rule = "─".repeat(40);
+            agent.draw(
+                &format!("{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on · 1 shell · ← 4 agents"),
+                (2, 3),
+            );
+            agent.read_status(cx);
+            assert_eq!(agent.check(cx, window)["admitted"], true);
+            assert_eq!(look(cx), (true, false), "a shell is still running");
+            agent.draw_box("");
+            agent.read_status(cx);
+            assert_eq!(look(cx), (false, true));
+        }
         agent.session.write_user_input(b"half a message");
         agent.draw_box("half a message");
         assert_eq!(look(cx), (true, false), "{}", agent.program);
@@ -718,6 +823,203 @@ fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
         let reply = answered(cx, reply);
         assert_eq!(agent.session.input_rev(), before, "it typed: {reply:?}");
         assert_eq!(reply.reason.as_deref(), Some("prompt_hidden"), "{reply:?}");
+    });
+}
+
+fn antigravity_task_screen(hint: &str, input: &str) -> String {
+    let rule = "─".repeat(80);
+    format!(
+        "  ok\n{rule}\n> {input}\n{rule}\n  ● [12:34:28] sleep 180 running\n{rule}\n\
+         {hint:<34}auto · Gemini Neon · high · 1 task(s) · /tasks"
+    )
+}
+
+fn wait_for_antigravity_reply(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    agent: &Agent,
+) {
+    poll_app(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        window
+            .read_with(cx, |app, cx| {
+                app.terminals[&agent.pane].read(cx).status() == AgentStatus::Done
+            })
+            .unwrap()
+    });
+}
+
+#[test]
+fn antigravity_plan_mode_accepts_its_first_message() {
+    with_agent("agy", true, |cx, window, agent| {
+        // Antigravity 1.5.13 reports Idle with mode help inside the box.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=idle\x07");
+        let rule = "─".repeat(80);
+        let screen = format!(
+            "{rule}\n> Plan mode: research & plan only (shift+tab to cycle)\n{rule}\n\
+             {:<53}plan · Gemini 4 Neon · high",
+            "? for shortcuts"
+        );
+        agent.draw(&screen, (2, 3));
+        agent.read_status(cx);
+        agent.accepts(cx, window);
+    });
+}
+
+#[test]
+fn antigravity_task_finishing_at_a_narrow_prompt_frees_sends_without_reports() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        agent.draw(&antigravity_task_screen("esc to cancel", ""), (3, 3));
+        agent.read_status(cx);
+        agent.session.hold_size(Uuid::new_v4(), 26, 24);
+        agent.read_status(cx);
+        assert_eq!(agent.session.size().0, 26);
+        let rule = "─".repeat(26);
+        let prompt = format!("{rule}\n>\n{rule}");
+        agent.draw(
+            &format!("{prompt}\n  ● [12:34:28] sleep 180 running\n{rule}\n? for shortcuts"),
+            (2, 3),
+        );
+        agent.read_status(cx);
+        assert_eq!(agent.check(cx, window)["admitted"], false);
+        wait_for_antigravity_reply(cx, window, &agent);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        agent.draw(&format!("{prompt}\n? for shortcuts"), (2, 3));
+        agent.read_status(cx);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        // The recorded 26-column draft replaced the hint with this model
+        // label. Show the actual echo before the delayed Enter.
+        let mut pasted = None;
+        let sent = agent.send(cx, window, false, |_| {
+            pasted = Some(agent.session.input_rev());
+            agent.draw(
+                &format!("{rule}\n> a prompt\n{rule}\n      Gemini 4 Neon · high"),
+                (2, 11),
+            );
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        assert!(
+            agent.session.input_rev() > pasted.expect("paste before Enter"),
+            "{sent}"
+        );
+    });
+}
+
+#[test]
+fn antigravity_task_keeps_its_pane_and_can_wake_during_a_workflow_fix() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        let keep = window
+            .update(cx, |app, window, cx| {
+                app.with_workflow_engine(window, cx, |_, host, _| host.keep_pane(agent.pane))
+                    .unwrap()
+            })
+            .unwrap();
+        assert!(keep, "the task still needs the pane");
+        let before = agent.session.prompt_input_rev();
+        agent.type_fix(cx, window);
+        let pasted = agent.session.prompt_input_rev();
+        assert!(pasted > before, "the prompt was free");
+        agent.draw(&antigravity_task_screen("esc to cancel", ""), (3, 3));
+        assert_eq!(
+            fix_delivery(cx, window),
+            Delivery::FixSent(Err(DeliveryFailure::Busy))
+        );
+        assert_eq!(
+            agent.session.prompt_input_rev(),
+            pasted,
+            "Enter reached the busy agent"
+        );
+    });
+}
+
+#[test]
+fn antigravity_task_waking_during_a_send_gets_no_enter() {
+    with_agent("agy", true, |cx, window, agent| {
+        let rule = "─".repeat(80);
+        let wake = format!(
+            "  ok\n⡿ Generating...\n{rule}\n>\n{rule}\nesc to cancel          auto · Gemini Neon · high"
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        wait_for_antigravity_reply(cx, window, &agent);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.draw(&wake, (4, 3));
+        });
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(withheld["code"], "working", "{withheld}");
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+    });
+}
+
+#[test]
+fn antigravity_task_waking_before_the_status_scan_gets_no_paste() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        let rule = "─".repeat(40);
+        agent.draw(&format!("{rule}\n>\n{rule}\n? for shortcuts"), (2, 3));
+        agent.read_status(cx);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        agent.draw(
+            &format!("{rule}\n>\n{rule}\nesc to cancel       Gemini 4 Neon · high"),
+            (2, 3),
+        );
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "paste: {refused}");
+        assert_eq!(refused["code"], "working", "{refused}");
+    });
+}
+
+#[test]
+fn antigravity_trust_question_after_paste_gets_no_enter() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        let mut pasted = None;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = Some(agent.session.input_rev());
+            agent.draw(
+                "Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm",
+                (3, 3),
+            );
+        });
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(
+            agent.session.input_rev(),
+            pasted.expect("paste before question")
+        );
+    });
+}
+
+#[test]
+fn antigravity_task_accepts_enter_when_the_paste_replaces_the_shortcuts_hint() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        let mut pasted = 0;
+        let sent = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.draw(&antigravity_task_screen("", "a prompt"), (3, 11));
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        assert!(agent.session.input_rev() > pasted, "no Enter: {sent}");
     });
 }
 

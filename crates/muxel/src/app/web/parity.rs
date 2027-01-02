@@ -47,7 +47,7 @@ fn question(action: &ConfirmAction) -> Web {
         DeleteLoop(_) | DeleteRemote(_) | DeleteIdentity(_) => Has,
         DeleteWorkflow(_) | DiscardWorkflowEdits(_) | RemoveSharedWorkflow { .. } => Has,
         ResyncLibrary(_) | RemoveSkill(_) => Has,
-        CloseBatch(_) | RunSharedTask(_) => Has,
+        CloseBatch(_) | RunSharedTask(_) | RestartPeer(_) => Has,
         SaveEditorBeforeClose { .. } | FileTooLarge(_) => Has,
         SwitchBranch { .. } | DiscardFilePath { .. } | StashPop(_) | StashDrop(_) => Has,
         DeleteWorktreeFromPanel { .. }

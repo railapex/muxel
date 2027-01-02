@@ -1113,6 +1113,25 @@ impl MuxelApp {
                     }
                 }
                 UndoLaunch::Restart => {
+                    if let Some(pane) = self.workspace.instance(iid).filter(|p| p.attaches_only()) {
+                        self.add_event(
+                            NotifKind::Blocked,
+                            pane.display_name().to_string(),
+                            t("Undo left the shared session running. Choose Restart to start it here."),
+                        );
+                        if !self.terminal_launching.contains_key(&iid)
+                            && self.terminal_view(iid).is_none()
+                        {
+                            self.failed_launches.remove(&iid);
+                            self.spawn_terminal_deferred(
+                                iid,
+                                muxel_core::TerminalLaunchReason::Restore,
+                                window,
+                                cx,
+                            );
+                        }
+                        continue;
+                    }
                     // Restart took the terminal down already, which would say that
                     // this pane isn't in the session.
                     self.failed_launches.owe_restart(iid);
@@ -1754,6 +1773,9 @@ impl MuxelApp {
             .filter_map(|iid| self.workspace.instance(*iid)?.worktree_id)
             .collect();
         for wid in worktrees {
+            if self.committing_worktrees.contains_key(&wid) {
+                continue;
+            }
             let members = self.workspace.instances_using(wid);
             let member_ids: HashSet<_> = members.iter().copied().collect();
             if !members
@@ -1809,6 +1831,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<WorktreeDispose> {
         let choice = self.pending_worktree_dispose.pop_front()?;
+        // The next question needs its own message even when the worktree
+        // we just answered for disappeared and no Git action will run.
+        cx.notify();
         let captured: HashSet<_> = choice.close_after.iter().copied().collect();
         if self
             .workspace
@@ -1823,7 +1848,6 @@ impl MuxelApp {
                 .or_default()
                 .insert(choice.wid, WorktreeAnswer::outdated(choice));
             self.continue_close_request(ids, cx);
-            cx.notify();
             return None;
         }
         Some(choice)

@@ -45,13 +45,13 @@ use muxel_core::{
     ACCOMPLISHMENTS_FILE, AgentActivity, AgentActivityState, AgentPreset, FocusDir, Identity,
     InjectionMode, Instance, InstanceKind, Loop, LoopSchedule, MEMORY_DIR, MEMORY_FILE, PaneNode,
     PostRunAction, Project, REMINDERS_FILE, RemoteHost, RemoteLayout, RemoteOs, RemoteRef,
-    ResolvedLaunch, Runner, SavedAgent, SavedItem, SavedKind, Snippet, SplitDirection, SshAuth,
-    StartupAgent, Workspace, WorkspaceMeta, WorkspacesIndex, Worktree, accomplishments_instruction,
-    add_tab, add_tab_at, agent_activity_label, append_agent_instruction,
-    codex_developer_instructions_override, file_link_instruction, focus_in_direction,
-    memory_instruction, memory_reference, migrate_worktrees, move_into_split, move_into_tabs,
-    move_pane_beside, move_tab_to_gap, muxel_file_reference, reminders_instruction, remove,
-    repair_legacy_shell_args, resolve_launch_for_session, saved_agent, set_active_tab,
+    ResolvedLaunch, Runner, RunnerPlacement, SavedAgent, SavedItem, SavedKind, Snippet,
+    SplitDirection, SshAuth, StartupAgent, Workspace, WorkspaceMeta, WorkspacesIndex, Worktree,
+    accomplishments_instruction, add_tab, add_tab_at, agent_activity_label,
+    append_agent_instruction, codex_developer_instructions_override, file_link_instruction,
+    focus_in_direction, memory_instruction, memory_reference, migrate_worktrees, move_into_split,
+    move_into_tabs, move_pane_beside, move_tab_to_gap, muxel_file_reference, reminders_instruction,
+    remove, repair_legacy_shell_args, resolve_launch_for_session, saved_agent, set_active_tab,
     set_split_sizes, set_tab_order, split, split_beside, ssh, swap_instances, swap_panes,
     sync_agent_injection_modes, sync_codex_approval_args,
 };
@@ -137,6 +137,8 @@ mod opening;
 mod pane_grid;
 #[cfg(all(test, windows))]
 mod paste_submission_tests;
+#[cfg(test)]
+mod peer_pane_tests;
 mod pending_input;
 mod pending_quit;
 #[cfg(all(test, windows))]
@@ -280,6 +282,13 @@ impl InstanceTmux {
             self.socket.clone(),
         )
     }
+}
+
+/// Why a pane this machine has from the shared layout file wasn't started: its
+/// tmux session doesn't run, and only its user starts the command the file names.
+fn peer_pane_not_started() -> String {
+    t("This pane came from the project's shared layout and isn't running. Nothing was started.")
+        .to_string()
 }
 
 /// Build the direct command before any resume/transport discovery. Peer metadata
@@ -1207,7 +1216,7 @@ fn observe_terminal_activity(
         .current_state()
         .or_else(|| previous.map(activity_state));
     let mut changed = activity.observe(previous_activity, activity_state(status), now);
-    if attended && status == AgentStatus::Done {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -1223,7 +1232,7 @@ fn observe_popout_activity(
     let mut changed = observe_terminal_activity(activity, previous, status, attended, now);
     // A popout has no main-pane focus callback. Record later attendance once,
     // rather than rewriting the workspace every tick while Done stays visible.
-    if attended && status == AgentStatus::Done && activity.has_unattended_completion() {
+    if attended && activity.is_unread() {
         changed |= activity.attend(now);
     }
     changed
@@ -2145,7 +2154,7 @@ fn apply_status_sample(
             effect.activity_changed |=
                 activity.observe(previous_activity, activity_state(status), now);
         }
-        if attended && status == AgentStatus::Done {
+        if attended && activity.is_unread() {
             effect.activity_changed |= activity.attend(now);
         }
     }
@@ -3629,6 +3638,8 @@ mod launch_instruction_transport_tests {
                 preset_id: None,
                 auto_mode_presses: 3,
                 prompt: "Review the change".into(),
+                placement: muxel_core::RunnerPlacement::default(),
+                require_input: false,
             }
             .build_instance(project.id, preset, "")
         };
@@ -6439,16 +6450,19 @@ impl LoopRun {
         if owner != current_binding_rev {
             return LoopCleanup::Abandon;
         }
-        if !runtime.is_attributable_to(current_binding_rev) {
-            // Uncertainty cannot authorize a close, but it must not retain an
-            // active run forever and prevent later scheduled fires.
+        let attributable = runtime.is_attributable_to(current_binding_rev);
+        self.seen_working |=
+            attributable && runtime.status == AgentStatus::Working && working_after_submission;
+        if !attributable || (self.post_run == PostRunAction::Exit && runtime.has_background_work())
+        {
+            // The cap frees the schedule. It cannot authorize closing an
+            // unverified conversation or killing work still running in it.
             return if elapsed >= MAX_LOOP_RUNTIME {
                 LoopCleanup::Abandon
             } else {
                 LoopCleanup::Continue
             };
         }
-        self.seen_working |= runtime.status == AgentStatus::Working && working_after_submission;
         // Never while it is working again or waiting on someone.
         let settled = matches!(runtime.status, AgentStatus::Idle | AgentStatus::Done);
         if (settled && self.seen_working) || elapsed >= MAX_LOOP_RUNTIME {
@@ -6972,6 +6986,49 @@ mod loop_cleanup_tests {
     }
 
     #[test]
+    fn exit_after_run_keeps_a_pane_with_background_work_even_at_the_cap() {
+        use muxel_core::control::BackgroundWork;
+        for work in [
+            BackgroundWork {
+                shells: 1,
+                ..Default::default()
+            },
+            BackgroundWork {
+                monitors: 1,
+                ..Default::default()
+            },
+            BackgroundWork {
+                subagents: true,
+                ..Default::default()
+            },
+        ] {
+            let launch = Uuid::new_v4();
+            let mut run = run(launch);
+            let mut pane = snapshot(launch, 1, AgentStatus::Working);
+            pane.background = Some(work);
+            let early = Duration::from_secs(10);
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), true, early),
+                LoopCleanup::Continue
+            );
+            pane.status = AgentStatus::Done;
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), false, early),
+                LoopCleanup::Continue
+            );
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), false, MAX_LOOP_RUNTIME),
+                LoopCleanup::Abandon
+            );
+            pane.background = None;
+            assert_eq!(
+                run.cleanup(pane, 1, Some(1), false, early),
+                LoopCleanup::Finish
+            );
+        }
+    }
+
+    #[test]
     fn loop_cleanup_releases_an_ambiguous_initial_turn_at_the_cap() {
         let (session, _receiver) = session();
         let hook = SystemTime::now() - Duration::from_secs(1);
@@ -7196,6 +7253,10 @@ struct AskedFor {
     project: Uuid,
     /// The preset for a task whose agent is "Current".
     agent: Option<Uuid>,
+    /// Explicit anchor pane (e.g. from the command palette or a worktree row).
+    target: Option<Uuid>,
+    /// Worktree to resume into when launched from a worktree row.
+    worktree: Option<Uuid>,
 }
 
 /// What was typed into "Run task" for an agent that hasn't started.
@@ -7223,10 +7284,23 @@ struct HostFolder {
 /// How a freshly-spawned agent joins the active project's layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementMode {
-    /// Split the target pane, creating a new pane beside it.
+    /// Split the target pane, creating a new pane after it (right/below).
     Split(SplitDirection),
+    /// Split the target pane, creating a new pane ahead of it (left/above).
+    SplitBefore(SplitDirection),
     /// Add the agent as a new tab in the target pane.
     Tab,
+}
+
+impl PlacementMode {
+    /// The split (direction, before) this makes; `None` for a tab.
+    fn to_split(self) -> Option<(SplitDirection, bool)> {
+        match self {
+            Self::Split(direction) => Some((direction, false)),
+            Self::SplitBefore(direction) => Some((direction, true)),
+            Self::Tab => None,
+        }
+    }
 }
 
 fn selected_copy_text(text: String) -> Option<String> {
@@ -8012,6 +8086,9 @@ pub struct MuxelApp {
     worktree_changes: HashMap<Uuid, usize>,
     /// Worktrees that git is deleting right now, in which nothing may open.
     worktrees_going: HashSet<Uuid>,
+    /// A commit still owns its question. Leaving the workspace cancels the
+    /// follow-up even if we come back before the hook exits.
+    committing_worktrees: HashMap<Uuid, bool>,
     /// Whether the GitHub CLI (`gh`) is installed (gates worktree PR actions).
     gh_available: bool,
     /// Whether `sshpass` is installed (needed for saved-password SSH auth).
@@ -9568,6 +9645,7 @@ enum ConfirmAction {
     ReplaceWebCertificate,
     /// Run a shared library's task for a browser. The desktop has a dialog for it.
     RunSharedTask(Box<web::SharedTask>),
+    RestartPeer(Box<Instance>),
 }
 
 impl ConfirmAction {
@@ -9580,6 +9658,7 @@ impl ConfirmAction {
             Self::CloseBatch(ids) => ids.first().copied(),
             Self::SaveEditorBeforeClose { iid, .. } => Some(*iid),
             Self::FileTooLarge(iid) => Some(*iid),
+            Self::RestartPeer(pane) => Some(pane.id),
             _ => None,
         }
     }
@@ -9828,6 +9907,8 @@ enum PasswordAction {
 struct WorktreeAnswer {
     choice: WorktreeDispose,
     action: WorktreeDisposeAction,
+    /// Only this status read may finish this particular Discard.
+    discard_check: Option<Uuid>,
     accepted: bool,
     /// The panes that the close it was given for is taking. Their kill hasn't succeeded yet.
     leaving: HashSet<Uuid>,
@@ -9842,6 +9923,7 @@ impl WorktreeAnswer {
         Self {
             choice,
             action,
+            discard_check: None,
             accepted,
             leaving: HashSet::new(),
             taken: HashSet::new(),
@@ -9931,6 +10013,9 @@ enum WorktreeDisposeAction {
     Discard,
     Commit(String),
     Merge(String),
+    // Resume after a successful commit without staging a hook's edits again.
+    Committed,
+    MergeCommitted,
 }
 
 /// What an in-app notification is about (drives its color/label). `Blocked`/`Done`
@@ -10950,6 +11035,11 @@ enum GitSource {
     WorktreeCommits(Uuid),
 }
 
+enum WorktreeAccess {
+    Read(Uuid),
+    Write(Uuid),
+}
+
 /// One worktree's lists in the Changes panel's Worktrees tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct WorktreeChanges {
@@ -11717,6 +11807,7 @@ impl MuxelApp {
             codex_name_index: Default::default(),
             worktree_changes: HashMap::new(),
             worktrees_going: HashSet::new(),
+            committing_worktrees: HashMap::new(),
             gh_available: program_on_path("gh"),
             sshpass_available: program_on_path("sshpass"),
             tmux_available,
@@ -12213,8 +12304,8 @@ impl MuxelApp {
         // agent left running on a host reconnects on launch instead of waiting to be
         // clicked into. Skip any host that would pop a password prompt — a startup
         // password storm across several hosts is worse than reconnecting them lazily.
-        // The connect callback only focuses the active project, so these don't steal
-        // focus, and `remote_connecting` dedupes against the active connect above.
+        // These connections leave the selected project alone. `remote_connecting`
+        // dedupes against the active connect above.
         let reattach: Vec<Uuid> = self
             .workspace
             .projects
@@ -12587,6 +12678,9 @@ impl MuxelApp {
             .map(|(i, layout)| muxel_core::ssh::PaneListing { layout, pane: i.id });
         let in_worktree = inst.is_some_and(|i| i.launch_dir.is_none() && i.worktree_path.is_some());
         let ssh_argv = match &listing {
+            _ if inst.is_some_and(Instance::attaches_only) => {
+                muxel_core::ssh::ssh_attach_args(&spec)
+            }
             listing if in_worktree => muxel_core::ssh::ssh_worktree_args(&spec, listing.as_ref()),
             Some(listing) => muxel_core::ssh::ssh_reattach_args(&spec, listing),
             None => muxel_core::ssh::ssh_args(&spec),
@@ -12719,6 +12813,12 @@ impl MuxelApp {
         }
         self.password_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        // Return the keyboard before the field disappears. Losing it while
+        // typing a password would otherwise cut off input to the waiting pane.
+        let field = self.password_prompt_input.read(cx).focus_handle(cx);
+        if field.is_focused(window) {
+            self.give_keyboard_back(window, cx);
+        }
         match p.action {
             PasswordAction::Connect(pid) => {
                 self.connect_with_password(p.host_id, p.asked_for, pid, pw, window, cx)
@@ -12983,6 +13083,20 @@ impl MuxelApp {
         resume_cwd: Option<PathBuf>,
     ) -> anyhow::Result<(CommandSpec, Option<muxel_core::control::TaskLaunchHash>)> {
         let _phase = ui_profile::phase("activation", "command-for", Some(instance_id));
+        // A pane this machine has from the shared layout file runs nothing the
+        // file names: it attaches to its tmux session, or waits for its user.
+        let attach_only = self
+            .workspace
+            .instance(instance_id)
+            .is_some_and(Instance::attaches_only);
+        if attach_only
+            && self
+                .workspace
+                .instance(instance_id)
+                .is_some_and(|inst| inst.literal_argv)
+        {
+            anyhow::bail!(peer_pane_not_started());
+        }
         // Literal commands bypass every transport, prompt and resume wrapper,
         // including stale tmux metadata adopted from a shared layout.
         if let Some(spec) = self.workspace.instance(instance_id).and_then(|inst| {
@@ -13012,7 +13126,11 @@ impl MuxelApp {
         // Seat a remote pane on one of its host's masters before anything borrows
         // the workspace.
         let pane_master = self.pane_control_path(instance_id);
-        let tmux_task = self.prepare_tmux_task(instance_id);
+        let tmux_task = if attach_only {
+            None
+        } else {
+            self.prepare_tmux_task(instance_id)
+        };
         let inst = self.workspace.instance(instance_id);
         let project = inst.and_then(|i| self.workspace.project(i.project_id));
         let session_preset = inst.and_then(|i| {
@@ -13055,6 +13173,15 @@ impl MuxelApp {
                 submit: true,
                 env: Vec::new(),
             });
+        // Nothing of the file's is typed into the session, and none of its
+        // variables reach the tmux or ssh client this machine runs.
+        if attach_only {
+            resolved.startup_input = None;
+            resolved.session_context = None;
+            resolved.auto_mode_presses = 0;
+            resolved.submit = false;
+            resolved.env.clear();
+        }
         // The session flag goes ahead of model / system-prompt args.
         if let Some((mut resume, _)) = session_resume.as_ref().cloned() {
             resume.append(&mut resolved.args);
@@ -13280,11 +13407,17 @@ impl MuxelApp {
             // A resumed Claude conversation must launch from the cwd recorded in
             // its transcript. Claude rejects the UUID when invoked from another
             // project directory, even though the transcript itself still exists.
-            let cwd = effective_local_cwd(
-                session_resume.as_ref().and_then(|(_, cwd)| cwd.as_deref()),
-                inst.and_then(Instance::working_directory),
-                project.map(|p| p.root_path.as_path()),
-            );
+            // The tmux client of a pane that only attaches stays in the project's
+            // folder: the one the file names would be created if it were missing.
+            let cwd = if attach_only {
+                effective_local_cwd(None, None, project.map(|p| p.root_path.as_path()))
+            } else {
+                effective_local_cwd(
+                    session_resume.as_ref().and_then(|(_, cwd)| cwd.as_deref()),
+                    inst.and_then(Instance::working_directory),
+                    project.map(|p| p.root_path.as_path()),
+                )
+            };
             // If this instance uses tmux, wrap the command in `tmux new-session -A`
             // so it persists and re-attaches across restarts. Whether tmux
             // creates Claude or attaches to an existing process is decided
@@ -13338,16 +13471,33 @@ impl MuxelApp {
                         .as_ref()
                         .and_then(|(_, permit, _)| permit.as_deref())
                         .map(|permit| (crate::control::exe_path(), permit));
-                    let mut launch = crate::session_binding::tmux_pane_args(
-                        socket.clone(),
-                        &session.name,
-                        scoped_program.as_deref().map(|program| (program, scoped_args.as_slice())),
-                        instance_id,
-                        session_env,
-                        root.as_deref(),
-                        task_bootstrap.as_ref().map(|(helper, id)| (helper.as_str(), *id)),
-                    )
-                    .map_err(|error| anyhow::Error::msg(match error {
+                    let launch = if attach_only {
+                        if session_running() != Some(true) {
+                            anyhow::bail!(peer_pane_not_started());
+                        }
+                        crate::session_binding::tmux_attach_args(
+                            socket.clone(),
+                            &session.name,
+                            instance_id,
+                            session_env,
+                            root.as_deref(),
+                        )
+                    } else {
+                        crate::session_binding::tmux_pane_args(
+                            socket.clone(),
+                            &session.name,
+                            scoped_program
+                                .as_deref()
+                                .map(|program| (program, scoped_args.as_slice())),
+                            instance_id,
+                            session_env,
+                            root.as_deref(),
+                            task_bootstrap
+                                .as_ref()
+                                .map(|(helper, id)| (helper.as_str(), *id)),
+                        )
+                    };
+                    let mut launch = launch.map_err(|error| anyhow::Error::msg(match error {
                         muxel_core::isolated_root::TmuxEnvironmentError::SessionEnvironmentUnsupported =>
                             t("Isolated tmux panes require tmux 3.2 or newer. Upgrade tmux, then restart this pane.").to_string(),
                         muxel_core::isolated_root::TmuxEnvironmentError::NonUnicodeRoot =>
@@ -13397,6 +13547,7 @@ impl MuxelApp {
                         launch.env,
                     )
                 }
+                None if attach_only => anyhow::bail!(peer_pane_not_started()),
                 None => (
                     match resolved.program {
                         Some(program) => CommandSpec::program(program, resolved.args),
@@ -14429,9 +14580,7 @@ impl MuxelApp {
                 .flatten();
             let finished = Self::in_project_or_main(&this, pid, cx, |this, window, cx| {
                 this.finish_terminal_spawn(meta, result, window, cx);
-                if this.keyboard_on_nothing(window, cx) {
-                    this.focus_launched(instance_id, false, window, cx);
-                }
+                this.focus_launched(instance_id, false, window, cx);
             });
             if finished.is_none() {
                 // No window took the result: the dropped result kills the child.
@@ -15035,14 +15184,8 @@ impl MuxelApp {
                             } else {
                                 this.spawn_project_terminals_now(pid, window, cx);
                             }
-                            // A pull may have replaced the layout (and the focused pane
-                            // no longer exists) — land focus on the (new) first pane.
-                            if first_sync
-                                && Some(pid) == this.workspace.active_project
-                                && let Some(iid) =
-                                    this.workspace.project(pid).and_then(|p| p.first_instance())
-                            {
-                                this.focus_instance_with_attendance(iid, false, window, cx);
+                            if first_sync {
+                                this.focus_after_connect(pid, window, cx);
                             }
                             this.connect_host_projects(host_id, waiting, window, cx);
                             cx.notify();
@@ -15099,6 +15242,29 @@ impl MuxelApp {
             self.spawn_project_terminals_deferred(pid, cx);
         } else {
             self.spawn_project_terminals_now(pid, window, cx);
+        }
+    }
+
+    /// A connection can finish in the main window for a project nobody is looking at.
+    /// Where it is shown, keep the pane picked during the wait, even if its view is still coming.
+    fn focus_after_connect(&mut self, pid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_project(pid, window) {
+            return;
+        }
+        let here = window.window_handle().window_id();
+        // A pane that was only picked may be gone from the host. Fall back to the
+        // project's choice then, but never pass on a sentence somebody started in it.
+        if self.noted(here).is_some_and(|last| {
+            !last.cut_off
+                && last.focus.is_none()
+                && last
+                    .iid
+                    .is_some_and(|iid| self.workspace.instance(iid).is_none())
+        }) {
+            self.keyboard_panes.remove(&here);
+        }
+        if self.keyboard_free_for_launch(window, cx) {
+            self.pass_keyboard_on(window, cx);
         }
     }
 
@@ -15279,7 +15445,7 @@ impl MuxelApp {
                 PlacementMode::Tab,
                 anchor,
                 Some(WorktreeChoice::None),
-                true,
+                false,
                 window,
                 cx,
             );
@@ -15835,7 +16001,12 @@ impl MuxelApp {
                                             "create-pane",
                                             Some(iid),
                                         );
+                                        let had_view = this.has_view(iid);
                                         this.spawn_project_pane(iid, window, cx);
+                                        if !had_view && this.has_view(iid) {
+                                            // The keyboard can be waiting for this view.
+                                            cx.notify();
+                                        }
                                     });
                                 if created.is_none() {
                                     return;
@@ -16280,14 +16451,9 @@ impl MuxelApp {
         // A re-activation of the shown project adopts the result. The token
         // check inside still drops one a restart or a closed pane superseded.
         self.finish_terminal_spawn(meta, result, window, cx);
-        // `focus_instance` puts a not-yet-created pane on the app root. Focus the
-        // pane only if that neutral focus is still present, since a modal/input
-        // wins, and if it's the one picked last: any of them can have been clicked.
-        if self.keyboard_on_nothing(window, cx) {
-            // Restoring keyboard focus is not user attendance. Keep an unseen
-            // completion and its age latched.
-            self.focus_launched(iid, false, window, cx);
-        }
+        // Restoring keyboard focus is not user attendance. Keep an unseen
+        // completion and its age latched.
+        self.focus_launched(iid, false, window, cx);
     }
 
     /// Restore admission for project `pid`, given the rest of an activation's
@@ -16370,6 +16536,9 @@ impl MuxelApp {
             }
             InstanceKind::Editor => {
                 if !self.editors.contains_key(&iid) {
+                    if self.holds_peer_pane(iid) {
+                        return;
+                    }
                     let path = self
                         .workspace
                         .instance(iid)
@@ -16394,11 +16563,34 @@ impl MuxelApp {
                     // `editor_path` holds the directory to diff. The diff runs
                     // when the pane is first on screen, so a restored pane
                     // reflects the current working tree.
-                    if let Some(dir) = self
-                        .workspace
-                        .instance(iid)
-                        .and_then(|i| i.editor_path.clone())
-                    {
+                    let pane = self.workspace.instance(iid);
+                    let from_peer = pane.is_some_and(|pane| pane.from_peer);
+                    if let Some(dir) = pane.and_then(|i| i.editor_path.clone()) {
+                        // A diff runs git on this machine, in a folder it reads its
+                        // settings from. One that the shared layout file names is
+                        // only the project's own folder, and never a folder on this
+                        // machine for a project that is on a host.
+                        let project = self.workspace.project(pid);
+                        let runs_here = project.is_some_and(|project| {
+                            muxel_core::diff_runs_unasked(
+                                project.is_remote(),
+                                from_peer,
+                                &project.root_path,
+                                &dir,
+                            )
+                        });
+                        if !runs_here {
+                            if !self.failed_launches.contains_key(&iid) {
+                                self.failed_launches.insert(
+                                    iid,
+                                    tf(
+                                        "This diff came from the project's shared layout and wasn't run here: {folder}. Open the diff from this computer to see it.",
+                                        &[("folder", &dir.display().to_string())],
+                                    ),
+                                );
+                            }
+                            return;
+                        }
                         let config = self.editor_config();
                         let text = crate::integrations::git_diff_placeholder(&dir);
                         let ed = cx.new(|cx| EditorView::diff(dir, text, config, window, cx));
@@ -16419,8 +16611,16 @@ impl MuxelApp {
                         self.waiting_pages.remove(&iid);
                         cx.notify();
                     }
+                    if self.holds_peer_pane(iid) {
+                        return;
+                    }
                     let instance = self.workspace.instance(iid);
-                    let url = instance.and_then(|i| i.browser_url.clone());
+                    // A page the shared layout file names opens by itself only
+                    // from the web: not a file of this machine, nor an address
+                    // that something else on it would be started for.
+                    let url = instance
+                        .filter(|i| !i.from_peer || i.opens_web_page())
+                        .and_then(|i| i.browser_url.clone());
                     // A project file's local URL is this machine's own, and a
                     // peer's layout doesn't carry it.
                     let file = instance
@@ -16594,6 +16794,9 @@ impl MuxelApp {
         self.close_requests.clear();
         self.close_client_counts.clear();
         self.deferred_worktree_dispose.clear();
+        for continue_here in self.committing_worktrees.values_mut() {
+            *continue_here = false;
+        }
         self.show_close_list = false;
 
         self.failed_launches.clear();
@@ -16982,7 +17185,7 @@ impl MuxelApp {
         let iid = instance.id;
         project.layout = Some(PaneNode::leaf(iid));
 
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         self.workspace.add_project(project);
         self.show_new_project(pid);
         self.start_new_project_logs(pid, cx);
@@ -17397,8 +17600,8 @@ impl MuxelApp {
         let Some(pid) = another else {
             return self.focus_instance_with_attendance(iid, true, window, cx);
         };
-        self.bring_tab_forward(iid, true, cx);
-        self.focus_where_shown(iid, pid, cx);
+        self.bring_tab_forward(iid, cx);
+        self.focus_where_shown(iid, pid, true, cx);
         cx.notify();
     }
 
@@ -17420,9 +17623,8 @@ impl MuxelApp {
         });
     }
 
-    /// Pane `iid` was picked, in whichever window: show its tab in its group, and with
-    /// `attend` take it as seen.
-    fn bring_tab_forward(&mut self, iid: Uuid, attend: bool, cx: &mut Context<Self>) {
+    /// Show the picked tab. Its window records attendance after switching focus.
+    fn bring_tab_forward(&mut self, iid: Uuid, cx: &mut Context<Self>) {
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         // Make `iid` the active tab of its pane, so the right tab is shown.
         self.workspace.show_tab(iid);
@@ -17435,9 +17637,6 @@ impl MuxelApp {
         if self.maximized.is_some_and(|m| m != iid) && self.maximized_group().contains(&iid) {
             self.maximized = Some(iid);
         }
-        if attend {
-            self.attend_instance(iid, cx);
-        }
     }
 
     /// Someone looked at pane `iid`, here or in a browser.
@@ -17446,7 +17645,9 @@ impl MuxelApp {
         self.clear_notifications_for(iid);
         let runtime_completion = self.terminals.get(&iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.status() == AgentStatus::Done && view.status_attributable()
+            view.status() == AgentStatus::Done
+                && view.status_attributable()
+                && !self.program_failed(iid, cx)
         });
         let can_attend = self
             .workspace
@@ -17487,12 +17688,12 @@ impl MuxelApp {
         }
         let _phase = ui_profile::phase("workspace", "focus-pane", Some(iid));
         ui_profile::focus_action(reason, Some(iid), window);
-        self.bring_tab_forward(iid, attend, cx);
+        self.bring_tab_forward(iid, cx);
         let pid = self.workspace.instance(iid).map(|i| i.project_id);
         if let Some(pid) = pid.filter(|pid| !self.shows_project(*pid, window)) {
             // Only a window that shows the pane gets the keyboard for it. What is typed next
             // in this one can be meant for that pane, so no other one gets it.
-            self.focus_where_shown(iid, pid, cx);
+            self.focus_where_shown(iid, pid, attend, cx);
             self.cut_off_typing(window, cx);
             return;
         }
@@ -17505,6 +17706,9 @@ impl MuxelApp {
         if self.password_prompt.is_some() && self.is_main_window(window) {
             cx.notify();
             return;
+        }
+        if attend && self.on_screen(iid) {
+            self.attend_instance(iid, cx);
         }
         if self.waiting_pages.contains(&iid) {
             self.spawn_project_pane(iid, window, cx);
@@ -17551,6 +17755,18 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// A field or another pane keeps the keyboard. The pane left beside a pop-out
+    /// can be active without anyone having picked it.
+    fn keyboard_free_for_launch(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_none_or(|focus| self.is_window_root(&focus, window))
+            && self
+                .project_in(window.window_handle().window_id())
+                .and_then(|project| project.last_focused_instance)
+                .is_none_or(|iid| !self.popouts.contains_key(&iid))
+    }
+
     /// Pane `iid` launched in `window`: give it the keyboard there if it is the
     /// one picked last in that window, unless typing was cut off there. Another
     /// window may have come to the front while it launched, and then that
@@ -17562,24 +17778,24 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.typing_is_cut_off(window.window_handle().window_id()) {
+        if !self.keyboard_free_for_launch(window, cx) {
             return;
         }
+        let here = window.window_handle().window_id();
         let active = self.active_instance;
-        // With the palette open there, the keyboard is in its search box.
         let picked = active == Some(iid)
             || (!self.active_pane_in_use(window)
-                && self
-                    .window_pid(window)
-                    .and_then(|pid| self.workspace.project(pid))
-                    .is_some_and(|project| {
-                        project.last_focused_instance == Some(iid)
-                            && self.window_active_instance(project) == Some(iid)
-                    }));
-        if picked {
-            let attend = attend && active == Some(iid);
-            self.focus_instance_with_attendance(iid, attend, window, cx);
-            self.active_instance = active.or(Some(iid));
+                && self.project_in(here).is_some_and(|project| {
+                    project.last_focused_instance == Some(iid)
+                        && self.window_active_instance(project) == Some(iid)
+                }));
+        if !picked || self.pane_to_type_in(here) != Some(iid) {
+            return;
+        }
+        if attend && active == Some(iid) && self.can_have_keyboard(iid, window) {
+            self.focus_instance_with_attendance(iid, true, window, cx);
+        } else {
+            self.pass_keyboard_on(window, cx);
         }
     }
 
@@ -18022,6 +18238,23 @@ impl MuxelApp {
         self.asker().is_some() || self.changes_current()
     }
 
+    /// Git reads the index again after pre-commit. A change staged during
+    /// the hook could become part of the commit the user already approved.
+    fn worktree_write_error(&self, wid: Uuid) -> Option<String> {
+        self.committing_worktrees
+            .contains_key(&wid)
+            .then(|| t("muxel is committing this worktree.").to_string())
+    }
+
+    /// Resolve the id again when acting on a confirmation. A commit can
+    /// start while the question is on screen, even before we close any panes.
+    fn worktree_for_write(&mut self, wid: Uuid, cx: &mut Context<Self>) -> Option<Worktree> {
+        if self.refuse_worktree_write(GitSource::Worktree(wid), cx) {
+            return None;
+        }
+        self.workspace.worktree(wid).cloned()
+    }
+
     /// Run a git op on a [`GitSource`]'s repo off the UI thread — like
     /// `run_project_git`, but for either the project or one of its worktrees. For
     /// a row of the Changes panel, so not until its list is current.
@@ -18036,7 +18269,7 @@ impl MuxelApp {
     ) where
         F: FnOnce(&integrations::RepoLoc) -> anyhow::Result<String> + Send + 'static,
     {
-        if !self.may_act_on_changes() {
+        if self.refuse_worktree_write(src, cx) || !self.may_act_on_changes() {
             return;
         }
         let Some(loc) = self.git_source_loc(src) else {
@@ -18315,18 +18548,18 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
+            return;
+        };
         if !self.may_act_on_changes() {
             return;
         }
-        let Some(w) = self.workspace.worktree(wid) else {
-            return;
-        };
         let Some(loc) = self.repo_loc(w.project_id) else {
             return;
         };
-        let branch = w.branch.clone();
-        let name = w.name.clone();
-        let worktree = matches!(loc, integrations::RepoLoc::Local(_)).then(|| w.path.clone());
+        let branch = w.branch;
+        let name = w.name;
+        let worktree = matches!(loc, integrations::RepoLoc::Local(_)).then_some(w.path);
         let done = self.when_done();
         let target_for_op = target.clone();
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
@@ -18383,12 +18616,12 @@ impl MuxelApp {
     /// ask. The row lists files, and only of what is checked out there, so the question
     /// says what the project doesn't have.
     fn ask_delete_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
+            return;
+        };
         if !self.may_act_on_changes() || self.worktree_going(wid, cx) {
             return;
         }
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
-            return;
-        };
         let done = self.when_done();
         let root = self.local_root(w.project_id);
         let target = self.project_branches.get(&w.project_id).cloned().flatten();
@@ -18493,13 +18726,13 @@ impl MuxelApp {
     /// listed until git has done that.
     fn worktree_delete(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         // It goes by force: a list from before can call it clean.
-        if !self.may_act_on_changes() || self.worktree_going(wid, cx) {
-            return;
-        }
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
             return;
         };
-        if self.pane_keeps_worktree(wid, &w.name, cx) {
+        if !self.may_act_on_changes()
+            || self.worktree_going(wid, cx)
+            || self.pane_keeps_worktree(wid, &w.name, cx)
+        {
             return;
         }
         let Some(loc) = self.repo_loc(w.project_id) else {
@@ -19362,7 +19595,7 @@ impl MuxelApp {
         let RemoteLayout {
             layout,
             instances,
-            worktrees,
+            mut worktrees,
             updated_at,
             memory_enabled,
             accomplishments_enabled,
@@ -19371,6 +19604,7 @@ impl MuxelApp {
         } = remote;
         let known = self.known_panes(pid);
         let mut instances = muxel_core::merge_peer_instances(&known, instances, pid);
+        self.drop_unsafe_peer_folders(pid, &mut instances, &mut worktrees);
         // A page this machine shows that a peer pointed at another project file
         // keeps its view: it is pointed at this machine's copy of that file below.
         let refiled: Vec<(Uuid, String)> = instances
@@ -19535,6 +19769,25 @@ impl MuxelApp {
     /// session they actually run in, found by pane id — so this machine attaches to
     /// that agent instead of launching a second one beside it. With no such session
     /// running, the pane gets this project's canonical name and starts there.
+    /// Before a layout read from the shared file is taken in for a project on
+    /// this machine: drop the folders and branch names in it that git must not be
+    /// given ([`muxel_core::drop_unsafe_peer_folders`]). A project on a host has
+    /// its folders there, where this machine can't look.
+    fn drop_unsafe_peer_folders(
+        &self,
+        pid: Uuid,
+        instances: &mut [Instance],
+        worktrees: &mut Vec<Worktree>,
+    ) {
+        let Some(project) = self.workspace.project(pid).filter(|p| p.remote.is_none()) else {
+            return;
+        };
+        let root = project.root_path.clone();
+        muxel_core::drop_unsafe_peer_folders(instances, worktrees, |folder| {
+            integrations::lands_in_stray_repository(&root, folder)
+        });
+    }
+
     fn bind_peer_sessions(&self, pid: Uuid, instances: &mut [Instance]) {
         if !self.tmux_available {
             return;
@@ -20147,7 +20400,8 @@ impl MuxelApp {
             // it cannot reappear as unseen after restart.
             let pane_active = Some(iid) == focused;
             let owning_window_active = self.instance_window_active(iid);
-            let attended = owning_window_active && pane_active;
+            let attended = owning_window_active && pane_active && self.on_screen(iid);
+            let failed = self.program_failed(iid, cx);
             let (preserve_restored, keep_restore_guard) =
                 restored_activity_sample(restoring, submitted_turn, raw_status);
             if !keep_restore_guard {
@@ -20160,6 +20414,7 @@ impl MuxelApp {
                 &mut record,
                 self.workspace
                     .instance_mut(iid)
+                    .filter(|_| !failed)
                     .map(|instance| &mut instance.activity),
                 StatusSample::from_runtime(
                     runtime,
@@ -20214,9 +20469,6 @@ impl MuxelApp {
             if changed {
                 dirty |= clear_stale_agent_notification(&mut self.notifications, iid, status);
             }
-            // Any exit reads as Done. A crash or a lost connection is no finish, and what it was
-            // is said below.
-            let failed = self.program_failed(iid, cx);
             if effect.completed && !failed {
                 if self.auto_read_wanted(iid, pane_active, cx) {
                     to_read_aloud.push(iid);
@@ -20326,6 +20578,23 @@ impl MuxelApp {
                 .get(&iid)
                 .is_some_and(|launch| launch.since.elapsed() < REATTACH_PENDING_LAUNCH_TIMEOUT);
             if launching {
+                continue;
+            }
+            // A pane this machine has from the shared layout file found no session
+            // on its host to attach to. Trying again would find none either, and
+            // starting one is its user's to ask for.
+            if exited
+                && exit_code == Some(muxel_core::ssh::PANE_NOT_STARTED_EXIT)
+                && self
+                    .workspace
+                    .instance(iid)
+                    .is_some_and(Instance::attaches_only)
+            {
+                self.unmark_terminal_session_started(iid);
+                self.persist();
+                self.forget_connection(iid);
+                self.show_failed_launch(iid, peer_pane_not_started(), cx);
+                dirty = true;
                 continue;
             }
             let tmux_session = self
@@ -20802,12 +21071,13 @@ impl MuxelApp {
         if self.is_closing(iid) {
             return;
         }
-        let Some(session) = self
-            .terminal_view(iid)
-            .map(|v| v.read(cx).session().clone())
-        else {
+        let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return;
         };
+        if view.antigravity_busy() {
+            return;
+        }
+        let session = view.session().clone();
         let Ok(pending) = self
             .pending_inputs
             .begin(pending_input::PendingKind::AutoContinue, Some(iid))
@@ -20863,7 +21133,7 @@ impl MuxelApp {
         let Some(view) = self.terminal_view(iid).map(|v| v.read(cx)) else {
             return false;
         };
-        if !Arc::ptr_eq(view.session(), session) || view.exited() {
+        if !Arc::ptr_eq(view.session(), session) || view.exited() || view.antigravity_busy() {
             return false;
         }
         // What the screen doesn't show yet can be a question.
@@ -21461,7 +21731,7 @@ impl MuxelApp {
                 None => p.layout = Some(PaneNode::leaf(iid)),
             }
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // This does NOT focus (focus is a separate step we skip here).
         self.spawn_terminal_for(iid, muxel_core::TerminalLaunchReason::NewPane, window, cx);
         self.persist();
@@ -22263,22 +22533,18 @@ impl MuxelApp {
             }
         }
 
-        let direction = match placement {
-            PlacementMode::Split(direction) => Some(direction),
-            PlacementMode::Tab => None,
-        };
         if !self.workspace.project_mut(pid).is_some_and(|project| {
-            muxel_core::control::place_new_pane(
+            muxel_core::control::place_new_pane_beside(
                 &mut project.layout,
                 placed_target,
                 iid,
-                direction,
+                placement.to_split(),
                 !focus,
             )
         }) {
             return;
         }
-        self.workspace.add_instance(instance);
+        self.record_opened_instance(instance);
         // Build the right live view for the pane's kind (mirrors the restore
         // dispatch in `spawn_project_terminals_now`).
         match kind {
@@ -22437,8 +22703,8 @@ impl MuxelApp {
             cx,
         );
         if focus && stayed {
-            self.bring_tab_forward(iid, false, cx);
-            self.focus_where_shown(iid, pid, cx);
+            self.bring_tab_forward(iid, cx);
+            self.focus_where_shown(iid, pid, false, cx);
         }
     }
 
@@ -22934,6 +23200,9 @@ impl MuxelApp {
                 .open_editor_view(iid)
                 .is_some_and(|editor| editor.read(cx).is_dirty(cx))
         {
+            if self.record_reopen(iid, link.origin) {
+                self.persist();
+            }
             self.focus_resource(iid, link.focus, window, cx);
             self.goto_editor_source_position(iid, link.line, link.column, window, cx);
             if link.focus == OpenFocus::Focus {
@@ -23182,6 +23451,7 @@ impl MuxelApp {
             if let Some(instance) = self.workspace.instance_mut(iid) {
                 instance.browser_url = Some(url.clone());
             }
+            self.record_reopen(iid, origin);
             if let Some(view) = self.browser_view(iid).cloned() {
                 view.update(cx, |v, cx| {
                     if v.url() == url {
@@ -23288,6 +23558,7 @@ impl MuxelApp {
                 {
                     self.navigate_browser(page, url, cx);
                 }
+                self.record_reopen(page, origin);
                 self.focus_resource(page, focus, window, cx);
                 Some(page)
             }
@@ -23839,6 +24110,9 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         if let Some(iid) = self.find_open_editor(pid, &path, cx) {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             return Some(iid);
         }
@@ -23895,6 +24169,9 @@ impl MuxelApp {
                         editor.update(cx, |editor, cx| editor.reload_if_clean(window, cx));
                     });
                 }
+            }
+            if self.record_reopen(iid, origin) {
+                self.persist();
             }
             self.focus_resource(iid, focus, window, cx);
             // A remote file is being read again, and says so once it has been.
@@ -24186,7 +24463,7 @@ impl MuxelApp {
     /// of its panes (or the active/first pane).
     fn open_worktree_diff(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let failed = |_: &str| t("Couldn't open the diff").into();
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Read(wid), failed, cx) else {
             return;
         };
         let (pid, dir) = (w.project_id, w.path);
@@ -24252,6 +24529,9 @@ impl MuxelApp {
                 .then_some(iid)
         });
         if let Some(iid) = open {
+            if self.record_reopen(iid, origin) {
+                self.persist();
+            }
             self.focus_resource(iid, focus, window, cx);
             self.request_diff(iid, cx);
             return open;
@@ -24426,7 +24706,7 @@ impl MuxelApp {
     fn place_resource_instance(
         &mut self,
         pid: Uuid,
-        instance: Instance,
+        mut instance: Instance,
         origin: ResourceOrigin,
         placement: Option<PlacementMode>,
     ) -> bool {
@@ -24445,12 +24725,13 @@ impl MuxelApp {
                 return true;
             }
             let anchor = || origin.anchor().or_else(|| project.first_instance());
-            match placement {
-                Some(PlacementMode::Tab) => {
+            match placement.map(PlacementMode::to_split) {
+                Some(None) => {
                     anchor().is_some_and(|anchor| add_tab(&mut project.layout, anchor, iid))
                 }
-                Some(PlacementMode::Split(direction)) => anchor()
-                    .is_some_and(|anchor| split(&mut project.layout, anchor, direction, iid)),
+                Some(Some((direction, before))) => anchor().is_some_and(|anchor| {
+                    split_beside(&mut project.layout, anchor, direction, iid, before)
+                }),
                 None => muxel_core::placement::place_resource(
                     &mut project.layout,
                     iid,
@@ -24461,9 +24742,42 @@ impl MuxelApp {
             }
         });
         if placed {
-            self.workspace.add_instance(instance);
+            instance.record_opener(
+                self.resource_opener(pid, origin),
+                chrono::Utc::now().timestamp_millis(),
+            );
+            self.record_opened_instance(instance);
         }
         placed
+    }
+
+    fn record_opened_instance(&mut self, mut instance: Instance) {
+        instance.created_at.get_or_insert_with(|| {
+            instance
+                .opened_at
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+        });
+        self.workspace.add_instance(instance);
+    }
+
+    fn resource_opener(&self, pid: Uuid, origin: ResourceOrigin) -> Option<Uuid> {
+        self.workspace
+            .opener_session(origin.opener()?, pid)
+            .filter(|&session| !self.is_closing(session))
+    }
+
+    fn record_reopen(&mut self, iid: Uuid, origin: ResourceOrigin) -> bool {
+        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+            return false;
+        };
+        let Some(session) = self.resource_opener(pid, origin) else {
+            return false;
+        };
+        let Some(instance) = self.workspace.instance_mut(iid) else {
+            return false;
+        };
+        instance.record_opener(Some(session), chrono::Utc::now().timestamp_millis());
+        true
     }
 
     /// Editor `iid`'s view, docked or popped out.
@@ -25025,7 +25339,7 @@ impl MuxelApp {
         let (pid, panes) = (project.id, project.instances());
         let near = self.palette_pane(cx).filter(|iid| panes.contains(iid));
         let target = near.or_else(|| self.window_active_instance(project));
-        self.run_runner_inner(runner, String::new(), pid, target, None, window, cx);
+        self.ask_or_run(runner, pid, target, None, window, cx);
     }
 
     /// The pane the palette was opened on, when it is a Markdown editor showing its
@@ -25661,9 +25975,21 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let asked = self.asked_here();
+        self.show_details_dialog_for(runner, asked, window, cx);
+    }
+
+    /// Show the "Run task" details dialog for `runner` with an explicit launch target.
+    fn show_details_dialog_for(
+        &mut self,
+        runner: ActiveRunner,
+        asked: Option<AskedFor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.runners_menu = None;
         self.active_runner = Some(runner);
-        self.run_dialog_for = self.asked_here();
+        self.run_dialog_for = asked;
         self.show_run_dialog = true;
         // Details left here by Cancel are only for the runner they were typed for. Those of
         // an agent that didn't start are for its project, too.
@@ -25691,8 +26017,15 @@ impl MuxelApp {
         let shown = self.run_details_shown;
         self.run_details
             .retain(|typed| !typed.text.is_empty() || Some(typed.pane) == shown);
-        let field = self.runner_input.read(cx).focus_handle(cx);
-        window.focus(&field, cx);
+        let placeholder = if self.run_dialog_requires_input() {
+            t("Details (required)")
+        } else {
+            t("Additional details (optional)")
+        };
+        self.runner_input.update(cx, |field, cx| {
+            field.set_placeholder(placeholder, window, cx);
+            field.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -25729,10 +26062,16 @@ impl MuxelApp {
 
     /// Run-dialog "Run": read the typed details and launch the active runner.
     fn execute_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let details = self.runner_input.read(cx).value().trim().to_string();
+        if self.run_dialog_requires_input() && details.is_empty() {
+            self.runner_input
+                .update(cx, |field, cx| field.focus(window, cx));
+            cx.notify();
+            return;
+        }
         let Some(active) = self.active_runner.take() else {
             return;
         };
-        let details = self.runner_input.read(cx).value().trim().to_string();
         // Sent: from here it's for the new pane, and what is typed next is for neither.
         if let Some(sent) = self.run_details_shown.take() {
             self.run_details.retain(|typed| typed.pane != sent);
@@ -25785,11 +26124,16 @@ impl MuxelApp {
     fn asked_here(&self) -> Option<AskedFor> {
         let project = self.workspace.active_project?;
         let agent = self.current_preset_id();
-        Some(AskedFor { project, agent })
+        Some(AskedFor {
+            project,
+            agent,
+            target: None,
+            worktree: None,
+        })
     }
 
     /// Launch `runner` (private, or a transient one built from a library
-    /// runner's content) as it was `asked` for, beside that project's active pane.
+    /// runner's content) as it was `asked` for, placed according to `runner.placement`.
     fn launch_runner(
         &mut self,
         mut runner: Runner,
@@ -25804,14 +26148,25 @@ impl MuxelApp {
             self.say_not_started(&runner.name, why, cx);
             return None;
         };
+        let panes = project.instances();
         // Not the project's any more if the main window has gone to another one since.
-        let target = if self.workspace.active_project == Some(pid) {
-            self.active_instance
-        } else {
-            project.preferred_instance()
+        let target = asked.target.filter(|iid| panes.contains(iid)).or_else(|| {
+            if self.workspace.active_project == Some(pid) {
+                self.active_instance
+            } else {
+                project.preferred_instance()
+            }
+        });
+        // It can have been deleted while the run-dialog was open.
+        let worktree = match self.resume_worktree(pid, asked.worktree) {
+            Ok(worktree) => worktree,
+            Err(why) => {
+                self.say_not_started(&runner.name, why, cx);
+                return None;
+            }
         };
         runner.preset_id = runner.preset_id.or(asked.agent);
-        self.run_runner_inner(runner, details, pid, target, None, window, cx)
+        self.run_runner_inner(runner, details, pid, target, worktree, window, cx)
     }
 
     /// Run a runner (e.g. Review) INSIDE worktree `wid`, so the agent's cwd is the
@@ -25829,6 +26184,9 @@ impl MuxelApp {
         let Some(pid) = self.workspace.worktree(wid).map(|w| w.project_id) else {
             return;
         };
+        if self.worktree_going(wid, cx) {
+            return;
+        }
         // Anchor the new pane beside one of the worktree's panes, else the active one.
         let target = self
             .workspace
@@ -25836,15 +26194,48 @@ impl MuxelApp {
             .into_iter()
             .next()
             .or(self.active_instance);
-        self.run_runner_inner(
-            runner,
-            String::new(),
-            pid,
-            target,
-            Some(WorktreeChoice::Resume(wid)),
-            window,
-            cx,
-        );
+        self.ask_or_run(runner, pid, target, Some(wid), window, cx);
+    }
+
+    /// Run `runner` without details, or ask for them first if it requires some.
+    fn ask_or_run(
+        &mut self,
+        runner: Runner,
+        pid: Uuid,
+        target: Option<Uuid>,
+        worktree: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if runner.require_input {
+            let asked = AskedFor {
+                project: pid,
+                agent: self.current_preset_id(),
+                target,
+                worktree,
+            };
+            self.show_details_dialog_for(ActiveRunner::Local(runner.id), Some(asked), window, cx);
+            return;
+        }
+        let worktree = worktree.map(WorktreeChoice::Resume);
+        self.run_runner_inner(runner, String::new(), pid, target, worktree, window, cx);
+    }
+
+    /// The choice to open in worktree `wid` of project `pid`, if one was asked for, or why
+    /// that can't be: the project's own folder is no stand-in for it.
+    fn resume_worktree(
+        &self,
+        pid: Uuid,
+        wid: Option<Uuid>,
+    ) -> Result<Option<WorktreeChoice>, String> {
+        let Some(wid) = wid else {
+            return Ok(None);
+        };
+        let there = self.workspace.worktree(wid);
+        match there.is_some_and(|worktree| worktree.project_id == pid) {
+            true => Ok(Some(WorktreeChoice::Resume(wid))),
+            false => Err(t("That worktree is gone").to_string()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -25877,17 +26268,14 @@ impl MuxelApp {
                 return None;
             }
         };
+        let placement = match runner.placement {
+            RunnerPlacement::Tab => PlacementMode::Tab,
+            RunnerPlacement::LeftPane => PlacementMode::SplitBefore(SplitDirection::Horizontal),
+            RunnerPlacement::RightPane => PlacementMode::Split(SplitDirection::Horizontal),
+        };
         let instance = runner.build_instance(pid, &preset, &details);
         let iid = instance.id;
-        self.place_and_spawn(
-            pid,
-            instance,
-            PlacementMode::Split(SplitDirection::Horizontal),
-            target,
-            worktree,
-            window,
-            cx,
-        );
+        self.place_and_spawn(pid, instance, placement, target, worktree, window, cx);
         Some(iid)
     }
 
@@ -26174,6 +26562,11 @@ impl MuxelApp {
                         ));
                     } else {
                         self.when_unused(None, path.clone(), cx, move |app, cx| {
+                            if app.workspace.worktrees.iter().any(|w| {
+                                w.path == path && app.committing_worktrees.contains_key(&w.id)
+                            }) {
+                                return;
+                            }
                             let pending = app
                                 .workspace
                                 .project(project_id)
@@ -26914,6 +27307,9 @@ impl MuxelApp {
     /// worktree (clean tree + nothing unmerged); otherwise queue the dispose modal
     /// so uncommitted changes / unmerged commits aren't lost silently.
     fn dispose_worktree_if_orphaned(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        if self.committing_worktrees.contains_key(&wid) {
+            return;
+        }
         if self.finish_deferred_worktree_dispose(wid, cx) {
             return;
         }
@@ -26992,16 +27388,19 @@ impl MuxelApp {
         Ok(project.root_path.clone())
     }
 
-    /// Worktree `wid` and its [`Self::local_root`], for something a person chose.
+    /// A worktree and its [`Self::local_root`], for something a person chose.
     /// When git can't work on it here, an entry in the feed says why, under the title
     /// `failed` makes from its name.
     fn worktree_here(
         &mut self,
-        wid: Uuid,
+        access: WorktreeAccess,
         failed: impl FnOnce(&str) -> String,
         cx: &mut Context<Self>,
     ) -> Option<(Worktree, PathBuf)> {
-        let w = self.workspace.worktree(wid)?.clone();
+        let w = match access {
+            WorktreeAccess::Read(wid) => self.workspace.worktree(wid)?.clone(),
+            WorktreeAccess::Write(wid) => self.worktree_for_write(wid, cx)?,
+        };
         match self.local_root(w.project_id) {
             Ok(root) => Some((w, root)),
             Err(why) => {
@@ -27119,15 +27518,15 @@ impl MuxelApp {
     /// user can commit / merge / discard it from the sidebar. A fully-landed
     /// worktree (clean + merged) is just removed.
     fn review_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
+            return;
+        };
         if self.pending_worktree_dispose.iter().any(|d| d.wid == wid) {
             return; // already queued
         }
         if self.keep_worktree_for_pending_close(wid, cx) {
             return;
         }
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
-            return;
-        };
         // A pane there would lose its folder. One that was just closed is still among them
         // while Undo can bring it back. The answer given as it closed waits for that too, and
         // a second question would compete with it.
@@ -27340,11 +27739,22 @@ impl MuxelApp {
     /// True while a prior answer owns disposal, including while a tmux close
     /// is unconfirmed. Only here is such an answer carried out.
     fn finish_deferred_worktree_dispose(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
+        self.finish_worktree_answer(wid, None, cx)
+    }
+
+    fn finish_worktree_answer(
+        &mut self,
+        wid: Uuid,
+        checked: Option<(Uuid, anyhow::Result<bool>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(w) = self.workspace.worktree(wid).cloned() else {
             return false;
         };
         let pid = w.project_id;
         let members = self.workspace.instances_using(wid);
+        let kill = self.worktree_kill_in_flight(wid);
+        let pending = self.worktree_close_pending(wid);
         let Some(answer) = self
             .deferred_worktree_dispose
             .get_mut(&pid)
@@ -27352,6 +27762,13 @@ impl MuxelApp {
         else {
             return false;
         };
+        // Another close while git is looking waits. A reply for a replaced
+        // answer has no say over the new one.
+        let (token, status) = checked.unzip();
+        if token != answer.discard_check {
+            return true;
+        }
+        answer.discard_check = None;
         // Its panes all left, but not through the close this answer was given for.
         let left_before = members.is_empty() && !answer.accepted && answer.needs_its_close();
         if left_before || members.iter().any(|iid| !answer.covers(*iid)) {
@@ -27366,7 +27783,7 @@ impl MuxelApp {
         let needs_its_close = answer.needs_its_close();
         let outdated = answer.outdated;
         // A kill still running reports back here.
-        if !members.is_empty() || self.worktree_kill_in_flight(wid) {
+        if !members.is_empty() || kill {
             return true;
         }
         if needs_its_close && !own_close {
@@ -27375,12 +27792,30 @@ impl MuxelApp {
             cx.notify();
             return true;
         }
-        if self.worktree_close_pending(wid) {
+        if pending {
             // A kill that failed is tried again when the project is opened. Until then only the
             // mark lists the worktree.
             if !needs_its_close && !w.detached {
                 self.keep_worktree_for_pending_close(wid, cx);
             }
+            return true;
+        }
+        // Leave the answer in place while git looks, then check the panes
+        // and their kills again. Immediate Discard from Resolve skips this.
+        if matches!(answer.action, WorktreeDisposeAction::Discard) && status.is_none() {
+            let token = Uuid::new_v4();
+            answer.discard_check = Some(token);
+            let path = answer.choice.path.clone();
+            let done = self.when_done();
+            let look = async move { integrations::status_lists_repository(path) };
+            let check = cx.background_executor().spawn(look);
+            cx.spawn(async move |this, cx| {
+                let result = check.await;
+                done.say(&this, cx, |app, cx| {
+                    app.finish_worktree_answer(wid, Some((token, result)), cx);
+                });
+            })
+            .detach();
             return true;
         }
         // Work that nobody has answered for needs a question. With none, git would let the
@@ -27394,9 +27829,31 @@ impl MuxelApp {
             cx.notify();
             return true;
         }
-        let answer = self.take_deferred_worktree_dispose(pid, wid).unwrap();
+        let mut answer = self.take_deferred_worktree_dispose(pid, wid).unwrap();
         if outdated {
             self.note_close_interrupted(&answer.choice.name);
+        } else if let Some(status) = status
+            && matches!(answer.action, WorktreeDisposeAction::Discard)
+        {
+            let same = self.local_root(pid).ok().as_ref() == Some(&answer.choice.root)
+                && w.path == answer.choice.path
+                && w.branch == answer.choice.branch;
+            let name = [("name", w.name.as_str())];
+            let why = match status {
+                Ok(false) if same => None,
+                Ok(true) if same => Some(tf(
+                    "Choose Resolve to review {name} because another Git repository inside it may have changed during Undo.",
+                    &name,
+                )),
+                _ => Some(tf(
+                    "Choose Resolve to review {name} because muxel couldn't check it for other Git repositories after Undo.",
+                    &name,
+                )),
+            };
+            if let Some(why) = why {
+                answer.action = WorktreeDisposeAction::Keep;
+                self.add_event(NotifKind::Error, t("Worktree kept"), why);
+            }
         }
         self.execute_worktree_dispose(answer.choice, answer.action, cx);
         true
@@ -27433,7 +27890,7 @@ impl MuxelApp {
     /// Remove worktree `wid` after its merge into `target`. The question can stay
     /// open while an agent works, so look again before closing a pane.
     fn remove_merged_worktree(&mut self, wid: Uuid, target: &str, cx: &mut Context<Self>) {
-        let Some(w) = self.workspace.worktree(wid).cloned() else {
+        let Some(w) = self.worktree_for_write(wid, cx) else {
             return;
         };
         let Some(project) = self.workspace.project(w.project_id) else {
@@ -27569,12 +28026,7 @@ impl MuxelApp {
     /// Commit everything in the worktree a question is about. Not with a conflict
     /// that nobody has marked resolved, as staging it would commit its markers. Nor
     /// with no branch checked out, as only the worktree would hold the commit.
-    fn commit_disposed_worktree(
-        &mut self,
-        d: &WorktreeDispose,
-        message: &str,
-        cx: &App,
-    ) -> anyhow::Result<()> {
+    fn checked_worktree_for_commit(d: &WorktreeDispose) -> anyhow::Result<integrations::RepoLoc> {
         let worktree = integrations::RepoLoc::Local(d.path.clone());
         anyhow::ensure!(
             !integrations::has_conflicts(&worktree)?,
@@ -27592,13 +28044,87 @@ impl MuxelApp {
                 &[("name", &d.name)],
             )
         );
-        integrations::git_commit(&worktree, message)?;
-        // It's used up now. Anything else was typed since, or nobody saw it: see
-        // [`Self::message_for_changes`].
-        if self.commit_draft(d.wid, cx) == message {
-            self.forget_commit_draft(d.wid);
+        Ok(worktree)
+    }
+
+    fn commit_disposed_worktree(
+        &mut self,
+        d: WorktreeDispose,
+        message: String,
+        after: WorktreeDisposeAction,
+        cx: &mut Context<Self>,
+    ) {
+        let wid = d.wid;
+        let worktree = match Self::checked_worktree_for_commit(&d) {
+            Ok(worktree) => worktree,
+            Err(error) => return self.worktree_dispose_failed(wid, error, cx),
+        };
+        self.committing_worktrees.insert(wid, true);
+        self.workspace.joined_worktrees.remove(&wid);
+        // If we leave before Git answers, the worktree stays in the sidebar.
+        if self.workspace.detach_unused_worktrees(|w| w.id == wid) {
+            self.persist();
         }
-        Ok(())
+        cx.notify();
+        let workspace = self.current_workspace;
+        let done = self.when_done();
+        let commit = cx.background_executor().spawn(async move {
+            let result = integrations::git_commit(&worktree, &message);
+            (result, message)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, message) = commit.await;
+            done.say(&this, cx, |app, cx| {
+                let continue_here = app.committing_worktrees.remove(&wid);
+                // A pane can resume and leave again while the hook runs,
+                // even after switching away and back cancelled the cleanup.
+                if app.current_workspace == workspace
+                    && app.workspace.detach_unused_worktrees(|w| w.id == wid)
+                {
+                    app.persist();
+                }
+                cx.notify();
+                if continue_here != Some(true)
+                    || app.current_workspace != workspace
+                    || app.confirm_quit
+                    || app.close_departure.is_some()
+                {
+                    return;
+                }
+                let Some(w) = app.workspace.worktree(wid) else {
+                    return;
+                };
+                if w.path != d.path
+                    || w.branch != d.branch
+                    || w.project_id != d.project_id
+                    || app.local_root(d.project_id).as_ref().ok() != Some(&d.root)
+                {
+                    return;
+                }
+                if let Err(error) = result {
+                    return app.worktree_dispose_failed(wid, error, cx);
+                }
+                if app.commit_draft(wid, cx) == message {
+                    app.forget_commit_draft(wid);
+                }
+                if app
+                    .workspace
+                    .joined_worktrees
+                    .get(&wid)
+                    .is_some_and(|ids| !ids.is_empty())
+                {
+                    return;
+                }
+                app.execute_worktree_dispose(d, after, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn worktree_dispose_failed(&mut self, wid: Uuid, error: anyhow::Error, cx: &mut Context<Self>) {
+        log::warn!("worktree disposal failed, keeping it: {error}");
+        self.add_event(NotifKind::Error, t("Worktree kept"), error.to_string());
+        self.keep_worktree(wid, cx);
     }
 
     fn execute_worktree_dispose(
@@ -27607,19 +28133,24 @@ impl MuxelApp {
         action: WorktreeDisposeAction,
         cx: &mut Context<Self>,
     ) {
-        if !self.workspace.instances_using(d.wid).is_empty()
+        if self.refuse_worktree_write(GitSource::Worktree(d.wid), cx)
+            || self.worktree_going(d.wid, cx)
+            || !self.workspace.instances_using(d.wid).is_empty()
             || self.keep_worktree_for_pending_close(d.wid, cx)
         {
             return;
         }
         let mut merged_into = None;
+        let mut commit = None;
         let result = match &action {
-            WorktreeDisposeAction::Keep => Ok(()),
-            WorktreeDisposeAction::Discard => Ok(()),
+            WorktreeDisposeAction::Keep
+            | WorktreeDisposeAction::Discard
+            | WorktreeDisposeAction::Committed => Ok(()),
             WorktreeDisposeAction::Commit(message) => {
-                self.commit_disposed_worktree(&d, message, cx)
+                commit = Some((message.clone(), WorktreeDisposeAction::Committed));
+                Ok(())
             }
-            WorktreeDisposeAction::Merge(message) => {
+            WorktreeDisposeAction::Merge(_) | WorktreeDisposeAction::MergeCommitted => {
                 let root = integrations::RepoLoc::Local(d.root.clone());
                 // On no branch, nothing would hold the merge once this one goes.
                 integrations::checked_out_branch(&root)
@@ -27653,8 +28184,14 @@ impl MuxelApp {
                                 )
                             );
                             // Recheck at execution: the agent could edit during its hold.
-                            if integrations::uncommitted_files(&worktree)? > 0 {
-                                self.commit_disposed_worktree(&d, message, cx)?;
+                            if let WorktreeDisposeAction::Merge(message) = &action
+                                && integrations::uncommitted_files(&worktree)? > 0
+                            {
+                                commit = Some((
+                                    message.clone(),
+                                    WorktreeDisposeAction::MergeCommitted,
+                                ));
+                                return Ok(());
                             }
                         }
                         integrations::merge_branch(&root, &d.branch)?;
@@ -27663,16 +28200,17 @@ impl MuxelApp {
                     })
             }
         };
+        if let Some((message, after)) = commit {
+            return self.commit_disposed_worktree(d, message, after, cx);
+        }
         if let Some(target) = merged_into {
             self.remove_landed_worktree(d.wid, &target, cx);
             return;
         }
-        let keep = matches!(action, WorktreeDisposeAction::Keep) || result.is_err();
         if let Err(error) = result {
-            log::warn!("worktree disposal failed, keeping it: {error}");
-            self.add_event(NotifKind::Error, t("Worktree kept"), error.to_string());
+            return self.worktree_dispose_failed(d.wid, error, cx);
         }
-        if keep {
+        if matches!(action, WorktreeDisposeAction::Keep) {
             return self.keep_worktree(d.wid, cx);
         }
         if matches!(action, WorktreeDisposeAction::Discard) {
@@ -27893,7 +28431,7 @@ impl MuxelApp {
     /// Push a worktree's branch to `origin`.
     fn worktree_push_branch(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let failed = |name: &str| tf("Couldn't push “{name}”", &[("name", name)]);
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         let (path, branch, name) = (w.path, w.branch, w.name);
@@ -27909,7 +28447,7 @@ impl MuxelApp {
     /// Push a worktree's branch and open the PR-create page in a browser.
     fn worktree_create_pr(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let failed = |name: &str| tf("Couldn't create a PR for “{name}”", &[("name", name)]);
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         let (path, branch, name) = (w.path, w.branch, w.name);
@@ -27925,7 +28463,7 @@ impl MuxelApp {
     /// Open a worktree branch's existing PR in a browser.
     fn worktree_open_pr(&mut self, wid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let failed = |name: &str| tf("Couldn't open the PR for “{name}”", &[("name", name)]);
-        let Some((w, _)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, _)) = self.worktree_here(WorktreeAccess::Read(wid), failed, cx) else {
             return;
         };
         let (path, name) = (w.path, w.name);
@@ -28412,8 +28950,10 @@ impl MuxelApp {
             .cloned()
             .collect();
         let mut instances = muxel_core::merge_peer_instances(&[], peer_instances, pid);
+        let mut worktrees = file.worktrees.clone();
+        self.drop_unsafe_peer_folders(pid, &mut instances, &mut worktrees);
         self.bind_peer_sessions(pid, &mut instances);
-        for wt in &file.worktrees {
+        for wt in &worktrees {
             if self.workspace.worktree(wt.id).is_none()
                 && instances.iter().any(|i| i.worktree_id == Some(wt.id))
             {
@@ -28583,7 +29123,7 @@ impl MuxelApp {
         pid: Uuid,
         local: RemoteLayout,
         remote: RemoteLayout,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.backup_local_layout(pid, &local, remote.updated_at);
@@ -28653,6 +29193,7 @@ impl MuxelApp {
         // What this machine observed of each pane (program title, grid, activity) is
         // its own; a structural pull must not replace it with the peer's.
         let mut instances = muxel_core::merge_peer_instances(&known, instances, pid);
+        self.drop_unsafe_peer_folders(pid, &mut instances, &mut worktrees);
         self.bind_peer_sessions(pid, &mut instances);
         self.retry_rebound_launches(&known, &instances);
         for pane in &instances {
@@ -28687,10 +29228,16 @@ impl MuxelApp {
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
         self.project_panes_changed(cx);
-        self.active_instance = self
-            .workspace
-            .project(pid)
-            .and_then(|p| p.preferred_instance());
+        // Toolbar actions follow the active pane, even when another project's
+        // connection was handled in this window.
+        if self.window_pid(window) == Some(pid)
+            && self
+                .window_in_front()
+                .is_none_or(|front| front == window.window_handle())
+            && !self.active_pane_in_use(window)
+        {
+            self.active_instance = self.project_pane(Some(pid));
+        }
         self.persist();
         self.add_event(
             NotifKind::Success,
@@ -29923,7 +30470,7 @@ impl MuxelApp {
     /// commits) by resetting it to the base, keeping the worktree + its panes.
     fn discard_worktree_changes(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
-        let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, root)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         let Some(base) = integrations::repo_head(&root) else {
@@ -29964,7 +30511,7 @@ impl MuxelApp {
     /// stay when git refuses.
     fn discard_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         let failed = |name: &str| tf("Couldn't discard “{name}”", &[("name", name)]);
-        let Some((w, root)) = self.worktree_here(wid, failed, cx) else {
+        let Some((w, root)) = self.worktree_here(WorktreeAccess::Write(wid), failed, cx) else {
             return;
         };
         self.close_worktree_panes(wid, false, cx);
@@ -31527,7 +32074,7 @@ impl MuxelApp {
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
                     if typing {
-                        self.focus_where_shown(iid, pid, cx);
+                        self.focus_where_shown(iid, pid, false, cx);
                     }
                 }
             }
@@ -31569,7 +32116,7 @@ impl MuxelApp {
             self.editors.insert(iid, ed);
             if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
         true
@@ -31586,7 +32133,7 @@ impl MuxelApp {
                 let bv = rebuilt_page(iid, pid, url, requested, window, cx);
                 self.browsers.insert(iid, bv);
                 self.redock_into_layout(iid, pid, redock, cx);
-                self.focus_where_shown(iid, pid, cx);
+                self.focus_where_shown(iid, pid, false, cx);
             }
         }
     }
@@ -31596,7 +32143,7 @@ impl MuxelApp {
     /// is. A box that has the keyboard keeps it, and so does every pane while the active
     /// one is dictated to or a palette acts on it. Then it only gets a keyboard that is on
     /// nothing, and isn't the active one.
-    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, cx: &mut Context<Self>) {
+    fn focus_where_shown(&self, iid: Uuid, pid: Uuid, attend: bool, cx: &mut Context<Self>) {
         if self.asker().is_some() {
             return;
         }
@@ -31632,7 +32179,7 @@ impl MuxelApp {
                 if this.typing_in_a_box(window, cx) {
                     return;
                 }
-                this.focus_instance_with_attendance(iid, false, window, cx);
+                this.focus_instance_with_attendance(iid, attend, window, cx);
                 // Behind another window, it's the active one when that comes forward.
                 if others || this.window_in_front().is_some_and(|front| front != target) {
                     this.active_instance = active;
@@ -31871,6 +32418,18 @@ impl MuxelApp {
         action: ConfirmAction,
         cx: &mut Context<Self>,
     ) {
+        let write = match &action {
+            ConfirmAction::DiscardFilePath { src, .. } => Some(*src),
+            ConfirmAction::DiscardWorktreeChanges(id)
+            | ConfirmAction::DiscardWorktree(id)
+            | ConfirmAction::DiscardAskedWorktree(id)
+            | ConfirmAction::DeleteWorktreeFromPanel { wid: id }
+            | ConfirmAction::RemoveMergedWorktree { wid: id, .. } => Some(GitSource::Worktree(*id)),
+            _ => None,
+        };
+        if write.is_some_and(|src| self.refuse_worktree_write(src, cx)) {
+            return;
+        }
         // Nothing can accept a close prompt once another replaces it.
         self.cancel_close_prompt_answers();
         self.confirm_stop_asking = false;
@@ -32194,6 +32753,25 @@ impl MuxelApp {
             ConfirmAction::OpenWebPanel(opening) => self.open_web(opening, cx),
             ConfirmAction::ReplaceWebCertificate => self.replace_web_certificate(cx),
             ConfirmAction::RunSharedTask(task) => self.confirm_shared_task(*task, window, cx),
+            ConfirmAction::RestartPeer(asked) => {
+                let iid = asked.id;
+                if !self.is_closing(iid)
+                    && !self.restart_in_progress()
+                    && let Some(pane) = self.workspace.instance_mut(iid)
+                    && pane.attaches_only()
+                    && pane.project_id == asked.project_id
+                    && pane.tmux_session == asked.tmux_session
+                    && pane.tmux_socket == asked.tmux_socket
+                    && pane.launches_like(&asked)
+                {
+                    pane.from_peer = false;
+                    self.persist();
+                    self.restart_agent(iid, window, cx);
+                } else {
+                    let why = t("The pane changed. Choose Restart again to see what would run.");
+                    self.add_event(NotifKind::Error, t("Restart cancelled"), why);
+                }
+            }
         }
         self.go_on_in_the_next_pane(typing);
         cx.notify();
@@ -32512,6 +33090,33 @@ impl MuxelApp {
             return;
         }
         if self.is_closing(iid) {
+            return;
+        }
+        if let Some(pane) = self.workspace.instance(iid).filter(|p| p.literal_argv) {
+            let how = if pane.from_peer {
+                t("Choose Start it here in the pane to run it.")
+            } else {
+                t("Choose Run again after the command stops.")
+            };
+            let why = t("Restart doesn't replay a saved command");
+            self.add_event(NotifKind::Blocked, why, how);
+            cx.notify();
+            return;
+        }
+        if let Some(pane) = self.workspace.instance(iid).filter(|p| p.attaches_only()) {
+            let (command, folder, prompt) = Self::peer_start_details(Some(pane));
+            let mut details = vec![(t("Command"), command.into())];
+            details.extend(folder.map(|dir| (t("Folder"), dir.into())));
+            let instructions = t("And gives its agent these instructions:");
+            details.extend(prompt.map(|text| (instructions, text.into())));
+            self.request_confirm_with_details(
+                t("Restart this pane here?"),
+                t("Restart ends the session for everyone using it. Starting it here runs this command on your behalf. Start it only if you know where it came from."),
+                t("Restart"),
+                details,
+                ConfirmAction::RestartPeer(Box::new(pane.clone())),
+                cx,
+            );
             return;
         }
         if self.may_be_detached(iid, cx) {
@@ -33061,7 +33666,7 @@ impl MuxelApp {
         if !ok {
             return;
         }
-        self.workspace.add_instance(inst);
+        self.record_opened_instance(inst);
         // A copy isn't pinned, so it can't stay among the pinned tabs.
         self.reflow_pins(new_iid);
         self.spawn_terminal_for(new_iid, reason, window, cx);
@@ -34061,7 +34666,10 @@ impl MuxelApp {
     fn program_failed(&self, iid: Uuid, cx: &App) -> bool {
         self.terminal_view(iid).is_some_and(|view| {
             let view = view.read(cx);
-            view.exited() && view.exit_code() != Some(0)
+            view.exited()
+                && (view.exit_code() != Some(0)
+                    || view.exit_read_error().is_some()
+                    || view.exit_signal().is_some())
         })
     }
 
@@ -34179,7 +34787,7 @@ impl MuxelApp {
                     (
                         *iid,
                         self.terminal_activity_sample(*iid, view),
-                        view.exited() && view.exit_code() != Some(0),
+                        self.program_failed(*iid, cx),
                         popout.window,
                     )
                 })
@@ -34202,6 +34810,7 @@ impl MuxelApp {
                 &mut record,
                 self.workspace
                     .instance_mut(iid)
+                    .filter(|_| !failed)
                     .map(|instance| &mut instance.activity),
                 StatusSample::from_runtime(
                     sample.runtime,
@@ -36863,6 +37472,199 @@ impl MuxelApp {
         cx.notify();
     }
 
+    /// Whether pane `iid` is left unopened, saying why: this machine has it from
+    /// the shared layout file, and it shows a file that isn't opened unasked
+    /// ([`Instance::waits_to_be_opened`]). Its user opens it with
+    /// [`Self::open_peer_pane`].
+    fn holds_peer_pane(&mut self, iid: Uuid) -> bool {
+        let Some(pane) = self
+            .workspace
+            .instance(iid)
+            .filter(|pane| pane.waits_to_be_opened())
+        else {
+            return false;
+        };
+        let file = pane.file_it_shows().unwrap_or_default();
+        if !self.failed_launches.contains_key(&iid) {
+            self.failed_launches.insert(
+                iid,
+                tf(
+                    "This pane came from the project's shared layout and shows a file that wasn't opened by itself: {file}",
+                    &[("file", &file)],
+                ),
+            );
+        }
+        true
+    }
+
+    /// Open pane `iid`, which waited for this ([`Self::holds_peer_pane`]): its
+    /// user has seen which file it shows. From then on the pane is this machine's.
+    fn open_peer_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self
+            .workspace
+            .instance_mut(iid)
+            .filter(|pane| pane.waits_to_be_opened())
+        else {
+            return;
+        };
+        pane.from_peer = false;
+        self.persist();
+        self.failed_launches.remove(&iid);
+        self.spawn_project_pane(iid, window, cx);
+        cx.notify();
+    }
+
+    /// Whether pane `iid` shows its command and waits to be started: this machine
+    /// has it from the shared layout file and found no session of it to attach to.
+    fn waits_for_its_user(&self, iid: Uuid) -> bool {
+        !self.terminal_launching.contains_key(&iid)
+            && self.workspace.instance(iid).is_some_and(|pane| {
+                pane.attaches_only()
+                    && (pane.literal_argv || self.failed_launches.contains_key(&iid))
+            })
+    }
+
+    /// Start pane `iid` on this machine with the command the shared layout file
+    /// names: its user has read it ([`Self::peer_pane_waiting`]) and asked for it.
+    /// From then on the pane is this machine's own.
+    fn start_peer_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running(iid, cx) || self.terminal_launching.contains_key(&iid) {
+            return;
+        }
+        let Some(pane) = self
+            .workspace
+            .instance_mut(iid)
+            .filter(|pane| pane.from_peer)
+        else {
+            return;
+        };
+        pane.from_peer = false;
+        let reason = if pane.literal_argv {
+            muxel_core::TerminalLaunchReason::RunAgain
+        } else {
+            muxel_core::TerminalLaunchReason::Restore
+        };
+        self.persist();
+        if let Some(view) = self.terminals.remove(&iid) {
+            view.read(cx).session().kill();
+        }
+        self.failed_launches.remove(&iid);
+        self.spawn_terminal_deferred(iid, reason, window, cx);
+        self.focus_instance_with_attendance(iid, true, window, cx);
+        cx.notify();
+    }
+
+    fn peer_start_details(pane: Option<&Instance>) -> (String, Option<String>, Option<String>) {
+        let command = pane.map(Instance::launch_summary).unwrap_or_default();
+        let command = if command.is_empty() {
+            t("your shell").to_string()
+        } else {
+            command
+        };
+        let folder = pane
+            .and_then(Instance::working_directory)
+            .map(|dir| dir.display().to_string());
+        let prompt = pane
+            .and_then(|pane| pane.system_prompt.clone())
+            .filter(|prompt| !prompt.trim().is_empty());
+        (command, folder, prompt)
+    }
+
+    /// A pane that arrived through the shared layout file and has no session to
+    /// attach to: what starting it would run, and the button that does.
+    fn peer_pane_waiting(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.workspace.instance(iid);
+        let literal = pane.is_some_and(|pane| pane.literal_argv);
+        let (command, folder, prompt) = Self::peer_start_details(pane);
+        let why = self
+            .failed_launches
+            .get(&iid)
+            .cloned()
+            .unwrap_or_else(peer_pane_not_started);
+        let mono = cx.theme().mono_font_family.clone();
+        // All of it can be read: a long command scrolls, and says that it does,
+        // so nothing it ends with is out of sight unnoticed.
+        let long = command.chars().count() > 400
+            || prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.chars().count() > 400);
+        let quoted = |id: &'static str, text: String| {
+            div()
+                .id(id)
+                .max_w(px(560.))
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(cx.theme().muted.opacity(0.5))
+                .text_xs()
+                .font_family(mono.clone())
+                .child(text)
+        };
+        let note = |text: SharedString| {
+            div()
+                .max_w(px(560.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        div()
+            .debug_selector(|| "peer-pane-waiting".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_4()
+            .child(div().max_w(px(560.)).child(why))
+            .child(note(t(
+                "Starting it here runs this command on your behalf. Start it only if you know where it came from.",
+            )))
+            .child(quoted("peer-pane-command", command))
+            .children(long.then(|| note(t("It is long: scroll to read all of it."))))
+            .children(folder.map(|folder| note(tf("In {folder}", &[("folder", &folder)]).into())))
+            .children(prompt.map(|prompt| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(note(t("And gives its agent these instructions:")))
+                    .child(quoted("peer-pane-instructions", prompt))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    // Another computer may have started it since: attaching to
+                    // that runs nothing here.
+                    .children((!literal).then(|| {
+                        Button::new(format!("find-peer-pane-{iid}"))
+                            .label(t("Look for it again"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.failed_launches.remove(&iid);
+                                this.spawn_terminal_deferred(
+                                    iid,
+                                    muxel_core::TerminalLaunchReason::Restore,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }))
+                    }))
+                    .child(
+                        Button::new(format!("start-peer-pane-{iid}"))
+                            .label(t("Start it here"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_peer_pane(iid, window, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn literal_stopped(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
         div()
             .size_full()
@@ -37017,8 +37819,21 @@ impl MuxelApp {
                     if v.exited() {
                         // The toolbar Restart respawns in place.
                         let left = self.session_left.get(&iid).copied();
-                        let action = if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
-                        {
+                        let waits = self
+                            .workspace
+                            .instance(iid)
+                            .is_some_and(Instance::attaches_only)
+                            && !left.is_some_and(SessionLeft::may_run);
+                        let action = if waits {
+                            // Show what starting this pane here would run.
+                            Button::new(format!("peer-pane-{iid}"))
+                                .label(t("Start it here…"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_failed_launch(iid, peer_pane_not_started(), cx);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else if self.workspace.instance(iid).is_some_and(|i| i.literal_argv) {
                             Button::new(format!("run-again-{iid}"))
                                 .label(t("Run again"))
                                 .off(
@@ -37102,6 +37917,8 @@ impl MuxelApp {
                         });
                     }
                     div().size_full().into_any_element()
+                } else if self.waits_for_its_user(iid) {
+                    self.peer_pane_waiting(iid, cx)
                 } else if self.workspace.instance(iid).is_some_and(|i| i.literal_argv)
                     && !self.terminal_launching.contains_key(&iid)
                 {
@@ -37109,6 +37926,11 @@ impl MuxelApp {
                 } else if let Some(err) = self.failed_launches.get(&iid) {
                     // The launch failed completely (fallback shell included):
                     // show the error in place; the toolbar Restart retries.
+                    // A diff that wasn't run says why the same way.
+                    let is_terminal = self
+                        .workspace
+                        .instance(iid)
+                        .is_none_or(|pane| pane.kind == InstanceKind::Terminal);
                     div()
                         .size_full()
                         .flex()
@@ -37117,11 +37939,11 @@ impl MuxelApp {
                         .justify_center()
                         .gap_2()
                         .p_4()
-                        .child(
+                        .children(is_terminal.then(|| {
                             div()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t("(terminal failed to start)")),
-                        )
+                                .child(t("(terminal failed to start)"))
+                        }))
                         .child(
                             div()
                                 .text_xs()
@@ -37129,11 +37951,23 @@ impl MuxelApp {
                                 .max_w(px(560.))
                                 .child(err.clone()),
                         )
-                        .child(
+                        .children(is_terminal.then(|| {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t("Restart to retry")),
+                                .child(t("Restart to retry"))
+                        }))
+                        .children(
+                            self.workspace
+                                .instance(iid)
+                                .is_some_and(Instance::waits_to_be_opened)
+                                .then(|| {
+                                    Button::new(format!("open-peer-pane-{iid}"))
+                                        .label(t("Open it here"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_peer_pane(iid, window, cx)
+                                        }))
+                                }),
                         )
                         .into_any_element()
                 } else {
@@ -38637,6 +39471,7 @@ impl MuxelApp {
         let color = worktree_color(w.color);
         let name: SharedString = w.name.clone().into();
         let detached = w.detached;
+        let committing = self.committing_worktrees.contains_key(&wid);
         let changes = self.worktree_changes.get(&wid).copied().unwrap_or(0);
         // Runner list (id + name) for the per-runner "review" menu items.
         let runners: Vec<(Uuid, SharedString)> = self
@@ -38707,7 +39542,13 @@ impl MuxelApp {
                         &[("changes", &changes.to_string())],
                     ))
             }))
-            .children(detached.then(|| compact_tag(Tag::new()).child(t("kept"))))
+            .children((committing || detached).then(|| {
+                compact_tag(Tag::new()).child(if committing {
+                    t("Committing…")
+                } else {
+                    t("kept")
+                })
+            }))
             .context_menu(move |menu, window, _cx| {
                 let mut menu = menu
                     .item(
@@ -38800,7 +39641,7 @@ impl MuxelApp {
                             })),
                     );
                 // Kept worktrees can also be resolved (commit / merge / keep).
-                if detached {
+                if detached && !committing {
                     menu = menu.separator().item(
                         PopupMenuItem::new(t("Resolve…"))
                             .icon(IconName::Check)
@@ -42007,6 +42848,8 @@ impl MuxelApp {
         self.settings_ui.selected_runner = Some(id);
         self.settings_ui.r_preset_id = r.preset_id;
         self.settings_ui.r_presses = r.auto_mode_presses;
+        self.settings_ui.r_placement = r.placement;
+        self.settings_ui.r_require_input = r.require_input;
         self.settings_ui
             .r_name
             .update(cx, |s, cx| s.set_value(r.name.clone(), window, cx));
@@ -42028,6 +42871,8 @@ impl MuxelApp {
             preset_id: None,
             auto_mode_presses: 3,
             prompt: "{{input}}".to_string(),
+            placement: RunnerPlacement::default(),
+            require_input: false,
         });
         self.persist_settings();
         self.open_runner_editor(id, window, cx);
@@ -42530,6 +43375,18 @@ impl MuxelApp {
     fn adjust_runner_presses(&mut self, delta: i8, cx: &mut Context<Self>) {
         let v = self.settings_ui.r_presses as i8 + delta;
         self.settings_ui.r_presses = v.clamp(0, 9) as u8;
+        cx.notify();
+    }
+
+    /// Set where the runner being edited opens its agent.
+    fn set_runner_placement(&mut self, placement: RunnerPlacement, cx: &mut Context<Self>) {
+        self.settings_ui.r_placement = placement;
+        cx.notify();
+    }
+
+    /// Toggle whether the runner being edited requires non-empty input before launching.
+    fn toggle_runner_require_input(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.r_require_input = !self.settings_ui.r_require_input;
         cx.notify();
     }
 
@@ -43160,7 +44017,7 @@ impl MuxelApp {
         };
         let heading = match placement {
             PlacementMode::Tab => t("New tab agent"),
-            PlacementMode::Split(_) => t("New pane agent"),
+            PlacementMode::Split(_) | PlacementMode::SplitBefore(_) => t("New pane agent"),
         };
         let pid = self
             .workspace
@@ -43679,11 +44536,25 @@ impl MuxelApp {
         }
     }
 
+    fn run_dialog_requires_input(&self) -> bool {
+        match self.active_runner.as_ref() {
+            Some(ActiveRunner::Local(id)) => self
+                .runners
+                .iter()
+                .find(|runner| runner.id == *id)
+                .is_some_and(|runner| runner.require_input),
+            Some(ActiveRunner::Library { shown, .. }) => shown.require_input,
+            None => false,
+        }
+    }
+
     /// Run-dialog: show the runner's prompt + collect extra details, then run.
     fn render_run_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some((name, prompt)) = self.run_dialog_content() else {
             return div().into_any_element();
         };
+        let missing_input = self.run_dialog_requires_input()
+            && self.runner_input.read(cx).value().trim().is_empty();
         let title = tf("Run: {name}", &[("name", name)]);
         let preview = prompt.replace("{{input}}", "…").trim().to_string();
         modal_backdrop()
@@ -43734,9 +44605,16 @@ impl MuxelApp {
                                         this.close_run_dialog(window, cx)
                                     })),
                             )
-                            .child(Button::new("run-go").primary().label(t("Run")).on_click(
-                                cx.listener(|this, _e, window, cx| this.execute_runner(window, cx)),
-                            )),
+                            .child(
+                                Button::new("run-go")
+                                    .debug_selector(|| "run-go".into())
+                                    .primary()
+                                    .disabled(missing_input)
+                                    .label(t("Run"))
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.execute_runner(window, cx)
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -44000,6 +44878,7 @@ impl MuxelApp {
         };
         // Fingerprint rows need width; plain confirms keep the compact card.
         let width = if details.is_empty() { 360.0 } else { 480.0 };
+        let scroll = !unsaved.is_empty() || !details.is_empty();
         let mono = cx.theme().mono_font_family.clone();
         question_backdrop()
             .on_mouse_down(
@@ -44012,7 +44891,7 @@ impl MuxelApp {
                     .w(px(width))
                     // In a short window the list shrinks, so the answers stay in reach. The
                     // card itself can't scroll: that would cut off answers wider than it.
-                    .when(!unsaved.is_empty(), |card| card.max_h(relative(0.95)))
+                    .when(scroll, |card| card.max_h(relative(0.95)))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -44033,6 +44912,8 @@ impl MuxelApp {
                     .children(unsaved)
                     .children((!details.is_empty()).then(|| {
                         div()
+                            .id("confirm-details")
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap_1p5()

@@ -273,6 +273,51 @@ fn restart_ends_the_session_its_terminal_is_in() {
     });
 }
 
+#[test]
+fn restart_of_a_joined_pane_waits_for_the_command_to_be_accepted() {
+    with_app(|cx, window, _| {
+        let iid = window
+            .update(cx, |app, window, cx| {
+                let iid = pane_on_a_host(app);
+                let pane = app.workspace.instance_mut(iid).unwrap();
+                pane.from_peer = true;
+                pane.program = Some("agent".into());
+                pane.launch_dir = Some("/srv/app".into());
+                pane.system_prompt = Some("Check the build".into());
+                open_terminal(app, iid, "more", true, "\x1b[?1h\x1b=", window, cx);
+                iid
+            })
+            .unwrap();
+        assert!(!restart(cx, window, iid), "ended before the answer");
+        window
+            .update(cx, |app, window, cx| {
+                let question = app.confirm.as_ref().unwrap();
+                assert_eq!(question.action.pane_instance(), Some(iid));
+                let shown: Vec<&str> = question.details.iter().map(|(_, v)| v.as_ref()).collect();
+                assert_eq!(shown, ["agent", "/srv/app", "Check the build"]);
+                app.cancel_confirm(cx);
+                assert!(app.workspace.instance(iid).unwrap().attaches_only());
+                assert!(!app.terminals[&iid].read(cx).exited());
+
+                app.restart_agent(iid, window, cx);
+                let pane = app.workspace.instance_mut(iid).unwrap();
+                pane.args.push("new".into());
+                app.run_confirm(window, cx);
+                assert!(!app.terminal_restarts.contains(iid));
+                assert!(app.workspace.instance(iid).unwrap().attaches_only());
+                assert!(!app.terminals[&iid].read(cx).exited());
+
+                app.restart_agent(iid, window, cx);
+                assert!(!app.terminal_restarts.contains(iid));
+                app.run_confirm(window, cx);
+                assert!(app.terminal_restarts.contains(iid));
+                app.terminal_restarts.cancel(iid);
+                assert!(!app.workspace.instance(iid).unwrap().from_peer);
+            })
+            .unwrap();
+    });
+}
+
 /// The host may not answer, and then the agent goes on.
 #[test]
 fn a_pane_is_reconnecting_until_restart_has_ended_its_session() {
