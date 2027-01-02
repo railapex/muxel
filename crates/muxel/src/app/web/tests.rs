@@ -519,7 +519,7 @@ fn a_worktree_with_work_stays_when_a_browser_closes_its_last_pane() {
             let (browser, _said) = join(app);
             let close = |app: &mut MuxelApp, asker, cx: &mut Context<MuxelApp>| {
                 app.on_behalf_of(asker, cx, |app, cx| {
-                    app.preflight_close_worktrees(vec![iid], cx)
+                    app.preflight_close_worktrees(vec![iid], &[], cx)
                 })
             };
             assert_eq!(close(app, Some(browser), cx), Some(vec![iid]));

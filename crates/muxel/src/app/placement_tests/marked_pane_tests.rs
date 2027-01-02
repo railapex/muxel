@@ -1520,6 +1520,7 @@ fn tab_and_enter_snooze_a_reminder_that_opened_over_a_worktrees_question() {
                 project_id: pid,
                 close_after: Vec::new(),
                 close_rest: Vec::new(),
+                kept_tabs: Vec::new(),
                 wid: Uuid::new_v4(),
                 name: "kept".into(),
                 color: 0,
