@@ -10,7 +10,9 @@ use gpui::{
     Window, WindowHandle,
 };
 use muxel_core::control::AgentState;
-use muxel_core::ssh::{PANE_NO_TMUX_EXIT, PANE_UNLISTED_EXIT, PANE_WORKTREE_GONE_EXIT};
+use muxel_core::ssh::{
+    PANE_NO_TMUX_EXIT, PANE_NOT_STARTED_EXIT, PANE_UNLISTED_EXIT, PANE_WORKTREE_GONE_EXIT,
+};
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{
     AgentPreset, Instance, PaneNode, PostRunAction, Project, RemoteHost, RemoteLayout, RemoteOs,
@@ -42,6 +44,7 @@ pub(super) fn program_on_path_override() -> Option<bool> {
 #[derive(Clone, Copy)]
 enum Client {
     Missing,
+    NoSession,
     Working,
 }
 
@@ -93,9 +96,18 @@ pub(super) fn launched(mut spec: CommandSpec) -> CommandSpec {
                 .join("sshpass.exe")
                 .display()
                 .to_string(),
-            Client::Working => "cmd.exe".into(),
+            Client::Working | Client::NoSession => "cmd.exe".into(),
         };
-        spec.args = ["/d", "/k"].map(String::from).to_vec();
+        spec.args = if matches!(client, Client::NoSession) {
+            vec![
+                "/d".into(),
+                "/c".into(),
+                "exit".into(),
+                PANE_NOT_STARTED_EXIT.to_string(),
+            ]
+        } else {
+            ["/d", "/k"].map(String::from).to_vec()
+        };
         if spec.tmux_input.is_some() {
             return tmux_client(spec);
         }
@@ -344,6 +356,69 @@ fn a_pane_on_a_host_without_tmux_waits_for_a_restart() {
     });
 }
 
+#[test]
+fn a_joined_pane_attaches_when_the_host_later_lists_its_session() {
+    with_app(|cx, window, _| {
+        let iid = remote_pane_ended_with(cx, window, PANE_NOT_STARTED_EXIT, true);
+        let (pid, listed) = window
+            .update(cx, |app, window, cx| {
+                let pane = app.workspace.instance_mut(iid).unwrap();
+                let pid = pane.project_id;
+                pane.from_peer = true;
+                pane.tmux_socket = Some(crate::integrations::profile_tmux_socket());
+                let mut session = muxel_core::tmux::RemoteSession {
+                    name: pane.tmux_session.clone().unwrap(),
+                    socket: muxel_core::tmux::Socket::Default,
+                    path: String::new(),
+                    command: String::new(),
+                    title: String::new(),
+                };
+                app.tick(window, cx);
+                assert!(app.waits_for_its_user(iid));
+                CLIENT.set(Some(Client::NoSession));
+                app.adopt_remote_sessions(pid, std::slice::from_ref(&session), window, cx);
+                assert!(app.waits_for_its_user(iid), "same name on the wrong server");
+                session.socket = crate::integrations::profile_tmux_socket();
+                app.adopt_remote_sessions(pid, std::slice::from_ref(&session), window, cx);
+                assert!(app.terminal_launching.contains_key(&iid), "still waiting");
+                assert!(app.waits_for_its_user(iid), "no reply from tmux yet");
+                assert!(app.workspace.instance(iid).unwrap().attaches_only());
+                (pid, session)
+            })
+            .unwrap();
+        wait_until(cx, window, "the unsuccessful join", |app, cx| {
+            app.terminal_view(iid).is_some_and(|v| v.read(cx).exited())
+                || app.failed_launches.contains_key(&iid)
+        });
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                assert!(app.waits_for_its_user(iid));
+                CLIENT.set(Some(Client::Working));
+                app.adopt_remote_sessions(pid, std::slice::from_ref(&listed), window, cx);
+                assert!(
+                    !app.terminal_launching.contains_key(&iid),
+                    "retried in a loop"
+                );
+                app.adopt_remote_sessions(pid, &[], window, cx);
+                app.adopt_remote_sessions(pid, &[listed], window, cx);
+                assert!(app.terminal_launching.contains_key(&iid), "it reappeared");
+            })
+            .unwrap();
+        wait_until(cx, window, "the late session", |app, cx| {
+            app.runs_in_tmux(iid, cx)
+        });
+        window
+            .update(cx, |app, window, cx| {
+                session(app, iid, cx).process_probe_output(b"\x1b[?1h\x1b=");
+                app.tick(window, cx);
+                assert!(!app.waits_for_its_user(iid));
+                assert!(app.workspace.instance(iid).unwrap().attaches_only());
+            })
+            .unwrap();
+    });
+}
+
 /// muxel takes a conversation for started once ssh runs.
 #[test]
 fn a_conversation_that_never_started_isnt_resumed() {
@@ -356,6 +431,7 @@ fn a_conversation_that_never_started_isnt_resumed() {
                     let instance = app.workspace.instance_mut(iid).unwrap();
                     *instance = Instance {
                         id: iid,
+                        from_peer: code == PANE_NOT_STARTED_EXIT,
                         session_started: started,
                         worktree_path: Some("/home/fixture/gone".into()),
                         tmux_session: Some("fixture".into()),
@@ -381,7 +457,11 @@ fn a_conversation_that_never_started_isnt_resumed() {
                 })
                 .unwrap()
         };
-        for code in [PANE_NO_TMUX_EXIT, PANE_WORKTREE_GONE_EXIT] {
+        for code in [
+            PANE_NO_TMUX_EXIT,
+            PANE_WORKTREE_GONE_EXIT,
+            PANE_NOT_STARTED_EXIT,
+        ] {
             assert!(
                 !started_after(code, false),
                 "Restart resumes one that isn't there: {code}"
