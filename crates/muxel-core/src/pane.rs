@@ -1398,46 +1398,14 @@ fn remove_toward(tree: &mut Option<PaneNode>, target: Uuid, toward: Option<Uuid>
     true
 }
 
-/// Swap the positions of two instances wherever they sit (including across tab
-/// groups). Returns true only if both instances were found.
-pub fn swap_instances(tree: &mut Option<PaneNode>, a: Uuid, b: Uuid) -> bool {
-    if a == b {
-        return false;
-    }
-    let Some(root) = tree.as_mut() else {
-        return false;
-    };
-    let mut found_a = false;
-    let mut found_b = false;
-    swap_walk(root, a, b, &mut found_a, &mut found_b);
-    found_a && found_b
-}
-
-fn swap_walk(node: &mut PaneNode, a: Uuid, b: Uuid, found_a: &mut bool, found_b: &mut bool) {
-    match node {
-        PaneNode::Leaf(ld) => {
-            for id in ld.tabs.iter_mut() {
-                if *id == a {
-                    *id = b;
-                    *found_a = true;
-                } else if *id == b {
-                    *id = a;
-                    *found_b = true;
-                }
-            }
-        }
-        PaneNode::Split { children, .. } => {
-            for child in children.iter_mut() {
-                swap_walk(child, a, b, found_a, found_b);
-            }
-        }
-    }
-}
-
 /// Give pane `id` the id `new`, which no pane in the layout has, and leave it in its place.
 pub(crate) fn change_id(tree: &mut Option<PaneNode>, id: Uuid, new: Uuid) {
-    if let Some(root) = tree {
-        swap_walk(root, id, new, &mut false, &mut false);
+    if let Some(root) = tree
+        && let Some(path) = root.find_path(id)
+        && let Some(PaneNode::Leaf(leaf)) = root.get_at_path_mut(&path)
+        && let Some(tab) = leaf.tabs.iter_mut().find(|tab| **tab == id)
+    {
+        *tab = new;
     }
 }
 
@@ -2039,17 +2007,6 @@ mod tests {
     }
 
     #[test]
-    fn swap_instances_swaps_two_leaves() {
-        let (a, b) = (id(), id());
-        let mut tree = Some(PaneNode::leaf(a));
-        assert!(split(&mut tree, a, SplitDirection::Horizontal, b));
-        assert_eq!(tree.as_ref().unwrap().collect_instances(), vec![a, b]);
-        assert!(swap_instances(&mut tree, a, b));
-        assert_eq!(tree.as_ref().unwrap().collect_instances(), vec![b, a]);
-        assert!(!swap_instances(&mut tree, a, id()));
-    }
-
-    #[test]
     fn split_a_leaf_creates_a_two_child_split() {
         let a = id();
         let b = id();
@@ -2394,14 +2351,6 @@ mod tests {
             children: vec![tabs_leaf(vec![a, b], 0), PaneNode::leaf(c)],
         };
         assert_eq!(node.collect_instances(), vec![a, b, c]);
-    }
-
-    #[test]
-    fn swap_within_same_group() {
-        let (a, b, c) = (id(), id(), id());
-        let mut tree = Some(tabs_leaf(vec![a, b, c], 0));
-        assert!(swap_instances(&mut tree, a, c));
-        assert_eq!(tree.as_ref().unwrap().tabs(), Some((&[c, b, a][..], 0)));
     }
 
     #[test]

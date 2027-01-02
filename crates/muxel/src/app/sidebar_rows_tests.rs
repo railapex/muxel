@@ -9,6 +9,8 @@ use gpui::{
 };
 use uuid::Uuid;
 
+mod order_tests;
+
 /// The main window's sidebar, with the panes a test gave it.
 struct Sidebar<'a> {
     main: &'a Main,
