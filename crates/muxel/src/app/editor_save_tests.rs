@@ -104,7 +104,7 @@ fn no_save_touches_a_file_the_pane_cant_show_as_text() {
             assert_eq!(said(app, "Save"), !too_large, "{name}");
             app.save_as_active_editor(window, cx);
             assert_eq!(said(app, "Save As"), !too_large, "{name}");
-            app.save_editor_before_close(iid, Vec::new(), cx);
+            app.save_editor_before_close(iid, Vec::new(), Vec::new(), cx);
             assert_eq!(said(app, "closing"), !too_large, "{name}");
 
             // A pane moved to another window is rebuilt there, still blocked.

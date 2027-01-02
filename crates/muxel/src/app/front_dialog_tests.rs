@@ -79,6 +79,7 @@ fn question() -> WorktreeDispose {
         project_id: Uuid::new_v4(),
         close_after: Vec::new(),
         close_rest: Vec::new(),
+        kept_tabs: Vec::new(),
         wid: Uuid::new_v4(),
         name: "worktree".into(),
         color: 0,

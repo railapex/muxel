@@ -164,6 +164,7 @@ pub(super) fn answer(
         project_id: fx.pid,
         close_after: Vec::new(),
         close_rest: Vec::new(),
+        kept_tabs: Vec::new(),
         wid: wt.wid,
         name: "fixture".into(),
         color: 0,

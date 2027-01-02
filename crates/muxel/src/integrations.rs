@@ -2061,12 +2061,32 @@ fn head_is_valid(path: &Path) -> bool {
 fn real_dir(dir: &Path) -> std::io::Result<PathBuf> {
     let real = std::fs::canonicalize(dir)?;
     #[cfg(windows)]
-    if let Some(rest) = real.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
+    if let Some(rest) = real.to_str().and_then(ordinary_drive_path) {
         return Ok(PathBuf::from(rest));
     }
     Ok(real)
+}
+
+#[cfg(windows)]
+fn ordinary_drive_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    (rest.as_bytes().get(1) == Some(&b':')).then_some(rest)
+}
+
+/// Compare a linked editor's canonical path with Git's worktree spelling
+/// without touching the disk. Keep the original paths for file operations.
+pub(crate) fn worktree_path_key(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        let mut key = ordinary_drive_path(&text).unwrap_or(&text).to_lowercase();
+        if let Some(share) = key.strip_prefix(r"\\?\unc\") {
+            key = format!(r"\\{share}");
+        }
+        PathBuf::from(key).into()
+    }
+    #[cfg(not(windows))]
+    path.into()
 }
 
 /// Run a git command in `dir` and return its trimmed single-line stdout on

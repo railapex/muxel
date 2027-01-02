@@ -322,7 +322,7 @@ fn an_editor_that_is_saved_and_closed_closes_after_it_was_closed_elsewhere_too()
         shared.save_elsewhere(first, &[notes], 2);
         window
             .update(cx, |app, window, cx| {
-                app.save_editor_before_close(notes, vec![notes], cx);
+                app.save_editor_before_close(notes, vec![notes], Vec::new(), cx);
                 shared.comes_in(app, window, cx);
                 assert!(shared.kept(app).is_some(), "it has unsaved text until then");
             })
