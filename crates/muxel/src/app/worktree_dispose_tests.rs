@@ -382,7 +382,7 @@ fn closing_the_last_pane_asks_about_a_branch_the_worktree_left() {
             pane.worktree_id = Some(wt.wid);
             let iid = pane.id;
             app.workspace.add_instance(pane);
-            app.preflight_close_worktrees(vec![iid], cx)
+            app.preflight_close_worktrees(vec![iid], &[], cx)
         });
         assert_eq!(left, None, "the question owns the close");
         assert_eq!(asked(cx, main), Some((0, 1)));
@@ -1081,6 +1081,7 @@ fn ask_about_another(cx: &mut TestAppContext, main: &Main, fx: &Fixture, changed
             project_id: fx.pid,
             close_after: Vec::new(),
             close_rest: Vec::new(),
+            kept_tabs: Vec::new(),
             wid: Uuid::new_v4(),
             name: "another".into(),
             color: 0,

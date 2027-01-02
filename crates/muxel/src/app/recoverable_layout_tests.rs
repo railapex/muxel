@@ -239,7 +239,7 @@ fn uncertain_countdown_asks_when_the_pane_starts_working() {
                 assert_eq!(group.stage(), CloseStage::CountingDown);
                 assert!(!app.closing[&iid].forced);
                 app.finish_close_expiry_with_facts(group.id, cx, |app, iid, _| {
-                    let mut facts = app.closing[&iid].facts;
+                    let mut facts = app.closing[&iid].facts.unwrap();
                     facts.status = AgentState::Working;
                     facts.evidence = CloseEvidence::Hook;
                     facts

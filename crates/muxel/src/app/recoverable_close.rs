@@ -20,11 +20,11 @@ pub(super) enum CloseDeparture {
 }
 
 pub(super) struct HeldClose {
+    pub(super) reopen: Vec<close_opened::Resource>,
     pub group: Uuid,
     pub project: Uuid,
     /// Pages reopen from the saved address and have no launch to check.
-    page: bool,
-    pub facts: CloseFacts,
+    pub facts: Option<CloseFacts>,
     pub forced: bool,
     from_control: bool,
     pub launch: HeldLaunch,
@@ -95,6 +95,8 @@ impl CloseGroup {
     }
 }
 
+type CloseChecks = (Vec<(Uuid, ClientCount)>, close_opened::Checked);
+
 pub(super) struct ClientCount {
     target: SessionTarget,
     count: Option<usize>,
@@ -106,7 +108,7 @@ pub(super) enum AcceptedClose {
     Now,
     Hold {
         forced: bool,
-        facts: CloseFacts,
+        facts: Option<CloseFacts>,
     },
     /// Left open: "Close only the idle ones" skipped it, or it has unsaved edits.
     Stays,
@@ -217,7 +219,7 @@ impl MuxelApp {
     /// which may still be running the agent whatever the local client shows.
     /// The same panes `teardown_closed_instance` kills or ledgers a session for.
     pub(super) fn close_session_may_outlive(&self, inst: &Instance, cx: &App) -> bool {
-        if !self.close_ends_session(inst.id, cx) {
+        if inst.kind != InstanceKind::Terminal || !self.close_ends_session(inst.id, cx) {
             return false;
         }
         let remote_unix = match self.workspace.project(inst.project_id) {
@@ -306,13 +308,37 @@ impl MuxelApp {
     /// A close someone just asked for. It replaces any request these panes were
     /// part of, and a file answer given for that request no longer counts.
     pub(super) fn request_recoverable_close(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
+        self.request_tab_close(ids, Vec::new(), cx);
+    }
+
+    pub(super) fn request_tab_close(
+        &mut self,
+        ids: Vec<Uuid>,
+        kept: Vec<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
         self.outdate_unaccepted_worktree_answers(&ids);
-        self.continue_close_request(ids, cx);
+        self.continue_close_request(ids, kept, cx);
     }
 
     /// The next step of a request already under way, such as after a file answer.
     /// Query real client counts off the UI thread. A failed probe is busy/unknown.
-    pub(super) fn continue_close_request(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
+    pub(super) fn continue_close_request(
+        &mut self,
+        ids: Vec<Uuid>,
+        kept: Vec<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        self.check_close_request(ids, kept, CloseAdmission::Requested, cx);
+    }
+
+    fn check_close_request(
+        &mut self,
+        ids: Vec<Uuid>,
+        kept: Vec<Uuid>,
+        admission: CloseAdmission,
+        cx: &mut Context<Self>,
+    ) {
         let ids: Vec<_> = ids
             .into_iter()
             .filter(|id| !self.is_closing(*id) && self.workspace.instance(*id).is_some())
@@ -320,8 +346,9 @@ impl MuxelApp {
         if ids.is_empty() {
             return;
         }
-        let Some(probe) = self.close_client_probe(&ids, cx) else {
-            self.plan_close_request(ids, cx);
+        let clients = admission == CloseAdmission::Requested;
+        let Some(probe) = self.close_probe(&ids, clients, true, cx) else {
+            self.plan_close_request(ids, kept, admission, Default::default(), cx);
             return;
         };
         let token = Uuid::new_v4();
@@ -331,7 +358,7 @@ impl MuxelApp {
         cx.notify();
         let (workspace, asker) = (self.current_workspace, self.asker());
         cx.spawn(async move |this, cx| {
-            let counts = probe.await;
+            let (counts, disk) = probe.await;
             let _ = this.update(cx, |this, cx| {
                 // A member closed another way, or taken over by a newer request,
                 // leaves this batch; the others still get their decision. Cancel
@@ -348,44 +375,64 @@ impl MuxelApp {
                     return;
                 }
                 this.close_client_counts.extend(counts);
-                this.on_behalf_of(asker, cx, |this, cx| this.plan_close_request(current, cx));
+                this.on_behalf_of(asker, cx, |this, cx| {
+                    this.plan_close_request(current, kept, admission, disk, cx)
+                });
             });
         })
         .detach();
     }
 
-    /// A fresh client count for each session this close would end. The caller
-    /// checks that the workspace still owns the request before using the counts.
-    pub(super) fn close_client_probe(
+    /// Do disk reads last so a slow client count cannot age the results.
+    /// A terminal confirmation keeps its decision but needs a fresh file check.
+    pub(super) fn close_probe(
         &self,
         ids: &[Uuid],
+        clients: bool,
+        opened: bool,
         cx: &App,
-    ) -> Option<impl std::future::Future<Output = Vec<(Uuid, ClientCount)>> + use<>> {
+    ) -> Option<impl std::future::Future<Output = CloseChecks> + use<>> {
         let jobs: Vec<_> = ids
             .iter()
+            .filter(|_| clients)
             .filter_map(|&id| {
                 self.close_tmux_site(id, cx)
                     .map(|(loc, target)| (id, loc, target))
             })
             .collect();
-        if jobs.is_empty() {
+        let files = opened.then(|| self.check_opened_files(ids, cx)).flatten();
+        if jobs.is_empty() && files.is_none() {
             return None;
         }
-        Some(close_probes::collect(
-            cx.background_executor().clone(),
-            jobs,
-            |(iid, loc, target)| async move {
+        let executor = cx.background_executor().clone();
+        Some(async move {
+            let counts = close_probes::collect(executor, jobs, |(iid, loc, target)| async move {
                 let count = integrations::attached_tmux_clients(&loc, &target).ok();
                 (iid, ClientCount { target, count })
-            },
-        ))
+            })
+            .await;
+            let disk = match files {
+                Some(files) => files.await,
+                None => Default::default(),
+            };
+            (counts, disk)
+        })
     }
 
-    fn plan_close_request(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
-        if let Some(&iid) = ids.iter().find(|&&iid| {
-            self.close_editor(iid)
-                .is_some_and(|editor| editor.read(cx).is_dirty(cx))
-        }) {
+    fn plan_close_request(
+        &mut self,
+        ids: Vec<Uuid>,
+        kept: Vec<Uuid>,
+        admission: CloseAdmission,
+        disk: close_opened::Checked,
+        cx: &mut Context<Self>,
+    ) {
+        if admission == CloseAdmission::Requested
+            && let Some(&iid) = ids.iter().find(|&&iid| {
+                self.close_editor(iid)
+                    .is_some_and(|editor| editor.read(cx).is_dirty(cx))
+            })
+        {
             self.request_confirm(
                 t("Save changes before closing?"),
                 t("Save your changes, or close without saving."),
@@ -393,12 +440,21 @@ impl MuxelApp {
                 ConfirmAction::SaveEditorBeforeClose { iid, rest: ids },
                 cx,
             );
+            self.confirm.as_mut().unwrap().kept_tabs = kept;
             return;
         }
-        let Some(ids) = self.preflight_close_worktrees(ids, cx) else {
-            return;
+        let ids = if admission == CloseAdmission::Requested {
+            let Some(ids) = self.preflight_close_worktrees(ids, &kept, cx) else {
+                return;
+            };
+            ids
+        } else {
+            ids
         };
-        self.admit_close_request(ids, CloseAdmission::Requested, cx);
+        let shell_check = ShellCloseCheck::default();
+        self.admit_checked_close(ids, admission, (kept, disk), cx, |app, iid, cx| {
+            app.close_facts_in(iid, cx, &shell_check)
+        });
     }
 
     fn ask_close_request(
@@ -455,6 +511,7 @@ impl MuxelApp {
     pub(super) fn accept_close_request(
         &mut self,
         ids: Vec<Uuid>,
+        kept: Vec<Uuid>,
         idle_only: bool,
         cx: &mut Context<Self>,
     ) {
@@ -463,25 +520,25 @@ impl MuxelApp {
         } else {
             CloseAdmission::Confirmed
         };
-        self.admit_close_request(ids, admission, cx);
+        self.check_close_request(ids, kept, admission, cx);
     }
 
-    fn admit_close_request(
-        &mut self,
-        ids: Vec<Uuid>,
-        admission: CloseAdmission,
-        cx: &mut Context<Self>,
-    ) {
-        let shell_check = ShellCloseCheck::default();
-        self.admit_close_with_facts(ids, admission, cx, |app, iid, cx| {
-            app.close_facts_in(iid, cx, &shell_check)
-        });
-    }
-
+    #[cfg(test)]
     pub(super) fn admit_close_with_facts(
         &mut self,
         ids: Vec<Uuid>,
         admission: CloseAdmission,
+        cx: &mut Context<Self>,
+        read: impl FnMut(&Self, Uuid, &App) -> CloseFacts,
+    ) {
+        self.admit_checked_close(ids, admission, Default::default(), cx, read);
+    }
+
+    fn admit_checked_close(
+        &mut self,
+        ids: Vec<Uuid>,
+        admission: CloseAdmission,
+        (kept, disk): (Vec<Uuid>, close_opened::Checked),
         cx: &mut Context<Self>,
         mut read: impl FnMut(&Self, Uuid, &App) -> CloseFacts,
     ) {
@@ -522,12 +579,12 @@ impl MuxelApp {
                     CloseDecision::Immediate => AcceptedClose::Now,
                     CloseDecision::Hold { forced } => AcceptedClose::Hold {
                         forced: forced || admission == CloseAdmission::Confirmed,
-                        facts,
+                        facts: Some(facts),
                     },
                     CloseDecision::Ask if admission == CloseAdmission::Confirmed => {
                         AcceptedClose::Hold {
                             forced: true,
-                            facts,
+                            facts: Some(facts),
                         }
                     }
                     CloseDecision::Ask => {
@@ -540,13 +597,15 @@ impl MuxelApp {
         }
         if admission == CloseAdmission::Requested && needs_confirmation {
             self.ask_close_request(ids, &reasons, cx);
+            self.confirm.as_mut().unwrap().kept_tabs = kept;
             return;
         }
         self.settle_worktree_answers(&steps);
         let going = steps.iter().filter(|(_, s)| *s != AcceptedClose::Stays);
         let going: Vec<_> = going.map(|(iid, _)| *iid).collect();
         let typing = self.windows_typing_in(&going);
-        self.apply_close_steps(steps, None, cx);
+        let opened = self.close_opened(&going, &kept, disk, cx);
+        self.apply_close_steps(steps, None, opened, cx);
         self.go_on_in_the_next_pane(typing);
     }
 
@@ -555,6 +614,7 @@ impl MuxelApp {
     pub(super) fn accept_control_close(
         &mut self,
         steps: Vec<(Uuid, AcceptedClose)>,
+        opened: close_opened::Closed,
         caller: String,
         cx: &mut Context<Self>,
     ) -> Vec<Uuid> {
@@ -567,7 +627,7 @@ impl MuxelApp {
             }
             self.guard_popout_handoff(iid, cx);
         }
-        self.apply_close_steps(steps, Some(caller), cx);
+        self.apply_close_steps(steps, Some(caller), opened, cx);
         ids
     }
 
@@ -575,6 +635,7 @@ impl MuxelApp {
         &mut self,
         steps: Vec<(Uuid, AcceptedClose)>,
         caller: Option<String>,
+        opened: close_opened::Closed,
         cx: &mut Context<Self>,
     ) {
         let mut holds = Vec::new();
@@ -587,6 +648,11 @@ impl MuxelApp {
         }
         if !holds.is_empty() {
             self.hold_closes_with_facts(holds, caller, cx);
+            for (owner, resources) in opened {
+                if let Some(session) = self.closing.get_mut(&owner) {
+                    session.reopen = resources;
+                }
+            }
         }
     }
 
@@ -656,14 +722,18 @@ impl MuxelApp {
         let holds = ids
             .into_iter()
             .filter(|(iid, _)| !self.is_closing(*iid) && self.workspace.instance(*iid).is_some())
-            .map(|(iid, forced)| (iid, forced, self.close_facts_in(iid, cx, &shell_check)))
+            .map(|(iid, forced)| {
+                let facts = (self.workspace.instance(iid).unwrap().kind == InstanceKind::Terminal)
+                    .then(|| self.close_facts_in(iid, cx, &shell_check));
+                (iid, forced, facts)
+            })
             .collect();
         self.hold_closes_with_facts(holds, caller, cx)
     }
 
     fn hold_closes_with_facts(
         &mut self,
-        ids: Vec<(Uuid, bool, CloseFacts)>,
+        ids: Vec<(Uuid, bool, Option<CloseFacts>)>,
         caller: Option<String>,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
@@ -734,10 +804,10 @@ impl MuxelApp {
             self.closing.insert(
                 iid,
                 HeldClose {
+                    reopen: Vec::new(),
                     group: group.id,
                     from_control: group.caller.is_some(),
                     project: pid,
-                    page: inst.kind == InstanceKind::Browser,
                     facts,
                     forced,
                     launch,
@@ -1059,7 +1129,7 @@ impl MuxelApp {
         self.show_close_list = false;
         // Recreate pages before focusing one. A batch can span project windows.
         for (iid, held) in &restored {
-            if !held.page {
+            if held.facts.is_some() {
                 continue;
             }
             let (iid, pid) = (*iid, held.project);
@@ -1095,7 +1165,7 @@ impl MuxelApp {
             self.focus_instance_with_attendance(iid, true, window, cx);
         }
         for (iid, held) in restored {
-            if held.page {
+            if held.facts.is_none() {
                 continue;
             }
             let view = match self.terminal_view(iid) {
@@ -1119,6 +1189,7 @@ impl MuxelApp {
                     self.restart_agent(iid, window, cx);
                 }
             }
+            self.reopen_resources(iid, held.reopen, cx);
         }
         self.persist();
         cx.notify();
@@ -1243,7 +1314,7 @@ impl MuxelApp {
                 .filter(|iid| {
                     self.closing
                         .get(iid)
-                        .is_some_and(|held| held.forced || held.page)
+                        .is_some_and(|held| held.forced || held.facts.is_none())
                 })
                 .collect();
             for iid in ready {
@@ -1424,7 +1495,7 @@ impl MuxelApp {
             let Some(held) = self.closing.get(&iid).filter(|held| held.group == gid) else {
                 continue;
             };
-            if self.workspace.instance(iid).is_some() {
+            if held.facts.is_some() && self.workspace.instance(iid).is_some() {
                 let now = read(self, iid, cx);
                 if !self.held_close_can_finish(iid, held, now, cx) {
                     continue;
@@ -1489,18 +1560,22 @@ impl MuxelApp {
         now: CloseFacts,
         cx: &App,
     ) -> bool {
+        let Some(before) = held.facts else {
+            return true;
+        };
         held.forced
-            || held.page
             || exit_proves_closed(now)
-            || (may_finalize(held.facts, now, false)
+            || (may_finalize(before, now, false)
                 && (!held.from_control || self.close_input_refusal(iid, cx).is_none()))
     }
 
     pub(super) fn departure_can_finish(&self, iid: Uuid, held: &HeldClose, cx: &App) -> bool {
-        if held.forced || held.page {
+        let Some(before) = held.facts else {
+            return true;
+        };
+        if held.forced {
             return true;
         }
-        let before = held.facts;
         if close_class(before) != CloseClass::Quiet {
             return false;
         }
@@ -1707,6 +1782,7 @@ impl MuxelApp {
     pub(super) fn preflight_close_worktrees(
         &mut self,
         ids: Vec<Uuid>,
+        kept: &[Uuid],
         cx: &mut Context<Self>,
     ) -> Option<Vec<Uuid>> {
         // A pane opened in a worktree after its question was shown is not part
@@ -1732,6 +1808,7 @@ impl MuxelApp {
             .iter_mut()
             .find(|d| ids.iter().any(|iid| d.close_after.contains(iid)))
         {
+            pending.kept_tabs.extend_from_slice(kept);
             for &iid in &ids {
                 if !uncaptured.contains(&iid)
                     && !pending.close_after.contains(&iid)
@@ -1784,6 +1861,7 @@ impl MuxelApp {
                 continue;
             }
             self.ask_about_worktree(WorktreeDispose {
+                kept_tabs: kept.to_vec(),
                 close_rest: ids
                     .iter()
                     .copied()
@@ -1808,7 +1886,7 @@ impl MuxelApp {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<WorktreeDispose> {
-        let choice = self.pending_worktree_dispose.pop_front()?;
+        let mut choice = self.pending_worktree_dispose.pop_front()?;
         let captured: HashSet<_> = choice.close_after.iter().copied().collect();
         if self
             .workspace
@@ -1818,11 +1896,12 @@ impl MuxelApp {
         {
             let ids = choice.close_after.iter().chain(&choice.close_rest);
             let ids = ids.copied().collect();
+            let kept = std::mem::take(&mut choice.kept_tabs);
             let answers = self.deferred_worktree_dispose.entry(choice.project_id);
             answers
                 .or_default()
                 .insert(choice.wid, WorktreeAnswer::outdated(choice));
-            self.continue_close_request(ids, cx);
+            self.continue_close_request(ids, kept, cx);
             cx.notify();
             return None;
         }
@@ -1833,6 +1912,7 @@ impl MuxelApp {
         &mut self,
         iid: Uuid,
         rest: Vec<Uuid>,
+        kept: Vec<Uuid>,
         cx: &mut Context<Self>,
     ) {
         let Some(editor) = self.close_editor(iid).cloned() else {
@@ -1868,14 +1948,14 @@ impl MuxelApp {
                     {
                         // The dialog picked a path on this machine. Write it
                         // here, as Save As does, even in a remote project.
-                        this.save_close_editor_path(iid, rest, path, false, cx);
+                        this.save_close_editor_path(iid, rest, kept, path, false, cx);
                     }
                 });
             })
             .detach();
             return;
         };
-        self.save_close_editor_path(iid, rest, path, true, cx);
+        self.save_close_editor_path(iid, rest, kept, path, true, cx);
     }
 
     /// `in_project`: `path` is the editor's own, in the project (over SSH for
@@ -1884,6 +1964,7 @@ impl MuxelApp {
         &mut self,
         iid: Uuid,
         rest: Vec<Uuid>,
+        kept: Vec<Uuid>,
         path: PathBuf,
         in_project: bool,
         cx: &mut Context<Self>,
@@ -1988,7 +2069,7 @@ impl MuxelApp {
                         }
                         this.persist();
                         this.on_behalf_of(asker, cx, |this, cx| {
-                            this.continue_close_request(rest, cx)
+                            this.continue_close_request(rest, kept, cx)
                         });
                     }
                     Ok(None) => {

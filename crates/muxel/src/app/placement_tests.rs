@@ -5133,6 +5133,7 @@ fn a_dialog_over_a_tab_that_is_still_starting_leaves_it_the_keyboard() {
                     message: "Running".into(),
                     confirm_label: "Close".into(),
                     details: Vec::new(),
+                    kept_tabs: Vec::new(),
                     action: ConfirmAction::CloseBatch(vec![tab]),
                 });
                 cx.notify();

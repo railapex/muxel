@@ -101,6 +101,24 @@ pub(super) struct Web {
 }
 
 impl Web {
+    #[cfg(all(test, windows))]
+    pub(super) fn connect_for_test(&mut self) -> muxel_web::Overheard {
+        let id = Uuid::new_v4();
+        let (teller, told) = Teller::pair();
+        self.browsers.insert(
+            id,
+            (
+                Browser {
+                    id,
+                    name: "Test".into(),
+                    address: None,
+                },
+                teller,
+            ),
+        );
+        told
+    }
+
     /// Whether anybody has the workspace open in a browser.
     pub(super) fn is_used(&self) -> bool {
         !self.browsers.is_empty()

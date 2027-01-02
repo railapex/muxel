@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod opened;
+
 use super::control_api::request_tests::ask;
 use super::pending_quit_tests::wait_for_enter;
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
@@ -1092,7 +1094,7 @@ fn expiry_checks_later_members_after_the_previous_close() {
                 assert_eq!(group.members, [first, changed, last]);
                 group.checking = true;
                 app.finish_close_expiry_with_facts(gid, cx, |app, iid, _| {
-                    let mut current = app.closing[&iid].facts;
+                    let mut current = app.closing[&iid].facts.unwrap();
                     // Model a new prompt mark arriving while the first member
                     // closes. The other panes retain their certified facts.
                     if iid == changed && app.workspace.instance(first).is_none() {
@@ -1301,7 +1303,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                     assert!(app.confirm.is_none());
                     assert!(app.is_closing(iid));
                     assert_eq!(
-                        app.closing[&iid].facts.evidence,
+                        app.closing[&iid].facts.unwrap().evidence,
                         CloseEvidence::UnmarkedPrompt
                     );
                     app.undo_close(app.close_groups[0].id, window, cx);
@@ -1317,7 +1319,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                     assert!(app.confirm.is_none());
                     assert!(app.is_closing(iid));
                     assert_eq!(
-                        app.closing[&iid].facts.evidence,
+                        app.closing[&iid].facts.unwrap().evidence,
                         CloseEvidence::UnmarkedPrompt
                     );
                     assert!(!child.exited());
@@ -1363,7 +1365,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
             wait_prompt(cx, "Write-Output MUXEL_UNSENT");
             window
                 .update(cx, |app, _, cx| {
-                    app.accept_close_request(vec![iid], true, cx);
+                    app.accept_close_request(vec![iid], Vec::new(), true, cx);
                     assert!(!app.is_closing(iid), "idle-only must keep the draft open");
                     app.request_close_instance(iid, cx);
                     assert!(app.confirm.is_none());
@@ -1466,7 +1468,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                 assert!(app.is_closing(iid), "marked idle prompt did not enter Undo");
                 let group = app.close_groups.last().unwrap();
                 assert!(!app.closing[&iid].forced);
-                (group.id, group.deadline, app.closing[&iid].facts)
+                (group.id, group.deadline, app.closing[&iid].facts.unwrap())
             })
             .unwrap();
         if matches!(scenario, QuietAtExpiry | UndoPendingExpiry) {
@@ -2046,8 +2048,8 @@ fn workspace_switch_keeps_newly_working_hold_and_finishes_unchanged_hold() {
                 for iid in [held, changed] {
                     let hold = &app.closing[&iid];
                     assert!(!hold.forced);
-                    assert_eq!(hold.facts.evidence, CloseEvidence::Title);
-                    assert_eq!(hold.facts.status, AgentState::Idle);
+                    assert_eq!(hold.facts.unwrap().evidence, CloseEvidence::Title);
+                    assert_eq!(hold.facts.unwrap().status, AgentState::Idle);
                 }
             })
             .unwrap();
@@ -2794,7 +2796,10 @@ fn request_quiet_departure_close(app: &mut MuxelApp, iid: Uuid, cx: &mut gpui::C
     assert!(app.confirm.is_none());
     assert!(app.is_closing(iid));
     assert!(!app.closing[&iid].forced);
-    assert_eq!(close_class(app.closing[&iid].facts), CloseClass::Quiet);
+    assert_eq!(
+        close_class(app.closing[&iid].facts.unwrap()),
+        CloseClass::Quiet
+    );
 }
 
 fn agent_output_terminal(
@@ -2919,8 +2924,8 @@ fn argv_startup_report_working_requires_a_decision_when_undo_expires() {
                     assert!(app.confirm.is_none());
                     let held = &app.closing[&iid];
                     assert!(!held.forced);
-                    assert_eq!(held.facts.evidence, initial.2);
-                    (held.facts, app.close_groups[0].deadline)
+                    assert_eq!(held.facts.unwrap().evidence, initial.2);
+                    (held.facts.unwrap(), app.close_groups[0].deadline)
                 })
                 .unwrap();
             if idle_at_admission {

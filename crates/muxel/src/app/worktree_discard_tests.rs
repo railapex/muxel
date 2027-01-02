@@ -200,6 +200,7 @@ fn a_yes_is_only_for_the_worktree_it_was_asked_about() {
                 project_id: behind.project_id,
                 close_after: Vec::new(),
                 close_rest: Vec::new(),
+                kept_tabs: Vec::new(),
                 wid: Uuid::new_v4(),
                 name: "another".into(),
                 color: 0,

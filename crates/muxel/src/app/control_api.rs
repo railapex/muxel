@@ -1460,9 +1460,17 @@ impl MuxelApp {
                 },
                 Err(error) => Answer::Now(Err(error)),
             },
-            Command::Close { agents, force } => {
-                self.control_close_request(agents, force, caller_instance_id, cx)
-            }
+            Command::Close {
+                agents,
+                force,
+                keep_opened,
+            } => self.control_close_request(
+                agents,
+                force,
+                keep_opened.unwrap_or(true),
+                caller_instance_id,
+                cx,
+            ),
             Command::Capabilities | Command::Theme { .. } | Command::NewStatus { .. } => {
                 unreachable!("handled before workspace lookup")
             }
