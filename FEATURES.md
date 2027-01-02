@@ -203,6 +203,21 @@ feature is added or changed, update the matching entry here in the same change**
 - **Auto-continue and read-aloud** — a pane keeps its **Auto** setting and a
   paused reading when it moves to its own window and back. The window's title
   bar also has an **Auto** switch.
+- **Close a session with what it opened** — after you accept a close in
+  the desktop app, muxel closes the saved local files, diffs and pages the
+  session last opened. Local pictures close too unless they show a notice
+  or fail to display. Undo opens them again by path.
+  Other terminals stay, as do tabs you chose to keep, panes with the
+  keyboard and panes moving between windows. Oversized text files stay
+  open. A file also stays open if it has unsaved edits, shows a change
+  notice, has no disk stamp or could disappear with a worktree. The
+  editor checks disk about twice a second, so it can miss a deletion just
+  before close. Remote file previews and files whose text went to a web
+  panel stay open, even if that panel disconnects. A close from the web
+  panel, an automatic exit or cleanup takes no extra panes.
+  The extra tabs close immediately. Undo reopens them by path or address,
+  including pop-outs as tabs. Files open at the top with the current contents.
+  If a file is gone, muxel reports it and continues with the others.
 - **Recoverable terminal close** — a closed terminal stays alive, hidden, for
   15 seconds. The title-bar chip or Ctrl+Alt+Z restores its tabs and live process
   in the window showing its project, and raises that window when you undo from
@@ -1733,14 +1748,18 @@ feature is added or changed, update the matching entry here in the same change**
   On Linux a separate browser window opens. Both IDs are null and
   `waiting` is false. If the helper fails to start,
   `ctl open` returns an error and leaves the system browser alone.
-- **Close panes from another tool** — `muxel ctl close AGENT... [--force]`
-  closes only the named terminals, pages and editors. If one refuses, all
-  stay open. A file closes immediately unless it has unsaved text, which
-  refuses even with `--force`. Undo reopens a page at its last address, as
+- **Close panes from another tool** — `muxel ctl close AGENT... [--force] [--keep-opened]`
+  follows the desktop rule above. Unsaved text in a named or accompanying
+  file refuses the whole request, even with `--force`. Use `--keep-opened`
+  to close only the named panes. Both choices use `close.keep_opened` at
+  version 19. Version 9 requests still close only named panes.
+  The reply lists each pane in `panes`. Extra panes carry their session’s
+  `opened_by` UUID and Undo deadline.
+  Undo reopens a page at its last address, as
   when moving a page between windows. Page history and form entries are lost.
   Closing a background page leaves the keyboard with the current page.
   Terminals require the same permissions as typing.
-  Running terminals and pages share one 15-second Undo
+  Named running terminals and pages share one 15-second Undo
   countdown that names the caller. An exited pane with no session left closes
   immediately. Busy or uncertain panes require `--force`, which skips the final
   work check for those panes. Quiet panes still get checked. Without `--force`,

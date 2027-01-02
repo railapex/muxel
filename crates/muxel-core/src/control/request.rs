@@ -111,7 +111,7 @@ const COMMANDS: &[CommandSpec] = &[
         name: "close",
         version: CLOSE_VERSION,
         fields: &["agents", "force"],
-        versioned: &[],
+        versioned: &[("keep_opened", super::CLOSE_OPENED_VERSION)],
     },
     CommandSpec {
         name: "open",
@@ -344,6 +344,7 @@ mod tests {
             Command::Close {
                 agents: vec!["x".into()],
                 force: true,
+                keep_opened: Some(true),
             },
             Command::Open {
                 project: "x".into(),
