@@ -52,7 +52,7 @@ use muxel_core::{
     memory_instruction, memory_reference, migrate_worktrees, move_into_split, move_into_tabs,
     move_pane_beside, move_tab_to_gap, muxel_file_reference, reminders_instruction, remove,
     repair_legacy_shell_args, resolve_launch_for_session, saved_agent, set_active_tab,
-    set_split_sizes, set_tab_order, split, split_beside, ssh, swap_instances, swap_panes,
+    set_split_sizes, set_tab_order, split, split_beside, ssh, swap_panes,
     sync_agent_injection_modes, sync_codex_approval_args,
 };
 use muxel_terminal::{
@@ -206,6 +206,7 @@ mod settings_pages;
 mod settings_shell;
 #[cfg(test)]
 mod shifted_shortcut_tests;
+mod sidebar_order;
 #[cfg(all(test, not(target_os = "macos")))]
 mod sidebar_rows_tests;
 mod skills_ui;
@@ -8160,6 +8161,7 @@ pub struct MuxelApp {
     main_view: hotbar::MainView,
     /// Whether the project sidebar is collapsed **in the main window**.
     sidebar_collapsed: bool,
+    sidebar_order: sidebar_order::SidebarOrder,
     /// Popped-out project windows whose sidebar the user has pulled back out.
     /// Keyed by project (one window per project), and absent means hidden — a
     /// project window exists to show one project on its own monitor, so it starts
@@ -10234,7 +10236,7 @@ struct Notification {
     browser: Option<Uuid>,
 }
 
-/// What usually decides where each row of the sidebar sits. [`fill_sidebar_gaps`]
+/// What usually decides where each row of the sidebar sits. [`sidebar_frame`]
 /// catches the rest.
 #[derive(PartialEq)]
 struct SidebarRows {
@@ -10250,14 +10252,25 @@ struct SidebarRows {
 }
 
 /// The rows below a project's own, none while it is collapsed.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default)]
 struct SidebarProject {
     id: Uuid,
-    /// Each pane with its worktree: those without one first, then worktree by
-    /// worktree.
-    panes: Vec<(Option<Uuid>, Uuid)>,
-    /// Kept worktrees, those with none of its panes in them.
-    kept: Vec<Uuid>,
+    panes: std::rc::Rc<Vec<muxel_core::sidebar::Row>>,
+    worktrees: Vec<Uuid>,
+}
+
+// A change to the waiting badges doesn't change which row each measurement belongs to.
+impl PartialEq for SidebarProject {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.worktrees == other.worktrees
+            && (std::rc::Rc::ptr_eq(&self.panes, &other.panes)
+                || self
+                    .panes
+                    .iter()
+                    .map(|p| p.id)
+                    .eq(other.panes.iter().map(|p| p.id)))
+    }
 }
 
 /// A window's sidebar as it was last drawn.
@@ -10265,7 +10278,9 @@ struct SidebarProject {
 struct SidebarDrawn {
     scroll: ScrollHandle,
     /// `None` when every row had to be built.
-    rows: Option<std::rc::Rc<SidebarRows>>,
+    rows: Option<SidebarRows>,
+    /// Child indices of spacers, in display order. Only built rows can hold a height.
+    empty: Vec<usize>,
 }
 
 // The component only paints a menu while its trigger covers the original
@@ -10289,30 +10304,26 @@ trait SidebarRow: InteractiveElement {
 }
 impl<E: InteractiveElement> SidebarRow for E {}
 
-/// Look, once the sidebar is laid out, whether a row left empty came into view.
-/// Then something moved the rows that [`SidebarRows`] doesn't hold, and the next
-/// draw builds them all. `empty` is their places among the sidebar's children.
-fn fill_sidebar_gaps(
-    empty: Vec<usize>,
-    drawn: Entity<SidebarDrawn>,
-    app: gpui::EntityId,
-    cx: &App,
-) -> impl IntoElement {
-    let scroll = drawn.read(cx).scroll.clone();
+/// Use the laid-out list bounds for both gap detection and mouse moves.
+fn sidebar_frame(drawn: Entity<SidebarDrawn>, app: Entity<MuxelApp>) -> impl IntoElement {
+    let id = app.entity_id();
     canvas(
         move |_, _, cx| {
+            let state = drawn.read(cx);
+            let scroll = &state.scroll;
             let (view, offset) = (scroll.bounds(), scroll.offset());
             let in_view = |ix: &usize| {
                 let row = scroll.bounds_for_item(*ix);
                 row.is_some_and(|row| (row + offset).intersects(&view))
             };
-            if empty.iter().any(in_view) {
+            if state.empty.iter().any(in_view) {
                 drawn.update(cx, |drawn, _| drawn.rows = None);
                 // A notify during a draw is lost.
-                cx.defer(move |cx| cx.notify(app));
+                cx.defer(move |cx| cx.notify(id));
             }
+            view
         },
-        |_, _, _, _| {},
+        move |_, view, window, cx| MuxelApp::watch_sidebar_pointer(app, view, window, cx),
     )
     .absolute()
 }
@@ -11374,6 +11385,7 @@ impl MuxelApp {
 
         // After whatever made another pane the active one is done, and not while drawing.
         cx.observe_self(|this, cx| {
+            this.refresh_sidebar(cx);
             // A restart or workspace change can remove the searched terminal
             // without anyone closing its bar. Uncover the pages in that case too.
             if this.term_search.is_some() && this.searched_terminal().is_none() {
@@ -11819,6 +11831,7 @@ impl MuxelApp {
             window_active: window.is_window_active(),
             main_view: hotbar::MainView::Panes,
             sidebar_collapsed: false,
+            sidebar_order: Default::default(),
             secondary_sidebar_shown: HashSet::new(),
             fullscreen_sidebar_revealed: false,
             show_file_browser: false,
@@ -13703,6 +13716,7 @@ impl MuxelApp {
     fn show_failed_launch(&mut self, iid: Uuid, error: String, cx: &mut Context<Self>) {
         self.redock_unstarted(iid, cx);
         self.terminals.remove(&iid);
+        self.reset_sidebar_terminal(iid);
         self.failed_launches.insert(iid, error);
     }
 
@@ -13716,6 +13730,7 @@ impl MuxelApp {
     /// (Not `last_status`: that's re-derived from the live terminal every tick and
     /// only feeds transition notifications, so a stale previous value is harmless.)
     fn reset_terminal_runtime(&mut self, iid: Uuid) {
+        self.reset_sidebar_terminal(iid);
         // A fresh attach is a fresh `ignore-size` client, waiting to claim again.
         self.size_claimed.remove(&iid);
         self.size_claim_failures.remove(&iid);
@@ -14049,6 +14064,7 @@ impl MuxelApp {
     ) {
         self.cancel_control_startup(iid);
         self.terminal_launching.remove(&iid);
+        self.reset_sidebar_terminal(iid);
         self.failed_launches.insert(iid, pane_error);
         self.add_event(NotifKind::Error, t("Launch failed"), notice_message);
     }
@@ -14139,6 +14155,7 @@ impl MuxelApp {
             None => {
                 self.next_terminal_launch_token = self.next_terminal_launch_token.wrapping_add(1);
                 let token = self.next_terminal_launch_token;
+                self.sidebar_order.project_changed(pid);
                 self.terminal_launching.insert(
                     iid,
                     LaunchTicket {
@@ -14189,6 +14206,7 @@ impl MuxelApp {
                 if !this.launch_permitted(iid, reason) {
                     this.cancel_control_startup(iid);
                     this.terminal_launching.remove(&iid);
+                    this.sidebar_order.project_changed(pid);
                     return true;
                 }
                 let Some(instance) = this.workspace.instance_mut(iid) else {
@@ -14263,6 +14281,7 @@ impl MuxelApp {
         if !self.launch_permitted(instance_id, reason) {
             self.cancel_control_startup(instance_id);
             self.terminal_launching.remove(&instance_id);
+            self.reset_sidebar_terminal(instance_id);
             return None;
         }
         Some(reason)
@@ -14343,6 +14362,14 @@ impl MuxelApp {
         Some((meta, spec, size))
     }
 
+    fn release_launch(&mut self, iid: Uuid, token: u64) -> bool {
+        let released = release_launch_token(&mut self.terminal_launching, iid, token);
+        if released {
+            self.reset_sidebar_terminal(iid);
+        }
+        released
+    }
+
     fn finish_terminal_spawn(
         &mut self,
         meta: TerminalSpawnMeta,
@@ -14360,7 +14387,7 @@ impl MuxelApp {
             || self.workspace.instance(instance_id).is_none()
             || self.is_closing(instance_id)
         {
-            release_launch_token(&mut self.terminal_launching, instance_id, token);
+            self.release_launch(instance_id, token);
             return;
         }
         let ticket = self
@@ -14376,6 +14403,7 @@ impl MuxelApp {
             .as_ref()
             .is_err_and(TerminalLaunch::is_startup_cancelled)
         {
+            self.reset_sidebar_terminal(instance_id);
             self.settle_loop_launch(instance_id, token, false, cx);
             // The cancelled task must not replay. Its pane can still open if
             // Restart fails, including when this worker lands after a timeout.
@@ -16095,7 +16123,7 @@ impl MuxelApp {
             }
             let _ = this.update(cx, |this, _| {
                 for (iid, token) in owned_tokens {
-                    release_launch_token(&mut this.terminal_launching, iid, token);
+                    this.release_launch(iid, token);
                 }
                 // Keep the counter entry: generation numbers must never be reused
                 // while an older worker can still return.
@@ -16328,7 +16356,7 @@ impl MuxelApp {
     ) {
         let released = this
             .update(cx, |this, _| {
-                if !release_launch_token(&mut this.terminal_launching, iid, token) {
+                if !this.release_launch(iid, token) {
                     return None;
                 }
                 this.workspace.instance(iid).map(|i| i.project_id)
@@ -16528,15 +16556,17 @@ impl MuxelApp {
         if moves.is_empty() {
             return;
         }
-        for pane in &mut self.workspace.instances {
-            if let Some(at) = moves.remove(&pane.id) {
+        for (id, at) in moves.drain() {
+            let ix = self.sidebar_order.position(&self.workspace.instances, id);
+            let pane = match ix {
+                Some(ix) => self.workspace.instances.get_mut(ix),
+                None => self.workspace.instance_mut(id),
+            };
+            if let Some(pane) = pane {
                 pane.last_move_at = Some(at);
-                if moves.is_empty() {
-                    break;
-                }
+                self.sidebar_order.moved(pane);
             }
         }
-        moves.clear();
     }
 
     /// Persist the current workspace to disk. A failure lands in the
@@ -16689,6 +16719,7 @@ impl MuxelApp {
         // another process to open.
         self.workspace_lock = Some(lock);
         self.pending_moves = Default::default();
+        self.sidebar_order = Default::default();
         // The old document's save is settled, or given up after one warning.
         self.close_persist_pending = false;
         self.close_flush_warned = false;
@@ -19550,6 +19581,7 @@ impl MuxelApp {
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
+        self.sidebar_order.project_changed(pid);
         self.project_panes_changed(cx);
         if self.active_instance.is_some_and(|a| closed.contains(&a)) {
             self.active_instance = self
@@ -19892,6 +19924,7 @@ impl MuxelApp {
         if self.check_pane_memory_kills() {
             cx.notify();
         }
+        let live = self.live_instances();
         // Remember the grid each pane settled at, so a restart respawns its program
         // already at the right size instead of resizing it after its first paint —
         // which a re-attached tmux session shows as visibly wrong spacing until the
@@ -19907,7 +19940,7 @@ impl MuxelApp {
             .collect();
         let mut resized = false;
         for (iid, size) in sizes {
-            if let Some(inst) = self.workspace.instance_mut(iid)
+            if let Some(inst) = self.indexed_instance_mut(iid)
                 && inst.grid != Some(size)
             {
                 inst.grid = Some(size);
@@ -19917,7 +19950,6 @@ impl MuxelApp {
         if resized {
             self.persist();
         }
-        let live: HashSet<Uuid> = self.workspace.instances.iter().map(|i| i.id).collect();
         self.pane_grids.borrow_mut().prune(&live);
         self.prune_tab_strips();
         self.claim_remote_window_sizes(cx);
@@ -19936,7 +19968,7 @@ impl MuxelApp {
             .collect();
         let mut name_changed = false;
         for (iid, name, program_name) in names {
-            let Some(instance) = self.workspace.instance(iid) else {
+            let Some(instance) = self.sidebar_instance(iid) else {
                 continue;
             };
             let remote = self
@@ -19953,7 +19985,7 @@ impl MuxelApp {
             let Some(name) = name else {
                 continue;
             };
-            if let Some(inst) = self.workspace.instance_mut(iid) {
+            if let Some(inst) = self.indexed_instance_mut(iid) {
                 name_changed |= inst.update_auto_name(name);
             }
         }
@@ -20225,6 +20257,7 @@ impl MuxelApp {
         // tooltips: a repaint landing as the cursor leaves a button drops the
         // hover-out event, leaving the tooltip stuck until another one shows.
         let mut dirty = self.report_pane_notices(cx);
+        dirty |= self.sidebar_order.pending();
         let mut status_notify_generation = None;
         let mut status_transition_count = 0;
         let mut activity_changed = false;
@@ -20262,8 +20295,7 @@ impl MuxelApp {
             let previous = record.map(|seen| seen.status);
             let effect = apply_status_sample(
                 &mut record,
-                self.workspace
-                    .instance_mut(iid)
+                self.indexed_instance_mut(iid)
                     .filter(|_| !failed)
                     .map(|instance| &mut instance.activity),
                 StatusSample::from_runtime(
@@ -20280,12 +20312,13 @@ impl MuxelApp {
             }
             activity_changed |= effect.activity_changed;
             activity_changed |= self.record_card(iid, attended, cx);
+            dirty |= self.record_sidebar(iid, now_epoch, cx, true);
             let changed = effect.changed;
             if should_refresh_accomplishments_after_status(
                 previous_record,
                 effect,
                 runtime.coverage,
-            ) && let Some(instance) = self.workspace.instance(iid)
+            ) && let Some(instance) = self.sidebar_instance(iid)
             {
                 turns_finished.push(instance.project_id);
             }
@@ -20306,7 +20339,7 @@ impl MuxelApp {
                     status_transition_count += 1;
                 }
             }
-            if let Some(instance) = self.workspace.instance(iid) {
+            if let Some(instance) = self.sidebar_instance(iid) {
                 // The key redraws the row when what runs beside the turn changes.
                 let label = format!(
                     "{}{:?}",
@@ -20358,7 +20391,7 @@ impl MuxelApp {
             .filter(|(iid, _)| !self.is_closing(**iid))
             .map(|(iid, view)| {
                 let v = view.read(cx);
-                let inst = self.workspace.instance(*iid);
+                let inst = self.sidebar_instance(*iid);
                 // The Codex message names the exact saved ID; a generic failure
                 // or unrelated screen text cannot erase its binding. Docked, it counts
                 // before Codex has ended: the end can come just after the last look. In
@@ -20432,8 +20465,7 @@ impl MuxelApp {
                 continue;
             }
             let tmux_session = self
-                .workspace
-                .instance(iid)
+                .sidebar_instance(iid)
                 .filter(|_| in_tmux)
                 .and_then(InstanceTmux::capture)
                 .and_then(|tmux| {
@@ -22621,6 +22653,7 @@ impl MuxelApp {
                 }
                 if let Some(w) = self.workspace.worktree_mut(wid) {
                     w.detached = false;
+                    self.sidebar_order.project_changed(w.project_id);
                 }
             }
             WorktreeChoice::New | WorktreeChoice::None => instance.use_worktree = false,
@@ -26277,7 +26310,7 @@ impl MuxelApp {
             *cleanup == muxel_core::WorktreeCleanup::Registered(answered.wid)
         });
         if let muxel_core::WorktreeCleanup::Registered(wid) = cleanup {
-            kept |= self.workspace.detach_unused_worktrees(|w| w.id == *wid);
+            kept |= self.detach_unused_worktrees(|w| w.id == *wid);
         }
         if kept {
             self.persist();
@@ -26982,6 +27015,7 @@ impl MuxelApp {
             && let Some(project) = self.workspace.project_mut(pid)
         {
             remove(&mut project.layout, iid);
+            self.sidebar_order.project_changed(pid);
         }
         if let Some(view) = self.terminals.remove(&iid) {
             view.read(cx).session().kill();
@@ -27332,7 +27366,7 @@ impl MuxelApp {
     fn keep_worktree_for_pending_close(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
         let pending = self.worktree_close_pending(wid);
         if pending {
-            self.workspace.detach_unused_worktrees(|w| w.id == wid);
+            self.detach_unused_worktrees(|w| w.id == wid);
             self.add_event(NotifKind::Error, t("Worktree kept"),
                 t("A tmux close in this worktree is not confirmed. Reopen the project to retry it before removing the worktree."));
             self.persist();
@@ -27451,8 +27485,7 @@ impl MuxelApp {
         for name in undone {
             self.note_close_interrupted(&name);
         }
-        self.workspace
-            .detach_unused_worktrees(|worktree| worktrees.contains(&worktree.id))
+        self.detach_unused_worktrees(|worktree| worktrees.contains(&worktree.id))
     }
 
     /// Say in the feed why the worktree `name` is still there.
@@ -27692,31 +27725,28 @@ impl MuxelApp {
         integrations::checked_out_in(&loc, branch).ok()?
     }
 
+    fn detach_unused_worktrees(&mut self, keep: impl Fn(&muxel_core::Worktree) -> bool) -> bool {
+        self.workspace.detach_unused_worktrees(|w| {
+            if !keep(w) {
+                return false;
+            }
+            self.sidebar_order.project_changed(w.project_id);
+            true
+        })
+    }
+
     /// Leave worktree `wid` on disk and, with no pane in it, in the sidebar. It
     /// may have been committed or merged before something went wrong.
     fn keep_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) {
         if let Some(w) = self.workspace.worktree_mut(wid) {
             w.detached = true;
+            self.sidebar_order.project_changed(w.project_id);
             let path = w.path.clone();
             self.worktree_writes.push(path);
         }
         self.persist();
         self.request_changes(cx);
         cx.notify();
-    }
-
-    /// The kept worktrees of `project` with none of its panes in them. The sidebar shows
-    /// the others above their panes.
-    fn kept_without_panes(&self, project: &Project) -> Vec<Uuid> {
-        let panes = project.instances();
-        let in_use: HashSet<Uuid> = panes
-            .iter()
-            .filter_map(|iid| self.workspace.instance(*iid)?.worktree_id)
-            .collect();
-        let kept = self.workspace.worktrees.iter();
-        kept.filter(|w| w.project_id == project.id && w.detached && !in_use.contains(&w.id))
-            .map(|w| w.id)
-            .collect()
     }
 
     /// Commit everything in the worktree a question is about. Not with a conflict
@@ -28581,6 +28611,7 @@ impl MuxelApp {
         }
         if let Some(project) = self.workspace.project_mut(pid) {
             muxel_core::place_peer_panes(&mut project.layout, peer_layout, &unseen);
+            self.sidebar_order.project_changed(pid);
         }
         self.persist();
         muxel_store::append_event_log(&format!(
@@ -28839,6 +28870,7 @@ impl MuxelApp {
         }
         self.seed_adopted_layout(pid, remote_key);
         self.rehide_held_panes(pid);
+        self.sidebar_order.project_changed(pid);
         self.project_panes_changed(cx);
         self.active_instance = self
             .workspace
@@ -30905,7 +30937,7 @@ impl MuxelApp {
     /// Whether the OS window SHOWING `iid`'s project is currently focused
     /// (the multi-window generalization of `self.window_active`).
     fn instance_window_active(&self, iid: Uuid) -> bool {
-        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+        let Some(pid) = self.sidebar_instance(iid).map(|i| i.project_id) else {
             return self.window_active;
         };
         match self.secondary_windows.iter().find(|s| s.pid == pid) {
@@ -31047,6 +31079,7 @@ impl MuxelApp {
             return;
         };
         let sec = self.secondary_windows.remove(ix);
+        self.sidebar_pointer(window_id, false, cx);
         self.sync_browser_visibility(cx);
         self.keyboard_panes.remove(&window_id);
         self.keyboard_waits.remove(&window_id);
@@ -31599,6 +31632,7 @@ impl MuxelApp {
                 };
                 let project = this.workspace.project_mut(pid)?;
                 remove(&mut project.layout, iid);
+                this.sidebar_order.project_changed(pid);
                 this.maximized = maximize_anchor_after_leave(this.maximized, &max_group, &[iid]);
                 let next = project
                     .layout
@@ -31677,6 +31711,8 @@ impl MuxelApp {
                 ) {
                     cx.notify();
                 }
+                // The person may have answered in the separate window.
+                self.record_sidebar(iid, chrono::Utc::now().timestamp_millis(), cx, false);
                 if let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) {
                     self.redock_into_layout(iid, pid, popout.redock, cx);
                     if typing {
@@ -31908,6 +31944,7 @@ impl MuxelApp {
                 .and_then(|p| p.layout.as_ref())
                 .is_some_and(|l| l.find_path(id).is_some())
         };
+        self.sidebar_order.project_changed(pid);
         // A layout from another computer still had it docked: that is its place.
         if alive(self, iid) {
             if let Some(p) = self.workspace.project_mut(pid) {
@@ -32596,6 +32633,7 @@ impl MuxelApp {
     }
 
     fn redock_for_restart(&mut self, iid: Uuid, cx: &mut Context<Self>) {
+        self.reset_sidebar_terminal(iid);
         // A browser that asked for it types there, not here.
         self.redock_and_close(iid, self.asker().is_none(), cx);
     }
@@ -34246,7 +34284,7 @@ impl MuxelApp {
 
     /// What `iid` and its project are called in the feed and the event log.
     fn pane_and_project_name(&self, iid: Uuid) -> (String, String) {
-        let inst = self.workspace.instance(iid);
+        let inst = self.sidebar_instance(iid);
         let title = inst.map(|i| i.display_name().to_string());
         let project = inst.and_then(|i| self.workspace.project(i.project_id));
         let project = project.map(|p| p.name.clone());
@@ -34288,7 +34326,7 @@ impl MuxelApp {
     fn in_startup_window(&self, iid: Uuid) -> bool {
         within_startup_window(
             self.launch_elapsed(iid),
-            self.startup_delay_ms(self.workspace.instance(iid)),
+            self.startup_delay_ms(self.sidebar_instance(iid)),
         )
     }
 
@@ -34301,15 +34339,17 @@ impl MuxelApp {
         let binding_rev = terminal.session().binding_revision();
         let raw_status = runtime.status;
         let submitted_turn = terminal.session().has_submitted_turn();
-        let instance = self.workspace.instance(iid);
+        let instance = self.sidebar_instance(iid);
+        let elapsed = self.launch_elapsed(iid);
+        let delay = self.startup_delay_ms(instance);
         let restoring = restore_activity_guard_active(
             self.restoring_activity.contains(&iid),
             submitted_turn,
-            terminal.completion_ready(),
-            self.launch_elapsed(iid),
-            self.startup_delay_ms(instance),
+            runtime.completion_ready,
+            elapsed,
+            delay,
         );
-        let unprompted = unprompted_working(terminal, self.in_startup_window(iid));
+        let unprompted = unprompted_working(terminal, within_startup_window(elapsed, delay));
         TerminalActivitySample {
             status: persisted_status(raw_status, instance, restoring || unprompted),
             raw_status,
@@ -34433,8 +34473,7 @@ impl MuxelApp {
         });
         // Chimes are for agents: a shell "finishes" every command it runs.
         let agent = self
-            .workspace
-            .instance(iid)
+            .sidebar_instance(iid)
             .is_some_and(|i| muxel_core::readaloud::is_agent_program(i.program.as_deref()));
         self.tell_browsers_of_pane(iid, news, agent, now);
         let alert = news.filter(|_| !attended);
@@ -34665,7 +34704,7 @@ impl MuxelApp {
             return false;
         };
         let since = card.since;
-        let Some(inst) = self.workspace.instance_mut(iid) else {
+        let Some(inst) = self.indexed_instance_mut(iid) else {
             return false;
         };
         if inst.activity.blocked_at == Some(since) {
@@ -34680,6 +34719,16 @@ impl MuxelApp {
 
     /// Report the decision without consuming the tick's completion or alerts.
     fn pane_attention(&self, inst: &Instance, now: i64, cx: &App) -> Option<PaneAttention> {
+        self.resolved_attention(inst, now, cx, false)
+    }
+
+    fn resolved_attention(
+        &self,
+        inst: &Instance,
+        now: i64,
+        cx: &App,
+        recorded: bool,
+    ) -> Option<PaneAttention> {
         use muxel_core::control::StartupBlockerKind;
         use muxel_terminal::{DecisionKind, ProgramStatusKind};
 
@@ -34716,6 +34765,21 @@ impl MuxelApp {
             return None;
         }
         let (asks, first_seen) = view.written_question(now)?;
+        let pending = !recorded && self.pending_completion(inst, view);
+        Some(PaneAttention {
+            kind: "asks",
+            since: if pending {
+                now
+            } else {
+                inst.activity.completed_at.unwrap_or(first_seen)
+            },
+            is_unread: pending || inst.activity.is_unread(),
+            asks: Some(asks),
+        })
+    }
+
+    // Only an out-of-tick read can be ahead of the recorded transition.
+    fn pending_completion(&self, inst: &Instance, view: &TerminalView) -> bool {
         let live = self.terminal_activity_sample(inst.id, view);
         let (preserve, _) =
             restored_activity_sample(live.restoring, live.submitted_turn, live.raw_status);
@@ -34730,18 +34794,7 @@ impl MuxelApp {
                 preserve,
             ),
         );
-        let pending =
-            matches!(transition, StatusTransition::Record { effect, .. } if effect.completed);
-        Some(PaneAttention {
-            kind: "asks",
-            since: if pending {
-                now
-            } else {
-                inst.activity.completed_at.unwrap_or(first_seen)
-            },
-            is_unread: pending || inst.activity.is_unread(),
-            asks: Some(asks),
-        })
+        matches!(transition, StatusTransition::Record { effect, .. } if effect.completed)
     }
 
     /// Whether what `iid` said last can be read out without anybody asking for it.
@@ -35237,12 +35290,14 @@ impl MuxelApp {
     /// panes first (they're waiting on the user), then done. Cycles past the
     /// currently active one.
     fn focus_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // All instances across projects, in a stable order.
+        // A pane in a second window can have joined before its first notify.
+        self.refresh_sidebar(cx);
+        // Use the published order, including while the pointer holds it still.
         let order: Vec<Uuid> = self
             .workspace
             .projects
             .iter()
-            .flat_map(|p| p.instances())
+            .flat_map(|p| self.sidebar_ids(p))
             .chain(
                 self.workspace
                     .instances
@@ -35251,18 +35306,21 @@ impl MuxelApp {
                     .map(|i| i.id),
             )
             .collect();
+        let now = chrono::Utc::now().timestamp_millis();
         let rank = |iid: &Uuid| -> Option<u8> {
-            let activity = self
-                .workspace
-                .instance(*iid)
-                .map(|instance| &instance.activity);
-            if activity.is_some_and(AgentActivity::summoned) {
+            let pane = self.sidebar_instance(*iid)?;
+            if pane.activity.summoned() || self.pane_attention(pane, now, cx).is_some() {
                 return Some(0);
             }
-            attention_rank(
-                self.terminals.get(iid).map(|v| v.read(cx).status()),
-                activity,
-            )
+            // A local project can still be unopened after a restart.
+            let view = self.terminals.get(iid).map(|v| v.read(cx));
+            if view
+                .and_then(|v| v.decision_card())
+                .is_some_and(|card| card.is_answered())
+            {
+                return None;
+            }
+            attention_rank(view.map(|v| v.status()), Some(&pane.activity))
         };
         // Rotate the list so the search starts just after the active instance,
         // then take blocked over done, earliest first.
@@ -36035,25 +36093,6 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// Swap two terminals' positions (sidebar or pane drag). Only within one project.
-    fn swap_terminals(&mut self, a: Uuid, b: Uuid, cx: &mut Context<Self>) {
-        let Some(pid) = self.workspace.instance(a).map(|i| i.project_id) else {
-            return;
-        };
-        if self.workspace.instance(b).map(|i| i.project_id) != Some(pid) {
-            return;
-        }
-        let ok = self
-            .workspace
-            .project_mut(pid)
-            .is_some_and(|p| swap_instances(&mut p.layout, a, b));
-        if ok {
-            self.project_panes_changed(cx);
-            self.persist();
-            cx.notify();
-        }
-    }
-
     /// Drop a dragged pane (title bar) onto pane `tgt_anchor`: center/none → swap
     /// the two panes; an edge → move the whole source pane to a split there.
     /// `src_anchor`/`tgt_anchor` are any instance in each pane; one project only.
@@ -36090,6 +36129,7 @@ impl MuxelApp {
             }
         });
         if ok {
+            self.sidebar_order.project_changed(pid);
             self.project_panes_changed(cx);
             self.persist();
             cx.notify();
@@ -36125,6 +36165,7 @@ impl MuxelApp {
             && let Some(p) = self.workspace.project_mut(pid)
         {
             set_tab_order(&mut p.layout, a, &order);
+            self.sidebar_order.project_changed(pid);
         }
     }
 
@@ -36264,6 +36305,7 @@ impl MuxelApp {
                 .is_some_and(|p| move_into_tabs(&mut p.layout, dragged, anchor))
         };
         if moved {
+            self.sidebar_order.project_changed(pid);
             // A pinned tab dragged out past an unpinned tab loses its pin.
             if dragged_pinned
                 && self.has_unpinned_left_of(dragged)
@@ -37843,6 +37885,7 @@ impl MuxelApp {
                                     .map(|s| (s.id, SharedString::from(s.name.clone())))
                                     .collect();
                                 move |menu, window, cx| {
+                                    Self::hold_for_menu(&entity, cx);
                                     let pin_label = if tab_pinned { t("Unpin") } else { t("Pin") };
                                     let menu = menu
                                         .item(
@@ -38973,7 +39016,8 @@ impl MuxelApp {
                     ))
             }))
             .children(detached.then(|| compact_tag(Tag::new()).child(t("kept"))))
-            .context_menu(move |menu, window, _cx| {
+            .context_menu(move |menu, window, cx| {
+                Self::hold_for_menu(&entity, cx);
                 let mut menu = menu
                     .item(
                         PopupMenuItem::new(t("New agent here"))
@@ -39780,8 +39824,7 @@ impl MuxelApp {
         col.into_any_element()
     }
 
-    /// A project's panes in the order the sidebar has them: those without a
-    /// worktree first, then each worktree's together.
+    /// The web panel still groups panes by worktree.
     fn panes_by_worktree(&self, project: &Project) -> Vec<(Option<Uuid>, Uuid)> {
         let mut panes: Vec<(Option<Uuid>, Uuid)> = Vec::new();
         let mut groups: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
@@ -39816,11 +39859,7 @@ impl MuxelApp {
                     ..Default::default()
                 };
             }
-            SidebarProject {
-                id,
-                panes: self.panes_by_worktree(project),
-                kept: self.kept_without_panes(project),
-            }
+            self.sidebar_project(id)
         });
         SidebarRows {
             window: window.viewport_size(),
@@ -39839,18 +39878,34 @@ impl MuxelApp {
 
         // A pane's row far out of view is left as an empty space. Where it sits
         // is known from the last draw, as long as no row has moved since.
-        let drawn = window.use_keyed_state("sidebar-drawn", cx, |_, _| SidebarDrawn::default());
+        let drawn = window.use_keyed_state("sidebar-drawn", cx, |window, cx| {
+            // This state lives for exactly the frames that show this window's list.
+            let app = entity.downgrade();
+            let id = window.window_handle().window_id();
+            let release = move |cx: &mut App| {
+                let _ = app.update(cx, |app, cx| app.sidebar_pointer(id, false, cx));
+            };
+            // A minimized window can stop painting before the next pointer check.
+            let hidden = release.clone();
+            let visibility = window.observe_window_visibility(move |state, _, cx| {
+                if state == WindowVisibility::Hidden {
+                    hidden(cx);
+                }
+            });
+            cx.on_release(move |_, cx| {
+                drop(visibility);
+                release(cx);
+            })
+            .detach();
+            SidebarDrawn::default()
+        });
         let scroll = drawn.read(cx).scroll.clone();
-        let rows = std::rc::Rc::new(self.sidebar_rows(scroll.bounds().size.width, window));
+        let rows = self.sidebar_rows(scroll.bounds().size.width, window);
         // A screen reader is told every row, and a name being edited has to stay
         // in the window, or what is typed goes nowhere.
         let usual = !window.is_a11y_active() && self.rename.is_none();
         let press = SidebarPress::default();
-        let unmoved = drawn.update(cx, |drawn, _| {
-            let unmoved = usual && drawn.rows.as_ref() == Some(&rows);
-            drawn.rows = usual.then(|| rows.clone());
-            unmoved
-        });
+        let unmoved = usual && drawn.read(cx).rows.as_ref() == Some(&rows);
         // Scrolling past an end is only taken back while drawing.
         let offset = scroll.offset().y.clamp(-scroll.max_offset().y, px(0.0));
         // Rows can grow or shrink a little without any having moved.
@@ -40114,6 +40169,7 @@ impl MuxelApp {
                     .row_menu(&press, {
                         let entity = entity.clone();
                         move |menu, window, cx| {
+                            Self::hold_for_menu(&entity, cx);
                             let mut menu = menu
                                 .item(
                                     PopupMenuItem::new(t("Rename"))
@@ -40536,24 +40592,23 @@ impl MuxelApp {
                 if !shown.panes.is_empty() {
                     list.push(div().h(px(4.0)).flex_none().into_any_element());
                 }
-                let mut shown_wt: HashSet<Uuid> = HashSet::new();
-                for &(wid_opt, iid) in &shown.panes {
-                    // Emit the worktree subheader before its first instance.
-                    if let Some(wid) = wid_opt
-                        && shown_wt.insert(wid)
-                    {
-                        list.push(self.sidebar_worktree_subheader(wid, &entity, window, cx));
+                for row in shown.panes.iter() {
+                    let iid = row.id;
+                    let mut held_height = None;
+                    if unmoved && let Some(place) = scroll.bounds_for_item(list.len()) {
+                        if place.bottom() < built_from || place.top() > built_to {
+                            empty.push(list.len());
+                            let space = div().flex_none().h(place.size.height);
+                            list.push(space.into_any_element());
+                            continue;
+                        }
+                        if self.sidebar_order.holding
+                            && drawn.read(cx).empty.binary_search(&list.len()).is_err()
+                        {
+                            held_height = Some(place.size.height);
+                        }
                     }
-                    if unmoved
-                        && let Some(place) = scroll.bounds_for_item(list.len())
-                        && (place.bottom() < built_from || place.top() > built_to)
-                    {
-                        empty.push(list.len());
-                        let space = div().flex_none().h(place.size.height);
-                        list.push(space.into_any_element());
-                        continue;
-                    }
-                    let inst = self.workspace.instance(iid);
+                    let inst = self.sidebar_instance(iid);
                     let program = inst.and_then(|i| i.program.clone());
                     let kind = inst.map_or(InstanceKind::Terminal, |i| i.kind);
                     let custom = inst
@@ -40620,11 +40675,14 @@ impl MuxelApp {
                         && self.rename_origin == Some(RenameOrigin::InstanceSidebar)
                         && self.sidebar_has_rename_box(window);
                     let hover_col = cx.theme().sidebar_accent.opacity(0.45);
-                    let drop_hl = cx.theme().primary.opacity(0.3);
                     let mut base = div()
                         .id(SharedString::from(format!("inst-row-{}", iid.simple())))
                         .debug_selector(move || format!("inst-row-{}", iid.simple()))
-                        .ml_4()
+                        // A changing title mustn't push the next target under the pointer.
+                        .when_some(held_height, |row, height| {
+                            row.flex_none().h(height).overflow_hidden()
+                        })
+                        .ml(px(16.0 + 12.0 * row.depth.min(4) as f32))
                         .mr_1()
                         .px_2()
                         .py_1()
@@ -40638,6 +40696,15 @@ impl MuxelApp {
                             cx.theme().sidebar
                         })
                         .children(summon_mark(inst, cx))
+                        .children((row.waiting_workers > 0).then(|| {
+                            let count = row.waiting_workers;
+                            div()
+                                .debug_selector(move || format!("sidebar-worker-count-{count}"))
+                                .flex_none()
+                                .text_xs()
+                                .font_semibold()
+                                .child(format!("{count} ?"))
+                        }))
                         .child(instance_icon(
                             kind,
                             program.as_deref(),
@@ -40655,7 +40722,9 @@ impl MuxelApp {
                         ))
                         // Worktree dot (matches the pane outline color).
                         .children(
-                            self.instance_worktree_color(iid)
+                            inst.and_then(|i| i.worktree_id)
+                                .and_then(|id| self.workspace.worktree(id))
+                                .map(|w| worktree_color(w.color))
                                 .map(|c| div().size(px(8.0)).rounded_full().flex_none().bg(c)),
                         );
                     if !is_sel {
@@ -40724,15 +40793,10 @@ impl MuxelApp {
                                 let label = ghost_label.clone();
                                 cx.new(move |_| DragGhost { label, offset })
                             })
-                            .on_drop::<DragInstance>(cx.listener(
-                                move |this, p: &DragInstance, _w, cx| {
-                                    this.swap_terminals(p.iid, iid, cx)
-                                },
-                            ))
-                            .drag_over::<DragInstance>(move |s, _, _, _| s.bg(drop_hl))
                             .row_menu(&press, {
                                 let entity = entity.clone();
-                                move |menu, window, _cx| {
+                                move |menu, window, cx| {
+                                    Self::hold_for_menu(&entity, cx);
                                     menu.item(
                                         PopupMenuItem::new(t("Rename"))
                                             .icon(Icon::empty().path("icons/pencil.svg"))
@@ -40776,15 +40840,17 @@ impl MuxelApp {
                     list.push(row);
                 }
 
-                // Kept (detached) worktrees: a subheader with no instances.
-                for &wid in &shown.kept {
+                // Rows from different worktrees can be neighbours.
+                for &wid in &shown.worktrees {
                     list.push(self.sidebar_worktree_subheader(wid, &entity, window, cx));
                 }
             }
         }
 
-        let gaps = (!empty.is_empty())
-            .then(|| fill_sidebar_gaps(empty, drawn.clone(), entity.entity_id(), cx));
+        drawn.update(cx, |drawn, _| {
+            drawn.rows = usual.then_some(rows);
+            drawn.empty = empty;
+        });
         let clear = press.clone();
         let target = press.clone();
         let sidebar = div()
@@ -40797,7 +40863,7 @@ impl MuxelApp {
             .flex_col()
             .bg(cx.theme().sidebar)
             .children(list)
-            .children(gaps)
+            .child(sidebar_frame(drawn, entity))
             .capture_any_mouse_down(move |_, _, _| {
                 clear.take();
             })
@@ -43186,11 +43252,12 @@ impl MuxelApp {
     }
 
     fn focus_sibling(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_sidebar(cx);
         let next = self
             .window_pid(window)
             .and_then(|pid| self.workspace.project(pid))
             .and_then(|p| {
-                let instances = p.instances();
+                let instances = self.sidebar_ids(p);
                 if instances.is_empty() {
                     return None;
                 }
