@@ -10,7 +10,9 @@ use gpui::{
     Window, WindowHandle,
 };
 use muxel_core::control::AgentState;
-use muxel_core::ssh::{PANE_NO_TMUX_EXIT, PANE_UNLISTED_EXIT, PANE_WORKTREE_GONE_EXIT};
+use muxel_core::ssh::{
+    PANE_NO_TMUX_EXIT, PANE_NOT_STARTED_EXIT, PANE_UNLISTED_EXIT, PANE_WORKTREE_GONE_EXIT,
+};
 use muxel_core::tmux::SessionTarget;
 use muxel_core::{
     AgentPreset, Instance, PaneNode, PostRunAction, Project, RemoteHost, RemoteLayout, RemoteOs,
@@ -356,6 +358,7 @@ fn a_conversation_that_never_started_isnt_resumed() {
                     let instance = app.workspace.instance_mut(iid).unwrap();
                     *instance = Instance {
                         id: iid,
+                        from_peer: code == PANE_NOT_STARTED_EXIT,
                         session_started: started,
                         worktree_path: Some("/home/fixture/gone".into()),
                         tmux_session: Some("fixture".into()),
@@ -381,7 +384,11 @@ fn a_conversation_that_never_started_isnt_resumed() {
                 })
                 .unwrap()
         };
-        for code in [PANE_NO_TMUX_EXIT, PANE_WORKTREE_GONE_EXIT] {
+        for code in [
+            PANE_NO_TMUX_EXIT,
+            PANE_WORKTREE_GONE_EXIT,
+            PANE_NOT_STARTED_EXIT,
+        ] {
             assert!(
                 !started_after(code, false),
                 "Restart resumes one that isn't there: {code}"

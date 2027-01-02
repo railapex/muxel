@@ -69,6 +69,25 @@ fn a_local_pane_from_the_layout_file_is_not_started_without_its_session() {
 }
 
 #[test]
+fn restart_explains_why_a_literal_command_stays_stopped() {
+    with_app(&Settings::default(), |app, window, cx| {
+        let pid = local_project(app);
+        let mut pane = Instance::shell(pid);
+        pane.literal_argv = true;
+        pane.from_peer = true;
+        let iid = pane.id;
+        app.workspace.add_instance(pane);
+        let before = app.notifications.len();
+        app.restart_agent(iid, window, cx);
+        assert!(app.notifications.len() > before);
+        let item = app.notifications.last().unwrap();
+        assert!(item.subtitle.contains("Start it here"));
+        assert!(app.workspace.instance(iid).unwrap().from_peer);
+        assert!(!app.terminal_launching.contains_key(&iid));
+    });
+}
+
+#[test]
 fn a_literal_pane_from_the_layout_file_shows_its_command_first() {
     with_app(&Settings::default(), |app, _, _| {
         let project = local_project(app);
