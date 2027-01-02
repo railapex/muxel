@@ -9,6 +9,14 @@ use gpui::{
 };
 use uuid::Uuid;
 
+mod order_tests;
+
+// TestWindow::is_hovered always returns false and has no setter.
+#[cfg(windows)]
+pub(super) struct MouseOutside;
+#[cfg(windows)]
+impl gpui::Global for MouseOutside {}
+
 /// The main window's sidebar, with the panes a test gave it.
 struct Sidebar<'a> {
     main: &'a Main,

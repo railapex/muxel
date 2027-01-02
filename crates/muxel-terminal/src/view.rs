@@ -6064,8 +6064,7 @@ impl TerminalView {
     /// the status rests on evidence that may be the old conversation's; the
     /// app then neither notifies for it nor records it as the last status seen.
     pub fn status_attributable(&self) -> bool {
-        self.runtime_snapshot()
-            .is_attributable_to(self.session.binding_revision())
+        self.runtime.attributable && self.runtime.binding_rev == self.session.binding_revision()
     }
 
     /// Whether this terminal has observed provider-owned Ready/Idle or a

@@ -1044,8 +1044,8 @@ feature is added or changed, update the matching entry here in the same change**
   inherits the source's; otherwise a fresh worktree is created (toggle on).
 - **Visual coding** — the pane outline + glow tint to the worktree color, a name
   badge on a uniform pane, a per-tab color dot, and a matching dot in the sidebar.
-- **Sidebar grouping** — panes are grouped under colored worktree subheaders;
-  rename a worktree inline or from the context menu.
+- **Worktrees in the desktop sidebar** — the color dot stays with each pane.
+  Worktrees are listed below the panes for renaming and other actions.
 - **Dispose flow** — when a worktree's last pane closes (or its agent exits), a
   clean worktree is removed silently unless another local pane uses its folder.
   This includes a Claude conversation that will resume there, even after a move.
@@ -2875,10 +2875,18 @@ feature is added or changed, update the matching entry here in the same change**
   the Changes panel commits a file that git lists as in conflict while git still finds
   conflict markers in it. When **Commit all** fails, you get your message back if the
   same project is open and the message box is empty.
+- **Desktop sidebar order** — In each project the agents waiting for you come
+  first, longest wait first. Other running terminals follow, most recently
+  started, woken or typed into first. Stopped terminals follow by last work.
+  Workers follow the same order under the agent that started them. Its count
+  shows how many workers are waiting for you. Files and pages follow the
+  terminals. Rows keep their order and height under the pointer or an open
+  menu. Renaming also holds the order. New and closed panes appear or
+  disappear immediately. Next and Previous Pane follow the list.
 - **Reorder & rearrange** — reorder projects by dragging a row, or right-click a
   project → **Move up** / **Move down** (disabled at the ends) for an explicit,
-  discoverable alternative; the order persists. Swap/move instances between panes
-  from the sidebar.
+  discoverable alternative; the order persists. Drag a row or tab onto a pane
+  to dock it. Dropping onto a session row no longer swaps tabs.
 - **Instance names** — muxel persists each program's changing auto-title after a
   short debounce, so restored panes and resume views keep their useful names.
   Custom inline names remain a separate override; clearing one falls back to the
@@ -3523,7 +3531,8 @@ feature is added or changed, update the matching entry here in the same change**
   on `Ctrl+<`: Ctrl with the keys that type that character, if they need no
   `AltGr`. Also: a cheat-sheet overlay (`Ctrl+?`), `Ctrl+Shift+G` to toggle the
   "new agents get a git worktree" switch, `Ctrl+Shift+A` to focus the next agent
-  needing attention (blocked, then done) in whichever project it's in, even
+  needing attention in sidebar order (questions and requests, then unread
+  finishes) in whichever project it's in, even
   behind a full view such as the Dashboard, and `Cmd+Q` (`Ctrl+Q` elsewhere) to
   quit from any focus.
 - **Behavior** — immediate-save appearance, confirm destructive actions, quit

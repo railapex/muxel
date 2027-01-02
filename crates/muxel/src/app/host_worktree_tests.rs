@@ -194,13 +194,11 @@ fn a_worktree_on_a_host_stays_in_the_sidebar_without_its_panes() {
             let mut close = |iid| {
                 main.update(cx, |app, _, cx| {
                     app.close_instance_inner(iid, "test", cx);
-                    app.kept_without_panes(app.workspace.project(fx.pid).unwrap())
+                    app.refresh_sidebar(cx);
+                    app.sidebar_project(fx.pid).worktrees
                 })
             };
-            assert!(
-                close(ids[0]).is_empty(),
-                "{session:?}: a pane is still in it"
-            );
+            assert_eq!(close(ids[0]), [wid], "{session:?}: a pane is still in it");
             assert_eq!(close(ids[1]), [wid], "{session:?}: out of reach");
         }
     });

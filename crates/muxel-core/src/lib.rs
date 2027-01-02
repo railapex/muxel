@@ -42,6 +42,7 @@ pub mod rich_copy;
 mod saved_item;
 pub mod session_discovery;
 mod shell;
+pub mod sidebar;
 pub mod skills;
 pub mod sound_alert;
 pub mod ssh;
@@ -82,7 +83,7 @@ pub use pane::{
     FocusDir, LeafData, PaneNode, SplitDirection, add_tab, add_tab_at, focus_in_direction,
     move_into_split, move_into_tabs, move_pane_beside, move_tab_to, move_tab_to_gap,
     place_peer_panes, remove, set_active_tab, set_split_sizes, set_tab_order, split, split_beside,
-    swap_instances, swap_panes,
+    swap_panes,
 };
 pub use readaloud::{ReadAloudAuto, ReadAloudScope};
 pub use saved_item::{SavedItem, SavedKind};
@@ -2003,7 +2004,10 @@ impl Workspace {
     /// lists a pane-less worktree only when detached, so one left attached can't
     /// be reached. Instances held for close still count as using theirs. Returns
     /// whether anything changed.
-    pub fn detach_unused_worktrees(&mut self, candidate: impl Fn(&Worktree) -> bool) -> bool {
+    pub fn detach_unused_worktrees(
+        &mut self,
+        mut candidate: impl FnMut(&Worktree) -> bool,
+    ) -> bool {
         let used: std::collections::HashSet<Uuid> = self
             .instances
             .iter()

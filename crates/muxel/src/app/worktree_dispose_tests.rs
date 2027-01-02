@@ -107,8 +107,8 @@ fn worktree_commit_returns_to_the_window_before_cleanup() {
                     app.dispose_worktree_commit(cx);
                 }
                 assert!(wt.path.exists(), "Git ran in the window");
-                let project = app.workspace.project(fx.pid).unwrap();
-                assert!(app.kept_without_panes(project).contains(&wt.wid));
+                app.refresh_sidebar(cx);
+                assert!(app.sidebar_project(fx.pid).worktrees.contains(&wt.wid));
                 app.review_worktree(wt.wid, cx);
                 assert!(app.pending_worktree_dispose.is_empty(), "asked twice");
                 app.notifications.clear();
@@ -220,9 +220,9 @@ fn a_worktree_commit_cannot_merge_or_remove_after_leaving() {
             cx.run_until_parked();
             assert_eq!(there(cx, main, fx, &wt), [true; 3], "{leaving}");
             if leaving == "workspace" {
-                main.update(cx, |app, _, _| {
-                    let project = app.workspace.project(fx.pid).unwrap();
-                    assert!(app.kept_without_panes(project).contains(&wt.wid));
+                main.update(cx, |app, _, cx| {
+                    app.refresh_sidebar(cx);
+                    assert!(app.sidebar_project(fx.pid).worktrees.contains(&wt.wid));
                 });
             }
             assert_eq!(fx.a.git(&["rev-parse", "main"]), before);
@@ -931,19 +931,21 @@ fn a_run_keeps_a_worktree_with_a_submodule_set_up() {
         assert_eq!(there(cx, main, fx, &wt), [true; 3]);
         let notice = last_notice(cx, main);
         assert!(notice.contains("Discard worktree"), "{notice}");
-        main.update(cx, |app, _, _| {
+        main.update(cx, |app, _, cx| {
             assert!(
                 app.workspace.instance(pane).is_some(),
                 "the pane in it closed"
             );
-            let project = app.workspace.project(fx.pid).unwrap();
-            assert!(
-                app.kept_without_panes(project).is_empty(),
+            app.refresh_sidebar(cx);
+            assert_eq!(
+                app.sidebar_project(fx.pid).worktrees,
+                [wt.wid],
                 "it's there twice"
             );
             app.workspace.project_mut(fx.pid).unwrap().layout = None;
-            let project = app.workspace.project(fx.pid).unwrap();
-            assert_eq!(app.kept_without_panes(project), [wt.wid]);
+            app.sidebar_order.project_changed(fx.pid);
+            app.refresh_sidebar(cx);
+            assert_eq!(app.sidebar_project(fx.pid).worktrees, [wt.wid]);
         });
     });
 }
