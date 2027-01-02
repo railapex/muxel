@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+mod opened;
+
 use super::control_api::request_tests::ask;
 use super::pending_quit_tests::wait_for_enter;
 use super::popout_lifecycle_tests::{in_order, with_app, with_app_drawing_in};
@@ -1092,7 +1094,7 @@ fn expiry_checks_later_members_after_the_previous_close() {
                 assert_eq!(group.members, [first, changed, last]);
                 group.checking = true;
                 app.finish_close_expiry_with_facts(gid, cx, |app, iid, _| {
-                    let mut current = app.closing[&iid].facts;
+                    let mut current = app.closing[&iid].facts.unwrap();
                     // Model a new prompt mark arriving while the first member
                     // closes. The other panes retain their certified facts.
                     if iid == changed && app.workspace.instance(first).is_none() {
@@ -1301,7 +1303,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                     assert!(app.confirm.is_none());
                     assert!(app.is_closing(iid));
                     assert_eq!(
-                        app.closing[&iid].facts.evidence,
+                        app.closing[&iid].facts.unwrap().evidence,
                         CloseEvidence::UnmarkedPrompt
                     );
                     app.undo_close(app.close_groups[0].id, window, cx);
@@ -1317,7 +1319,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                     assert!(app.confirm.is_none());
                     assert!(app.is_closing(iid));
                     assert_eq!(
-                        app.closing[&iid].facts.evidence,
+                        app.closing[&iid].facts.unwrap().evidence,
                         CloseEvidence::UnmarkedPrompt
                     );
                     assert!(!child.exited());
@@ -1363,7 +1365,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
             wait_prompt(cx, "Write-Output MUXEL_UNSENT");
             window
                 .update(cx, |app, _, cx| {
-                    app.accept_close_request(vec![iid], true, cx);
+                    app.accept_close_request(vec![iid], Vec::new(), true, cx);
                     assert!(!app.is_closing(iid), "idle-only must keep the draft open");
                     app.request_close_instance(iid, cx);
                     assert!(app.confirm.is_none());
@@ -1466,7 +1468,7 @@ fn powershell_close_evidence(scenario: ShellCloseScenario) {
                 assert!(app.is_closing(iid), "marked idle prompt did not enter Undo");
                 let group = app.close_groups.last().unwrap();
                 assert!(!app.closing[&iid].forced);
-                (group.id, group.deadline, app.closing[&iid].facts)
+                (group.id, group.deadline, app.closing[&iid].facts.unwrap())
             })
             .unwrap();
         if matches!(scenario, QuietAtExpiry | UndoPendingExpiry) {
@@ -2071,8 +2073,8 @@ fn workspace_switch_keeps_newly_working_hold_and_finishes_unchanged_hold() {
                 for iid in [held, changed] {
                     let hold = &app.closing[&iid];
                     assert!(!hold.forced);
-                    assert_eq!(hold.facts.evidence, CloseEvidence::Title);
-                    assert_eq!(hold.facts.status, AgentState::Idle);
+                    assert_eq!(hold.facts.unwrap().evidence, CloseEvidence::Title);
+                    assert_eq!(hold.facts.unwrap().status, AgentState::Idle);
                 }
             })
             .unwrap();
@@ -2830,7 +2832,10 @@ fn request_quiet_departure_close(app: &mut MuxelApp, iid: Uuid, cx: &mut gpui::C
     assert!(app.confirm.is_none());
     assert!(app.is_closing(iid));
     assert!(!app.closing[&iid].forced);
-    assert_eq!(close_class(app.closing[&iid].facts), CloseClass::Quiet);
+    assert_eq!(
+        close_class(app.closing[&iid].facts.unwrap()),
+        CloseClass::Quiet
+    );
 }
 
 fn agent_output_terminal(
@@ -2955,8 +2960,8 @@ fn argv_startup_report_working_requires_a_decision_when_undo_expires() {
                     assert!(app.confirm.is_none());
                     let held = &app.closing[&iid];
                     assert!(!held.forced);
-                    assert_eq!(held.facts.evidence, initial.2);
-                    (held.facts, app.close_groups[0].deadline)
+                    assert_eq!(held.facts.unwrap().evidence, initial.2);
+                    (held.facts.unwrap(), app.close_groups[0].deadline)
                 })
                 .unwrap();
             if idle_at_admission {
@@ -5254,7 +5259,6 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
             window
                 .update(cx, |app, window, cx| {
                     app._status_timer = gpui::Task::ready(());
-                    let root = app.workspace.project(pid).unwrap().root_path.clone();
                     app.request_close_instance(pane, cx);
                     match choice {
                         "discard" => app.dispose_worktree_discard(cx),
@@ -5272,6 +5276,12 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
                     assert!(app.pending_worktree_dispose.is_empty(), "it asks twice");
                     app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
                     assert!(app.workspace.instance(pane).is_none());
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(cx, |app, _| {
+                    let root = &app.workspace.project(pid).unwrap().root_path;
                     assert_eq!(path.is_dir(), choice == "keep");
                     assert_eq!(app.workspace.worktree(wid).is_some(), choice == "keep");
                     assert!(app.pending_worktree_dispose.is_empty());
@@ -5282,7 +5292,7 @@ fn review_close_worktree_actions_execute_only_after_the_hold_finishes() {
                         );
                     } else if choice == "commit" {
                         let output = std::process::Command::new("git")
-                            .current_dir(&root)
+                            .current_dir(root)
                             .args(["show", "muxel/clean-close-fixture:draft.txt"])
                             .output()
                             .unwrap();
@@ -6039,12 +6049,13 @@ fn a_pending_kill_for_another_pane_does_not_hold_a_file_answer() {
                 app.request_close_instance(member, cx);
                 app.dispose_worktree_discard(cx);
                 app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
-                assert!(
-                    !path.exists(),
-                    "another pane's kill held this worktree's answer"
-                );
             })
             .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !path.exists(),
+            "another pane's kill held this worktree's answer"
+        );
         wait_for_exit(cx, &member_child);
     });
 }
@@ -6644,6 +6655,56 @@ fn a_workflow_that_closes_the_pane_leaves_no_answer_behind() {
     }
 }
 
+/// The outer status still says just "?? other/" after the second write.
+#[test]
+fn discard_keeps_an_edit_inside_a_clone_during_undo() {
+    with_app(|cx, window| {
+        let pid = project(cx, window);
+        let (pane, _, child) = terminal(cx, window, pid);
+        let (wid, path) = clean_worktree(cx, window, pid, pane);
+        let other = path.join("other");
+        let file = other.join("src/file");
+        std::fs::create_dir_all(other.join("src")).unwrap();
+        git_fixture(&other, &["init", "-q"]);
+        std::fs::write(&file, "first").unwrap();
+        git_fixture(&other, &["add", "src/file"]);
+        git_fixture(&other, &["commit", "-qm", "inside"]);
+        window
+            .update(cx, |app, _, cx| {
+                app._status_timer = gpui::Task::ready(());
+                app.settings.confirm_close_terminal = false;
+                app.request_close_instance(pane, cx);
+                assert_eq!(app.pending_worktree_dispose.front().unwrap().wid, wid);
+                app.dispose_worktree_discard(cx);
+                assert!(app.is_closing(pane));
+                std::fs::write(&file, "later").unwrap();
+                app.expire_closes(Instant::now() + Duration::from_secs(16), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "later");
+        window
+            .update(cx, |app, _, cx| {
+                assert!(
+                    app.kept_without_panes(app.workspace.project(pid).unwrap())
+                        .contains(&wid)
+                );
+                assert!(
+                    app.notifications
+                        .iter()
+                        .any(|n| n.subtitle.contains("another Git repository"))
+                );
+                app.review_worktree(wid, cx);
+                assert_eq!(app.pending_worktree_dispose.front().unwrap().wid, wid);
+                app.dispose_worktree_discard(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!path.exists(), "a fresh Discard from Resolve still applies");
+        wait_for_exit(cx, &child);
+    });
+}
+
 /// Nothing comes in between here, however the two panes run. Then Discard has to do its work.
 #[test]
 fn an_ordinary_discard_removes_the_worktree() {
@@ -6697,10 +6758,16 @@ fn an_ordinary_discard_removes_the_worktree() {
                     }
                     assert!(path.is_dir(), "{way}: the files went before the last kill");
                     confirm_local_kill(app, pid, last, &last_session, cleanup, cx);
-                    assert!(!path.exists(), "{way}: Discard left the folder");
-                    assert!(app.workspace.worktree(wid).is_none(), "{way}");
                 })
                 .unwrap();
+            cx.run_until_parked();
+            assert!(!path.exists(), "{way}: Discard left the folder");
+            assert!(
+                window
+                    .read_with(cx, |app, _| app.workspace.worktree(wid).is_none())
+                    .unwrap(),
+                "{way}"
+            );
         });
     }
 }

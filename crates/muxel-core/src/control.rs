@@ -39,7 +39,10 @@ pub use request::{capabilities, read_request, request_version};
 pub mod theme;
 pub use theme::{ThemeChoice, ThemeRequest};
 mod new;
-pub use new::{MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane};
+pub use new::{
+    MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane,
+    place_new_pane_beside,
+};
 mod startup;
 pub use startup::{StartupFailure, StartupTurn, StartupTurnOwner, StartupTurnState};
 mod delivery;
@@ -72,6 +75,10 @@ pub const CLOSE_VERSION: u32 = 9;
 pub const LABEL_VERSION: u32 = 14;
 /// Open a web page in a project.
 pub const OPEN_VERSION: u32 = 17;
+/// Refuse to silently attach a parent on a host that predates --top-level.
+pub const TOP_LEVEL_VERSION: u32 = 18;
+/// Both choices are explicit. A version 9 caller only meant its named panes.
+pub const CLOSE_OPENED_VERSION: u32 = 19;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -260,6 +267,8 @@ pub enum Command {
         agents: Vec<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_opened: Option<bool>,
     },
     /// The Tasks panel's open tasks.
     TaskList,
@@ -755,6 +764,12 @@ pub struct AgentInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub project: String,
     pub project_id: String,
     /// `terminal`, `editor` or `browser`.
@@ -775,6 +790,11 @@ pub struct AgentInfo {
     /// When the agent last started working, finished or blocked (unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_since: Option<i64>,
+    /// Last finish or request for input, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_spoke_at: Option<i64>,
+    #[serde(default)]
+    pub is_unread: bool,
     /// This run of the pane's terminal: a new id each time muxel opens a terminal
     /// for the pane (starting or restarting its program, reconnecting or
     /// recovering its session, reopening its workspace), so a caller can tell
@@ -831,14 +851,7 @@ pub fn short_id(id: Uuid) -> String {
 
 /// The latest lifecycle transition an agent has recorded (unix ms).
 pub fn status_since(activity: &AgentActivity) -> Option<i64> {
-    [
-        activity.work_started_at,
-        activity.completed_at,
-        activity.blocked_at,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
+    activity.last_lifecycle_at()
 }
 
 /// The [`AgentInfo::launch_id`] of an agent in `state` whose pane's terminal has
@@ -1882,7 +1895,7 @@ usage: muxel ctl <command> [args]
                                  show, follow or clear a local desktop theme
   projects                       list projects
   panes [PROJECT]                pane layout and agents (all projects, or one)
-  new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
+  new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down]
               [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait]
               [--system-prompt TEXT | --system-prompt-file PATH]
               [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]
@@ -1906,7 +1919,7 @@ usage: muxel ctl <command> [args]
   answer AGENT OPTION [--force]  pick a numbered option of a pending question
   keys AGENT KEY... [--force]    press keys: enter esc tab shift-tab up down
                                  left right backspace space ctrl-c, or a character
-  close AGENT... [--force]       close named terminals, pages and saved files
+  close AGENT... [--force] [--keep-opened]  close sessions and what they opened
   task list                      open tasks in the Tasks panel
   task show TASK                 one task and its notes
   task take TASK                 assign a task to yourself and start it
@@ -1987,7 +2000,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
         }
         "new" => {
-            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
+            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --top-level leaves the pane without a recorded parent. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply. The --top-level option requires protocol v18."
         }
         "new-status" => {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
@@ -2020,7 +2033,7 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl open PROJECT URL\nAdd an http or https page without a user name or password. Requires outside control and the built-in browser. On Windows and macOS, a new tab waits until it is visible in the active window, even for the first tab of an empty project. A matching tab is reused without reloading. Returns agent, uuid and waiting (true while the tab waits to open). Reopening a workspace restores pages as usual. On Linux a separate helper window opens, both IDs are null and waiting is false. If the helper fails to start, open returns an error."
         }
         "close" => {
-            "usage: muxel ctl close AGENT... [--force]\nClose named terminals, pages and editors, all or none. `focused` requires a pane with the keyboard in an active muxel window. Name the pane explicitly when another app is in front or a web page has the keyboard. The user has 15 seconds to Undo a running terminal or page close. Undo restores only the page address. An exited terminal with no session left and a saved file close immediately. Unsaved text refuses even with --force. Terminals need the same permissions as typing. A busy or uncertain terminal needs --force, which skips its final work check. Check refused for the panes that kept the batch open."
+            "usage: muxel ctl close AGENT... [--force] [--keep-opened]\nClose named terminals, pages and editors, all or none. A session takes the files, diffs and pages it last opened unless you pass --keep-opened. It never takes another terminal. The reply lists the panes that closed together. Unsaved text refuses the whole request even with --force. `focused` requires a pane with the keyboard in an active muxel window. Name the pane explicitly when another app is in front or a web page has the keyboard. The user has 15 seconds to Undo a group, a running terminal or a page. Undo restores only the page address. Alone, an exited terminal with no session left and a saved file close immediately. Terminals need the same permissions as typing. A busy or uncertain terminal needs --force, which skips its final work check. Check refused for the panes that kept the batch open."
         }
         "task" => {
             "usage: muxel ctl task list | show TASK | take TASK | progress TASK TEXT [--percent N] [--status in_progress|blocked|done]\nWork with the Tasks panel. TASK is a task id or the start of one. With outside control off, a local task pane may use these on its own task if its environment reaches the agent's tools. The CLI reads the pane ID and per-launch proof from that environment. Relaunch older task panes to get a proof. progress adds a note; agents should report every meaningful step, and --status done when the task is finished."
@@ -2151,6 +2164,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     let mut full = false;
     let mut turn = false;
     let mut force = false;
+    let mut keep_opened = false;
     let mut launch_id: Option<Uuid> = None;
     let mut session_id: Option<String> = None;
     let mut lines: Option<usize> = None;
@@ -2168,6 +2182,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             "--full" => full = true,
             "--turn" => turn = true,
             "--force" => force = true,
+            "--keep-opened" if cmd == "close" => keep_opened = true,
             "--launch-id" => {
                 let value = it.next().ok_or("--launch-id needs an ID")?;
                 launch_id = Some(Uuid::parse_str(value).map_err(|_| "--launch-id needs a UUID")?);
@@ -2294,14 +2309,18 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
         "close" => {
             agent(&words)?;
             if full || turn || lines.is_some() || timeout.is_some() {
-                return Err("usage: muxel ctl close AGENT... [--force]".into());
+                return Err("usage: muxel ctl close AGENT... [--force] [--keep-opened]".into());
             }
             let mut seen = std::collections::HashSet::new();
             let agents = words
                 .into_iter()
                 .filter(|s| seen.insert(s.clone()))
                 .collect();
-            Command::Close { agents, force }
+            Command::Close {
+                agents,
+                force,
+                keep_opened: Some(keep_opened),
+            }
         }
         "wait" => {
             at_most(1)?;
@@ -2596,11 +2615,12 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   many agents are working / blocked / done / idle.
 - `muxel ctl panes [PROJECT]` - the pane layout and every agent in it: id, name,
   program, model, status, which pane it's in, and which one the user has focused.
-- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
+- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down]
   [--focus] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]` - open a terminal as a
   new tab: in your own pane's group when you run it from one of that project's
   panes, otherwise in the group the user has focused. `--split right|down` makes
   a new pane beside that group instead. PROJECT resolves as for `panes`.
+  `--top-level` leaves the new session without a recorded parent.
   DIR must be an existing absolute directory; it defaults to the project root
   and may be a linked worktree or another directory. A preset matches its name
   or id; omitting both launch choices uses the toolbar's preset for that project.
@@ -2852,13 +2872,20 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   Both IDs are null and `waiting` is false on Linux, where
   the browser opens in a separate window (`window` is `helper`). If the helper
   fails to start, the request fails without opening the system browser.
-- `muxel ctl close AGENT... [--force]` - close named terminals, pages and editors.
+- `muxel ctl close AGENT... [--force] [--keep-opened]` - a named session also
+  closes the saved local files, diffs and pages it last opened. Other terminals,
+  panes with the keyboard or moving between windows, remote file previews,
+  files with disk notices and files whose text went to a web panel stay open.
+  Use `--keep-opened` to close only named panes. The reply lists each pane
+  in `panes`, with `opened_by` for those closing with a session.
   `focused` requires a pane with the keyboard in an active muxel window.
-  If any refuse, all stay open and `refused` lists the reasons. A saved file
-  closes immediately. Unsaved text refuses even with `--force` (`unsaved_text`).
-  Terminals need the same permissions as typing. An exited terminal with no
-  session left closes immediately. Running terminals and pages give the user
-  15 seconds to Undo. A page gets only its address back. The reply gives
+  If any refuse, all stay open and `refused` lists the reasons. Unsaved text
+  refuses even with `--force` (`unsaved_text`). Terminals need the same permissions
+  as typing. A saved file closed alone or an exited terminal with no session
+  left closes immediately. Running terminals and pages have a 15-second Undo.
+  Files, diffs and pages taken along close immediately. Undo opens fresh tabs
+  from their paths and addresses. A page loses history and form entries.
+  The reply gives
   `undo_until` in Unix milliseconds, or null for an immediate close. Use
   `--force` only if willing to interrupt work. A busy or uncertain pane then
   closes without a final work check. Quiet panes are checked again.
@@ -3585,21 +3612,27 @@ mod tests {
         for (args, command) in [
             (
                 words(&["close", "a", "b", "a", "--force"]),
-                serde_json::json!({"cmd":"close","agents":["a","b"],"force":true}),
+                serde_json::json!({"cmd":"close","agents":["a","b"],"force":true,"keep_opened":false}),
             ),
             (
                 words(&["close", "a"]),
-                serde_json::json!({"cmd":"close","agents":["a"]}),
+                serde_json::json!({"cmd":"close","agents":["a"],"keep_opened":false}),
+            ),
+            (
+                words(&["close", "--keep-opened", "a"]),
+                serde_json::json!({"cmd":"close","agents":["a"],"keep_opened":true}),
             ),
         ] {
             let CliCommand::Request(parsed) = parse_cli(&args).unwrap() else {
                 panic!("expected a request");
             };
-            assert_eq!(super::request_version(&parsed), 9);
+            assert_eq!(super::request_version(&parsed), 19);
             assert_eq!(serde_json::to_value(parsed).unwrap(), command);
         }
         for args in [
             words(&["close", "--force"]),
+            words(&["close", "--keep-opened"]),
+            words(&["send", "a", "text", "--keep-opened"]),
             words(&["close", "a", "--session-id", "s"]),
             words(&["close", "a", "--lines", "2"]),
         ] {
@@ -3856,6 +3889,9 @@ mod tests {
             uuid: id(7),
             name: "Claude".into(),
             label: None,
+            opened_by: None,
+            opened_at: None,
+            created_at: None,
             project: "p".into(),
             project_id: "11111111".into(),
             kind: "terminal".into(),
@@ -3866,6 +3902,8 @@ mod tests {
             status: Some(AgentState::NotRunning),
             blocked_by: None,
             status_since: None,
+            last_spoke_at: None,
+            is_unread: false,
             launch_id: None,
             session_id: None,
             send: None,

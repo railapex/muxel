@@ -330,12 +330,20 @@ fn remote_page_link_opens_cached_copy_and_reuses_tab() {
                 assert_eq!(app.browsers[&active].read(cx).url(), expected_url);
             });
             // Clicking again reuses the existing preview tab rather than duplicating.
+            let second = Instance::shell(pid);
+            let requester = second.id;
             visual.update(|window, cx| {
                 app.update(cx, |app, cx| {
+                    app.workspace.add_instance(second);
+                    assert!(add_tab(
+                        &mut app.workspace.project_mut(pid).unwrap().layout,
+                        term,
+                        requester
+                    ));
                     let from = app.whereabouts(window, cx);
                     let link = RemoteLinkedFile {
                         pid,
-                        origin: ResourceOrigin::Pane(term),
+                        origin: ResourceOrigin::Pane(requester),
                         path: "/srv/app/report.html".into(),
                         line: None,
                         column: None,
@@ -360,6 +368,11 @@ fn remote_page_link_opens_cached_copy_and_reuses_tab() {
                 );
                 let only = app.browsers.values().next().unwrap();
                 assert!(only.read(cx).url().ends_with("#section-2"));
+                let page = *app.browsers.keys().next().unwrap();
+                assert_eq!(
+                    app.workspace.instance(page).unwrap().opened_by,
+                    Some(requester)
+                );
             });
         } else {
             // Without an embedded browser (Linux), Page answers hand the local

@@ -188,7 +188,7 @@ impl MuxelApp {
                 if let Some(reason) = self
                     .closing
                     .get(iid)
-                    .and_then(|held| close_reason(held.facts))
+                    .and_then(|held| close_reason(held.facts?))
                     && !reasons.contains(&reason)
                 {
                     reasons.push(reason);
@@ -491,14 +491,15 @@ impl MuxelApp {
     }
 
     pub(super) fn run_close_alternative(&mut self, cx: &mut Context<Self>) {
-        let Some(action) = self.confirm.as_ref().map(|pending| pending.action.clone()) else {
+        let Some(pending) = self.confirm.as_ref() else {
             return;
         };
-        match action {
+        let kept = pending.kept_tabs.clone();
+        match pending.action.clone() {
             ConfirmAction::CloseBatch(ids) if ids.len() > 1 => {
                 self.confirm = None;
                 self.stop_asking_if_chosen();
-                self.accept_close_request(ids, true, cx);
+                self.accept_close_request(ids, kept, true, cx);
             }
             ConfirmAction::SaveEditorBeforeClose { iid, rest } => {
                 self.confirm = None;
@@ -507,6 +508,7 @@ impl MuxelApp {
                 self.go_on_in_the_next_pane(typing);
                 self.continue_close_request(
                     rest.into_iter().filter(|&other| other != iid).collect(),
+                    kept,
                     cx,
                 );
             }

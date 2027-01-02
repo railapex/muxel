@@ -83,43 +83,107 @@ impl MuxelApp {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let iid = if let Some(iid) = self.browser_showing(pid, &url, cx) {
-                iid
-            } else {
-                let Some(project) = self.workspace.project_mut(pid) else {
-                    return Err("the project is no longer open".into());
-                };
-                let in_project = |id: &Uuid| {
-                    project
-                        .layout
-                        .as_ref()
-                        .is_some_and(|l| l.tab_group(*id).is_some())
-                };
-                let target = caller
-                    .filter(in_project)
-                    .or_else(|| self.active_instance.filter(in_project))
-                    .or_else(|| project.preferred_instance());
-                let title = crate::browser::tab_label(&url);
-                let mut page = Instance::browser(pid, url);
-                page.title = title;
-                let iid = page.id;
-                if !ctl::place_new_pane(&mut project.layout, target, iid, None, true) {
-                    return Err("couldn't add a tab to this project".into());
-                }
-                self.workspace.add_instance(page);
-                self.waiting_pages.insert(iid);
-                if target.is_none() {
-                    // The first tab may already be in front in the active window.
-                    self.spawn_project_pane(iid, window, cx);
-                }
-                self.persist();
-                cx.notify();
-                iid
-            };
+            let page = close_opened::Target::Page(url, None);
+            let iid = self.open_background_tab(pid, page, caller, None, window, cx)?;
             Ok(json!({
                 "agent": ctl::short_id(iid), "uuid": iid,
                 "waiting": self.waiting_pages.contains(&iid),
             }))
         }
+    }
+
+    /// Undo supplies the original siblings (possibly none). It must leave
+    /// a tab reopened in the meantime with its current opener and focus.
+    pub(in crate::app) fn open_background_tab(
+        &mut self,
+        pid: Uuid,
+        resource: close_opened::Target,
+        caller: Option<Uuid>,
+        restore: Option<&[Uuid]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Uuid, String> {
+        use close_opened::Target;
+        let mut tab = match resource {
+            Target::File(path) => {
+                if let Some(id) = self.find_open_editor(pid, &path, cx) {
+                    return Ok(id);
+                }
+                if self.files_host(pid).is_some() || !path.is_file() {
+                    return Err(path.display().to_string());
+                }
+                Instance::editor(pid, Some(path))
+            }
+            Target::Diff(dir) => {
+                let host = self.files_host(pid);
+                if let Some((id, _)) = self.editor_views().find(|(id, v)| {
+                    v.read(cx).diff_dir() == Some(dir.as_path()) && self.shows_files_of(*id, host)
+                }) {
+                    return Ok(id);
+                }
+                if host.is_none() && !dir.is_dir() {
+                    return Err(dir.display().to_string());
+                }
+                Instance::diff(pid, dir)
+            }
+            Target::Page(url, file) => {
+                if !self.embeds_pages() {
+                    return Err(url);
+                }
+                #[cfg(not(target_os = "linux"))]
+                if let Some(iid) = self.browser_showing(pid, &url, cx) {
+                    if restore.is_none()
+                        && let Some(id) = caller.filter(|id| !self.is_closing(*id))
+                        && self.record_reopen(iid, ResourceOrigin::Pane(id))
+                    {
+                        self.persist();
+                    }
+                    return Ok(iid);
+                }
+                let title = crate::browser::tab_label(&url);
+                let mut page = Instance::browser(pid, url);
+                page.title = title;
+                page.project_file = file;
+                page
+            }
+        };
+        let project = self
+            .workspace
+            .project_mut(pid)
+            .ok_or("the project is no longer open")?;
+        let target = restore
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(caller)
+            .chain(self.active_instance)
+            .find(|id| {
+                project
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.tab_group(*id).is_some())
+            })
+            .or_else(|| project.preferred_instance());
+        let iid = tab.id;
+        if !ctl::place_new_pane(&mut project.layout, target, iid, None, true) {
+            return Err("couldn't add a tab to this project".into());
+        }
+        let opener = caller
+            .filter(|id| !self.is_closing(*id))
+            .and_then(|id| self.resource_opener(pid, ResourceOrigin::Pane(id)));
+        tab.record_opener(opener, chrono::Utc::now().timestamp_millis());
+        let page = tab.kind == InstanceKind::Browser;
+        self.record_opened_instance(tab);
+        if page {
+            self.waiting_pages.insert(iid);
+        }
+        if !page || target.is_none() {
+            self.spawn_project_pane(iid, window, cx);
+        }
+        if restore.is_none() {
+            self.persist();
+            cx.notify();
+        }
+        Ok(iid)
     }
 }
