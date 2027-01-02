@@ -1,6 +1,8 @@
 //! Which conversation `status` names for an agent, and what a send pinned to one
 //! does when the agent leaves it.
 
+mod stopped_tests;
+
 use super::super::popout_lifecycle_tests::with_app_drawing;
 use super::super::{MuxelApp, claude_test_home};
 use super::pending_input_tests::{add_terminal, agent_that_writes, poll_app};
