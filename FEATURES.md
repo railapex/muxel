@@ -2210,9 +2210,24 @@ feature is added or changed, update the matching entry here in the same change**
   A draft in Antigravity can hide the reply marker. If `ctl wait` returns
   before the final line appears, read `status` again after it arrives.
   Use `ctl send` to reply. Only a provider's choices accept `ctl answer`.
-- **Ask what the running muxel supports** — `muxel ctl capabilities` lists the
-  commands and options that need a request version above 1, each with that
-  version. These include `theme` (v16), `new`, `new.model`, `new.effort`,
+- **Waiting for a person** — `muxel ctl attention` lists written questions,
+  provider cards and pending terminal creation approvals, oldest first.
+  Until the next tick records a new finish, attention shows its question
+  with `is_unread` true and `age_ms` zero. For an already idle pane with no
+  recorded finish, age starts when muxel first reads the question.
+  If tmux hides a blocked agent's choices, `question_out_of_sight` lists the
+  pane without them. Bring the agent's pane to the front before answering.
+  After `ctl answer` or Enter in `ctl keys`, an unchanged card returns after
+  five seconds if the agent is still blocked and hasn't resumed work. A new
+  Blocked report can bring it back sooner. Comparison ignores highlighting
+  and whitespace, including spaces in quoted paths. With only Muse hooks,
+  the card stays hidden until a new request, even if it looks identical.
+- **Point out a pane** — `muxel ctl focus AGENT` marks the pane for a visit
+  and shows its tab where that leaves the current tab in view. It keeps
+  the keyboard in place and leaves read replies read.
+- **Ask what the running muxel supports** — `muxel ctl capabilities` lists newer
+  commands and options with their request versions. These include `theme` (v16),
+  `attention` (v12), `focus` (v1), `new`, `new.model`, `new.effort`,
   `new.top_level` (v18), `new.system_prompt` (v4), `new.label` (v14), `new_status`, `label` (v14),
   `send.launch_id`, `send.session_id`, `close` (v9) and `open` (v17).
   Check for a versioned option in this list before using it. A request that uses

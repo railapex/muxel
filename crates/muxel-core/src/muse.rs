@@ -242,6 +242,9 @@ pub struct MuseMetadata {
     pub cwd: PathBuf,
     #[serde(default)]
     pub state: MuseState,
+    /// Two permissions can overwrite the same hook file between reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_id: Option<Uuid>,
 }
 
 pub fn metadata(event: MuseEvent, root_session_id: &str) -> Option<MuseMetadata> {
@@ -262,6 +265,7 @@ pub fn metadata(event: MuseEvent, root_session_id: &str) -> Option<MuseMetadata>
         session_id: event.session_id,
         cwd: event.cwd,
         state,
+        permission_id: (state == MuseState::Blocked).then(Uuid::new_v4),
     })
 }
 

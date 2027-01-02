@@ -954,6 +954,16 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn codex_shell_mode_keeps_the_reply_after_the_last_sent_prompt() {
+        // The recorded shell box follows a submitted "hi". Reading that
+        // prompt as the box would expose the previous turn instead of "ok".
+        let [_, _, (_, sample)] = shell_boxes("cargo test▌");
+        let screen = drawn(&sample).screen;
+        let reply = muxel_core::readaloud::visible_reply("codex", &screen.text);
+        assert_eq!(reply.as_deref(), Some("ok"));
+    }
+
     /// `ctl send AGENT '!cargo test'` runs a command, and gets its Enter.
     #[test]
     fn a_command_pasted_into_shell_mode_gets_its_enter() {
