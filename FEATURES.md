@@ -2215,10 +2215,12 @@ feature is added or changed, update the matching entry here in the same change**
   Until the next tick records a new finish, attention shows its question
   with `is_unread` true and `age_ms` zero. For an already idle pane with no
   recorded finish, age starts when muxel first reads the question.
-  After `ctl answer` or Enter in `ctl keys`, a card stays answered until
-  it changes, disappears, the agent reports Blocked again or the turn
-  ends. Comparison ignores highlighting and whitespace, including spaces
-  in quoted paths.
+  If tmux hides a blocked agent's choices, `question_out_of_sight` lists the
+  pane without them. Bring the agent's pane to the front before answering.
+  After `ctl answer` or Enter in `ctl keys`, an unchanged card returns after
+  five seconds if the agent is still blocked and hasn't resumed work. A new
+  Blocked report can bring it back sooner. Comparison ignores highlighting
+  and whitespace, including spaces in quoted paths.
 - **Point out a pane** — `muxel ctl focus AGENT` marks the pane for a visit
   and shows its tab where that leaves the current tab in view. It keeps
   the keyboard in place and leaves read replies read.

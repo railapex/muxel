@@ -2652,6 +2652,10 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
   many agents are working / blocked / done / idle.
 - `muxel ctl attention` lists cards, written questions and creation approvals
   by descending `age_ms`. The `asks` text is a written question without options.
+  With `question_out_of_sight`, muxel knows the agent is blocked but can't
+  tell which choices in tmux belong to it.
+  Bring the agent's own pane to the front before using `ctl answer`.
+  An unchanged card returns after five seconds if the agent stays blocked.
   A question from a finish ahead of the timer has `is_unread` true and age zero.
   Without a recorded finish, an idle question ages from its first reading.
 - `muxel ctl focus AGENT` shows the pane if that leaves the user's tab in view.

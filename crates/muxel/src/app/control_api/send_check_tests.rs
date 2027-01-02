@@ -447,10 +447,14 @@ fn attention_shows_the_reply_after_an_answered_antigravity_card() {
         let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["enter"]});
         assert_eq!(ask(cx, window, 1, keys)["ok"], true);
         assert_eq!(attention(cx), json!([]));
+        // Enter alone didn't move the recorded permission screen.
+        let later = super::now_ms() + 6000;
+        assert_eq!(attention_at(cx, window, later)[0]["kind"], "question");
         agent
             .session
             .process_probe_output(b"\x1b]7501;state=working\x07");
         agent.read_status(cx);
+        assert_eq!(attention_at(cx, window, later), json!([]));
 
         // Once it reports its own status, Antigravity no longer needs a
         // card scan at the finish. Attention is the first observer.
@@ -710,7 +714,13 @@ fn attention_keeps_age_on_navigation_and_replaces_an_answered_question() {
         let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
         assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
         assert_eq!(attention_at(cx, window, at), json!([]));
-        assert_eq!(attention_at(cx, window, at + 6000), json!([]));
+        // The write succeeded, but the agent never left this card. The
+        // original decision returns with its age and its visit intact.
+        let later = super::now_ms() + 6000;
+        let again = attention_at(cx, window, later);
+        assert_eq!(again[0]["kind"], "question", "{again}");
+        assert_eq!(again[0]["is_unread"], false);
+        assert_eq!(again[0]["age_ms"], later - before);
         let next = draw(cx, "Publish now?\n  1. Yes\n› 2. No");
         assert_eq!(next[0]["kind"], "question");
         assert_eq!(next[0]["is_unread"], true, "{next}");

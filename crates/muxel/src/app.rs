@@ -34761,19 +34761,29 @@ impl MuxelApp {
         iid: Uuid,
         terminal: &TerminalView,
     ) -> TerminalActivitySample {
+        self.sample_activity(iid, self.workspace.instance(iid), terminal)
+    }
+
+    fn sample_activity(
+        &self,
+        iid: Uuid,
+        instance: Option<&Instance>,
+        terminal: &TerminalView,
+    ) -> TerminalActivitySample {
         let runtime = terminal.runtime_snapshot();
         let binding_rev = terminal.session().binding_revision();
         let raw_status = runtime.status;
         let submitted_turn = terminal.session().has_submitted_turn();
-        let instance = self.workspace.instance(iid);
+        let elapsed = self.launch_elapsed(iid);
+        let delay = self.startup_delay_ms(instance);
         let restoring = restore_activity_guard_active(
             self.restoring_activity.contains(&iid),
             submitted_turn,
             terminal.completion_ready(),
-            self.launch_elapsed(iid),
-            self.startup_delay_ms(instance),
+            elapsed,
+            delay,
         );
-        let unprompted = unprompted_working(terminal, self.in_startup_window(iid));
+        let unprompted = unprompted_working(terminal, within_startup_window(elapsed, delay));
         TerminalActivitySample {
             status: persisted_status(raw_status, instance, restoring || unprompted),
             raw_status,
@@ -35148,15 +35158,29 @@ impl MuxelApp {
         use muxel_terminal::{DecisionKind, ProgramStatusKind};
 
         let view = self.terminal_view(inst.id)?.read(cx);
-        if view.exited()
-            || !view.status_attributable()
-            || view.reply_out_of_sight()
-            || self.is_closing(inst.id)
-        {
+        if view.exited() || !view.status_attributable() || self.is_closing(inst.id) {
+            return None;
+        }
+        // A title can establish Blocked without identifying the choices in
+        // the tmux client. Never read another pane's reply to fill this row.
+        if view.asks_out_of_sight() {
+            let activity = &inst.activity;
+            let since = activity
+                .blocked_at
+                .filter(|_| activity.current_state() == Some(AgentActivityState::Blocked))
+                .unwrap_or(now);
+            return Some(PaneAttention {
+                kind: "question_out_of_sight",
+                since,
+                is_unread: activity.last_attended_at.is_none_or(|seen| since > seen),
+                asks: None,
+            });
+        }
+        if view.reply_out_of_sight() {
             return None;
         }
         if let Some(card) = view.decision_card() {
-            if card.is_answered() {
+            if !card.needs_answer(now, view.status()) {
                 return None;
             }
             let kind = match card.kind {
@@ -35180,7 +35204,7 @@ impl MuxelApp {
             return None;
         }
         let (asks, first_seen) = view.written_question(now)?;
-        let live = self.terminal_activity_sample(inst.id, view);
+        let live = self.sample_activity(inst.id, Some(inst), view);
         let (preserve, _) =
             restored_activity_sample(live.restoring, live.submitted_turn, live.raw_status);
         let transition = status_transition(

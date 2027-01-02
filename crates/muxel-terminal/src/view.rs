@@ -283,22 +283,40 @@ pub enum DecisionKind {
     Blocked(ProgramStatusKind),
 }
 
+#[derive(Clone, Copy)]
+enum CardAnswer {
+    Sent(i64),
+    Confirmed,
+}
+
 /// One uninterrupted appearance of a decision. A queued write can finish
 /// after the provider has already replaced the card it answered.
 pub struct DecisionCard {
     pub kind: DecisionKind,
     pub since: i64,
     identity: String,
-    answered: std::cell::Cell<bool>,
+    answer: std::cell::Cell<Option<CardAnswer>>,
 }
 
 impl DecisionCard {
     pub fn mark_answered(&self) {
-        self.answered.set(true);
+        self.answer.set(Some(CardAnswer::Sent(startup_now_ms())));
     }
 
     pub fn is_answered(&self) -> bool {
-        self.answered.get()
+        self.answer.get().is_some()
+    }
+
+    /// A successful write doesn't prove that the agent took the answer.
+    pub fn needs_answer(&self, now: i64, status: AgentStatus) -> bool {
+        match self.answer.get() {
+            None => true,
+            Some(CardAnswer::Confirmed) => false,
+            Some(CardAnswer::Sent(at)) => {
+                status == AgentStatus::Blocked
+                    && now.saturating_sub(at) >= muxel_core::control::ANSWER_GRACE_MS
+            }
+        }
     }
 }
 
@@ -1331,7 +1349,6 @@ impl RuntimeStatusState {
         let attributable =
             !prompt_gap && status_is_attributable(settling, self.screen_held, reason);
         // A Working report can reach us before the permission screen clears.
-        // Only another Blocked report can ask the same thing again in place.
         let requested_again = program_status.revision > previous_report
             && program_root.is_some_and(|root| root.state == ProgramState::Blocked)
             && self
@@ -1423,6 +1440,12 @@ impl RuntimeStatusState {
             // such as Antigravity may never scan the old card again.
             if matches!(status, AgentStatus::Done | AgentStatus::Idle) {
                 self.decision = None;
+            } else if (status == AgentStatus::Working
+                || (program_status.revision > previous_report
+                    && program_root.is_some_and(|root| root.state == ProgramState::Working)))
+                && let Some(card) = &self.decision
+            {
+                card.answer.set(Some(CardAnswer::Confirmed));
             }
         } else if !matches!(status, AgentStatus::Idle | AgentStatus::Blocked) {
             self.decision = None;
@@ -1500,7 +1523,7 @@ impl RuntimeStatusState {
             kind,
             since: startup_now_ms(),
             identity,
-            answered: std::cell::Cell::new(false),
+            answer: std::cell::Cell::new(None),
         }));
     }
 }
