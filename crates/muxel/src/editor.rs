@@ -585,6 +585,23 @@ impl EditorView {
     pub(crate) fn is_pollable_text(&self) -> bool {
         self.path.is_some() && self.diff_dir.is_none() && !self.is_image
     }
+
+    /// Could a fresh editor recover this buffer from the last observed file?
+    pub(crate) fn can_reopen_from_disk(&self, cx: &App) -> bool {
+        let Some(stamp) = self.disk_stamp else {
+            return false;
+        };
+        if self.on_host || self.external_change.is_some() || self.is_dirty(cx) {
+            return false;
+        }
+        // A picture has no text to lose, and loads by its path again.
+        self.is_image
+            || (self.is_pollable_text()
+                && !self.lacks_text()
+                && stamp.len <= MAX_EDITOR_BYTES
+                && self.max_bytes() == Some(MAX_EDITOR_BYTES))
+    }
+
     pub fn is_html(&self) -> bool {
         self.path.as_deref().is_some_and(is_html_path)
     }

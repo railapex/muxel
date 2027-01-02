@@ -89,6 +89,7 @@ mod control_api;
 mod default_preset_tests;
 mod diff_panes;
 use diff_panes::{CHANGES_FILES, CHANGES_WORKTREES};
+mod close_opened;
 #[cfg(test)]
 mod diff_refresh_tests;
 #[cfg(test)]
@@ -265,7 +266,7 @@ struct InstanceTmux {
 
 impl InstanceTmux {
     fn capture(instance: &Instance) -> Option<Self> {
-        (!instance.literal_argv).then(|| Self {
+        (instance.kind == InstanceKind::Terminal && !instance.literal_argv).then(|| Self {
             instance_id: instance.id,
             recorded_session: instance.tmux_session.clone(),
             socket: instance.tmux_socket.clone(),
@@ -8016,6 +8017,8 @@ pub struct MuxelApp {
     preserve_close_worktrees: bool,
     /// A finalized hold still needs to be removed from the durable document.
     close_persist_pending: bool,
+    #[cfg(all(test, windows))]
+    workspace_writes: usize,
     /// A workspace switch already stopped once for that unsaved removal.
     close_flush_warned: bool,
     close_tmux_kills: Vec<Task<()>>,
@@ -9781,6 +9784,7 @@ enum SshRetry {
 /// State for the confirmation modal (title/message + the pending action).
 #[derive(Clone)]
 struct PendingConfirm {
+    kept_tabs: Vec<Uuid>,
     title: SharedString,
     message: SharedString,
     confirm_label: SharedString,
@@ -9964,6 +9968,7 @@ struct WorktreeDispose {
     project_id: Uuid,
     close_after: Vec<Uuid>,
     close_rest: Vec<Uuid>,
+    kept_tabs: Vec<Uuid>,
     wid: Uuid,
     name: String,
     color: u8,
@@ -11773,6 +11778,8 @@ impl MuxelApp {
             show_close_list: false,
             preserve_close_worktrees: false,
             close_persist_pending: false,
+            #[cfg(all(test, windows))]
+            workspace_writes: 0,
             close_flush_warned: false,
             close_tmux_kills: Vec::new(),
             local_closes_inflight: HashMap::new(),
@@ -12582,7 +12589,7 @@ impl MuxelApp {
         self.workspace
             .instances
             .iter()
-            .filter(|i| !i.literal_argv)
+            .filter(|i| i.kind == InstanceKind::Terminal && !i.literal_argv)
             .filter_map(move |i| {
                 let project = self.workspace.project(i.project_id)?;
                 match (project.remote.as_ref(), host_id) {
@@ -16668,6 +16675,10 @@ impl MuxelApp {
         };
         let durable =
             (!self.close_groups.is_empty()).then(|| self.workspace_with_closes_restored());
+        #[cfg(all(test, windows))]
+        {
+            self.workspace_writes += 1;
+        }
         match muxel_store::save_workspace_to(&path, durable.as_ref().unwrap_or(&self.workspace)) {
             Ok(()) => {
                 self.auto_name_save_due = None;
@@ -23300,6 +23311,7 @@ impl MuxelApp {
                 }
                 if this.embeds_pages() {
                     if let Some(page) = this.project_file_page(link.pid, &link.path) {
+                        this.record_reopen(page, link.origin);
                         this.navigate_or_reload_browser(page, url, cx);
                         this.focus_resource(page, focus, window, cx);
                     } else {
@@ -24763,15 +24775,21 @@ impl MuxelApp {
     }
 
     fn record_reopen(&mut self, iid: Uuid, origin: ResourceOrigin) -> bool {
-        let Some(pid) = self.workspace.instance(iid).map(|i| i.project_id) else {
+        let Some(source) = origin.opener().and_then(|id| self.workspace.instance(id)) else {
             return false;
         };
+        let pid = source.project_id;
         let Some(session) = self.resource_opener(pid, origin) else {
             return false;
         };
         let Some(instance) = self.workspace.instance_mut(iid) else {
             return false;
         };
+        if instance.project_id != pid {
+            // Reuse across projects cannot name the other project's session.
+            instance.opened_at = None;
+            return instance.opened_by.take().is_some();
+        }
         instance.record_opener(Some(session), chrono::Utc::now().timestamp_millis());
         true
     }
@@ -27187,7 +27205,20 @@ impl MuxelApp {
         ends_session: bool,
         cx: &mut Context<Self>,
     ) {
+        self.close_before_save(iid, reason, ends_session, cx);
+        self.persist();
+    }
+
+    /// A batch saves once, after removing its tabs and hiding its sessions.
+    fn close_before_save(
+        &mut self,
+        iid: Uuid,
+        reason: &'static str,
+        ends_session: bool,
+        cx: &mut Context<Self>,
+    ) {
         let ends_session = ends_session && self.close_ends_session(iid, cx);
+        self.web.shared_editors.remove(&iid);
         self.forget_close(iid);
         self.terminal_restarts.cancel(iid);
         ui_profile::unregister_focus_pane(iid);
@@ -27280,7 +27311,6 @@ impl MuxelApp {
             self.active_instance = self.active_after_close(pid, survivor);
         }
         self.project_panes_changed(cx);
-        self.persist();
         cx.notify();
     }
 
@@ -27421,6 +27451,7 @@ impl MuxelApp {
             project_id: w.project_id,
             close_after: Vec::new(),
             close_rest: Vec::new(),
+            kept_tabs: Vec::new(),
             wid: w.id,
             name: w.name.clone(),
             color: w.color,
@@ -27601,10 +27632,11 @@ impl MuxelApp {
             .iter()
             .any(|iid| self.workspace.instance(*iid).is_some());
         let pending = self.worktree_close_pending(d.wid);
+        let kept = std::mem::take(&mut d.kept_tabs);
         if !live && !pending {
             let rest = d.close_rest.clone();
             self.execute_worktree_dispose(d, action, cx);
-            self.continue_close_request(rest, cx);
+            self.continue_close_request(rest, kept, cx);
             return;
         }
         let ids = d.close_after.iter().chain(&d.close_rest).copied().collect();
@@ -27618,7 +27650,7 @@ impl MuxelApp {
             .entry(d.project_id)
             .or_default()
             .insert(d.wid, WorktreeAnswer::new(d, action, accepted));
-        self.continue_close_request(ids, cx);
+        self.continue_close_request(ids, kept, cx);
     }
 
     /// The answers these panes were counted in, if no close has taken them yet.
@@ -32433,6 +32465,7 @@ impl MuxelApp {
         let unsaved = drops.and_then(|of| self.unsaved_question(of, None, cx));
         self.confirm_unsaved = unsaved.unwrap_or_default();
         self.confirm = Some(PendingConfirm {
+            kept_tabs: Vec::new(),
             title: title.into(),
             message: message.into(),
             confirm_label: confirm_label.into(),
@@ -32683,10 +32716,10 @@ impl MuxelApp {
             }
             ConfirmAction::CloseBatch(ids) => {
                 self.stop_asking_if_chosen();
-                self.accept_close_request(ids, false, cx)
+                self.accept_close_request(ids, pending.kept_tabs, false, cx)
             }
             ConfirmAction::SaveEditorBeforeClose { iid, rest } => {
-                self.save_editor_before_close(iid, rest, cx)
+                self.save_editor_before_close(iid, rest, pending.kept_tabs, cx)
             }
             ConfirmAction::FileTooLarge(_) => {}
             ConfirmAction::SwitchBranch { pid, branch } => {
@@ -33646,7 +33679,7 @@ impl MuxelApp {
     /// Close every other tab in `keep`'s pane (pinned included), leaving only
     /// `keep`. Asks once (batch) if any closed tab's kind confirms-on-close.
     fn close_other_tabs(&mut self, keep: Uuid, _window: &mut Window, cx: &mut Context<Self>) {
-        self.request_recoverable_close(self.other_tabs_in_pane(keep), cx);
+        self.request_tab_close(self.other_tabs_in_pane(keep), vec![keep], cx);
     }
 
     /// Tabs to the left (`right=false`) or right (`right=true`) of `anchor` in its
@@ -33680,7 +33713,9 @@ impl MuxelApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_recoverable_close(self.tabs_to_side(anchor, right), cx);
+        let mut kept = self.tabs_to_side(anchor, !right);
+        kept.push(anchor);
+        self.request_tab_close(self.tabs_to_side(anchor, right), kept, cx);
     }
 
     /// Clear terminal `iid`'s scrollback history.

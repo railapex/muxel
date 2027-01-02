@@ -314,6 +314,10 @@ impl MuxelApp {
         cx: &mut Context<Self>,
     ) {
         let browser = browser.filter(|browser| self.web.browsers.contains_key(browser));
+        let editor = match &ask {
+            Ask::Open { pane } | Ask::Save { pane, .. } => Some(*pane),
+            _ => None,
+        };
         let Wanted { look, then } = match self.web_look(browser, ask, cx) {
             Ok(wanted) => wanted,
             Err(why) => {
@@ -330,6 +334,17 @@ impl MuxelApp {
                         app.on_behalf_of(browser, cx, |app, cx| then(app, &told, window, cx));
                     }
                 });
+            }
+            // An open or a save conflict gives the browser text it may edit
+            // offline. Record the handoff even when no window is showing.
+            if let Some(id) = editor
+                && match &told {
+                    Ok(Told::Open(file)) => file.text.is_some() || file.unsaved.is_some(),
+                    Ok(Told::Save(save)) => save.theirs.is_some(),
+                    _ => false,
+                }
+            {
+                let _ = this.update(cx, |app, _| app.web.shared_editors.insert(id));
             }
             let _ = answer.send(told);
         })

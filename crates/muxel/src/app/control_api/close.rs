@@ -8,6 +8,7 @@ pub(in crate::app) struct CloseRequest {
     panes: Vec<Result<(String, Uuid), ctl::Refusal>>,
     focused: Option<Uuid>,
     force: bool,
+    keep_opened: bool,
     caller: Option<Uuid>,
 }
 
@@ -102,6 +103,7 @@ impl MuxelApp {
         &mut self,
         agents: Vec<String>,
         force: bool,
+        keep_opened: bool,
         caller: Option<Uuid>,
         cx: &mut App,
     ) -> Answer {
@@ -143,12 +145,40 @@ impl MuxelApp {
                 Err(error) => Err(refusal(agent, Some(iid), error)),
             });
         }
+        if !keep_opened {
+            // Only permitted sessions can bring a file along. An explicitly
+            // named file already has its own result, under the supplied name.
+            let permitted = panes.iter().flatten().map(|(_, id)| *id).collect();
+            let mut dirty = self.unsaved_opened(permitted, cx);
+            dirty.retain(|r| r.uuid.is_none_or(|id| !seen.contains(&id)));
+            if !dirty.is_empty()
+                || panes.iter().any(|p| {
+                    p.as_ref()
+                        .is_err_and(|r| r.reason.as_deref() == Some("unsaved_text"))
+                })
+            {
+                dirty.extend(panes.into_iter().filter_map(Result::err));
+                return Answer::Now(Err(close_refused(dirty)));
+            }
+        }
         Answer::Close(CloseRequest {
             panes,
             focused,
             force,
+            keep_opened,
             caller,
         })
+    }
+
+    fn unsaved_opened(&self, ids: HashSet<Uuid>, cx: &App) -> Vec<ctl::Refusal> {
+        let pending = HashSet::new();
+        self.opened_by_sessions(ids)
+            .filter(|p| p.kind == InstanceKind::Editor)
+            .filter_map(|p| {
+                let error = self.control_closable(p.id, &pending, cx).err()?;
+                Some(refusal(ctl::short_id(p.id), Some(p.id), error))
+            })
+            .collect()
     }
 
     /// A desktop or web question belongs to the person who started the close.
@@ -286,13 +316,13 @@ impl MuxelApp {
         if kind == InstanceKind::Editor {
             return Ok(AcceptedClose::Now);
         }
-        let facts = self.close_facts_in(iid, cx, check);
         if kind == InstanceKind::Browser {
             return Ok(AcceptedClose::Hold {
                 forced: false,
-                facts,
+                facts: None,
             });
         }
+        let facts = self.close_facts_in(iid, cx, check);
         let refusal = close_refusal(facts).or_else(|| self.close_input_refusal(iid, cx));
         if let Some((code, reason)) = refusal {
             if !force {
@@ -322,12 +352,15 @@ impl MuxelApp {
             }
             return Ok(AcceptedClose::Hold {
                 forced: true,
-                facts,
+                facts: Some(facts),
             });
         }
         Ok(match decide(facts, true) {
             CloseDecision::Immediate => AcceptedClose::Now,
-            CloseDecision::Hold { forced } => AcceptedClose::Hold { forced, facts },
+            CloseDecision::Hold { forced } => AcceptedClose::Hold {
+                forced,
+                facts: Some(facts),
+            },
             CloseDecision::Ask => unreachable!("a pane that asks has a refusal"),
         })
     }
@@ -376,17 +409,36 @@ impl MuxelApp {
         if !refused.is_empty() {
             return Err(close_refused(refused));
         }
+        let opened = if request.keep_opened {
+            HashMap::new()
+        } else {
+            let ids: Vec<_> = steps.iter().map(|&(id, _)| id).collect();
+            let dirty = self.unsaved_opened(ids.iter().copied().collect(), cx);
+            if !dirty.is_empty() {
+                return Err(close_refused(dirty));
+            }
+            let mut kept: Vec<_> = pending.into_iter().collect();
+            kept.extend(self.close_keyboard_pane(cx));
+            self.close_opened(&ids, &kept, cx)
+        };
         let caller = request
             .caller
             .and_then(|id| self.workspace.instance(id))
             .map_or("muxel ctl", Instance::display_name)
             .to_owned();
         self.record_control_close(&caller, &steps);
-        let ids = self.accept_control_close(steps, caller, cx);
+        let extra: Vec<_> = opened
+            .iter()
+            .flat_map(|(&owner, tabs)| tabs.iter().map(move |tab| (tab.id, owner)))
+            .collect();
+        let ids = self.accept_control_close(steps, opened, caller, cx);
         let until = ids.iter().find_map(|id| self.closing_until(*id));
-        let panes: Vec<_> = ids.into_iter().map(|iid| {
+        let mut panes: Vec<_> = ids.into_iter().map(|iid| {
             json!({"agent": ctl::short_id(iid), "uuid": iid, "undo_until": self.closing_until(iid)})
         }).collect();
+        panes.extend(extra.into_iter().map(|(id, owner)| {
+            json!({"agent": ctl::short_id(id), "uuid": id, "opened_by": owner, "undo_until": self.closing_until(owner)})
+        }));
         Ok(json!({"closed":true,"undo_until":until,"panes":panes}))
     }
 
