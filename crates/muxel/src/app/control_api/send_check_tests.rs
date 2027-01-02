@@ -540,6 +540,43 @@ fn attention_at(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, at: i64
 }
 
 #[test]
+fn docking_an_answered_question_updates_the_row_before_the_next_tick() {
+    with_agent("codex", true, |cx, window, agent| {
+        let id = agent.pane;
+        agent.draw("• Publish the file?\n\n›\n  ? for shortcuts", (3, 3));
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=idle\x07");
+        agent.read_status(cx);
+        let pid = window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                app.refresh_sidebar(cx);
+                let pid = app.workspace.instance(id).unwrap().project_id;
+                assert!(app.sidebar_project(pid).panes[0].waiting);
+                app.pop_out_instance(id, window, cx);
+                pid
+            })
+            .unwrap();
+        cx.run_until_parked();
+        agent.session.mark_turn_submitted();
+        window
+            .update(cx, |app, _, cx| {
+                assert!(app.popouts.contains_key(&id));
+                // A peer has already put this tab back in the layout.
+                app.workspace.project_mut(pid).unwrap().layout =
+                    Some(muxel_core::PaneNode::leaf(id));
+                app.redock_popout(id, cx);
+                app.refresh_sidebar(cx);
+                let project = app.sidebar_project(pid);
+                assert_eq!(project.panes[0].id, id);
+                assert!(!project.panes[0].waiting);
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn attention_ages_an_idle_question_from_its_first_read() {
     with_agent("codex", true, |cx, window, agent| {
         // Attach to an idle conversation, without seeing the turn that finished.
