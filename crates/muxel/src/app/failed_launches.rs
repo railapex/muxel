@@ -12,15 +12,19 @@ pub(super) struct FailedLaunches {
     /// The panes whose Restart failed or was held up, perhaps before their session
     /// ended.
     restarts: HashSet<Uuid>,
+    /// Pane to project, only while a host has yet to start the shared session.
+    pub(super) waiting: HashMap<Uuid, Uuid>,
 }
 
 impl FailedLaunches {
     pub(super) fn insert(&mut self, pane: Uuid, error: String) {
+        self.waiting.remove(&pane);
         self.restarts.remove(&pane);
         self.errors.insert(pane, error);
     }
 
     pub(super) fn insert_restart(&mut self, pane: Uuid, error: String) {
+        self.waiting.remove(&pane);
         self.errors.insert(pane, error);
         self.restarts.insert(pane);
     }
@@ -31,11 +35,13 @@ impl FailedLaunches {
     }
 
     pub(super) fn remove(&mut self, pane: &Uuid) {
+        self.waiting.remove(pane);
         self.errors.remove(pane);
         self.restarts.remove(pane);
     }
 
     pub(super) fn clear(&mut self) {
+        self.waiting.clear();
         self.errors.clear();
         self.restarts.clear();
     }

@@ -9645,6 +9645,7 @@ enum ConfirmAction {
     ReplaceWebCertificate,
     /// Run a shared library's task for a browser. The desktop has a dialog for it.
     RunSharedTask(Box<web::SharedTask>),
+    RestartPeer(Box<Instance>),
 }
 
 impl ConfirmAction {
@@ -9657,6 +9658,7 @@ impl ConfirmAction {
             Self::CloseBatch(ids) => ids.first().copied(),
             Self::SaveEditorBeforeClose { iid, .. } => Some(*iid),
             Self::FileTooLarge(iid) => Some(*iid),
+            Self::RestartPeer(pane) => Some(pane.id),
             _ => None,
         }
     }
@@ -15387,6 +15389,7 @@ impl MuxelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.attach_waiting_panes(pid, sessions, window, cx);
         let Some(project) = self.workspace.project(pid) else {
             return;
         };
@@ -19458,6 +19461,7 @@ impl MuxelApp {
         if jobs.is_empty() {
             return;
         }
+        let waiting: HashSet<_> = self.failed_launches.waiting.values().copied().collect();
         self.remote_layout_poll_inflight = true;
         cx.spawn_in(window, async move |this, cx| {
             let results = cx
@@ -19465,8 +19469,9 @@ impl MuxelApp {
                 .spawn(async move {
                     jobs.into_iter()
                         .map(|(pid, epoch, read, loc)| {
-                            let (reached, json) = integrations::fetch_layout_for_poll(&loc);
-                            (pid, epoch, read, reached, json)
+                            let check = waiting.contains(&pid);
+                            let poll = integrations::poll_layout_and_sessions(&loc, check);
+                            (pid, epoch, read, poll)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -19474,7 +19479,7 @@ impl MuxelApp {
             // Even with the window gone, or polling would stop for good.
             let _ = this.update(cx, |this, _| this.remote_layout_poll_inflight = false);
             let _ = this.update_in(cx, |this, window, cx| {
-                for (pid, epoch, read, reached, json) in results {
+                for (pid, epoch, read, (reached, json, sessions)) in results {
                     // A push began after this read did, so the read may be this
                     // machine's own previous write. Taken for a peer's, it would be
                     // adopted over the push — a pane just closed here coming straight
@@ -19489,11 +19494,49 @@ impl MuxelApp {
                         .is_none_or(|json| this.poll_peer_layout(pid, json, window, cx));
                     if reached && compared {
                         this.layout_reads.entry(pid).or_default().applied(read);
+                        this.attach_waiting_panes(pid, &sessions, window, cx);
                     }
                 }
             });
         })
         .detach();
+    }
+
+    /// A phone can save its pane before tmux starts it. The layout needn't change again.
+    fn attach_waiting_panes(
+        &mut self,
+        pid: Uuid,
+        sessions: &[muxel_core::tmux::RemoteSession],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sessions.is_empty() || self.failed_launches.waiting.is_empty() {
+            return;
+        }
+        let Some(host) = self.remote_host_for_project(pid) else {
+            return;
+        };
+        let live: HashSet<_> = sessions.iter().map(|s| s.target()).collect();
+        let mut ready = Vec::new();
+        for pane in &self.workspace.instances {
+            let iid = pane.id;
+            if pane.project_id == pid
+                && self.failed_launches.waiting.contains_key(&iid)
+                && pane.attaches_only()
+                && !pane.literal_argv
+                && !self.is_closing(iid)
+                && !self.terminal_launching.contains_key(&iid)
+                && self.starts_in_tmux(pane, &host)
+            {
+                let target = integrations::profile_tmux_target(&pane.tmux_target(&host.name));
+                if live.contains(&target) {
+                    ready.push(iid);
+                }
+            }
+        }
+        for iid in ready {
+            self.look_for_peer(iid, window, cx);
+        }
     }
 
     /// Act on one polled layout file: adopt a peer's write, or just note that the
@@ -20579,19 +20622,19 @@ impl MuxelApp {
                 continue;
             }
             // A pane this machine has from the shared layout file found no session
-            // on its host to attach to. Trying again would find none either, and
-            // starting one is its user's to ask for.
+            // on its host to attach to. Only try again when the host lists it.
             if exited
                 && exit_code == Some(muxel_core::ssh::PANE_NOT_STARTED_EXIT)
-                && self
-                    .workspace
-                    .instance(iid)
-                    .is_some_and(Instance::attaches_only)
+                && let Some(pane) = self.workspace.instance(iid).filter(|p| p.attaches_only())
             {
+                let pid = pane.project_id;
                 self.unmark_terminal_session_started(iid);
                 self.persist();
                 self.forget_connection(iid);
                 self.show_failed_launch(iid, peer_pane_not_started(), cx);
+                if in_tmux {
+                    self.failed_launches.waiting.insert(iid, pid);
+                }
                 dirty = true;
                 continue;
             }
@@ -32703,6 +32746,25 @@ impl MuxelApp {
             ConfirmAction::OpenWebPanel(opening) => self.open_web(opening, cx),
             ConfirmAction::ReplaceWebCertificate => self.replace_web_certificate(cx),
             ConfirmAction::RunSharedTask(task) => self.confirm_shared_task(*task, window, cx),
+            ConfirmAction::RestartPeer(asked) => {
+                let iid = asked.id;
+                if !self.is_closing(iid)
+                    && !self.restart_in_progress()
+                    && let Some(pane) = self.workspace.instance_mut(iid)
+                    && pane.attaches_only()
+                    && pane.project_id == asked.project_id
+                    && pane.tmux_session == asked.tmux_session
+                    && pane.tmux_socket == asked.tmux_socket
+                    && pane.launches_like(&asked)
+                {
+                    pane.from_peer = false;
+                    self.persist();
+                    self.restart_agent(iid, window, cx);
+                } else {
+                    let why = t("The pane changed. Choose Restart again to see what would run.");
+                    self.add_event(NotifKind::Error, t("Restart cancelled"), why);
+                }
+            }
         }
         self.go_on_in_the_next_pane(typing);
         cx.notify();
@@ -33021,6 +33083,25 @@ impl MuxelApp {
             return;
         }
         if self.is_closing(iid) {
+            return;
+        }
+        if let Some(pane) = self.workspace.instance(iid).filter(|p| p.attaches_only()) {
+            if pane.literal_argv {
+                return;
+            }
+            let (command, folder, prompt) = Self::peer_start_details(Some(pane));
+            let mut details = vec![(t("Command"), command.into())];
+            details.extend(folder.map(|dir| (t("Folder"), dir.into())));
+            let instructions = t("And gives its agent these instructions:");
+            details.extend(prompt.map(|text| (instructions, text.into())));
+            self.request_confirm_with_details(
+                t("Restart this pane here?"),
+                t("Restart ends the session for everyone using it. Starting it here runs this command on your behalf. Start it only if you know where it came from."),
+                t("Restart"),
+                details,
+                ConfirmAction::RestartPeer(Box::new(pane.clone())),
+                cx,
+            );
             return;
         }
         if self.may_be_detached(iid, cx) {
@@ -37454,11 +37535,13 @@ impl MuxelApp {
         cx.notify();
     }
 
-    /// A pane that arrived through the shared layout file and has no session to
-    /// attach to: what starting it would run, and the button that does.
-    fn peer_pane_waiting(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
-        let pane = self.workspace.instance(iid);
-        let literal = pane.is_some_and(|pane| pane.literal_argv);
+    fn look_for_peer(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.failed_launches.remove(&iid);
+        self.spawn_terminal_deferred(iid, muxel_core::TerminalLaunchReason::Restore, window, cx);
+        cx.notify();
+    }
+
+    fn peer_start_details(pane: Option<&Instance>) -> (String, Option<String>, Option<String>) {
         let command = pane.map(Instance::launch_summary).unwrap_or_default();
         let command = if command.is_empty() {
             t("your shell").to_string()
@@ -37471,6 +37554,15 @@ impl MuxelApp {
         let prompt = pane
             .and_then(|pane| pane.system_prompt.clone())
             .filter(|prompt| !prompt.trim().is_empty());
+        (command, folder, prompt)
+    }
+
+    /// A pane that arrived through the shared layout file and has no session to
+    /// attach to: what starting it would run, and the button that does.
+    fn peer_pane_waiting(&self, iid: Uuid, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.workspace.instance(iid);
+        let literal = pane.is_some_and(|pane| pane.literal_argv);
+        let (command, folder, prompt) = Self::peer_start_details(pane);
         let why = self
             .failed_launches
             .get(&iid)
@@ -37539,14 +37631,7 @@ impl MuxelApp {
                         Button::new(format!("find-peer-pane-{iid}"))
                             .label(t("Look for it again"))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.failed_launches.remove(&iid);
-                                this.spawn_terminal_deferred(
-                                    iid,
-                                    muxel_core::TerminalLaunchReason::Restore,
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
+                                this.look_for_peer(iid, window, cx)
                             }))
                     }))
                     .child(
@@ -37720,8 +37805,7 @@ impl MuxelApp {
                             .is_some_and(Instance::attaches_only)
                             && !left.is_some_and(SessionLeft::may_run);
                         let action = if waits {
-                            // Restart would only look for its session again: what
-                            // starting it runs is shown first.
+                            // Show what starting this pane here would run.
                             Button::new(format!("peer-pane-{iid}"))
                                 .label(t("Start it here…"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -44774,6 +44858,7 @@ impl MuxelApp {
         };
         // Fingerprint rows need width; plain confirms keep the compact card.
         let width = if details.is_empty() { 360.0 } else { 480.0 };
+        let scroll = !unsaved.is_empty() || !details.is_empty();
         let mono = cx.theme().mono_font_family.clone();
         question_backdrop()
             .on_mouse_down(
@@ -44786,7 +44871,7 @@ impl MuxelApp {
                     .w(px(width))
                     // In a short window the list shrinks, so the answers stay in reach. The
                     // card itself can't scroll: that would cut off answers wider than it.
-                    .when(!unsaved.is_empty(), |card| card.max_h(relative(0.95)))
+                    .when(scroll, |card| card.max_h(relative(0.95)))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -44807,6 +44892,8 @@ impl MuxelApp {
                     .children(unsaved)
                     .children((!details.is_empty()).then(|| {
                         div()
+                            .id("confirm-details")
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap_1p5()

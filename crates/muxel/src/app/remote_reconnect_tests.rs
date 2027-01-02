@@ -346,6 +346,40 @@ fn a_pane_on_a_host_without_tmux_waits_for_a_restart() {
     });
 }
 
+#[test]
+fn a_joined_pane_attaches_when_the_host_later_lists_its_session() {
+    with_app(|cx, window, _| {
+        let iid = remote_pane_ended_with(cx, window, PANE_NOT_STARTED_EXIT, true);
+        window
+            .update(cx, |app, window, cx| {
+                let pane = app.workspace.instance_mut(iid).unwrap();
+                let pid = pane.project_id;
+                pane.from_peer = true;
+                pane.tmux_socket = Some(crate::integrations::profile_tmux_socket());
+                let mut session = muxel_core::tmux::RemoteSession {
+                    name: pane.tmux_session.clone().unwrap(),
+                    socket: muxel_core::tmux::Socket::Default,
+                    path: String::new(),
+                    command: String::new(),
+                    title: String::new(),
+                };
+                app.tick(window, cx);
+                assert!(app.waits_for_its_user(iid));
+                CLIENT.set(Some(Client::Working));
+                app.adopt_remote_sessions(pid, std::slice::from_ref(&session), window, cx);
+                assert!(app.waits_for_its_user(iid), "same name on the wrong server");
+                session.socket = crate::integrations::profile_tmux_socket();
+                app.adopt_remote_sessions(pid, &[session], window, cx);
+                assert!(app.terminal_launching.contains_key(&iid), "still waiting");
+                assert!(app.workspace.instance(iid).unwrap().attaches_only());
+            })
+            .unwrap();
+        wait_until(cx, window, "the late session", |app, cx| {
+            app.runs_in_tmux(iid, cx)
+        });
+    });
+}
+
 /// muxel takes a conversation for started once ssh runs.
 #[test]
 fn a_conversation_that_never_started_isnt_resumed() {

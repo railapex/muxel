@@ -1193,6 +1193,34 @@ pub fn fetch_remote_layout(loc: &RepoLoc) -> Option<String> {
     }
 }
 
+/// Ask for names only while a pane waits, on the same SSH request as the layout.
+pub fn poll_layout_and_sessions(
+    loc: &RepoLoc,
+    waiting: bool,
+) -> (bool, Option<String>, Vec<muxel_core::tmux::RemoteSession>) {
+    if waiting
+        && let RepoLoc::Remote(c) = loc
+        && !c.host.os.is_windows()
+    {
+        let sockets = local_tmux_sockets();
+        let names = ssh::list_session_names_command_on(&sockets);
+        let path = remote_layout_abs(&c.remote_path);
+        let read = remote_ops::read_file(c.host.os, &path, MAX_REMOTE_BYTES);
+        let cmd = format!("({names}); printf '\\0'; {read}");
+        if let Ok(out) = remote_ssh_command(c, cmd).output()
+            && out.status.success()
+            && let Some((listing, json)) = String::from_utf8_lossy(&out.stdout).split_once('\0')
+        {
+            let replies = ssh::checked_session_listings_on(listing, &sockets);
+            let live = replies.into_iter().flatten().flatten().collect();
+            return (true, Some(json.to_owned()), live);
+        }
+        return (false, None, Vec::new());
+    }
+    let (reached, json) = fetch_layout_for_poll(loc);
+    (reached, json, Vec::new())
+}
+
 /// A poll distinguishes a missing local layout from a failed/oversized read.
 /// Only a successful read (or confirmed absence) may release a pending close.
 pub fn fetch_layout_for_poll(loc: &RepoLoc) -> (bool, Option<String>) {
