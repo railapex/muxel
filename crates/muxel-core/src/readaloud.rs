@@ -421,11 +421,19 @@ pub fn visible_reply(program: &str, screen: &str) -> Option<String> {
     let (body, markers): (_, &[char]) = match crate::agent::program_stem(program)?.as_str() {
         "claude" => (above_box(&rows, '❯')?, &['●', '⏺']),
         "codex" => {
-            let at = rows.iter().rposition(|r| r.starts_with(CODEX_MARKERS))?;
-            if !rows[at + 1..].iter().any(|r| {
+            let footer = rows.iter().rposition(|r| {
                 let footer = r.trim_start();
                 codex_footer(footer.strip_prefix("← for agents · ").unwrap_or(footer))
-            }) {
+            })?;
+            // Work up from the footer. Draft continuations start two columns
+            // in. Never skip an unfamiliar input mode to reach a sent prompt.
+            let at = rows[..footer]
+                .iter()
+                .rposition(|r| !r.is_empty() && !r.starts_with("  ") && !is_rule(r))?;
+            let draft = rows[at]
+                .strip_prefix(CODEX_MARKERS)
+                .or_else(|| rows[at].strip_prefix('!'))?;
+            if !draft.is_empty() && !draft.starts_with(' ') {
                 return None;
             }
             (&rows[..before_composer(&rows, at)], &['•'])
@@ -462,13 +470,12 @@ pub fn visible_reply(program: &str, screen: &str) -> Option<String> {
 }
 
 fn above_box<'a, 'b>(rows: &'a [&'b str], prompt: char) -> Option<&'a [&'b str]> {
-    let top = rows
-        .windows(2)
-        .rposition(|pair| pair[0].starts_with("──") && pair[1].starts_with(prompt))?;
-    rows[top + 2..]
+    let bottom = rows.iter().rposition(|row| row.starts_with("──"))?;
+    let top = rows[..bottom]
         .iter()
-        .any(|r| r.starts_with("──"))
-        .then_some(&rows[..top])
+        .rposition(|row| row.starts_with("──"))?;
+    let input = rows[top + 1..bottom].first()?;
+    (input.starts_with(prompt) || (prompt == '❯' && input.starts_with('!'))).then_some(&rows[..top])
 }
 
 fn reply_text(head: &str, rows: &[&str]) -> Option<String> {
@@ -496,9 +503,10 @@ fn reply_text(head: &str, rows: &[&str]) -> Option<String> {
 // Both the prompt and reply have clocks. Only the reply has an elapsed
 // time followed by the framed Grok input box.
 fn grok_reply(rows: &[&str]) -> Option<String> {
-    let top = rows.windows(2).rposition(|r| {
-        r[0].trim_start().starts_with(['╭', '┌']) && r[1].trim_start().starts_with("│ >")
-    })?;
+    let top = rows
+        .iter()
+        .rposition(|r| r.trim_start().starts_with(['╭', '┌']))?;
+    rows.get(top + 1)?.trim_start().strip_prefix("│ >")?;
     let mut body = rows[..top].iter().rev().filter(|s| !s.is_empty());
     body.next()?.strip_prefix("     Worked for ")?;
     let (answer, clock) = body.next()?.strip_prefix("     ")?.rsplit_once("  ")?;
@@ -641,7 +649,11 @@ fn before_composer(lines: &[&str], at: usize) -> usize {
     while end > 0 && (is_rule(lines[end - 1]) || lines[end - 1].is_empty()) {
         end -= 1;
     }
-    if lines[at].starts_with(CODEX_MARKERS) && end >= 2 && end < at && lines[end - 2].is_empty() {
+    if (lines[at].starts_with(CODEX_MARKERS) || lines[at].starts_with('!'))
+        && end >= 2
+        && end < at
+        && lines[end - 2].is_empty()
+    {
         let row = lines[end - 1];
         let elapsed = row
             .strip_prefix("  Worked for ")

@@ -1915,6 +1915,17 @@ fn a_question_in_tmux_is_answered_only_when_it_is_the_agents() {
             assert_eq!(shown["agent"]["status"], "blocked");
             let options = shown["question"]["options"].as_array().map_or(0, Vec::len);
             assert_eq!(options, if answers { 2 } else { 0 }, "{place}: {shown}");
+            if !answers {
+                let waiting = window
+                    .read_with(cx, |app, cx| {
+                        app.control_attention(super::now_ms(), cx)["attention"].clone()
+                    })
+                    .unwrap();
+                let row = &waiting[0];
+                assert_eq!(row["uuid"], pane.to_string(), "{place}: {waiting}");
+                assert_eq!(row["kind"], "question_out_of_sight");
+                assert!(row.get("asks").is_none() && row.get("options").is_none());
+            }
             let answered = ask(
                 cx,
                 window,
