@@ -3,7 +3,7 @@
 
 use super::{
     MuxelApp, TerminalSpawnMeta, home_dir, is_claude_program, launch_token_current,
-    release_launch_token, session_id_bound_elsewhere,
+    session_id_bound_elsewhere,
 };
 use crate::{session_binding, ui_profile};
 use gpui::{AsyncApp, BackgroundExecutor, Context, WeakEntity};
@@ -627,9 +627,7 @@ impl MuxelApp {
             prepared = next;
         };
         let Some((meta, spec, size)) = ready else {
-            let _ = this.update(cx, |app, _| {
-                release_launch_token(&mut app.terminal_launching, pane, token)
-            });
+            let _ = this.update(cx, |app, _| app.release_launch(pane, token));
             return None;
         };
         let result = cx

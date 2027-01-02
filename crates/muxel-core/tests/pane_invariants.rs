@@ -14,8 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use muxel_core::{
     LeafData, PaneNode, SplitDirection, Uuid, add_tab, add_tab_at, move_into_split, move_into_tabs,
-    move_pane_beside, move_tab_to, remove, set_active_tab, split, split_beside, swap_instances,
-    swap_panes,
+    move_pane_beside, move_tab_to, remove, set_active_tab, split, split_beside, swap_panes,
 };
 
 /// Deterministic LCG, so a failure reproduces from its seed.
@@ -208,7 +207,7 @@ fn random_op(tree: &mut Option<PaneNode>, rng: &mut Rng, pool: &[Uuid]) -> &'sta
         .find(|id| !live.contains(id))
         .unwrap_or_else(Uuid::new_v4);
 
-    match rng.below(11) {
+    match rng.below(10) {
         0 => {
             split(tree, a, dir, fresh);
             "split"
@@ -244,10 +243,6 @@ fn random_op(tree: &mut Option<PaneNode>, rng: &mut Rng, pool: &[Uuid]) -> &'sta
         8 => {
             remove(tree, a);
             "remove"
-        }
-        9 => {
-            swap_instances(tree, a, b);
-            "swap_instances"
         }
         _ => {
             if rng.next().is_multiple_of(2) {
