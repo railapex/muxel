@@ -3164,7 +3164,10 @@ feature is added or changed, update the matching entry here in the same change**
   its session isn't running, the pane shows the command, its folder and any
   instructions for its agent, with **Start it here** (from then on it is a pane of
   this computer like any other) and **Look for it again** (another computer may have
-  started it since). A pane you opened here stays yours unless the file changes what
+  started it since). **Restart** shows the command and asks before ending a shared
+  session for everyone using it. Accepting makes the pane yours here. A fresh
+  conversation stays fresh if there was no session to join.
+  A pane you opened here stays yours unless the file changes what
   starting it would run. A diff pane from the file only runs git in the project's
   own folder, and a page from it only opens from the web. A worktree or pane folder
   from the file is left out when git would take it for a repository of its own (a
