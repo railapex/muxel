@@ -39,7 +39,10 @@ pub use request::{capabilities, read_request, request_version};
 pub mod theme;
 pub use theme::{ThemeChoice, ThemeRequest};
 mod new;
-pub use new::{MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane};
+pub use new::{
+    MAX_LABEL_CHARS, MAX_PROMPT_CHARS, NewOptions, NewPlacement, place_new_pane,
+    place_new_pane_beside,
+};
 mod startup;
 pub use startup::{StartupFailure, StartupTurn, StartupTurnOwner, StartupTurnState};
 mod delivery;
@@ -68,10 +71,14 @@ pub const SYSTEM_PROMPT_VERSION: u32 = 4;
 pub const PINNED_SEND_VERSION: u32 = 5;
 /// Close the named panes as one request.
 pub const CLOSE_VERSION: u32 = 9;
+/// Outstanding questions and creation approvals.
+pub const ATTENTION_VERSION: u32 = 12;
 /// Set or clear a pane label independently of its current title.
 pub const LABEL_VERSION: u32 = 14;
 /// Open a web page in a project.
 pub const OPEN_VERSION: u32 = 17;
+/// Refuse to silently attach a parent on a host that predates --top-level.
+pub const TOP_LEVEL_VERSION: u32 = 18;
 
 /// The file, in muxel's data directory, where the running app says how to reach
 /// it. The owner-only file holds the profile's connection credential.
@@ -184,6 +191,10 @@ pub enum Command {
     Theme { request: ThemeRequest },
     /// Every project, with a count of its agents by status.
     Projects,
+    /// Questions and approvals awaiting a person.
+    Attention,
+    /// Show or mark a pane without taking the keyboard.
+    Focus { agent: String },
     /// The pane layout and every agent, of one project or all of them.
     Panes {
         #[serde(default)]
@@ -755,6 +766,12 @@ pub struct AgentInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub project: String,
     pub project_id: String,
     /// `terminal`, `editor` or `browser`.
@@ -775,6 +792,14 @@ pub struct AgentInfo {
     /// When the agent last started working, finished or blocked (unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_since: Option<i64>,
+    /// Last finish or request for input, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_spoke_at: Option<i64>,
+    #[serde(default)]
+    pub is_unread: bool,
+    /// Last reply's closing question. Separate from a provider's option card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
     /// This run of the pane's terminal: a new id each time muxel opens a terminal
     /// for the pane (starting or restarting its program, reconnecting or
     /// recovering its session, reopening its workspace), so a caller can tell
@@ -831,14 +856,7 @@ pub fn short_id(id: Uuid) -> String {
 
 /// The latest lifecycle transition an agent has recorded (unix ms).
 pub fn status_since(activity: &AgentActivity) -> Option<i64> {
-    [
-        activity.work_started_at,
-        activity.completed_at,
-        activity.blocked_at,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
+    activity.last_lifecycle_at()
 }
 
 /// The [`AgentInfo::launch_id`] of an agent in `state` whose pane's terminal has
@@ -1341,6 +1359,20 @@ pub fn cursor_on_a_choice(screen: &str) -> bool {
         .map(unbox)
         .filter_map(|row| row.strip_prefix(['❯', '›', '»']))
         .any(|row| numbered_option(row.trim_start()).is_some())
+}
+
+/// Drop the frame and cursor from a card row, keeping even unnumbered
+/// choices and continuations which have no entry in the answer menu.
+pub fn question_row(line: &str) -> &str {
+    if is_rule(line) {
+        return "";
+    }
+    let row = unbox(line);
+    row.strip_prefix(SELECT_GLYPHS)
+        .or_else(|| row.strip_prefix('»'))
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        .unwrap_or(row)
+        .trim_start()
 }
 
 /// The question at the bottom of a blocked agent's screen: its numbered options,
@@ -1881,8 +1913,10 @@ usage: muxel ctl <command> [args]
   theme [NAME | --file PATH [NAME] | --clear]
                                  show, follow or clear a local desktop theme
   projects                       list projects
+  attention                      list questions and pending creation approvals
+  focus AGENT                    show or mark a pane without taking the keyboard
   panes [PROJECT]                pane layout and agents (all projects, or one)
-  new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
+  new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down]
               [--focus] [--prompt TEXT [--wait-delivery]] [--from LABEL] [--no-wait]
               [--system-prompt TEXT | --system-prompt-file PATH]
               [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]
@@ -1980,14 +2014,20 @@ pub fn command_help(command: &str) -> Option<&'static str> {
     Some(match command {
         "theme" => theme::HELP,
         "capabilities" => {
-            "usage: muxel ctl capabilities\nList the commands and options that need a request version above 1, as {\"name\": \"command\" or \"command.option\", \"version\": N}. Commands and options at version 1 are not listed. A request you write yourself carries the highest version among the options it uses. Support says nothing of permission or readiness. Works with no workspace open and looks at no pane. A muxel older than this command fails it: treat its support as unknown."
+            "usage: muxel ctl capabilities\nList newer commands and options as {\"name\": \"command\" or \"command.option\", \"version\": N}. A request you write yourself carries the highest version among the options it uses. Support says nothing of permission or readiness. Works with no workspace open and looks at no pane. A muxel older than this command fails it: treat its support as unknown."
         }
         "projects" => "usage: muxel ctl projects\nList every project and its agent counts.",
+        "attention" => {
+            "usage: muxel ctl attention\nList questions, trust, sign-in and update cards and pending terminal creation approvals, oldest first. Written questions include asks. Requires protocol v12. Use ctl show to inspect a provider card. A written question in asks takes a reply through ctl send."
+        }
+        "focus" => {
+            "usage: muxel ctl focus AGENT\nShow a pane without taking the keyboard or raising its window. Returns shown, marked and, when hidden, reason (same_group, hidden, other_project)."
+        }
         "panes" => {
-            "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project."
+            "usage: muxel ctl panes [PROJECT]\nShow pane layout and agents in all projects or one project. An agent's asks is a written question. Use ctl show to inspect a provider card."
         }
         "new" => {
-            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply."
+            "usage: muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down] [--focus] [--prompt TEXT [--wait-delivery]] [--system-prompt TEXT | --system-prompt-file PATH] [--from LABEL] [--no-wait] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]\nOpen a terminal as a tab in the calling pane's group (else the focused group); --split makes a pane beside it instead. --top-level leaves the pane without a recorded parent. --name sets a fixed display name. --label sets a saved address that stays usable after an agent changes its title. Labels cannot start with '-' or contain '/'. Pane IDs, `active`, `focused` and `.` are reserved. --prompt - reads stdin. --system-prompt (- reads stdin) or --system-prompt-file replaces the preset's system prompt; either way the text is saved with the pane and goes on the agent's command line, so keep anything private in a file and have the text name that file. With --prompt the reply comes once the pane exists, with its task submitted, refused, or prompt_pending (follow next); --wait-delivery keeps reading until it settles, for up to 90 seconds. Blockers are reported as blocked_by with a screen excerpt; trust is never answered automatically. Never repeat new: its pane already exists. Never re-send text after an uncertain receipt; follow next. not_delivered means nothing was typed: resolve the blocker before sending the task to the existing pane. -- starts literal program arguments. Creation permissions apply. The --top-level option requires protocol v18."
         }
         "new-status" => {
             "usage: muxel ctl new-status REQUEST_ID\nPoll a pending creation by its full request UUID."
@@ -1996,10 +2036,10 @@ pub fn command_help(command: &str) -> Option<&'static str> {
             "usage: muxel ctl label AGENT [TEXT]\nSet a saved label of up to 100 characters on one line. Omit TEXT to clear it. Labels cannot start with '-' or contain '/'. IDs, `pane<ID>`, `active`, `focused` and `.` are reserved. Returns id, uuid, name and label. Requires protocol v14."
         }
         "status" => {
-            "usage: muxel ctl status [AGENT]\nShow one agent's status or every agent's status. A terminal's `send` says whether a send without options would be admitted now, or else its refusal's code, with a reason if it has one. It doesn't ask tmux whether another muxel has claimed the agent; `send` does."
+            "usage: muxel ctl status [AGENT]\nShow one agent's status or every agent's status. A terminal's `send` says whether a send without options would be admitted now, or else its refusal's code, with a reason if it has one. It doesn't ask tmux whether another muxel has claimed the agent; `send` does. The optional asks field is a written question for ctl send. Look in ctl show for a card with choices for ctl answer."
         }
         "show" => {
-            "usage: muxel ctl show AGENT [--full]\nShow the last prompt, reply and pending question; --full includes the whole reply. The agent's session_id is the conversation the prompt and the reply are from, and the one to pin a send to that answers them. It doesn't say which one the question is from. Without a session_id, don't pin a send to this text: it can be from a conversation the agent has left."
+            "usage: muxel ctl show AGENT [--full]\nShow the last prompt, reply and pending question; --full includes the whole reply. The agent's session_id is the conversation the prompt and the reply are from, and the one to pin a send to that answers them. It doesn't say which one the question is from. Without a session_id, don't pin a send to this text: it can be from a conversation the agent has left. Use ctl send for a written question in agent.asks. Only a provider card with choices in question accepts ctl answer."
         }
         "screen" => {
             "usage: muxel ctl screen AGENT [--lines N]\nShow raw terminal text; default 60 lines, maximum 2000."
@@ -2044,6 +2084,8 @@ fn unknown_command_error(command: &str) -> String {
             "theme",
             "capabilities",
             "projects",
+            "attention",
+            "focus",
             "panes",
             "new",
             "new-status",
@@ -2122,6 +2164,12 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     if cmd == "new" {
         return new::parse(rest);
     }
+    if cmd == "attention" {
+        return match rest {
+            [] => Ok(CliCommand::Request(Command::Attention)),
+            _ => Err("usage: muxel ctl attention".into()),
+        };
+    }
     if cmd == "open" {
         return match rest {
             [project, url] if !url.starts_with("--") => Ok(CliCommand::Request(Command::Open {
@@ -2162,8 +2210,8 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
                 words.extend(it.by_ref().cloned());
                 break;
             }
-            flag if cmd == "label" && flag.starts_with("--") => {
-                return Err(format!("unknown label option {flag}"));
+            flag if matches!(cmd.as_str(), "label" | "focus") && flag.starts_with("--") => {
+                return Err(format!("unknown {cmd} option {flag}"));
             }
             "--full" => full = true,
             "--turn" => turn = true,
@@ -2221,6 +2269,14 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             Command::Panes {
                 project: words.first().cloned(),
             }
+        }
+        "focus" => {
+            at_most(1)?;
+            let agent = agent(&words)?;
+            if agent.trim().is_empty() {
+                return Err("focus needs an AGENT".into());
+            }
+            Command::Focus { agent }
         }
         "label" => {
             at_most(2)?;
@@ -2586,21 +2642,33 @@ muxel and turn on Settings > Outside control > "Allow outside tools to control m
 
 - `muxel ctl capabilities` - which of the newer commands and options the running
   muxel supports: `operations`, each a `name` (`new`, or `send.launch_id` for an
-  option of `send`) and the request `version` it needs. It lists only what needs
-  a version above 1; everything else is at version 1 and isn't listed. `muxel ctl`
+  option of `send`) and the request `version` it needs. It lists `focus` at
+  version 1 as well as operations above version 1. `muxel ctl`
   picks the version itself; in a request you write yourself, use the highest
   version among the options you use. The list says nothing of the user's settings
   or of whether an agent is ready. If the command fails, support is unknown: don't
   rely on an option you haven't seen listed.
 - `muxel ctl projects` - every project: id, name, folder, git branch, and how
   many agents are working / blocked / done / idle.
+- `muxel ctl attention` lists cards, written questions and creation approvals
+  by descending `age_ms`. The `asks` text is a written question without options.
+  With `question_out_of_sight`, muxel knows the agent is blocked but can't
+  tell which choices in tmux belong to it.
+  Bring the agent's own pane to the front before using `ctl answer`.
+  An unchanged card returns after five seconds if the agent stays blocked.
+  With hooks alone, Muse needs a new permission request to appear again.
+  A question from a finish ahead of the timer has `is_unread` true and age zero.
+  Without a recorded finish, an idle question ages from its first reading.
+- `muxel ctl focus AGENT` shows the pane if that leaves the user's tab in view.
+  It marks an unseen pane and never takes the keyboard or raises a window.
 - `muxel ctl panes [PROJECT]` - the pane layout and every agent in it: id, name,
   program, model, status, which pane it's in, and which one the user has focused.
-- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--tab | --split right|down]
+- `muxel ctl new PROJECT [--cwd DIR] [--name TEXT] [--label TEXT] [--top-level] [--tab | --split right|down]
   [--focus] [--preset NAME] [--model MODEL] [--effort LEVEL] [-- PROGRAM [ARGS...]]` - open a terminal as a
   new tab: in your own pane's group when you run it from one of that project's
   panes, otherwise in the group the user has focused. `--split right|down` makes
   a new pane beside that group instead. PROJECT resolves as for `panes`.
+  `--top-level` leaves the new session without a recorded parent.
   DIR must be an existing absolute directory; it defaults to the project root
   and may be a linked worktree or another directory. A preset matches its name
   or id; omitting both launch choices uses the toolbar's preset for that project.
@@ -3856,6 +3924,9 @@ mod tests {
             uuid: id(7),
             name: "Claude".into(),
             label: None,
+            opened_by: None,
+            opened_at: None,
+            created_at: None,
             project: "p".into(),
             project_id: "11111111".into(),
             kind: "terminal".into(),
@@ -3866,6 +3937,9 @@ mod tests {
             status: Some(AgentState::NotRunning),
             blocked_by: None,
             status_since: None,
+            last_spoke_at: None,
+            is_unread: false,
+            asks: None,
             launch_id: None,
             session_id: None,
             send: None,
@@ -4881,6 +4955,20 @@ Steps:
     #[test]
     fn cli_parses_commands_flags_and_literal_text() {
         assert_eq!(parse_cli(&[]), Ok(CliCommand::Help(None)));
+        for (args, version) in [(vec!["attention"], 12), (vec!["focus", "review"], 1)] {
+            let CliCommand::Request(command) = parse_cli(&words(&args)).unwrap() else {
+                panic!("expected a request");
+            };
+            assert_eq!(super::request_version(&command), version);
+        }
+        for args in [
+            vec!["attention", "extra"],
+            vec!["focus"],
+            vec!["focus", "one", "two"],
+            vec!["focus", "one", "--force"],
+        ] {
+            assert!(parse_cli(&words(&args)).is_err());
+        }
         assert_eq!(
             parse_cli(&words(&["panes"])),
             Ok(CliCommand::Request(Command::Panes { project: None }))

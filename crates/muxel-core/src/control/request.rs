@@ -4,9 +4,9 @@
 //! `capabilities` reports it, so the three can't disagree.
 
 use super::{
-    CLOSE_VERSION, Command, Error, ErrorCode, GUARDED_SEND_VERSION, LABEL_VERSION, OPEN_VERSION,
-    PARAMETERIZED_NEW_VERSION, PINNED_SEND_VERSION, PROTOCOL_VERSION, Request,
-    SYSTEM_PROMPT_VERSION,
+    ATTENTION_VERSION, CLOSE_VERSION, Command, Error, ErrorCode, GUARDED_SEND_VERSION,
+    LABEL_VERSION, OPEN_VERSION, PARAMETERIZED_NEW_VERSION, PINNED_SEND_VERSION, PROTOCOL_VERSION,
+    Request, SYSTEM_PROMPT_VERSION,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -23,8 +23,7 @@ struct CommandSpec {
     versioned: &'static [(&'static str, u32)],
 }
 
-/// A command and fields at version 1, which `capabilities` never lists. Give a new
-/// command a version above 1 if scripts should find it there.
+/// A command and fields using the original request format.
 const fn plain(name: &'static str, fields: &'static [&'static str]) -> CommandSpec {
     CommandSpec {
         name,
@@ -56,6 +55,13 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[],
     },
     plain("projects", &[]),
+    CommandSpec {
+        name: "attention",
+        version: ATTENTION_VERSION,
+        fields: &[],
+        versioned: &[],
+    },
+    plain("focus", &["agent"]),
     plain("panes", &["project"]),
     CommandSpec {
         name: "new",
@@ -76,6 +82,7 @@ const COMMANDS: &[CommandSpec] = &[
         versioned: &[
             ("model", PARAMETERIZED_NEW_VERSION),
             ("effort", PARAMETERIZED_NEW_VERSION),
+            ("top_level", super::TOP_LEVEL_VERSION),
             ("system_prompt", SYSTEM_PROMPT_VERSION),
             ("label", LABEL_VERSION),
         ],
@@ -147,13 +154,13 @@ pub fn request_version(command: &Command) -> u32 {
         .fold(spec.version, |highest, (_, version)| highest.max(*version))
 }
 
-/// The reply to `capabilities`: each command, and each field as `command.field`,
-/// that needs a request version above [`PROTOCOL_VERSION`]. It says what this
+/// The reply to `capabilities`: newer commands and options. It says what this
 /// muxel can be asked for, not what its settings allow or an agent is ready for.
 pub fn capabilities() -> Value {
     let mut operations = Vec::new();
     for command in COMMANDS {
-        if command.version > PROTOCOL_VERSION {
+        // Existing clients send focus at v1, but still need to discover it.
+        if command.version > PROTOCOL_VERSION || command.name == "focus" {
             operations.push(json!({ "name": command.name, "version": command.version }));
         }
         for (field, version) in command.versioned {
@@ -283,6 +290,8 @@ mod tests {
                 request: crate::control::ThemeRequest::Show,
             },
             Command::Projects,
+            Command::Attention,
+            Command::Focus { agent: "x".into() },
             Command::Panes { project: text() },
             Command::New {
                 project: "x".into(),
@@ -290,6 +299,7 @@ mod tests {
                     cwd: Some("x".into()),
                     name: text(),
                     label: text(),
+                    top_level: true,
                     placement: NewPlacement::Right,
                     background: true,
                     focus: true,
@@ -442,6 +452,10 @@ mod tests {
             ),
             (serde_json::json!({"cmd":"new_status","request_id":id}), 2),
             (serde_json::json!({"cmd":"new","project":"p"}), 2),
+            (
+                serde_json::json!({"cmd":"new","project":"p","top_level":true}),
+                18,
+            ),
             (
                 serde_json::json!({"cmd":"new","project":"p","name":"QA","label":null}),
                 2,

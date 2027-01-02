@@ -26,7 +26,7 @@ const QUESTION_ROWS: usize = 12;
 /// Why an unforced `muxel ctl send` withholds the paste or its Enter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendRefusal {
-    /// Claude's live footer still offers to interrupt the current turn.
+    /// The live prompt shows the agent is still working.
     Working,
     /// The input box can't be read: the agent isn't ready, or is asking something, and
     /// Enter would pick an answer.
@@ -952,6 +952,16 @@ mod tests {
                 format!("«› »hi\n\n«• »ok\n\n! {input}\n\n  GPT-6.1-Sol low · Context 98% left"),
             ),
         ]
+    }
+
+    #[test]
+    fn codex_shell_mode_keeps_the_reply_after_the_last_sent_prompt() {
+        // The recorded shell box follows a submitted "hi". Reading that
+        // prompt as the box would expose the previous turn instead of "ok".
+        let [_, _, (_, sample)] = shell_boxes("cargo test▌");
+        let screen = drawn(&sample).screen;
+        let reply = muxel_core::readaloud::visible_reply("codex", &screen.text);
+        assert_eq!(reply.as_deref(), Some("ok"));
     }
 
     /// `ctl send AGENT '!cargo test'` runs a command, and gets its Enter.

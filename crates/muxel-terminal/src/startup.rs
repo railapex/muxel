@@ -1,5 +1,6 @@
 //! Guards for a startup turn. PTY silence is not an application's input-ready signal.
 
+pub(crate) use muxel_core::readaloud::{CODEX_MARKERS, codex_footer};
 use std::{
     io,
     sync::{
@@ -468,53 +469,59 @@ struct CodexCtlDraft {
     end_row: usize,
 }
 
-fn antigravity_model_footer(row: &str) -> bool {
+/// The task count follows the effort in Antigravity 1.6.4.
+pub(crate) fn antigravity_model_footer(row: &str) -> Option<u32> {
+    let (row, tasks) = if let Some(summary) = row.strip_suffix(" task(s) · /tasks") {
+        let (model, count) = summary.rsplit_once(" · ")?;
+        (model, count.parse::<u32>().ok()?)
+    } else {
+        (row, 0)
+    };
     // The CLI separates the model from the left edge by a column gap.
     let content = row.trim_start_matches(' ');
-    row.len() - content.len() >= 8
-        && content.rsplit_once(" · ").is_some_and(|(label, effort)| {
-            !label.trim().is_empty()
-                && matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
-        })
+    let (label, effort) = content.rsplit_once(" · ")?;
+    (row.len() - content.len() >= 8
+        && !label.trim().is_empty()
+        && matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"))
+    .then_some(tasks)
 }
 
-/// What Antigravity's footer says about its turn. Read when its status reports
-/// don't arrive (under tmux): `esc to cancel` right below the composer's lower
-/// border runs only while a turn does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AntigravityFooter {
-    /// A turn is running.
-    Working,
-    /// The composer is waiting: `? for shortcuts`, or only the model while a
-    /// draft is typed.
-    Ready,
+pub(crate) struct AntigravityFooter {
+    pub working: bool,
+    pub ready: bool,
+    /// A narrow pane can hide the whole model column, including its count.
+    pub tasks: Option<u32>,
+    pub panel: bool,
 }
 
-/// Antigravity's screen down to its own footer: a hint, the model or both. A
+const ANTIGRAVITY_STATUS_LINE_ROWS: usize = 3;
+
+/// The screen above Antigravity's own footer, its hint and its task count. A
 /// narrow pane shows the hint alone. A custom status line draws under that
 /// footer, and would otherwise pass for the last row of a card or composer. A
 /// composer between the two is no status line.
-fn antigravity_screen(screen: &str) -> &str {
-    const STATUS_LINE_ROWS: usize = 3;
+fn antigravity_screen(screen: &str) -> Option<(&str, &str, Option<u32>)> {
     let screen = screen.trim_end();
     let mut own = screen;
-    for _ in 0..=STATUS_LINE_ROWS {
+    for _ in 0..=ANTIGRAVITY_STATUS_LINE_ROWS {
         let (above, row) = own.rsplit_once('\n').unwrap_or(("", own));
         let row = row.trim_end();
-        let after_hint = ["esc to cancel", "? for shortcuts"]
-            .iter()
-            .find_map(|hint| row.trim_start().strip_prefix(hint));
-        if after_hint.is_some_and(str::is_empty)
-            || antigravity_model_footer(after_hint.unwrap_or(row))
-        {
-            return own;
+        let (hint, model) = ["esc to cancel", "? for shortcuts"]
+            .into_iter()
+            .find_map(|hint| row.trim_start().strip_prefix(hint).map(|rest| (hint, rest)))
+            .unwrap_or(("", row));
+        if !hint.is_empty() && model.is_empty() {
+            return Some((above, hint, None));
+        }
+        if let Some(tasks) = antigravity_model_footer(model) {
+            return Some((above, hint, Some(tasks)));
         }
         if antigravity_rule(row) || row == ">" {
             break;
         }
         own = above;
     }
-    screen
+    None
 }
 
 /// `text` in lower case and without its spaces and line breaks, so that where a
@@ -537,9 +544,10 @@ fn antigravity_option(row: &str) -> Option<(u8, bool, &str)> {
 }
 
 fn antigravity_numbered_card(screen: &str) -> Option<()> {
-    let mut rows = antigravity_screen(screen).lines().rev().map(str::trim_end);
-    let footer = rows.next()?.trim_start().strip_prefix("esc to cancel")?;
-    (footer.is_empty() || antigravity_model_footer(footer)).then_some(())?;
+    let (above, "esc to cancel", _) = antigravity_screen(screen)? else {
+        return None;
+    };
+    let mut rows = above.lines().rev().map(str::trim_end);
     let edit = (Some("Accept this file edit?"), "No, reject this change");
     let (heading, mut last_label) = match rows.next()?.trim() {
         "↑/↓ Navigate · enter Select · esc Skip" => (None, "Write-in..."),
@@ -585,29 +593,48 @@ impl Screen {
         self.antigravity_trust_card() || antigravity_numbered_card(&self.text).is_some()
     }
 
-    /// Antigravity's footer, when it sits right below the composer. A card or a
-    /// menu puts its navigation controls there instead, over the same
-    /// `esc to cancel`, so neither reads as a turn.
-    pub(crate) fn antigravity_footer(&self) -> Option<AntigravityFooter> {
-        let mut rows = antigravity_screen(&self.text)
+    /// Numbered cards also show the cancel hint. The trust question has
+    /// its own controls. A paste can leave only the model under the box.
+    pub(crate) fn antigravity_busy(&self) -> bool {
+        self.text
+            .trim_end()
             .lines()
             .rev()
-            .map(str::trim_end);
-        let footer = rows.next()?;
+            .take(ANTIGRAVITY_STATUS_LINE_ROWS + 1)
+            .map(str::trim)
+            .take_while(|row| *row != ">" && !antigravity_rule(row))
+            .any(|row| row == "esc to cancel" || row.starts_with("esc to cancel "))
+            || self.antigravity_trust_card()
+    }
+
+    /// A card or menu puts its controls above the footer in place of the rule.
+    pub(crate) fn antigravity_footer(&self) -> Option<AntigravityFooter> {
+        let (above, hint, tasks) = antigravity_screen(&self.text)?;
+        let mut rows = above.lines().rev();
         antigravity_rule(rows.next()?).then_some(())?;
-        let content = footer.trim_start();
-        let after = |label: &str| {
-            content
-                .strip_prefix(label)
-                .is_some_and(|rest| rest.is_empty() || antigravity_model_footer(rest))
-        };
-        if after("esc to cancel") {
-            Some(AntigravityFooter::Working)
-        } else if after("? for shortcuts") || antigravity_model_footer(footer) {
-            Some(AntigravityFooter::Ready)
-        } else {
-            None
+        // One task panel may sit between the box and the hint. Look for its
+        // first row above any wrapped lines, up to the next rule only.
+        let mut input = rows.next()?;
+        let panel = !input.starts_with('>') && hint == "? for shortcuts";
+        if panel {
+            for row in rows.by_ref().take_while(|row| !antigravity_rule(row)) {
+                input = row;
+            }
+            input.trim_start().starts_with("● [").then_some(())?;
+            input = rows.next()?;
         }
+        let ready = hint == "? for shortcuts"
+            && input.trim_end() == ">"
+            && self.cursor_visible
+            && self.cursor_column == 2
+            && rows.next().is_some_and(antigravity_rule)
+            && self.cursor_row == rows.count() as i32 + 1;
+        Some(AntigravityFooter {
+            working: hint == "esc to cancel",
+            ready,
+            tasks,
+            panel,
+        })
     }
 
     /// A folder-trust question drawn as the last thing on screen: `closing`
@@ -1393,92 +1420,9 @@ fn claude_box_top(rows: &[&str], bottom: usize) -> Option<usize> {
     (run >= 8 && end <= width && (whole == end || whole == width)).then_some(top)
 }
 
-/// Codex's reasoning efforts, which its status line prints after the model;
-/// `default` shows while a fresh session hasn't settled on one.
-const CODEX_EFFORTS: &[&str] = &[
-    "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-
-/// The marker of Codex's prompt. It's the second one at its highest effort.
-pub(crate) const CODEX_MARKERS: [char; 2] = ['›', '»'];
-
 /// What Claude and Codex draw in place of their prompt mark in shell mode, where Enter runs
 /// the input as a command. A `!` as the first character typed or pasted starts it.
 pub(crate) const SHELL_MARK: char = '!';
-
-/// The hint Codex 0.167 adds to the end of its status line while the box is
-/// empty.
-const CODEX_AGENTS_HINT: &str = "← for agents";
-
-/// A row Codex draws below its live editor: its own shortcut hint or context
-/// meter (`? for shortcuts … 98% context left`), or a passive status line that
-/// opens with a model id (`gpt-5.4 high fast · scratch`, `o4-mini · …`, a custom
-/// provider's `llama3.1:8b · …`) or with a model's display name and its
-/// reasoning effort (`Daybreak Blue low · …`, `GPT-6.1-Sol high · …`). A
-/// display name with no digit and no effort after it is not recognised without
-/// one of the other two footers.
-/// Menus separate key hints with ` · ` as well (`enter continue · esc quit`),
-/// so a status line must open with a model-like token and no later segment may
-/// read as a key hint, except Codex's own trailing `← for agents`. A segment
-/// that merely is such a word (a project folder named `continue`) is not one.
-pub(crate) fn codex_footer(row: &str) -> bool {
-    let row = row.trim();
-    if row.starts_with("? for shortcuts") || row.contains("% context left") {
-        return true;
-    }
-    let segments: Vec<&str> = row.split(" · ").collect();
-    let Some((head, rest)) = segments.split_first() else {
-        return false;
-    };
-    let words: Vec<&str> = head.split_whitespace().collect();
-    let Some(&id) = words.first() else {
-        return false;
-    };
-    let token = |word: &str| {
-        word.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && word
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
-    };
-    let openai = ["gpt-", "codex-"].iter().any(|prefix| {
-        id.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    });
-    let model_like =
-        id.len() >= 2 && token(id) && (openai || id.bytes().any(|b| b.is_ascii_digit()));
-    // `Daybreak Blue low`, `GPT-6.1-Sol high fast`: a name of up to four
-    // words, then an effort, then perhaps `fast`.
-    let words = words.strip_suffix(&["fast"]).unwrap_or(&words[..]);
-    let named = words.split_last().is_some_and(|(effort, name)| {
-        CODEX_EFFORTS.contains(effort)
-            && (1..=4).contains(&name.len())
-            && name.iter().copied().all(token)
-    });
-    let hinted = match rest.split_last() {
-        Some((last, before)) if last.trim() == CODEX_AGENTS_HINT => before,
-        _ => rest,
-    };
-    (model_like || named) && !rest.is_empty() && !hinted.iter().copied().any(key_hint)
-}
-
-/// `enter to confirm`, `esc quit`, `press enter …`, `ctrl+t transcript`,
-/// `↑/↓ select`: a key (or `press`) followed by what it does.
-fn key_hint(segment: &str) -> bool {
-    const KEYS: &[&str] = &[
-        "enter", "esc", "escape", "tab", "space", "ctrl", "shift", "alt", "press", "⏎", "↵", "↑",
-        "↓", "←", "→", "↑/↓",
-    ];
-    let mut words = segment.split_whitespace();
-    let Some(first) = words.next() else {
-        return false;
-    };
-    let first = first.to_ascii_lowercase();
-    let key = KEYS.contains(&first.as_str())
-        || ["ctrl+", "shift+", "alt+", "ctrl-", "^"]
-            .iter()
-            .any(|prefix| first.starts_with(prefix) && first.len() > prefix.len());
-    key && words.next().is_some()
-}
 
 pub(crate) fn normalized(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

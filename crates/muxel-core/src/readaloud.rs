@@ -261,7 +261,7 @@ fn strip_link_targets(text: &str) -> String {
 
 /// Glyphs that open a prompt line — the composer, and every prompt already sent:
 /// `❯`/`>` Claude, `›` Codex, `▌` older Codex, `>` Gemini (inside its box).
-const PROMPT_GLYPHS: &[char] = &['❯', '>', '›', '▌'];
+const PROMPT_GLYPHS: &[char] = &['❯', '>', '›', '»', '▌'];
 /// Glyphs agent TUIs put in front of each message and each tool call.
 const BULLETS: &[char] = &['⏺', '●', '•', '✦', '◆'];
 /// Spinner and status glyphs: a block that opens with one is agent chrome
@@ -330,6 +330,231 @@ fn screen_reply(screen: &str, scope: ReadAloudScope, require_bullet: bool) -> Op
     };
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Codex's reasoning efforts, which its status line prints after the model;
+/// `default` shows while a fresh session hasn't settled on one.
+const CODEX_EFFORTS: &[&str] = &[
+    "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+/// The marker of Codex's prompt. It's the second one at its highest effort.
+pub const CODEX_MARKERS: [char; 2] = ['›', '»'];
+
+/// The hint Codex 0.167 adds to the end of its status line while the box is
+/// empty.
+const CODEX_AGENTS_HINT: &str = "← for agents";
+
+/// A row Codex draws below its live editor: its own shortcut hint or context
+/// meter (`? for shortcuts … 98% context left`), or a passive status line that
+/// opens with a model id (`gpt-5.4 high fast · scratch`, `o4-mini · …`, a custom
+/// provider's `llama3.1:8b · …`) or with a model's display name and its
+/// reasoning effort (`Daybreak Blue low · …`, `GPT-6.1-Sol high · …`). A
+/// display name with no digit and no effort after it is not recognised without
+/// one of the other two footers.
+/// Menus separate key hints with ` · ` as well (`enter continue · esc quit`),
+/// so a status line must open with a model-like token and no later segment may
+/// read as a key hint, except Codex's own trailing `← for agents`. A segment
+/// that merely is such a word (a project folder named `continue`) is not one.
+pub fn codex_footer(row: &str) -> bool {
+    let row = row.trim();
+    if row.starts_with("? for shortcuts") || row.contains("% context left") {
+        return true;
+    }
+    let segments: Vec<&str> = row.split(" · ").collect();
+    let Some((head, rest)) = segments.split_first() else {
+        return false;
+    };
+    let words: Vec<&str> = head.split_whitespace().collect();
+    let Some(&id) = words.first() else {
+        return false;
+    };
+    let token = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
+    };
+    let openai = ["gpt-", "codex-"].iter().any(|prefix| {
+        id.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    });
+    let model_like =
+        id.len() >= 2 && token(id) && (openai || id.bytes().any(|b| b.is_ascii_digit()));
+    // `Daybreak Blue low`, `GPT-6.1-Sol high fast`: a name of up to four
+    // words, then an effort, then perhaps `fast`.
+    let words = words.strip_suffix(&["fast"]).unwrap_or(&words[..]);
+    let named = words.split_last().is_some_and(|(effort, name)| {
+        CODEX_EFFORTS.contains(effort)
+            && (1..=4).contains(&name.len())
+            && name.iter().copied().all(token)
+    });
+    let hinted = match rest.split_last() {
+        Some((last, before)) if last.trim() == CODEX_AGENTS_HINT => before,
+        _ => rest,
+    };
+    (model_like || named) && !rest.is_empty() && !hinted.iter().copied().any(key_hint)
+}
+
+/// `enter to confirm`, `esc quit`, `press enter …`, `ctrl+t transcript`,
+/// `↑/↓ select`: a key (or `press`) followed by what it does.
+fn key_hint(segment: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "enter", "esc", "escape", "tab", "space", "ctrl", "shift", "alt", "press", "⏎", "↵", "↑",
+        "↓", "←", "→", "↑/↓",
+    ];
+    let mut words = segment.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let first = first.to_ascii_lowercase();
+    let key = KEYS.contains(&first.as_str())
+        || ["ctrl+", "shift+", "alt+", "ctrl-", "^"]
+            .iter()
+            .any(|prefix| first.starts_with(prefix) && first.len() > prefix.len());
+    key && words.next().is_some()
+}
+
+/// The visible reply in a recorded agent layout, without the input box.
+pub fn visible_reply(program: &str, screen: &str) -> Option<String> {
+    let rows: Vec<_> = screen.lines().map(str::trim_end).collect();
+    let (body, markers): (_, &[char]) = match crate::agent::program_stem(program)?.as_str() {
+        "claude" => (above_box(&rows, '❯')?, &['●', '⏺']),
+        "codex" => {
+            let footer = rows.iter().rposition(|r| {
+                let footer = r.trim_start();
+                codex_footer(footer.strip_prefix("← for agents · ").unwrap_or(footer))
+            })?;
+            // Work up from the footer. Draft continuations start two columns
+            // in. Never skip an unfamiliar input mode to reach a sent prompt.
+            let at = rows[..footer]
+                .iter()
+                .rposition(|r| !r.is_empty() && !r.starts_with("  ") && !is_rule(r))?;
+            let draft = rows[at]
+                .strip_prefix(CODEX_MARKERS)
+                .or_else(|| rows[at].strip_prefix('!'))?;
+            if !draft.is_empty() && !draft.starts_with(' ') {
+                return None;
+            }
+            (&rows[..before_composer(&rows, at)], &['•'])
+        }
+        "grok" => return grok_reply(&rows),
+        "agy" | "antigravity" => {
+            // The answer follows a collapsed command under the same bullet.
+            let body = above_box(&rows, '>')?;
+            let at = body
+                .iter()
+                .rposition(|r| r.starts_with("● Ran (") && r.ends_with("(ctrl+o to expand)"))?;
+            return reply_text("", &body[at + 1..]);
+        }
+        _ => return None,
+    };
+    let stop = body
+        .iter()
+        .rposition(|r| r.starts_with(['❯', '›', '»']) || r.starts_with(BULLETS));
+    let (head, rest) = match stop {
+        Some(i) => (
+            body[i].strip_prefix(markers)?.strip_prefix(' ')?,
+            &body[i + 1..],
+        ),
+        None => ("", body), // A long reply can begin above the viewport.
+    };
+    if is_tool_call(head) || head.contains("esc to interrupt") {
+        return None;
+    }
+    let end = rest
+        .iter()
+        .position(|r| r.starts_with(STATUS_GLYPHS))
+        .unwrap_or(rest.len());
+    reply_text(head, &rest[..end])
+}
+
+fn above_box<'a, 'b>(rows: &'a [&'b str], prompt: char) -> Option<&'a [&'b str]> {
+    let bottom = rows.iter().rposition(|row| row.starts_with("──"))?;
+    let top = rows[..bottom]
+        .iter()
+        .rposition(|row| row.starts_with("──"))?;
+    let input = rows[top + 1..bottom].first()?;
+    (input.starts_with(prompt) || (prompt == '❯' && input.starts_with('!'))).then_some(&rows[..top])
+}
+
+fn reply_text(head: &str, rows: &[&str]) -> Option<String> {
+    let mut reply = head.to_string();
+    for &row in rows {
+        if row.trim_start().starts_with(['└', '⎿', '│']) {
+            return None;
+        }
+        if indent(row) < RIGHT_ALIGNED {
+            let text = if row.is_empty() {
+                ""
+            } else {
+                row.strip_prefix("  ")?
+            };
+            if !reply.is_empty() {
+                reply.push('\n');
+            }
+            reply.push_str(text);
+        }
+    }
+    reply.truncate(reply.trim_end().len());
+    (!reply.is_empty()).then_some(reply)
+}
+
+// Both the prompt and reply have clocks. Only the reply has an elapsed
+// time followed by the framed Grok input box.
+fn grok_reply(rows: &[&str]) -> Option<String> {
+    let top = rows
+        .iter()
+        .rposition(|r| r.trim_start().starts_with(['╭', '┌']))?;
+    rows.get(top + 1)?.trim_start().strip_prefix("│ >")?;
+    let mut body = rows[..top].iter().rev().filter(|s| !s.is_empty());
+    body.next()?.strip_prefix("     Worked for ")?;
+    let (answer, clock) = body.next()?.strip_prefix("     ")?.rsplit_once("  ")?;
+    chrono::NaiveTime::parse_from_str(clock, "%I:%M %p").ok()?;
+    (!answer.starts_with(['>', '♦', ' '])).then(|| answer.trim_end().to_string())
+}
+
+pub fn question_from_screen(program: &str, screen: &str) -> Option<String> {
+    final_question(&visible_reply(program, screen)?).map(str::to_owned)
+}
+
+/// A written question is the final paragraph, including any wrapped lines.
+/// Earlier questions in a reply that ends with a statement don't count.
+fn final_question(reply: &str) -> Option<&str> {
+    let reply = reply.trim_end();
+    if !reply.ends_with('?') {
+        return None;
+    }
+    let mut start = reply.len();
+    for line in reply.rsplit('\n') {
+        if line.trim().is_empty() {
+            break;
+        }
+        start = start.saturating_sub(line.len() + 1);
+    }
+    let paragraph = &reply[start..];
+    if !paragraph.chars().any(char::is_alphabetic)
+        || paragraph.lines().any(|line| {
+            line.starts_with("    ")
+                || line.starts_with('\t')
+                || line.trim_start().starts_with(['>', '│', '┃'])
+                || looks_like_code(line)
+        })
+    {
+        return None;
+    }
+    let mut fence = None;
+    for line in reply.lines().map(str::trim_start) {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = &line[..3];
+            if fence.is_none() {
+                fence = Some(marker);
+            } else if fence == Some(marker) {
+                fence = None;
+            }
+        }
+    }
+    fence.is_none().then(|| paragraph.trim_start())
 }
 
 /// Whether `line` is a prompt line. The glyph only counts at the left edge — or
@@ -419,6 +644,33 @@ fn last_turn<'l, 'a>(lines: &'l [&'a str]) -> &'l [&'a str] {
     &lines[start..end]
 }
 
+fn before_composer(lines: &[&str], at: usize) -> usize {
+    let mut end = at;
+    while end > 0 && (is_rule(lines[end - 1]) || lines[end - 1].is_empty()) {
+        end -= 1;
+    }
+    if (lines[at].starts_with(CODEX_MARKERS) || lines[at].starts_with('!'))
+        && end >= 2
+        && end < at
+        && lines[end - 2].is_empty()
+    {
+        let row = lines[end - 1];
+        let elapsed = row
+            .strip_prefix("  Worked for ")
+            .and_then(|s| s.split_once(" • "))
+            .is_some_and(|(duration, clock)| {
+                duration.split_whitespace().all(|part| {
+                    part.strip_suffix(['h', 'm', 's'])
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+                }) && chrono::NaiveTime::parse_from_str(clock, "%H:%M").is_ok()
+            });
+        if elapsed || row == "  1 background terminal running · /ps to view · /stop to close" {
+            end -= 1;
+        }
+    }
+    end
+}
+
 /// Where the composer begins — the rules framing it included — or the end of the
 /// buffer when no composer is in view.
 fn composer_start(lines: &[&str]) -> usize {
@@ -430,11 +682,7 @@ fn composer_start(lines: &[&str]) -> usize {
         }
         if prompt_line(line) {
             if is_composer(lines, i) {
-                end = i;
-                // …and the rules framing it.
-                while end > 0 && (is_rule(lines[end - 1]) || lines[end - 1].trim().is_empty()) {
-                    end -= 1;
-                }
+                end = before_composer(lines, i);
             }
             break;
         }
@@ -1543,6 +1791,115 @@ mod tests {
             final_msg(&screen).as_deref(),
             Some("Get to finished work sooner.")
         );
+    }
+
+    #[test]
+    fn codex_background_notice_is_not_part_of_the_reply() {
+        // Last rows of a recorded 80-column Codex screen, with the same
+        // notice standing between the final paragraph and the input box.
+        let notice = "  1 background terminal running · /ps to view · /stop to close";
+        let screen = format!(
+            "• ok\n\n{notice}\n\n\n› Ask Codex to do anything\n\n  ← for agents · ? for shortcuts"
+        );
+        assert_eq!(final_msg(&screen).as_deref(), Some("ok"));
+        let reply = "Keep the background terminal running?";
+        let screen = screen.replace("• ok", &format!("• {reply}"));
+        assert_eq!(final_msg(&screen).as_deref(), Some(reply));
+        let quoted = format!("• Example:\n{notice}\n\n›");
+        assert_eq!(
+            final_msg(&quoted).unwrap(),
+            format!("Example:\n{}", notice.trim())
+        );
+    }
+
+    #[test]
+    fn written_questions_in_recorded_reply_layouts() {
+        use super::question_from_screen as asks;
+        // Final rows, with a question substituted for each recorded reply.
+        let grok = "     Publish?                                      6:54 AM\n\n     Worked for 2.7s\n\n  ╭─────────╮\n  │ >       │\n  ╰─────────╯";
+        let agy = "● Ran (sleep 4; echo probe-done) (ctrl+o to expand)\n  Publish?\n────\n>\n────\n? for shortcuts";
+        let claude = "● Publish?\n\n✻ Brewed for 11s · done 10:54 AM\n\n   You've used 98% of your weekly limit\n────\n❯\n────";
+        let codex = "• Publish?\n\n  Worked for 5s • 13:20\n\n›\n\n  GPT-6.1-Sol low · Reply ok · Context 98% left · project";
+        let highest = codex.replace('›', "»");
+        let legacy = "• Publish?\n\n  Worked for 3s • 06:53\n\n› Ask Codex to do anything\n\n  Daybreak Blue low · [project]";
+        let terminal = "• Publish?\n\n  1 background terminal running · /ps to view · /stop to close\n\n› Ask Codex to do anything\n  ← for agents · ? for shortcuts";
+        for (program, screen) in [
+            ("grok", grok),
+            ("agy", agy),
+            ("claude", claude),
+            ("codex", codex),
+            ("codex", highest.as_str()),
+            ("codex", legacy),
+            ("codex", terminal),
+        ] {
+            assert_eq!(
+                asks(program, screen).as_deref(),
+                Some("Publish?"),
+                "{screen}"
+            );
+        }
+        assert_eq!(asks("muse", claude), None);
+    }
+
+    #[test]
+    fn a_written_question_comes_from_the_visible_reply() {
+        use super::question_from_screen as asks;
+        // Wrapped examples made from the 80-column Claude and Codex layouts.
+        let draft = " draft\n  more".repeat(15);
+        for (program, screen) in [
+            (
+                "claude",
+                format!("⏺ Publish the changes\n  or hold them?\n────\n❯{draft}\n────"),
+            ),
+            (
+                "codex",
+                format!("• Publish the changes\n  or hold them?\n\n›{draft}\n  ? for shortcuts"),
+            ),
+            (
+                "claude",
+                "  Publish the changes\n  or hold them?\n\n✻ Worked for 10s\n────\n❯\n────"
+                    .to_string(),
+            ),
+        ] {
+            assert_eq!(
+                asks(program, &screen).as_deref(),
+                Some("Publish the changes\nor hold them?")
+            );
+        }
+        for (program, screen) in [
+            ("codex", "• Saved.\n\n› Ask now?\n  ? for shortcuts"),
+            ("claude", "❯ Why?\n\n⏺ Read(file)\n────\n❯\n────"),
+            ("claude", "● Example:\n\n      save()?\n────\n❯\n────"),
+            (
+                "agy",
+                "● Ran (echo) (ctrl+o to expand)\n  └ output?\n────\n>\n────",
+            ),
+        ] {
+            assert_eq!(asks(program, screen), None, "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_question_must_be_prose_in_the_last_reply_paragraph() {
+        for text in [
+            "Copied:\n\n> Overwrite?",
+            "Example:\n\n    overwrite()?",
+            "\toverwrite()?",
+            "Example:\n\n```rust\noverwrite()?",
+        ] {
+            assert_eq!(super::final_question(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_last_paragraph_can_be_a_written_question() {
+        assert_eq!(
+            super::final_question("Done.\r\n \r\nKeep the file\r\nor delete it?  \r\n"),
+            Some("Keep the file\r\nor delete it?")
+        );
+        assert_eq!(super::final_question("Ça va?"), Some("Ça va?"));
+        assert_eq!(super::final_question("Keep it?\n\nI kept it."), None);
+        assert_eq!(super::final_question(""), None);
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl Agent {
             "codex" => "demo | Ready",
             _ => "✳ demo",
         };
-        let screen = screen.replace('\n', "\r\n");
+        let screen = screen.lines().collect::<Vec<_>>().join("\r\n");
         self.session.process_probe_output(
             format!(
                 "\x1b]0;{title}\x07\x1b[?2004h\x1b[?25h\x1b[2J\x1b[H{screen}\x1b[{row};{column}H"
@@ -225,6 +225,573 @@ impl Agent {
         let reply = self.send(cx, window, false, |_| ());
         assert_eq!(reply["result"]["pasted"], true, "{}: {reply}", self.program);
     }
+}
+
+#[test]
+fn control_reads_leave_the_finish_for_the_tick() {
+    with_agent("codex", true, |cx, window, agent| {
+        let pane = agent.pane;
+        agent.session.mark_turn_submitted();
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        for query in [
+            json!({"cmd":"status","agent":pane}),
+            json!({"cmd":"status"}),
+            json!({"cmd":"show","agent":pane}),
+            json!({"cmd":"panes"}),
+        ] {
+            let reply = ask(cx, window, 1, query);
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        window
+            .update(cx, |app, w, cx| {
+                assert!(!app.last_status.contains_key(&pane));
+                assert!(app.notifications.iter().all(|n| n.instance != Some(pane)));
+                assert_eq!(
+                    app.workspace.instance(pane).unwrap().activity.completed_at,
+                    None
+                );
+                app.tick(w, cx);
+                assert!(
+                    app.workspace
+                        .instance(pane)
+                        .unwrap()
+                        .activity
+                        .completed_at
+                        .is_some()
+                );
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_failed_exit_is_not_an_unread_reply() {
+    with_app_drawing(false, |cx, window| {
+        // Leave visible output for the focus check without waiting for a prompt.
+        let args = ["/D", "/Q", "/C", "echo failed & exit 7"];
+        let spec = CommandSpec::program("cmd.exe", args.map(String::from).to_vec());
+        let (pane, _session) = add_terminal(cx, window, spec);
+        poll_app(cx, |cx| {
+            // The background output batch can be waiting on GPUI's clock ahead of Exit.
+            cx.executor().advance_clock(Duration::from_millis(250));
+            window
+                .read_with(cx, |app, cx| app.terminals[&pane].read(cx).exited())
+                .unwrap()
+        });
+        window
+            .update(cx, |app, w, cx| {
+                assert_eq!(app.terminals[&pane].read(cx).exit_code(), Some(7));
+                app.tick(w, cx);
+                app.focus_instance(pane, w, cx);
+                let activity = &app.workspace.instance(pane).unwrap().activity;
+                assert_eq!(activity.last_spoke_at(), None);
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_written_question_is_read_on_demand_after_enabling_control() {
+    with_agent("codex", true, |cx, window, agent| {
+        window
+            .update(cx, |app, w, cx| {
+                app.focus_instance(agent.pane, w, cx);
+                app.toggle_dashboard(cx);
+                app.settings.control_enabled = false;
+            })
+            .unwrap();
+        agent.session.mark_turn_submitted();
+        agent.session.process_probe_output(
+            "\x1b[2J\x1b[H\x1b]7501;state=working\x07› Review\r\n• Publish?\r\n\r\n›\r\n  ? for shortcuts\x1b]7501;state=done\x07".as_bytes(),
+        );
+        agent.read_status(cx);
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, _| app.settings.control_enabled = true)
+            .unwrap();
+        cx.run_until_parked();
+        let state = ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}));
+        assert_eq!(state["result"]["asks"], "Publish?", "{state}");
+        assert_eq!(state["result"]["is_unread"], true, "{state}");
+    });
+}
+
+#[test]
+fn a_written_question_is_the_visible_reply_when_asked() {
+    with_agent("codex", true, |cx, window, agent| {
+        // The fixture activates its only window. Leave it before the reply arrives.
+        gpui::VisualTestContext::from_window(window.into(), cx).deactivate_window();
+        let pane = agent.pane;
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":pane}))["result"]["asks"].clone()
+        };
+        agent.session.mark_turn_submitted();
+        agent.session.process_probe_output(
+            "\x1b[2J\x1b[H\x1b]7501;state=working\x07› Review\r\n• Finished.\r\n\r\n  Keep the file?\r\n\r\n›\r\n  ? for shortcuts\x1b]7501;state=done\x07".as_bytes(),
+        );
+        agent.read_status(cx);
+        // No app tick between observing Done and asking for the question.
+        let info = ask(cx, window, 1, json!({"cmd":"status","agent":pane}));
+        assert!(info["result"]["last_spoke_at"].is_null(), "{info}");
+        assert_eq!(info["result"]["is_unread"], false, "{info}");
+        assert_eq!(info["result"]["asks"], "Keep the file?");
+        let waiting = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let row = &waiting["result"]["attention"][0];
+        assert_eq!(row["kind"], "asks", "{waiting}");
+        assert_eq!(row["asks"], "Keep the file?");
+        assert_eq!(row["is_unread"], true);
+        assert_eq!(row["age_ms"], 0);
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        let after = ask(cx, window, 1, json!({"cmd":"status","agent":pane}));
+        assert!(after["result"]["last_spoke_at"].is_i64(), "{after}");
+        assert_eq!(after["result"]["is_unread"], true, "{after}");
+        let finish = after["result"]["last_spoke_at"].as_i64().unwrap();
+        assert_eq!(attention_at(cx, window, finish + 700)[0]["age_ms"], 700);
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(pane)
+                    .unwrap()
+                    .activity
+                    .attend(finish);
+            })
+            .unwrap();
+        // Codex 0.164 shows just the model and project below the box.
+        agent.draw("• Publish?\n\n  Worked for 3s • 06:53\n\n› Ask Codex to do anything\n\n  Daybreak Blue low · [project]", (5, 3));
+        assert_eq!(status(cx), "Publish?");
+        agent.draw("› Review\n• Saved.\n\n› Draft?\n  ? for shortcuts", (4, 9));
+        let show = ask(cx, window, 1, json!({"cmd":"show","agent":pane}));
+        assert!(show["result"]["agent"]["asks"].is_null(), "{show}");
+        assert!(show["result"]["question"].is_null());
+        // The last character can arrive after Done, while the reader is a
+        // screen up in the history. The draft isn't a submission.
+        let rows = agent.session.grid_metrics().2;
+        agent
+            .session
+            .process_probe_output(&b"history\r\n".repeat(2 * rows));
+        agent.draw("• Publish now\n\n› Draft?\n  ? for shortcuts", (3, 9));
+        assert!(status(cx).is_null());
+        agent.session.set_display_offset(rows);
+        agent.session.process_probe_output(b"\x1b[1;14H?");
+        let panes = ask(cx, window, 1, json!({"cmd":"panes"}));
+        assert_eq!(
+            panes["result"]["projects"][0]["agents"][0]["asks"], "Publish now?",
+            "{panes}"
+        );
+        assert_eq!(agent.session.grid_metrics().1, rows);
+        agent.session.set_display_offset(0);
+        agent.session.mark_turn_submitted();
+        assert!(status(cx).is_null());
+        let attention = ask(cx, window, 12, json!({"cmd":"attention"}));
+        assert_eq!(attention["result"]["attention"], json!([]));
+        // An unchanged Done after Enter doesn't revive the question.
+        agent.read_status(cx);
+        assert!(status(cx).is_null());
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        assert!(status(cx).is_null());
+        // A silent turn leaves the old question on the screen.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        assert_eq!(status(cx), "Publish now?");
+        // Still Done, but this completion hasn't reached the timer yet.
+        let next = attention_at(cx, window, finish + 1000);
+        assert_eq!(next[0]["is_unread"], true);
+        assert_eq!(next[0]["age_ms"], 0);
+    });
+}
+
+#[test]
+fn attention_includes_a_permission_request_with_no_numbered_choices() {
+    with_agent("codex", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+        agent.read_status(cx);
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let row = &response["result"]["attention"][0];
+        assert_eq!(row["uuid"], agent.pane.to_string(), "{response}");
+        assert_eq!(row["kind"], "question");
+    });
+}
+
+#[test]
+fn attention_waits_for_the_next_muse_permission_hook() {
+    use crate::session_binding::{read_muse_binding, write_muse_binding_from_reader};
+
+    with_agent("muse", true, |cx, window, agent| {
+        let data = muxel_store::data_dir().unwrap();
+        let pane = agent.pane;
+        let dir = data.join(format!("provider-session-bindings/muse/{pane}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nonce = Uuid::new_v4();
+        let launch = json!({"launch_id":nonce});
+        std::fs::write(dir.join("launch.json"), launch.to_string()).unwrap();
+        let session = Uuid::new_v4().to_string();
+        let view = window
+            .read_with(cx, |app, _| app.terminals[&agent.pane].clone())
+            .unwrap();
+        let hook = |event: &str| {
+            let mut payload = json!({
+                "session_id": session, "cwd": data.join("repo"), "hook_event_name": event
+            });
+            if event == "Notification" {
+                payload["notification_type"] = json!("permission_prompt");
+            }
+            let bytes = payload.to_string();
+            write_muse_binding_from_reader(&data, pane, nonce, &session, bytes.as_bytes()).unwrap();
+        };
+        let poll = |cx: &mut TestAppContext| {
+            let (metadata, _) = read_muse_binding(&data, pane, Some(&session)).unwrap();
+            view.update(cx, |view, cx| view.set_muse_hook_state(&metadata, cx));
+        };
+        // The hook supplies the question. Muse's spinner and background
+        // terminal output can change without another permission request.
+        agent
+            .session
+            .process_probe_output("\x1b]0;⠋ repo\x07◆ Backgrounded".as_bytes());
+        hook("Notification");
+        poll(cx);
+        assert_eq!(
+            attention_at(cx, window, super::now_ms())[0]["kind"],
+            "question"
+        );
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["enter"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        let later = super::now_ms() + 6000;
+        assert_eq!(attention_at(cx, window, later), json!([]));
+        agent.session.process_probe_output(
+            "\r\n──────────────\r\n❯\r\n──────────────\r\n  project".as_bytes(),
+        );
+        agent.read_status(cx);
+        poll(cx);
+        assert_eq!(attention_at(cx, window, later), json!([]));
+
+        // Discovery reads only the last write. Even the screen is unchanged.
+        hook("PostToolUse");
+        hook("Notification");
+        poll(cx);
+        assert_eq!(attention_at(cx, window, later)[0]["kind"], "question");
+    });
+}
+
+#[test]
+fn attention_shows_the_reply_after_an_answered_antigravity_card() {
+    with_agent("agy", true, |cx, window, agent| {
+        let cards: Value = serde_json::from_str(include_str!(
+            "../../../../muxel-terminal/src/fixtures/agy-1.5.13-screens.json"
+        ))
+        .unwrap();
+        let screens: Value = serde_json::from_str(include_str!(
+            "../../../../muxel-terminal/src/fixtures/agy-1.5.14-screens.json"
+        ))
+        .unwrap();
+        let attention = |cx: &mut TestAppContext| {
+            ask(cx, window, 12, json!({"cmd":"attention"}))["result"]["attention"].clone()
+        };
+        agent.draw(cards["permission"].as_str().unwrap(), (5, 3));
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+        agent.read_status(cx);
+        assert_eq!(attention(cx)[0]["kind"], "question");
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["enter"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention(cx), json!([]));
+        // Enter alone didn't move the recorded permission screen.
+        let later = super::now_ms() + 6000;
+        assert_eq!(attention_at(cx, window, later)[0]["kind"], "question");
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        assert_eq!(attention_at(cx, window, later), json!([]));
+
+        // Once it reports its own status, Antigravity no longer needs a
+        // card scan at the finish. Attention is the first observer.
+        agent.draw(
+            &screens["idle"]
+                .as_str()
+                .unwrap()
+                .replace("The command output probe-done.", "Publish?"),
+            (4, 3),
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.read_status(cx);
+        let waiting = attention(cx);
+        assert_eq!(waiting[0]["asks"], "Publish?", "{waiting}");
+        assert_eq!(waiting[0]["is_unread"], true);
+        assert_eq!(waiting[0]["age_ms"], 0);
+        window
+            .read_with(cx, |app, _| {
+                let activity = &app.workspace.instance(agent.pane).unwrap().activity;
+                assert!(activity.completed_at.is_none());
+                assert!(activity.blocked_at.is_none());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn attention_recognizes_a_grok_title_finish_after_a_visited_reply() {
+    with_agent("grok", true, |cx, window, agent| {
+        let title = |cx: &mut TestAppContext, title: &str| {
+            agent
+                .session
+                .process_probe_output(format!("\x1b]0;{title}\x07").as_bytes());
+            agent.read_status(cx);
+        };
+        title(cx, "grok");
+        let now = super::now_ms();
+        window
+            .update(cx, |app, _, _| {
+                let activity = &mut app.workspace.instance_mut(agent.pane).unwrap().activity;
+                activity.completed_at = Some(now - 3_600_000);
+                activity.attend(now - 1000);
+            })
+            .unwrap();
+        // Grok 1.0.77 uses the title alone for this turn.
+        agent.session.mark_turn_submitted();
+        for frame in [
+            "| - Waiting for response… - grok",
+            "/ - Thinking - grok",
+            "\\ - Ping localhost fifteen times and wait… - Ping localhost fifteen times command - grok",
+            "- - Running stop hook… - Ping localhost fifteen times command - grok",
+        ] {
+            title(cx, frame);
+        }
+        window
+            .update(cx, |app, w, cx| {
+                app.tick(w, cx);
+                let activity = &app.workspace.instance(agent.pane).unwrap().activity;
+                assert!(activity.work_started_at.is_some());
+                assert!(!activity.is_unread());
+            })
+            .unwrap();
+        agent.session.process_probe_output(
+            concat!(
+                "\x1b[2J\x1b[H     Publish?                                      6:54 AM\r\n\r\n",
+                "     Worked for 2.7s\r\n\r\n  ╭─────────╮\r\n  │ >       │\r\n  ╰─────────╯"
+            )
+            .as_bytes(),
+        );
+        title(cx, "Ping localhost fifteen times command - grok");
+        let response = ask(cx, window, 12, json!({"cmd":"attention"}));
+        let rows = &response["result"]["attention"];
+        assert_eq!(rows[0]["asks"], "Publish?", "{response}");
+        assert_eq!(rows[0]["is_unread"], true, "{rows}");
+        assert_eq!(rows[0]["age_ms"], 0, "{rows}");
+    });
+}
+
+fn attention_at(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>, at: i64) -> Value {
+    window
+        .read_with(cx, |app, cx| {
+            app.control_attention(at, cx)["attention"].clone()
+        })
+        .unwrap()
+}
+
+#[test]
+fn attention_ages_an_idle_question_from_its_first_read() {
+    with_agent("codex", true, |cx, window, agent| {
+        // Attach to an idle conversation, without seeing the turn that finished.
+        agent
+            .session
+            .process_probe_output(&b"history\r\n".repeat(64));
+        agent.draw("• Publish the file?\n\n›\n  ? for shortcuts", (3, 3));
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=idle\x07");
+        agent.read_status(cx);
+        let start = super::now_ms();
+        let at = |cx: &mut TestAppContext, elapsed: i64| attention_at(cx, window, start + elapsed);
+        let first = at(cx, 0);
+        assert_eq!(first[0]["asks"], "Publish the file?", "{first}");
+        assert_eq!(first[0]["age_ms"], 0);
+        assert_eq!(at(cx, 300_000)[0]["age_ms"], 300_000);
+        // A status poll sees the Escape hint in place of the usual footer.
+        agent.draw(
+            "• Publish the file?\n\n› Ask Codex to do anything\n\n  esc again to edit previous message",
+            (3, 3),
+        );
+        let status = ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}));
+        assert_eq!(status["ok"], true, "{status}");
+        assert!(status["result"]["asks"].is_null(), "{status}");
+        assert_eq!(at(cx, 301_000), json!([]));
+        agent.draw("• Publish the file?\n\n›\n  ? for shortcuts", (3, 3));
+        assert_eq!(at(cx, 305_000)[0]["age_ms"], 305_000);
+        let rows = agent.session.grid_metrics().2;
+        agent.session.set_display_offset(rows);
+        let scrolled = at(cx, 310_000);
+        assert_eq!(scrolled[0]["asks"], "Publish the file?", "{scrolled}");
+        assert_eq!(scrolled[0]["age_ms"], 310_000);
+        assert_eq!(agent.session.grid_metrics().1, rows);
+        agent.session.set_display_offset(0);
+        agent.draw("• Publish\n  the file?\n\n›\n  ? for shortcuts", (4, 3));
+        assert_eq!(at(cx, 360_000)[0]["age_ms"], 360_000);
+        agent.draw("• Keep the file?\n\n›\n  ? for shortcuts", (3, 3));
+        assert_eq!(at(cx, 370_000)[0]["age_ms"], 0);
+    });
+}
+
+#[test]
+fn attention_ages_an_idle_update_until_enter_or_work_resumes() {
+    with_agent("codex", true, |cx, window, agent| {
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(agent.pane)
+                    .unwrap()
+                    .activity
+                    .completed_at = Some(100);
+                assert!(!app.control_turns.contains_key(&agent.pane));
+            })
+            .unwrap();
+        let before = super::now_ms();
+        agent.draw("Update available\n1. Update now\n2. Skip", (2, 1));
+        agent.read_status(cx);
+        let now = super::now_ms();
+        let rows = attention_at(cx, window, now);
+        assert_eq!(rows[0]["kind"], "update", "{rows}");
+        let age = rows[0]["age_ms"].as_i64().unwrap();
+        assert!(age <= now - before);
+        assert_eq!(attention_at(cx, window, now + 500)[0]["age_ms"], age + 500);
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["down","enter"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention_at(cx, window, super::now_ms()), json!([]));
+        let later = super::now_ms() + muxel_core::control::ANSWER_GRACE_MS;
+        assert_eq!(attention_at(cx, window, later), json!([]));
+        // Work can resume before the old card is repainted.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.read_status(cx);
+        assert_eq!(attention_at(cx, window, later), json!([]));
+    });
+}
+
+#[test]
+fn attention_asks_again_for_a_changed_edit_or_a_repeat_after_work() {
+    with_agent("claude", true, |cx, window, agent| {
+        let form = include_str!("../../../../muxel-terminal/src/fixtures/claude-2.1.322-write.txt");
+        let working = b"\x1b]7501;state=working\x07";
+        let show = |cx: &mut TestAppContext, command: &str| {
+            agent.draw(&form.replace("1 hi", &format!("1 {command}")), (10, 2));
+            agent
+                .session
+                .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+            agent.read_status(cx);
+        };
+        agent.session.process_probe_output(working);
+        show(cx, "cargo test");
+        // First only the proposed contents change. Then the same request
+        // comes back, with both reports in one UI drain in the final case.
+        for (edge, drain) in [
+            (b"".as_slice(), false),
+            (working.as_slice(), true),
+            (b"\x1b[2J\x1b[H".as_slice(), true),
+            (working.as_slice(), false),
+        ] {
+            let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
+            assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
+            assert_eq!(attention_at(cx, window, super::now_ms()), json!([]));
+            if !edge.is_empty() {
+                agent.session.process_probe_output(edge);
+            }
+            if drain {
+                agent.read_status(cx);
+                if edge == working {
+                    // The report beat the repaint. The old permission can
+                    // still override Working, but it was already answered.
+                    assert_eq!(attention_at(cx, window, super::now_ms() + 6000), json!([]));
+                }
+            }
+            let before = super::now_ms();
+            show(cx, "cargo test --workspace");
+            let rows = attention_at(cx, window, super::now_ms());
+            assert_eq!(rows[0]["kind"], "question", "drain={drain} {rows}");
+            assert!(rows[0]["age_ms"].as_i64().unwrap() <= super::now_ms() - before);
+        }
+    });
+}
+
+#[test]
+fn attention_keeps_age_on_navigation_and_replaces_an_answered_question() {
+    with_agent("codex", true, |cx, window, agent| {
+        // Only the explicit visit below should count as seeing a card.
+        gpui::VisualTestContext::from_window(window.into(), cx).deactivate_window();
+        let at = super::now_ms() + 1000;
+        let draw = |cx: &mut TestAppContext, screen: &str| {
+            agent.draw(screen, (1, 1));
+            agent
+                .session
+                .process_probe_output(b"\x1b]7501;state=blocked:kind=permission\x07");
+            agent.read_status(cx);
+            attention_at(cx, window, at)
+        };
+        let menu = include_str!("../../../../muxel-terminal/src/fixtures/codex-0.167.2-menu.txt");
+        let moved = menu
+            .replace("› /model", "  /model")
+            .replace("  /fast", "› /fast");
+        let original = draw(cx, menu);
+        assert_eq!(original[0]["kind"], "question");
+        assert_eq!(draw(cx, &moved), original);
+
+        let first = draw(cx, "Run tests?\n› 1. Yes\n  2. No");
+        assert_eq!(first[0]["kind"], "question");
+        let keys = json!({"cmd":"keys","agent":agent.pane,"keys":["down"]});
+        assert_eq!(ask(cx, window, 1, keys)["ok"], true);
+        assert_eq!(attention_at(cx, window, at), first);
+        assert_eq!(draw(cx, "Run tests?\n  1. Yes\n› 2. No"), first);
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+
+        let status = |cx: &mut TestAppContext| {
+            ask(cx, window, 1, json!({"cmd":"status","agent":agent.pane}))["result"].clone()
+        };
+        let before = status(cx)["last_spoke_at"].as_i64().unwrap();
+        window
+            .update(cx, |app, _, _| {
+                app.workspace
+                    .instance_mut(agent.pane)
+                    .unwrap()
+                    .activity
+                    .attend(before);
+            })
+            .unwrap();
+        assert_eq!(attention_at(cx, window, at)[0]["is_unread"], false);
+        let answer = json!({"cmd":"answer","agent":agent.pane,"option":"1"});
+        assert_eq!(ask(cx, window, 1, answer)["result"]["answered"], "1");
+        assert_eq!(attention_at(cx, window, at), json!([]));
+        // The write succeeded, but the agent never left this card. The
+        // original decision returns with its age and its visit intact.
+        let later = super::now_ms() + 6000;
+        let again = attention_at(cx, window, later);
+        assert_eq!(again[0]["kind"], "question", "{again}");
+        assert_eq!(again[0]["is_unread"], false);
+        assert_eq!(again[0]["age_ms"], later - before);
+        let next = draw(cx, "Publish now?\n  1. Yes\n› 2. No");
+        assert_eq!(next[0]["kind"], "question");
+        assert_eq!(next[0]["is_unread"], true, "{next}");
+        window.update(cx, |app, w, cx| app.tick(w, cx)).unwrap();
+        assert_eq!(attention_at(cx, window, at), next);
+        let state = status(cx);
+        assert_eq!(state["is_unread"], true, "{state}");
+        let spoken = state["last_spoke_at"].as_i64().unwrap();
+        assert!(spoken > before, "{state}");
+        assert_eq!(attention_at(cx, window, spoken + 1000)[0]["age_ms"], 1000);
+    });
 }
 
 /// What the run is told of the fix.
@@ -665,6 +1232,31 @@ fn a_workflows_fix_is_not_added_to_what_may_be_a_draft() {
     });
 }
 
+#[test]
+fn a_workflows_fix_does_not_submit_a_key_typed_after_paste() {
+    with_agent("claude", true, |cx, window, agent| {
+        agent.draw_box("");
+        let before = agent.session.prompt_input_rev();
+        agent.type_fix(cx, window);
+        assert!(
+            agent.session.prompt_input_rev() > before,
+            "the fix was not pasted"
+        );
+        agent.session.write_user_input(b"x");
+        let typed = agent.session.prompt_input_rev();
+        agent.draw_box("Fix what the review found.x");
+        assert_eq!(
+            fix_delivery(cx, window),
+            Delivery::FixSent(Err(DeliveryFailure::Busy))
+        );
+        assert_eq!(
+            agent.session.prompt_input_rev(),
+            typed,
+            "Enter submitted the edit"
+        );
+    });
+}
+
 /// A run closes its panes when it is done with them, or removes its worktree with the
 /// panes in it.
 #[test]
@@ -682,9 +1274,9 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
                     let instance = app.workspace.instance_mut(agent.pane).unwrap();
                     instance.worktree_id = Some(worktree.id);
                     app.with_workflow_engine(window, cx, |_, host, _| {
-                        let draft = host.holds_draft(agent.pane);
+                        let keep = host.keep_pane(agent.pane);
                         (
-                            draft,
+                            keep,
                             host.discard_worktree(&worktree, [Some(agent.pane), None]),
                         )
                     })
@@ -694,6 +1286,19 @@ fn a_workflow_leaves_a_pane_with_something_typed_in_it() {
         };
         agent.draw_box("");
         assert_eq!(look(cx), (false, true), "{}", agent.program);
+        if agent.program == "claude" {
+            let rule = "─".repeat(40);
+            agent.draw(
+                &format!("{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on · 1 shell · ← 4 agents"),
+                (2, 3),
+            );
+            agent.read_status(cx);
+            assert_eq!(agent.check(cx, window)["admitted"], true);
+            assert_eq!(look(cx), (true, false), "a shell is still running");
+            agent.draw_box("");
+            agent.read_status(cx);
+            assert_eq!(look(cx), (false, true));
+        }
         agent.session.write_user_input(b"half a message");
         agent.draw_box("half a message");
         assert_eq!(look(cx), (true, false), "{}", agent.program);
@@ -718,6 +1323,203 @@ fn a_menu_the_pane_does_not_show_yet_takes_no_prompt() {
         let reply = answered(cx, reply);
         assert_eq!(agent.session.input_rev(), before, "it typed: {reply:?}");
         assert_eq!(reply.reason.as_deref(), Some("prompt_hidden"), "{reply:?}");
+    });
+}
+
+fn antigravity_task_screen(hint: &str, input: &str) -> String {
+    let rule = "─".repeat(80);
+    format!(
+        "  ok\n{rule}\n> {input}\n{rule}\n  ● [12:34:28] sleep 180 running\n{rule}\n\
+         {hint:<34}auto · Gemini Neon · high · 1 task(s) · /tasks"
+    )
+}
+
+fn wait_for_antigravity_reply(
+    cx: &mut TestAppContext,
+    window: WindowHandle<MuxelApp>,
+    agent: &Agent,
+) {
+    poll_app(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        window
+            .read_with(cx, |app, cx| {
+                app.terminals[&agent.pane].read(cx).status() == AgentStatus::Done
+            })
+            .unwrap()
+    });
+}
+
+#[test]
+fn antigravity_plan_mode_accepts_its_first_message() {
+    with_agent("agy", true, |cx, window, agent| {
+        // Antigravity 1.5.13 reports Idle with mode help inside the box.
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=idle\x07");
+        let rule = "─".repeat(80);
+        let screen = format!(
+            "{rule}\n> Plan mode: research & plan only (shift+tab to cycle)\n{rule}\n\
+             {:<53}plan · Gemini 4 Neon · high",
+            "? for shortcuts"
+        );
+        agent.draw(&screen, (2, 3));
+        agent.read_status(cx);
+        agent.accepts(cx, window);
+    });
+}
+
+#[test]
+fn antigravity_task_finishing_at_a_narrow_prompt_frees_sends_without_reports() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        agent.draw(&antigravity_task_screen("esc to cancel", ""), (3, 3));
+        agent.read_status(cx);
+        agent.session.hold_size(Uuid::new_v4(), 26, 24);
+        agent.read_status(cx);
+        assert_eq!(agent.session.size().0, 26);
+        let rule = "─".repeat(26);
+        let prompt = format!("{rule}\n>\n{rule}");
+        agent.draw(
+            &format!("{prompt}\n  ● [12:34:28] sleep 180 running\n{rule}\n? for shortcuts"),
+            (2, 3),
+        );
+        agent.read_status(cx);
+        assert_eq!(agent.check(cx, window)["admitted"], false);
+        wait_for_antigravity_reply(cx, window, &agent);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        agent.draw(&format!("{prompt}\n? for shortcuts"), (2, 3));
+        agent.read_status(cx);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        // The recorded 26-column draft replaced the hint with this model
+        // label. Show the actual echo before the delayed Enter.
+        let mut pasted = None;
+        let sent = agent.send(cx, window, false, |_| {
+            pasted = Some(agent.session.input_rev());
+            agent.draw(
+                &format!("{rule}\n> a prompt\n{rule}\n      Gemini 4 Neon · high"),
+                (2, 11),
+            );
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        assert!(
+            agent.session.input_rev() > pasted.expect("paste before Enter"),
+            "{sent}"
+        );
+    });
+}
+
+#[test]
+fn antigravity_task_keeps_its_pane_and_can_wake_during_a_workflow_fix() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        let keep = window
+            .update(cx, |app, window, cx| {
+                app.with_workflow_engine(window, cx, |_, host, _| host.keep_pane(agent.pane))
+                    .unwrap()
+            })
+            .unwrap();
+        assert!(keep, "the task still needs the pane");
+        let before = agent.session.prompt_input_rev();
+        agent.type_fix(cx, window);
+        let pasted = agent.session.prompt_input_rev();
+        assert!(pasted > before, "the prompt was free");
+        agent.draw(&antigravity_task_screen("esc to cancel", ""), (3, 3));
+        assert_eq!(
+            fix_delivery(cx, window),
+            Delivery::FixSent(Err(DeliveryFailure::Busy))
+        );
+        assert_eq!(
+            agent.session.prompt_input_rev(),
+            pasted,
+            "Enter reached the busy agent"
+        );
+    });
+}
+
+#[test]
+fn antigravity_task_waking_during_a_send_gets_no_enter() {
+    with_agent("agy", true, |cx, window, agent| {
+        let rule = "─".repeat(80);
+        let wake = format!(
+            "  ok\n⡿ Generating...\n{rule}\n>\n{rule}\nesc to cancel          auto · Gemini Neon · high"
+        );
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=working\x07");
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        wait_for_antigravity_reply(cx, window, &agent);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        let mut pasted = 0;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.draw(&wake, (4, 3));
+        });
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(withheld["code"], "working", "{withheld}");
+        assert_eq!(agent.session.input_rev(), pasted, "Enter: {withheld}");
+    });
+}
+
+#[test]
+fn antigravity_task_waking_before_the_status_scan_gets_no_paste() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent
+            .session
+            .process_probe_output(b"\x1b]7501;state=done\x07");
+        let rule = "─".repeat(40);
+        agent.draw(&format!("{rule}\n>\n{rule}\n? for shortcuts"), (2, 3));
+        agent.read_status(cx);
+        assert_eq!(agent.check(cx, window)["admitted"], true);
+        agent.draw(
+            &format!("{rule}\n>\n{rule}\nesc to cancel       Gemini 4 Neon · high"),
+            (2, 3),
+        );
+        let before = agent.session.input_rev();
+        let refused = agent.send(cx, window, false, |_| ());
+        assert_eq!(agent.session.input_rev(), before, "paste: {refused}");
+        assert_eq!(refused["code"], "working", "{refused}");
+    });
+}
+
+#[test]
+fn antigravity_trust_question_after_paste_gets_no_enter() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        let mut pasted = None;
+        let withheld = agent.send(cx, window, false, |_| {
+            pasted = Some(agent.session.input_rev());
+            agent.draw(
+                "Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm",
+                (3, 3),
+            );
+        });
+        assert_eq!(withheld["pasted"], true, "{withheld}");
+        assert_eq!(
+            agent.session.input_rev(),
+            pasted.expect("paste before question")
+        );
+    });
+}
+
+#[test]
+fn antigravity_task_accepts_enter_when_the_paste_replaces_the_shortcuts_hint() {
+    with_agent("agy", true, |cx, window, agent| {
+        agent.draw(&antigravity_task_screen("? for shortcuts", ""), (3, 3));
+        agent.read_status(cx);
+        let mut pasted = 0;
+        let sent = agent.send(cx, window, false, |_| {
+            pasted = agent.session.input_rev();
+            agent.draw(&antigravity_task_screen("", "a prompt"), (3, 11));
+        });
+        assert_eq!(sent["result"]["pasted"], true, "{sent}");
+        assert!(agent.session.input_rev() > pasted, "no Enter: {sent}");
     });
 }
 

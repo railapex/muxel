@@ -474,6 +474,8 @@ fn step_instance(spawn: &StepSpawn) -> Instance {
         preset_id: Some(preset.id),
         auto_mode_presses: spawn.auto_mode_presses,
         prompt: "{{input}}".into(),
+        placement: muxel_core::RunnerPlacement::default(),
+        require_input: false,
     }
     .build_instance(spawn.project, preset, &spawn.prompt);
     instance.control_prompt = true;
@@ -719,6 +721,9 @@ impl AppHost<'_, '_> {
             .terminal_view(pane)
             .ok_or(nothing_to_type_into)?
             .read(cx);
+        if view.antigravity_busy() {
+            return Err(FixRefusal::Busy);
+        }
         let (reads_box, input_box) = (view.checks_sends(), view.input_box());
         // A run types without being asked, so only a box that is empty for sure will do.
         let drafting = match reads_box {
@@ -916,6 +921,7 @@ impl Host for AppHost<'_, '_> {
             self.deliver_later(ticket, Delivery::FixSent(Err(failure)));
             return;
         }
+        let pasted = session.prompt_input_rev();
         let launch = session.id;
         self.cx
             .spawn(async move |this, cx| {
@@ -927,6 +933,8 @@ impl Host for AppHost<'_, '_> {
                 let _ = this.update(cx, |app, cx| {
                     let sent = if pending.interrupted() {
                         Err(DeliveryFailure::Cancelled)
+                    } else if session.prompt_input_rev() != pasted {
+                        Err(DeliveryFailure::Busy)
                     } else {
                         app.submit_fix(pane, launch, &text, cx)
                     };
@@ -941,6 +949,11 @@ impl Host for AppHost<'_, '_> {
     }
 
     fn publish(&mut self, ticket: Ticket, stage: PublishStage, job: PublishJob) {
+        if matches!(stage, PublishStage::Commit | PublishStage::Push)
+            && let Some(why) = self.app.worktree_write_error(job.worktree)
+        {
+            return self.deliver_later(ticket, Delivery::Published(Err(why)));
+        }
         self.queue(move || WorkflowResult::Delivery {
             ticket,
             delivery: Delivery::Published(publish_stage(stage, &job)),
@@ -1022,7 +1035,7 @@ impl Host for AppHost<'_, '_> {
         }
         // The pending task is in place before the terminal can claim it, in this
         // one UI turn, as `ctl new --prompt` does.
-        self.app.workspace.add_instance(instance);
+        self.app.record_opened_instance(instance);
         self.app
             .control_turns
             .insert(iid, ControlTurn::step(spawn.prompt.trim_end().to_string()));
@@ -1081,6 +1094,13 @@ impl Host for AppHost<'_, '_> {
         Some(view.read(self.cx).session().prompt_input_rev())
     }
 
+    fn background_work(&self, pane: Uuid) -> bool {
+        self.app.terminal_view(pane).is_some_and(|view| {
+            let view = view.read(self.cx);
+            !view.exited() && view.runtime_snapshot().has_background_work()
+        })
+    }
+
     fn holds_draft(&self, pane: Uuid) -> bool {
         let view = self.app.terminal_view(pane).map(|view| view.read(self.cx));
         view.filter(|view| !view.exited())
@@ -1119,7 +1139,7 @@ impl Host for AppHost<'_, '_> {
         // tab, including one with no terminal or draft to inspect.
         panes
             .into_iter()
-            .all(|pane| owned.contains(&Some(pane)) && !self.holds_draft(pane))
+            .all(|pane| owned.contains(&Some(pane)) && !self.keep_pane(pane))
             && self.app.discard_run_worktree(worktree.id, self.cx)
     }
 
@@ -1204,8 +1224,8 @@ impl MuxelApp {
     /// remove it or can't tell what is in it, or if work would be left on no branch, it
     /// stays, the feed says so, and this is `false`.
     pub(super) fn discard_run_worktree(&mut self, wid: Uuid, cx: &mut Context<Self>) -> bool {
-        let Some(made) = self.workspace.worktree(wid).cloned() else {
-            return true;
+        let Some(made) = self.worktree_for_write(wid, cx) else {
+            return self.workspace.worktree(wid).is_none();
         };
         let root = self.workspace.project(made.project_id);
         let root = root.map(|p| p.root_path.clone()).unwrap_or_default();

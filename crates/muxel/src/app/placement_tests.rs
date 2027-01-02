@@ -130,6 +130,51 @@ pub(super) fn text_file(app: &MuxelApp, pid: Uuid, name: &str) -> PathBuf {
 }
 
 #[test]
+fn a_reopened_file_belongs_to_the_last_session_even_through_an_editor() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let (first, second, notes, next) = main
+            .update(cx, |app, _, _| {
+                let first = pane(app, pid, None);
+                let second = pane(app, pid, Some(first));
+                (
+                    first,
+                    second,
+                    text_file(app, pid, "notes.txt"),
+                    text_file(app, pid, "next.txt"),
+                )
+            })
+            .unwrap();
+        let a = open_file(cx, main, main, pid, &notes, ResourceOrigin::Pane(first));
+        let b = open_file(cx, main, main, pid, &next, ResourceOrigin::Pane(a));
+        let owner = |cx: &mut TestAppContext, iid| {
+            main.update(cx, |app, _, _| {
+                let pane = serde_json::to_value(app.workspace.instance(iid).unwrap()).unwrap();
+                (
+                    pane["opened_by"].as_str().map(str::to_owned),
+                    pane["created_at"].as_i64(),
+                    pane["opened_at"].as_i64(),
+                )
+            })
+            .unwrap()
+        };
+        let (parent, created, opened) = owner(cx, b);
+        assert_eq!(parent, Some(first.to_string()));
+        assert!(created.is_some() && opened.is_some());
+        assert_eq!(
+            open_file(cx, main, main, pid, &next, ResourceOrigin::Pane(second)),
+            b
+        );
+        let updated = owner(cx, b);
+        assert_eq!(updated.0, Some(second.to_string()));
+        assert_eq!(updated.1, created);
+        let sidebar = ResourceOrigin::Chrome { near: Some(first) };
+        assert_eq!(open_file(cx, main, main, pid, &next, sidebar), b);
+        assert_eq!(owner(cx, b), updated);
+    });
+}
+
+#[test]
 fn a_link_opens_beside_the_pane_it_was_clicked_in_not_the_focused_one() {
     with_app(|cx, main| {
         let pid = project(cx, main, "repo");
@@ -2491,6 +2536,36 @@ fn a_popped_out_agent_whose_notification_is_clicked_takes_focus_in_its_window() 
         main.read_with(cx, |app, _| {
             let mut left = app.notifications.iter().filter_map(|n| n.instance);
             assert_eq!(left.next(), None, "its notice is still there");
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn next_attention_reaches_a_marked_popout() {
+    with_app(|cx, main| {
+        let pid = project(cx, main, "repo");
+        let (agent, _) = waiting_agent(cx, main, pid, None);
+        main.update(cx, |app, w, cx| app.pop_out_instance(agent, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let popout: AnyWindowHandle = main
+            .read_with(cx, |app, _| app.popouts[&agent].window.into())
+            .unwrap();
+        main.update(cx, |app, w, _| {
+            w.activate_window();
+            app.workspace
+                .instance_mut(agent)
+                .unwrap()
+                .activity
+                .summon(3);
+        })
+        .unwrap();
+        assert_ne!(cx.update(|cx| cx.active_window()), Some(popout));
+        pick_in(cx, main, main, MuxelApp::focus_attention);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(popout));
+        main.read_with(cx, |app, _| {
+            assert!(!app.workspace.instance(agent).unwrap().activity.summoned());
         })
         .unwrap();
     });
@@ -4994,7 +5069,20 @@ fn ctrl_tab_leaves_a_tab_that_is_still_starting() {
             [Start::NotThereYet, Start::Silent, Start::Printed].map(|start| {
                 let tab = open_a_tab(cx, &app, &on, start);
                 cx.simulate_keystrokes(on.window, "ctrl-tab");
-                app.read_with(cx, |app, _| app.active_instance) != Some(tab)
+                let left = app.read_with(cx, |app, _| app.active_instance) != Some(tab);
+                if start == Start::Printed && left {
+                    app.update(cx, |app, _| {
+                        let activity = &mut app.workspace.instance_mut(tab).unwrap().activity;
+                        activity.last_attended_at = None;
+                        activity.completed_at = Some(100);
+                    });
+                    click_on(cx, &app, on.window, tab);
+                    app.read_with(cx, |app, _| {
+                        assert!(app.on_screen(tab));
+                        assert!(!app.workspace.instance(tab).unwrap().activity.is_unread());
+                    });
+                }
+                left
             })
         });
         assert_eq!(left, [[true; 3]; 2]);
