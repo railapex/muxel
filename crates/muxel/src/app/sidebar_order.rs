@@ -128,6 +128,7 @@ impl Order {
 impl MuxelApp {
     /// The old decision cannot survive a replacement, even if no new view arrives.
     pub(super) fn reset_sidebar_terminal(&mut self, id: Uuid) {
+        self.reports.remove(&id);
         if let Some(slot) = self.sidebar_order.index.get_mut(&id) {
             slot.entry = None;
             if let Some(pid) = self.sidebar_instance(id).map(|pane| pane.project_id) {
@@ -158,8 +159,8 @@ impl MuxelApp {
         live
     }
 
-    /// The tick has just recorded activity. Dock reads the live decision
-    /// between ticks, before the row returns to the list.
+    /// The tick has just recorded activity. Dock and reports between ticks
+    /// read the live decision for the named pane alone.
     pub(super) fn record_sidebar(&mut self, id: Uuid, now: i64, cx: &App, recorded: bool) -> bool {
         if !recorded
             && self
@@ -175,10 +176,25 @@ impl MuxelApp {
         let Some(view) = self.terminals.get(&id) else {
             return false;
         };
-        let decision = self.resolved_attention(pane, now, cx, recorded);
-        let entry = Entry::new(pane, !view.read(cx).exited(), decision.map(|d| d.since));
         let pid = pane.project_id;
-        self.sidebar_order.record(pid, entry)
+        let view = view.read(cx);
+        let decision = self.resolved_attention(pane, now, cx, recorded);
+        let shown = decision.as_ref().is_some_and(|d| d.reported.is_some());
+        let waiting = decision.filter(|d| d.your_move()).map(|d| d.since);
+        let entry = Entry::new(pane, !view.exited(), waiting);
+        let expired = !shown
+            && self
+                .reports
+                .get(&id)
+                .is_some_and(|r| !r.current(pane, view));
+        let changed = if expired {
+            self.reports.remove(&id).is_some_and(|r| r.shown)
+        } else {
+            self.reports
+                .get_mut(&id)
+                .is_some_and(|r| super::set_changed(&mut r.shown, shown))
+        };
+        self.sidebar_order.record(pid, entry) || changed
     }
 
     /// Additions and removals change membership. Edits in place (docking,
@@ -269,6 +285,10 @@ impl MuxelApp {
         if projects.len() != self.workspace.projects.len() {
             let live: HashSet<_> = self.workspace.projects.iter().map(|p| p.id).collect();
             projects.retain(|id, _| live.contains(id));
+        }
+        if reindexed {
+            self.reports
+                .retain(|id, _| self.sidebar_order.index.contains_key(id));
         }
         self.sidebar_order.projects = projects;
         // Rows can return to their natural height even if none moved.
