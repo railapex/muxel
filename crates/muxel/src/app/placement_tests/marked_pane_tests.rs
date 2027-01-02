@@ -1294,6 +1294,8 @@ fn a_button_that_was_off_for_a_while_isnt_pressed_by_the_next_enter() {
             let active = |cx: &TestAppContext| app.read_with(cx, |app, _| app.active_instance);
             let file = active(cx).unwrap();
             app.update(cx, |app, _| {
+                // Not one of the agent's own, or it would close with it.
+                app.workspace.instance_mut(file).unwrap().opened_by = None;
                 let layout = &mut app.workspace.project_mut(two.pid).unwrap().layout;
                 *layout = Some(PaneNode::leaf(two.iid));
                 assert!(add_tab(layout, two.iid, file) && add_tab(layout, two.iid, one.iid));
@@ -1526,6 +1528,7 @@ fn tab_and_enter_snooze_a_reminder_that_opened_over_a_worktrees_question() {
                 project_id: pid,
                 close_after: Vec::new(),
                 close_rest: Vec::new(),
+                kept_tabs: Vec::new(),
                 wid: Uuid::new_v4(),
                 name: "kept".into(),
                 color: 0,

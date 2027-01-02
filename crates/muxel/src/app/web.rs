@@ -76,6 +76,8 @@ pub(super) struct Web {
     unreadable: Option<String>,
     running: Option<Running>,
     browsers: HashMap<Uuid, (Browser, Teller)>,
+    /// Browser drafts belong to a pane ID and survive a disconnect.
+    pub(super) shared_editors: HashSet<Uuid>,
     /// The browser that something is being done for, see [`ask`].
     asker: Option<Uuid>,
     asked: HashMap<Uuid, ask::Asked>,
@@ -188,7 +190,7 @@ impl MuxelApp {
         }
     }
 
-    fn hear_browser(&mut self, said: FromBrowser, cx: &mut Context<Self>) {
+    pub(super) fn hear_browser(&mut self, said: FromBrowser, cx: &mut Context<Self>) {
         match said {
             FromBrowser::Joined(browser, teller) => {
                 self.web.browsers.insert(browser.id, (browser, teller));
