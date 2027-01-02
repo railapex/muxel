@@ -291,6 +291,14 @@ fn peer_pane_not_started() -> String {
         .to_string()
 }
 
+/// A phone can save its pane just before it starts the session.
+enum PeerRetry {
+    Missing(u32),
+    At(Instant, u32),
+    Trying(u32, u64),
+    Stopped,
+}
+
 /// Build the direct command before any resume/transport discovery. Peer metadata
 /// can contain old tmux/preset fields; none may change literal argv.
 fn literal_command_spec(
@@ -8376,6 +8384,7 @@ pub struct MuxelApp {
     /// couldn't spawn), with the error. The pane shows it in place; Restart
     /// retries.
     failed_launches: FailedLaunches,
+    peer_retries: HashMap<Uuid, PeerRetry>,
     /// No SSH client started here. Restart clears the error before it can
     /// ask for a password or find tmux. Neither gives Close a session to end.
     unstarted_ssh: HashSet<Uuid>,
@@ -12058,6 +12067,7 @@ impl MuxelApp {
             next_terminal_launch_token: 0,
             terminal_restarts: PendingRestarts::default(),
             failed_launches: FailedLaunches::default(),
+            peer_retries: HashMap::new(),
             unstarted_ssh: HashSet::new(),
             save_errors: HashMap::new(),
             split_resize_notify_task: None,
@@ -13470,7 +13480,11 @@ impl MuxelApp {
                         .and_then(|(_, permit, _)| permit.as_deref())
                         .map(|permit| (crate::control::exe_path(), permit));
                     let launch = if attach_only {
-                        if session_running() != Some(true) {
+                        let running = session_running();
+                        if running != Some(true) {
+                            if running == Some(false) {
+                                self.missing_peer_session(instance_id);
+                            }
                             anyhow::bail!(peer_pane_not_started());
                         }
                         crate::session_binding::tmux_attach_args(
@@ -13783,6 +13797,10 @@ impl MuxelApp {
     /// Pane `iid` couldn't be launched: it shows `error`, and Restart tries again.
     /// A popped-out pane docks for that, since both are in the app's window.
     fn show_failed_launch(&mut self, iid: Uuid, error: String, cx: &mut Context<Self>) {
+        if let Some(&PeerRetry::Missing(n)) = self.peer_retries.get(&iid) {
+            let at = cx.background_executor().now() + reattach_backoff(Some(n));
+            self.peer_retries.insert(iid, PeerRetry::At(at, n + 1));
+        }
         self.redock_unstarted(iid, cx);
         self.terminals.remove(&iid);
         self.failed_launches.insert(iid, error);
@@ -16798,6 +16816,7 @@ impl MuxelApp {
         self.show_close_list = false;
 
         self.failed_launches.clear();
+        self.peer_retries.clear();
         self.unstarted_ssh.clear();
         self.control_turns.clear();
         // Invalidate background launches from the old workspace before ids from
@@ -19643,6 +19662,7 @@ impl MuxelApp {
             self.waiting_pages.remove(&iid);
             self.last_status.remove(&iid);
             self.failed_launches.remove(&iid);
+            self.peer_retries.remove(&iid);
             self.unstarted_ssh.remove(&iid);
             self.claude_background.remove(&iid);
             self.claude_left.remove(&iid);
@@ -20067,6 +20087,7 @@ impl MuxelApp {
             self.persist();
         }
         let live: HashSet<Uuid> = self.workspace.instances.iter().map(|i| i.id).collect();
+        self.retry_peer_sessions(window, cx);
         self.pane_grids.borrow_mut().prune(&live);
         self.prune_tab_strips();
         self.claim_remote_window_sizes(cx);
@@ -20578,9 +20599,6 @@ impl MuxelApp {
             if launching {
                 continue;
             }
-            // A pane this machine has from the shared layout file found no session
-            // on its host to attach to. Trying again would find none either, and
-            // starting one is its user's to ask for.
             if exited
                 && exit_code == Some(muxel_core::ssh::PANE_NOT_STARTED_EXIT)
                 && self
@@ -20589,6 +20607,9 @@ impl MuxelApp {
                     .is_some_and(Instance::attaches_only)
             {
                 self.forget_connection(iid);
+                if in_tmux && self.is_remote_instance(iid) {
+                    self.missing_peer_session(iid);
+                }
                 self.show_failed_launch(iid, peer_pane_not_started(), cx);
                 dirty = true;
                 continue;
@@ -27273,6 +27294,7 @@ impl MuxelApp {
         }
         self.last_status.remove(&iid);
         self.failed_launches.remove(&iid);
+        self.peer_retries.remove(&iid);
         self.claude_background.remove(&iid);
         self.claude_left.remove(&iid);
 
@@ -29216,8 +29238,14 @@ impl MuxelApp {
             self.workspace.put_back_only_here(pid, before);
         }
         // A pull replaces even panes it keeps. Forget only those actually gone.
-        if !self.unstarted_ssh.is_empty() || !self.waiting_pages.is_empty() {
+        let pending = !self.unstarted_ssh.is_empty() || !self.waiting_pages.is_empty();
+        if pending || !self.peer_retries.is_empty() {
             let present: HashSet<_> = self.workspace.instances.iter().map(|i| i.id).collect();
+            let gone = self.peer_retries.extract_if(|id, _| !present.contains(id));
+            for (iid, _) in gone {
+                self.terminal_launching.remove(&iid);
+                self.failed_launches.remove(&iid);
+            }
             self.unstarted_ssh.retain(|iid| present.contains(iid));
             self.waiting_pages.retain(|iid| present.contains(iid));
         }
@@ -32002,6 +32030,7 @@ impl MuxelApp {
                     window,
                 );
                 window.focus(&pane.focus_handle(cx), cx);
+                this.stop_peer_retry(iid);
                 this.popouts.insert(
                     iid,
                     PopOut {
@@ -33066,6 +33095,7 @@ impl MuxelApp {
         if self.restart_in_progress() {
             return;
         }
+        self.stop_peer_retry(iid);
         if self.is_closing(iid) {
             return;
         }
@@ -37464,9 +37494,55 @@ impl MuxelApp {
         cx.notify();
     }
 
+    fn missing_peer_session(&mut self, iid: Uuid) {
+        use PeerRetry::{Missing, Trying};
+        let retry = self.peer_retries.entry(iid).or_insert(Missing(0));
+        if let Trying(n @ 1..=2, _) = *retry {
+            *retry = Missing(n);
+        }
+    }
+
+    fn retry_peer_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let retries = self.peer_retries.iter();
+        let due = retries.filter_map(|(&iid, retry)| match *retry {
+            PeerRetry::At(at, n) if at <= now => Some((iid, n)),
+            _ => None,
+        });
+        let reason = muxel_core::TerminalLaunchReason::Restore;
+        for (iid, n) in due.collect::<Vec<_>>() {
+            self.peer_retries.insert(iid, PeerRetry::Stopped);
+            if self.waits_for_its_user(iid) && self.launch_permitted(iid, reason) {
+                self.failed_launches.remove(&iid);
+                self.spawn_terminal_deferred(iid, reason, window, cx);
+                if let Some(launch) = self.terminal_launching.get(&iid) {
+                    self.peer_retries
+                        .insert(iid, PeerRetry::Trying(n, launch.token));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn stop_peer_retry(&mut self, iid: Uuid) {
+        use PeerRetry::{Stopped, Trying};
+        let pane = self.workspace.instance(iid);
+        if pane.is_some_and(Instance::attaches_only)
+            && let Some(Trying(_, token)) = self.peer_retries.insert(iid, Stopped)
+            && release_launch_token(&mut self.terminal_launching, iid, token)
+        {
+            self.failed_launches.insert(iid, peer_pane_not_started());
+        }
+    }
+
     /// Whether pane `iid` shows its command and waits to be started: this machine
     /// has it from the shared layout file and found no session of it to attach to.
     fn waits_for_its_user(&self, iid: Uuid) -> bool {
+        if let Some(&PeerRetry::Trying(_, token)) = self.peer_retries.get(&iid)
+            && launch_token_current(&self.terminal_launching, iid, token)
+        {
+            return true;
+        }
         !self.terminal_launching.contains_key(&iid)
             && self.workspace.instance(iid).is_some_and(|pane| {
                 pane.attaches_only()
@@ -37478,6 +37554,7 @@ impl MuxelApp {
     /// names: its user has read it ([`Self::peer_pane_waiting`]) and asked for it.
     /// From then on the pane is this machine's own.
     fn start_peer_pane(&mut self, iid: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_peer_retry(iid);
         if self.is_running(iid, cx) || self.terminal_launching.contains_key(&iid) {
             return;
         }
@@ -37526,6 +37603,12 @@ impl MuxelApp {
             .get(&iid)
             .cloned()
             .unwrap_or_else(peer_pane_not_started);
+        let waiting = matches!(self.peer_retries.get(&iid), Some(PeerRetry::At(..)));
+        let why = if waiting || self.terminal_launching.contains_key(&iid) {
+            t("Looking for this pane's session…").to_string()
+        } else {
+            why
+        };
         let mono = cx.theme().mono_font_family.clone();
         // All of it can be read: a long command scrolls, and says that it does,
         // so nothing it ends with is out of sight unnoticed.
@@ -37589,6 +37672,7 @@ impl MuxelApp {
                         Button::new(format!("find-peer-pane-{iid}"))
                             .label(t("Look for it again"))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                this.stop_peer_retry(iid);
                                 this.failed_launches.remove(&iid);
                                 this.spawn_terminal_deferred(
                                     iid,

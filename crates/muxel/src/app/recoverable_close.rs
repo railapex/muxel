@@ -770,6 +770,7 @@ impl MuxelApp {
                 self.browsers.remove(&iid);
             }
             self.terminal_restarts.cancel(iid);
+            self.stop_peer_retry(iid);
             self.terminal_launching.remove(&iid);
             self.bump_session_binding_generation(iid);
             self.clear_notifications_for(iid);

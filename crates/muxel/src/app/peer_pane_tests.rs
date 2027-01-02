@@ -122,6 +122,40 @@ fn a_remote_pane_from_the_layout_file_only_attaches_to_its_session() {
 }
 
 #[test]
+fn late_peer_session_retries_only_a_definite_local_miss() {
+    super::remote_editor_tests::with_app(|cx, window| {
+        let iid = window
+            .update(cx, |app, window, cx| {
+                app._status_timer = gpui::Task::ready(());
+                let mut pane = Instance::shell(local_project(app));
+                let iid = pane.id;
+                pane.from_peer = true;
+                pane.use_tmux = true;
+                pane.tmux_session = Some(format!("muxel_late_{}", iid.simple()));
+                pane.tmux_socket = Some(crate::integrations::profile_tmux_socket());
+                app.workspace.add_instance(pane);
+                app.spawn_project_pane(iid, window, cx);
+                assert!(app.waits_for_its_user(iid));
+                iid
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                assert_eq!(
+                    app.terminal_launching.contains_key(&iid),
+                    super::program_on_path("tmux"),
+                    "without tmux there was no answer to retry"
+                );
+                assert!(app.workspace.instance(iid).unwrap().attaches_only());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
 fn a_file_the_layout_file_names_is_not_opened_by_itself() {
     with_app(&Settings::default(), |app, window, cx| {
         let project = local_project(app);

@@ -344,6 +344,111 @@ fn a_pane_on_a_host_without_tmux_waits_for_a_restart() {
     });
 }
 
+fn missing_peer(cx: &mut TestAppContext, window: WindowHandle<MuxelApp>) -> Uuid {
+    let code = muxel_core::ssh::PANE_NOT_STARTED_EXIT;
+    let iid = remote_pane_ended_with(cx, window, code, true);
+    window
+        .update(cx, |app, window, cx| {
+            // Drive the ticks ourselves and supply every client's result.
+            app._status_timer = gpui::Task::ready(());
+            app.remote_layout_poll_inflight = true;
+            CLIENT.set(Some(Client::Working));
+            let pane = app.workspace.instance_mut(iid).unwrap();
+            pane.from_peer = true;
+            pane.tmux_socket = Some(crate::integrations::profile_tmux_socket());
+            app.tick(window, cx);
+            assert!(app.waits_for_its_user(iid));
+        })
+        .unwrap();
+    iid
+}
+
+#[test]
+fn late_peer_session_gets_three_tries_even_across_a_layout_pull() {
+    with_app(|cx, window, _| {
+        let iid = missing_peer(cx, window);
+        for seconds in [5, 10, 20] {
+            cx.executor()
+                .advance_clock(Duration::from_secs(seconds - 1));
+            window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    assert!(!app.terminal_launching.contains_key(&iid), "too soon");
+                    let pid = app.workspace.instance(iid).unwrap().project_id;
+                    let layout = app.sync_capture(pid, seconds).unwrap();
+                    take_over(app, pid, layout, seconds == 10, window, cx);
+                })
+                .unwrap();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            window
+                .update(cx, |app, window, cx| {
+                    app.tick(window, cx);
+                    assert!(
+                        app.terminal_launching.contains_key(&iid),
+                        "after {seconds}s"
+                    );
+                    assert!(app.waits_for_its_user(iid), "buttons gone during launch");
+                    assert!(app.workspace.instance(iid).unwrap().attaches_only());
+                })
+                .unwrap();
+            land_client(cx, window, iid, Ok("exit 76"), true);
+            wait_until(cx, window, "the missing session", |app, cx| {
+                app.terminals[&iid].read(cx).exited()
+            });
+            tick(cx, window);
+        }
+        cx.executor().advance_clock(Duration::from_secs(60));
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                assert!(!app.terminal_launching.contains_key(&iid), "a fourth try");
+                assert_eq!(app.failed_launches[&iid], super::peer_pane_not_started());
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn late_peer_session_yields_to_start_it_here_during_a_retry() {
+    with_app(|cx, window, _| {
+        let iid = missing_peer(cx, window);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                let retry = app.terminal_launching.get(&iid).expect("first retry").token;
+                app.start_peer_pane(iid, window, cx);
+                assert!(!app.workspace.instance(iid).unwrap().attaches_only());
+                assert_ne!(app.terminal_launching[&iid].token, retry);
+                assert!(!app.waits_for_its_user(iid));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn late_peer_session_keeps_a_different_launch_error() {
+    with_app(|cx, window, _| {
+        let iid = missing_peer(cx, window);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        tick(cx, window);
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.terminal_launching.contains_key(&iid))
+            })
+            .unwrap();
+        land(cx, window, iid, Err(anyhow::anyhow!("client unavailable")));
+        cx.executor().advance_clock(Duration::from_secs(60));
+        window
+            .update(cx, |app, window, cx| {
+                app.tick(window, cx);
+                assert!(!app.terminal_launching.contains_key(&iid));
+                assert!(app.failed_launches[&iid].contains("client unavailable"));
+            })
+            .unwrap();
+    });
+}
+
 /// muxel takes a conversation for started once ssh runs.
 #[test]
 fn a_conversation_that_never_started_isnt_resumed() {

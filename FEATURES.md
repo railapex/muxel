@@ -3156,6 +3156,9 @@ feature is added or changed, update the matching entry here in the same change**
   left open there, it starts with a fresh one, and the panes you open are saved from
   then on. A folder like that which was already open when muxel was updated to do this
   still loses its panes once, on your next visit or at the next start.
+- **When a shared pane arrives before its session** — muxel looks again after
+  waits of 5, 10 and 20 seconds. **Start it here** and **Look for it again**
+  are available throughout. Either button stops the automatic attempts.
 - **A shared layout starts nothing by itself** — the layout file lies in the
   project's folder, where a repository you cloned, or anyone who can write there,
   can put one. So a pane this computer only knows from that file is attached to its
