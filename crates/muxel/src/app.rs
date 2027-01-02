@@ -20588,6 +20588,8 @@ impl MuxelApp {
                     .instance(iid)
                     .is_some_and(Instance::attaches_only)
             {
+                self.unmark_terminal_session_started(iid);
+                self.persist();
                 self.forget_connection(iid);
                 self.show_failed_launch(iid, peer_pane_not_started(), cx);
                 dirty = true;
