@@ -344,6 +344,7 @@ struct RuntimeStatusState {
     /// provider binding change, unlike `completion_revision`: the held-close
     /// checkpoint spans that change.
     launch_completion_revision: u64,
+    work_revision: u64,
     // Until this catches up, the visible reply predates the last Enter.
     finished_submission: u64,
     /// The current Working spell began after this launch's first submitted
@@ -417,6 +418,7 @@ impl RuntimeStatusState {
             done_latch: false,
             completion_armed: false,
             launch_completion_revision: 0,
+            work_revision: 0,
             finished_submission: 0,
             working_after_submission: false,
             draft_before_question: false,
@@ -1381,6 +1383,15 @@ impl RuntimeStatusState {
             || self.completion_revision != previous_completion_revision;
         if public_changed {
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
+        }
+        // A whole turn can pass in one drain. A program's own turn boundary
+        // also distinguishes a new turn from work resuming after a card.
+        if program_status.working_revision > previous_report
+            || (program_root.is_none()
+                && self.status != AgentStatus::Working
+                && (status == AgentStatus::Working || turn_ran))
+        {
+            self.work_revision = self.work_revision.wrapping_add(1);
         }
         self.working_after_submission = match (self.status, status) {
             (_, s) if s != AgentStatus::Working => false,
@@ -6052,6 +6063,11 @@ impl TerminalView {
     /// not advance it; provider binding changes preserve the launch history.
     pub fn launch_completion_revision(&self) -> u64 {
         self.runtime.launch_completion_revision
+    }
+
+    /// Changes on new work, including work that ends between app ticks.
+    pub fn work_revision(&self) -> u64 {
+        self.runtime.work_revision
     }
 
     /// Pure immutable projection used by render/sidebar callers.

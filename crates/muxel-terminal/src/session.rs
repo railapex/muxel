@@ -4145,6 +4145,11 @@ impl TerminalSession {
         self.input_snapshot().0
     }
 
+    /// Local PTY key and paste writes that succeeded, excluding pointer reports.
+    pub fn accepted_keys(&self) -> u64 {
+        self.shell_prompt.accepted_keys()
+    }
+
     /// Input attempts since launch, excluding reported motion with no button held.
     pub fn prompt_input_rev(&self) -> u64 {
         self.prompt_input_rev.load(Ordering::Relaxed)
