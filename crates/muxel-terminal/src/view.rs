@@ -677,6 +677,9 @@ impl RuntimeStatusState {
         }
         // A clear retires the report without handing status back to cards.
         let scan_antigravity = antigravity && (!program_status.reported || program_root.is_some());
+        if antigravity && !scan_antigravity {
+            self.provider_background = None;
+        }
         // Codex's own title covers its turns. Its questions are read from the
         // screen too, and none can be up under a title that says Working.
         let needs_provider_screen_scan = scan_antigravity
@@ -10947,6 +10950,40 @@ mod provider_switch_tests {
         assert_eq!(read(12999, None).status, AgentStatus::Working);
         assert_eq!(read(13000, None).status, AgentStatus::Done);
         assert_eq!(session.size().0, 40);
+        session.kill();
+    }
+
+    #[test]
+    fn antigravity_clear_drops_background_tasks_even_with_custom_markers() {
+        let (session, _receiver) = fixture();
+        let mut runtime = RuntimeStatusState::new(TerminalStatusCoverage::ActivityOnly);
+        let start = Instant::now();
+        let working_markers = [String::from("custom-working-marker")];
+        let mut read = |ms: u64, screen: Option<&str>| {
+            if let Some(screen) = screen {
+                let screen = screen.replace('\n', "\r\n");
+                session.process_probe_output(
+                    format!("\x1b[?2004h\x1b[?25h\x1b[2J\x1b[H{screen}\x1b[4;3H").as_bytes(),
+                );
+            }
+            let now = start + Duration::from_millis(ms);
+            runtime.reconcile(
+                &session,
+                TitleProvider::Antigravity,
+                &working_markers,
+                &[],
+                false,
+                now,
+            );
+            runtime.snapshot(&session)
+        };
+        session.test_program_status(b"\x1b]7501;state=working\x07");
+        let running = read(0, Some(&antigravity_task("working")));
+        assert_eq!(running.background.unwrap().shells, 1);
+
+        session.test_program_status(b"\x1b]7501;state=clear\x07");
+        let cleared = read(1000, Some("user@host:~$ "));
+        assert!(cleared.background.is_none());
         session.kill();
     }
 
